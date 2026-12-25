@@ -168,6 +168,7 @@ public:
         if (!p_.joins.empty()) emit_join_structs();
         if (p_.has_windows) emit_window_structs();
         emit_output_row_struct();
+        emit_output_writer_fn();
         emit_main();
         return out_.str();
     }
@@ -701,7 +702,6 @@ private:
         out_ << R"(#include <algorithm>
 #include <atomic>
 #include <cctype>
-#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -710,16 +710,45 @@ private:
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <thread>
+#include <time.h>
 #include <unistd.h>
 #include <vector>
+
+static inline double warp_now_ms() {
+    struct timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<double>(ts.tv_sec) * 1000.0 + static_cast<double>(ts.tv_nsec) * 1e-6;
+}
+
+static inline unsigned warp_hw_threads() {
+    long n = ::sysconf(_SC_NPROCESSORS_ONLN);
+    return (n > 0 && n <= 256) ? static_cast<unsigned>(n) : 8U;
+}
+
+template <class Fn>
+static void warp_parallel(unsigned n, Fn& fn) {
+    if (n <= 1) { fn(0U); return; }
+    struct Ctx { Fn* f; unsigned tid; };
+    std::vector<Ctx> ctx(n);
+    std::vector<pthread_t> ts(n);
+    for (unsigned t = 0; t < n; ++t) ctx[t] = {&fn, t};
+    auto tramp = [](void* arg) -> void* {
+        auto* c = static_cast<Ctx*>(arg);
+        (*c->f)(c->tid);
+        return nullptr;
+    };
+    for (unsigned t = 1; t < n; ++t) ::pthread_create(&ts[t], nullptr, tramp, &ctx[t]);
+    fn(0U);
+    for (unsigned t = 1; t < n; ++t) ::pthread_join(ts[t], nullptr);
+}
 
 struct MmapBuf {
     void* ptr = nullptr;
     size_t bytes = 0;
-    void open_ro(const char* path) {
+    __attribute__((noinline)) void open_ro(const char* path) {
         int fd = ::open(path, O_RDONLY);
         if (fd < 0) { std::fprintf(stderr, "warpdb: failed to open %s\n", path); std::exit(2); }
         struct stat st{};
@@ -736,6 +765,22 @@ struct MmapBuf {
     }
 };
 
+static __attribute__((noinline)) std::vector<int32_t> load_active_rgs(const char* rg_file, int64_t total_rows, int64_t rg_size) {
+    std::vector<int32_t> active_rgs;
+    if (rg_file) {
+        MmapBuf rg_mb; rg_mb.open_ro(rg_file);
+        size_t nrg_in = rg_mb.bytes / sizeof(int32_t);
+        const int32_t* p_rg = static_cast<const int32_t*>(rg_mb.ptr);
+        active_rgs.assign(p_rg, p_rg + nrg_in);
+        if (rg_mb.ptr && rg_mb.bytes > 0) ::munmap(rg_mb.ptr, rg_mb.bytes);
+    } else {
+        int32_t total_rgs = total_rows > 0 ? static_cast<int32_t>((total_rows + rg_size - 1) / rg_size) : 0;
+        active_rgs.resize(total_rgs);
+        for (int32_t g = 0; g < total_rgs; ++g) active_rgs[g] = g;
+    }
+    return active_rgs;
+}
+
 static inline uint64_t warp_mix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15ULL;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -743,7 +788,7 @@ static inline uint64_t warp_mix64(uint64_t x) {
     return x ^ (x >> 31);
 }
 
-static void write_bin_file(const char* dir, const char* fname, const void* data, size_t nbytes) {
+static __attribute__((noinline)) void write_bin_file(const char* dir, const char* fname, const void* data, size_t nbytes) {
     char path[1024];
     std::snprintf(path, sizeof(path), "%s/%s", dir, fname);
     FILE* f = std::fopen(path, "wb");
@@ -1219,7 +1264,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
         slots.resize(cap);
         mask = cap - 1;
     }
-    void grow() {
+    __attribute__((noinline)) void grow() {
         size_t ncap = slots.size() * 2;
         std::vector<Entry> ns(ncap);
         size_t nmask = ncap - 1;
@@ -1341,7 +1386,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                          << "    std::vector<AsofEntry_" << jid << "> entries;\n"
                          << "    void finalize(unsigned nthreads) {\n"
                          << "        std::atomic<size_t> next_b{0};\n"
-                         << "        auto sw = [&]() {\n"
+                         << "        auto sw = [&](unsigned) {\n"
                          << "            for (;;) {\n"
                          << "                size_t b = next_b.fetch_add(1, std::memory_order_relaxed);\n"
                          << "                if (b >= kAsofSpan_" << jid << ") break;\n"
@@ -1354,7 +1399,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                          << "                }\n"
                          << "            }\n"
                          << "        };\n"
-                         << "        if (nthreads <= 1) { sw(); } else { std::vector<std::thread> ts; for (unsigned t=0;t<nthreads;++t) ts.emplace_back(sw); for (auto& th:ts) th.join(); }\n"
+                         << "        warp_parallel(nthreads, sw);\n"
                          << "    }\n"
                          << "    inline int32_t find_match(int64_t key, " << asof_ct << " pts) const {\n"
                          << "        uint64_t u = static_cast<uint64_t>(key - kAsofLo_" << jid << ");\n"
@@ -1386,7 +1431,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                          << "    std::vector<std::vector<AsofEntry_" << jid << ">> buckets;\n"
                          << "    size_t mask = 0, count = 0;\n"
                          << "    void init(size_t est) { size_t c = 64; while (c < est + 64) c <<= 1; slots.resize(c); mask = c - 1; }\n"
-                         << "    void grow() {\n"
+                         << "    __attribute__((noinline)) void grow() {\n"
                          << "        size_t nc = slots.size() * 2; std::vector<Slot> ns(nc); size_t nm = nc - 1;\n"
                          << "        for (auto& s : slots) { if (!s.hash) continue; size_t i = s.hash & nm; while (ns[i].hash) i = (i + 1) & nm; ns[i] = s; }\n"
                          << "        slots.swap(ns); mask = nm;\n"
@@ -1405,7 +1450,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                          << "    }\n"
                          << "    void finalize(unsigned nthreads) {\n"
                          << "        std::atomic<size_t> next_b{0};\n"
-                         << "        auto sw = [&]() {\n"
+                         << "        auto sw = [&](unsigned) {\n"
                          << "            for (;;) {\n"
                          << "                size_t b = next_b.fetch_add(1, std::memory_order_relaxed);\n"
                          << "                if (b >= buckets.size()) break;\n"
@@ -1416,7 +1461,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                          << "                }\n"
                          << "            }\n"
                          << "        };\n"
-                         << "        if (nthreads <= 1) { sw(); } else { std::vector<std::thread> ts; for (unsigned t=0;t<nthreads;++t) ts.emplace_back(sw); for (auto& th:ts) th.join(); }\n"
+                         << "        warp_parallel(nthreads, sw);\n"
                          << "    }\n"
                          << "    inline int32_t find_match(const JoinKey_" << jid << "& k, uint64_t h, " << asof_ct << " pts) const {\n"
                          << "        size_t idx = h & mask;\n"
@@ -1646,7 +1691,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
         }
 
         if (!p_.order_by.empty()) {
-            out_ << "struct OutputRowLess {\n    bool operator()(const OutputRow& a, const OutputRow& b) const {\n";
+            out_ << "struct OutputRowLess {\n    inline bool operator()(const OutputRow& a, const OutputRow& b) const {\n";
             for (const auto& o : p_.order_by) {
                 int32_t ci = o.col_index;
                 const auto& col = p_.outputs[static_cast<size_t>(ci)];
@@ -1789,9 +1834,9 @@ static inline int32_t gs_utf8_len(const GSView& g) {
             out_ << "                uint64_t h = hash_join_key_0(jk);\n"
                  << "                lp[h >> 58].push_back({h, jk, static_cast<int32_t>(i)});\n"
                  << "            }\n        };\n"
-                 << "        if (bt <= 1) { p1(0); } else { std::vector<std::thread> ts; ts.reserve(bt); for (unsigned t=0;t<bt;++t) ts.emplace_back(p1,t); for (auto& th:ts) th.join(); }\n"
+                 << "        warp_parallel(bt, p1);\n"
                  << "        std::atomic<size_t> next_p{0};\n"
-                 << "        auto p2 = [&]() {\n"
+                 << "        auto p2 = [&](unsigned) {\n"
                  << "            for (;;) {\n"
                  << "                size_t pid = next_p.fetch_add(1, std::memory_order_relaxed);\n"
                  << "                if (pid >= 64ULL) break;\n"
@@ -1805,7 +1850,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                  << "                    std::vector<SemiTmp>().swap(vec);\n"
                  << "                }\n"
                  << "            }\n        };\n"
-                 << "        if (bt <= 1) { p2(); } else { std::vector<std::thread> ts; ts.reserve(bt); for (unsigned t=0;t<bt;++t) ts.emplace_back(p2); for (auto& th:ts) th.join(); }\n"
+                 << "        warp_parallel(bt, p2);\n"
                  << "        auto p3 = [&](unsigned tid) {\n"
                  << "            int64_t rlo = (t_rows[1] * tid) / bt;\n"
                  << "            int64_t rhi = (t_rows[1] * (tid + 1)) / bt;\n"
@@ -1835,7 +1880,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
             out_ << "                uint64_t h = hash_join_key_0(bk);\n"
                  << "                jht_0.parts[h >> 58].mark_all(bk, h);\n"
                  << "            }\n        };\n"
-                 << "        if (bt <= 1) { p3(0); } else { std::vector<std::thread> ts; ts.reserve(bt); for (unsigned t=0;t<bt;++t) ts.emplace_back(p3,t); for (auto& th:ts) th.join(); }\n"
+                 << "        warp_parallel(bt, p3);\n"
                  << "        size_t total_m = 0;\n"
                  << "        for (size_t pid = 0; pid < 64ULL; ++pid) {\n"
                  << "            const auto& pt = jht_0.parts[pid];\n"
@@ -1891,7 +1936,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                     out_ << "                uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv0 << ") - kAsofLo_" << jid << ");\n"
                          << "                if (u < kAsofSpan_" << jid << ") ++c[u];\n"
                          << "            }\n        };\n"
-                         << "        if (bt <= 1) { cnt_fn(0); } else { std::vector<std::thread> ts; for (unsigned t=0;t<bt;++t) ts.emplace_back(cnt_fn,t); for (auto& th:ts) th.join(); }\n"
+                         << "        warp_parallel(bt, cnt_fn);\n"
                          << "        jht_" << jid << ".offsets.resize(kAsofSpan_" << jid << " + 1ULL);\n"
                          << "        uint32_t running = 0;\n"
                          << "        for (size_t b = 0; b < kAsofSpan_" << jid << "; ++b) {\n"
@@ -1916,7 +1961,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                     out_ << "                uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv0 << ") - kAsofLo_" << jid << ");\n"
                          << "                if (u < kAsofSpan_" << jid << ") dst[pos[u]++] = {static_cast<" << cpp_type_name(js.asof_type) << ">(" << tv << "), static_cast<int32_t>(r_row)};\n"
                          << "            }\n        };\n"
-                         << "        if (bt <= 1) { scat_fn(0); } else { std::vector<std::thread> ts; for (unsigned t=0;t<bt;++t) ts.emplace_back(scat_fn,t); for (auto& th:ts) th.join(); }\n"
+                         << "        warp_parallel(bt, scat_fn);\n"
                          << "    }\n";
                     out_ << "    jht_" << jid << ".finalize(nthreads);\n";
                     continue;
@@ -1986,7 +2031,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                          << "                if (u < kJoinSpan_" << jid << ") lp[u / kSliceSz].push_back({static_cast<uint32_t>(u), static_cast<int32_t>(r_row)});\n";
                 }
                 out_ << "            }\n        };\n"
-                     << "        if (bt <= 1) { p1(0); } else { std::vector<std::thread> ts; ts.reserve(bt); for (unsigned t=0;t<bt;++t) ts.emplace_back(p1,t); for (auto& th:ts) th.join(); }\n"
+                     << "        warp_parallel(bt, p1);\n"
                      << "        std::vector<uint32_t> slice_base(kNSlices + 1ULL, 0U);\n"
                      << "        uint32_t total_surv = 0;\n"
                      << "        for (size_t s = 0; s < kNSlices; ++s) {\n"
@@ -1998,7 +2043,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                      << "        jht_" << jid << ".offsets.assign(kJoinSpan_" << jid << " + 1ULL, 0U);\n"
                      << "        jht_" << jid << ".row_ids.resize(total_surv);\n"
                      << "        std::atomic<size_t> next_s{0};\n"
-                     << "        auto p2 = [&]() {\n"
+                     << "        auto p2 = [&](unsigned) {\n"
                      << "            for (;;) {\n"
                      << "                size_t sid = next_s.fetch_add(1, std::memory_order_relaxed);\n"
                      << "                if (sid >= kNSlices) break;\n"
@@ -2023,7 +2068,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                      << "                    std::vector<PjTmp_" << jid << ">().swap(vec);\n"
                      << "                }\n"
                      << "            }\n        };\n"
-                     << "        if (bt <= 1 || kNSlices <= 1) { p2(); } else { std::vector<std::thread> ts; ts.reserve(bt); for (unsigned t=0;t<bt;++t) ts.emplace_back(p2); for (auto& th:ts) th.join(); }\n"
+                     << "        warp_parallel(kNSlices <= 1 ? 1U : bt, p2);\n"
                      << "        jht_" << jid << ".offsets[kJoinSpan_" << jid << "] = total_surv;\n"
                      << "    }\n";
                 continue;
@@ -2071,9 +2116,9 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                      << "                lp[h >> 58].push_back({h, jk, static_cast<int32_t>(r_row)});\n"
                      << "            }\n"
                      << "        };\n"
-                     << "        if (bt <= 1) { p1(0); } else { std::vector<std::thread> ts; ts.reserve(bt); for (unsigned t = 0; t < bt; ++t) ts.emplace_back(p1, t); for (auto& th : ts) th.join(); }\n"
+                     << "        warp_parallel(bt, p1);\n"
                      << "        std::atomic<size_t> next_p{0};\n"
-                     << "        auto p2 = [&]() {\n"
+                     << "        auto p2 = [&](unsigned) {\n"
                      << "            for (;;) {\n"
                      << "                size_t pid = next_p.fetch_add(1, std::memory_order_relaxed);\n"
                      << "                if (pid >= 64ULL) break;\n"
@@ -2088,7 +2133,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                      << "                }\n"
                      << "            }\n"
                      << "        };\n"
-                     << "        if (bt <= 1) { p2(); } else { std::vector<std::thread> ts; ts.reserve(bt); for (unsigned t = 0; t < bt; ++t) ts.emplace_back(p2); for (auto& th : ts) th.join(); }\n"
+                     << "        warp_parallel(bt, p2);\n"
                      << "    }\n";
             } else if (js.build_filter) {
                 out_ << "    struct BuildTmp_" << jid << " { JoinKey_" << jid << " k; uint64_t h; int32_t row_id; };\n";
@@ -2324,7 +2369,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
             : ("for (int32_t _c" + jid + " = " + jn + "; _c" + jid + " >= 0; _c" + jid + " = " + jt_ref + ".next_node[_c" + jid + "]) {\n");
         if (js.join_type == "INNER") {
             out_ << ind << loop_hdr;
-            out_ << ind2 << "int64_t " << rvar << " = " << jt_ref << ".row_ids[_c" << jid << "];\n";
+            out_ << ind2 << "[[maybe_unused]] int64_t " << rvar << " = " << jt_ref << ".row_ids[_c" << jid << "];\n";
             if (js.post_filter) {
                 std::vector<std::string> pjs;
                 auto [pjv, pjok] = emit_expr(js.post_filter, pjs);
@@ -2336,7 +2381,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
         } else if (js.join_type == "LEFT" || js.join_type == "FULL") {
             out_ << ind << "bool _m" << jid << " = false;\n";
             out_ << ind << loop_hdr;
-            out_ << ind2 << "int64_t " << rvar << " = " << jt_ref << ".row_ids[_c" << jid << "];\n";
+            out_ << ind2 << "[[maybe_unused]] int64_t " << rvar << " = " << jt_ref << ".row_ids[_c" << jid << "];\n";
             if (js.post_filter) {
                 std::vector<std::string> pjs;
                 auto [pjv, pjok] = emit_expr(js.post_filter, pjs);
@@ -2350,13 +2395,13 @@ static inline int32_t gs_utf8_len(const GSView& g) {
             emit_join_level(j + 1, leaf_body, ind2, false);
             out_ << ind << "}\n";
             out_ << ind << "if (!_m" << jid << ") {\n";
-            out_ << ind2 << "int64_t " << rvar << " = -1;\n";
+            out_ << ind2 << "[[maybe_unused]] int64_t " << rvar << " = -1;\n";
             emit_join_level(j + 1, leaf_body, ind2, false);
             out_ << ind << "}\n";
         } else if (js.join_type == "SEMI" || js.join_type == "ANTI") {
             out_ << ind << "bool _m" << jid << " = false;\n";
             out_ << ind << loop_hdr;
-            out_ << ind2 << "int64_t " << rvar << " = " << jt_ref << ".row_ids[_c" << jid << "];\n";
+            out_ << ind2 << "[[maybe_unused]] int64_t " << rvar << " = " << jt_ref << ".row_ids[_c" << jid << "];\n";
             if (js.post_filter) {
                 std::vector<std::string> pjs;
                 auto [pjv, pjok] = emit_expr(js.post_filter, pjs);
@@ -2366,17 +2411,14 @@ static inline int32_t gs_utf8_len(const GSView& g) {
             out_ << ind2 << "_m" << jid << " = true; break;\n";
             out_ << ind << "}\n";
             out_ << ind << "if (" << (js.join_type == "SEMI" ? "" : "!") << "_m" << jid << ") {\n";
-            out_ << ind2 << "int64_t " << rvar << " = -1;\n";
+            out_ << ind2 << "[[maybe_unused]] int64_t " << rvar << " = -1;\n";
             emit_join_level(j + 1, leaf_body, ind2, false);
             out_ << ind << "}\n";
         }
     }
 
     void emit_thread_launch() {
-        out_ << "    if (nthreads <= 1) {\n        worker(0);\n    } else {\n"
-             << "        std::vector<std::thread> ts; ts.reserve(nthreads);\n"
-             << "        for (unsigned tid = 0; tid < nthreads; ++tid) ts.emplace_back(worker, tid);\n"
-             << "        for (auto& th : ts) th.join();\n    }\n";
+        out_ << "    warp_parallel(nthreads, worker);\n";
     }
 
     void emit_fast_4way_global_agg() {
@@ -2567,22 +2609,43 @@ static inline int32_t gs_utf8_len(const GSView& g) {
     }
 
     void emit_dense_array_group_agg() {
-        int64_t k_lo = p_.dense_agg_range->first;
-        uint64_t span = static_cast<uint64_t>(p_.dense_agg_range->second - k_lo + 1);
-        const auto& g_ir = std::get<1>(p_.group_keys[0]);
+        size_t nk = p_.dense_agg_key_ranges.empty() ? 1 : p_.dense_agg_key_ranges.size();
+        std::vector<int64_t> k_los(nk), k_spans(nk), k_strides(nk, 1);
+        uint64_t span = 1;
+        if (p_.dense_agg_key_ranges.empty()) {
+            k_los[0] = p_.dense_agg_range->first;
+            k_spans[0] = p_.dense_agg_range->second - p_.dense_agg_range->first + 1;
+            span = static_cast<uint64_t>(k_spans[0]);
+        } else {
+            for (size_t k = 0; k < nk; ++k) {
+                k_los[k] = p_.dense_agg_key_ranges[k].first;
+                k_spans[k] = p_.dense_agg_key_ranges[k].second - p_.dense_agg_key_ranges[k].first + 1;
+            }
+            for (int k = static_cast<int>(nk) - 2; k >= 0; --k) {
+                k_strides[static_cast<size_t>(k)] = k_strides[static_cast<size_t>(k + 1)] * k_spans[static_cast<size_t>(k + 1)];
+            }
+            span = static_cast<uint64_t>(k_strides[0] * k_spans[0]);
+        }
         bool has_cd = false;
         bool all_agg_bl = true;
+        bool all_keys_bl = true;
+        for (size_t k = 0; k < nk; ++k) {
+            if (!is_branchless_safe(std::get<1>(p_.group_keys[k]))) all_keys_bl = false;
+        }
         for (const auto& a : p_.aggregates) {
             if (a.func == "COUNT_DISTINCT") has_cd = true;
             if (a.arg && !is_branchless_safe(a.arg)) all_agg_bl = false;
         }
         bool use_sink = p_.joins.empty() && p_.probe_filter && is_branchless_safe(p_.probe_filter) &&
-                        is_branchless_safe(g_ir) && span <= 8192 && !has_cd && all_agg_bl;
+                        all_keys_bl && span <= 8192 && !has_cd && all_agg_bl;
         uint64_t alloc_span = use_sink ? (span + 1) : span;
 
-        out_ << "    constexpr int64_t kDenseLo = " << k_lo << "LL;\n"
-             << "    constexpr size_t kDenseSpan = " << span << "ULL;\n"
-             << "    std::vector<std::vector<AggState>> d_aggs(nthreads);\n"
+        out_ << "    constexpr size_t kDenseSpan = " << span << "ULL;\n";
+        for (size_t k = 0; k < nk; ++k) {
+            out_ << "    constexpr int64_t kDenseLo_" << k << " = " << k_los[k] << "LL;\n";
+            if (nk > 1 && k_strides[k] > 1) out_ << "    constexpr size_t kDenseStride_" << k << " = " << k_strides[k] << "ULL;\n";
+        }
+        out_ << "    std::vector<std::vector<AggState>> d_aggs(nthreads);\n"
              << "    std::vector<std::vector<uint8_t>> d_seen(nthreads);\n"
              << "    for (unsigned t = 0; t < nthreads; ++t) { d_aggs[t].resize(" << alloc_span << "ULL); d_seen[t].assign(" << alloc_span << "ULL, 0); }\n"
              << "    std::atomic<size_t> next_rg{0};\n"
@@ -2602,13 +2665,25 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                  << "            int64_t hi = std::min(t_rows[0], lo + rg_size);\n"
                  << "            for (int64_t i = lo; i < hi; ++i) {\n";
         }
+        auto emit_slot_expr = [&](std::vector<std::string>& stmts, bool branchless) -> std::string {
+            std::string expr;
+            for (size_t k = 0; k < nk; ++k) {
+                const auto& gir = std::get<1>(p_.group_keys[k]);
+                auto [kv, _] = emit_expr(gir, stmts, "i", "st", "gk", "wr", nullptr, branchless);
+                std::string term = "static_cast<size_t>(static_cast<int64_t>(" + kv + ") - kDenseLo_" + std::to_string(k) + ")";
+                if (nk > 1 && k_strides[k] > 1) term = "(" + term + " * kDenseStride_" + std::to_string(k) + ")";
+                if (k > 0) expr += " + ";
+                expr += term;
+            }
+            return expr;
+        };
         if (use_sink) {
             std::vector<std::string> pfs, ks, agb;
             auto [pv, _1] = emit_expr(p_.probe_filter, pfs, "i", "st", "gk", "wr", nullptr, true);
             for (const auto& s : pfs) out_ << "                " << s << "\n";
-            auto [kv, _2] = emit_expr(g_ir, ks, "i", "st", "gk", "wr", nullptr, true);
+            std::string raw_slot = emit_slot_expr(ks, true);
             for (const auto& s : ks) out_ << "                " << s << "\n";
-            out_ << "                size_t _raw_slot = static_cast<size_t>(static_cast<int64_t>(" << kv << ") - kDenseLo);\n"
+            out_ << "                size_t _raw_slot = " << raw_slot << ";\n"
                  << "                size_t _slot = ((" << pv << ") != 0) ? _raw_slot : kDenseSpan;\n"
                  << "                my_s[_slot] = 1;\n"
                  << "                AggState& st = my_a[_slot];\n";
@@ -2616,9 +2691,9 @@ static inline int32_t gs_utf8_len(const GSView& g) {
             for (const auto& s : agb) out_ << s << "\n";
         } else {
             std::vector<std::string> body, ks;
-            auto [kv, _] = emit_expr(g_ir, ks);
+            std::string raw_slot = emit_slot_expr(ks, false);
             for (const auto& s : ks) body.push_back(s);
-            body.push_back("size_t _slot = static_cast<size_t>(static_cast<int64_t>(" + kv + ") - kDenseLo);");
+            body.push_back("size_t _slot = " + raw_slot + ";");
             body.push_back("my_s[_slot] = 1;");
             body.push_back("AggState& st = my_a[_slot];");
             emit_agg_update_lines(body, "st", "");
@@ -2627,6 +2702,26 @@ static inline int32_t gs_utf8_len(const GSView& g) {
         if (is_inverted_semi()) out_ << "        }\n    };\n";
         else out_ << "            }\n        }\n    };\n";
         emit_thread_launch();
+
+        auto emit_unpack_gk = [&](const std::string& ind) {
+            out_ << ind << "GroupKey gk{};\n";
+            if (nk == 1) {
+                const auto& g0 = std::get<1>(p_.group_keys[0]);
+                out_ << ind << "gk.k0 = static_cast<" << cpp_type_name(g0->dtype) << ">(kDenseLo_0 + static_cast<int64_t>(s));\n";
+            } else {
+                out_ << ind << "size_t _rem = s;\n";
+                for (size_t k = 0; k < nk; ++k) {
+                    const auto& gk_ir = std::get<1>(p_.group_keys[k]);
+                    if (k_strides[k] > 1) {
+                        out_ << ind << "gk.k" << k << " = static_cast<" << cpp_type_name(gk_ir->dtype)
+                             << ">(kDenseLo_" << k << " + static_cast<int64_t>(_rem / kDenseStride_" << k << ")); _rem %= kDenseStride_" << k << ";\n";
+                    } else {
+                        out_ << ind << "gk.k" << k << " = static_cast<" << cpp_type_name(gk_ir->dtype)
+                             << ">(kDenseLo_" << k << " + static_cast<int64_t>(_rem));\n";
+                    }
+                }
+            }
+        };
 
         if (span >= 4096) {
             out_ << "    std::vector<std::vector<OutputRow>> m_rows(nthreads);\n"
@@ -2637,11 +2732,11 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                  << "        for (size_t s = slo; s < shi; ++s) {\n"
                  << "            uint8_t any = 0; AggState st{};\n"
                  << "            for (unsigned t = 0; t < nthreads; ++t) if (d_seen[t][s]) { st.merge(d_aggs[t][s]); any = 1; }\n"
-                 << "            if (!any) continue;\n"
-                 << "            GroupKey gk{}; gk.k0 = static_cast<" << cpp_type_name(g_ir->dtype) << ">(kDenseLo + static_cast<int64_t>(s));\n";
+                 << "            if (!any) continue;\n";
+            emit_unpack_gk("            ");
             emit_group_entry_to_row("            ");
             out_ << "        }\n    };\n"
-                 << "    { std::vector<std::thread> ts; for (unsigned t=0;t<nthreads;++t) ts.emplace_back(m_worker,t); for (auto& th:ts) th.join(); }\n"
+                 << "    warp_parallel(nthreads, m_worker);\n"
                  << "    size_t total_out = 0; for (auto& v : m_rows) total_out += v.size();\n"
                  << "    std::vector<OutputRow> rows; rows.reserve(total_out);\n"
                  << "    for (auto& v : m_rows) rows.insert(rows.end(), v.begin(), v.end());\n";
@@ -2650,8 +2745,8 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                  << "    for (size_t s = 0; s < kDenseSpan; ++s) {\n"
                  << "        uint8_t any = 0; AggState st{};\n"
                  << "        for (unsigned t = 0; t < nthreads; ++t) if (d_seen[t][s]) { st.merge(d_aggs[t][s]); any = 1; }\n"
-                 << "        if (!any) continue;\n"
-                 << "        GroupKey gk{}; gk.k0 = static_cast<" << cpp_type_name(g_ir->dtype) << ">(kDenseLo + static_cast<int64_t>(s));\n";
+                 << "        if (!any) continue;\n";
+            emit_unpack_gk("        ");
             emit_group_entry_to_row("        ");
             out_ << "    }\n";
         }
@@ -2707,19 +2802,19 @@ static inline int32_t gs_utf8_len(const GSView& g) {
 
         // Parallel tree merge across thread-local FlatGroupMaps (O(log T) steps instead of serial T-1 merges)
         out_ << "    for (unsigned step = 1; step < nthreads; step <<= 1) {\n"
-             << "        std::vector<std::thread> mts;\n"
-             << "        for (unsigned dst = 0; dst + step < nthreads; dst += (step << 1)) {\n"
+             << "        unsigned npairs = (nthreads + (step << 1) - 1) / (step << 1);\n"
+             << "        auto m_fn = [&](unsigned pi) {\n"
+             << "            unsigned dst = pi * (step << 1);\n"
              << "            unsigned src = dst + step;\n"
-             << "            mts.emplace_back([&, dst, src]() {\n"
-             << "                FlatGroupMap& dm = maps[dst];\n"
-             << "                for (auto& e : maps[src].slots) {\n"
-             << "                    if (!e.hash) continue;\n"
-             << "                    dm.get_or_insert(e.key, e.hash).merge(e.val);\n"
-             << "                }\n"
-             << "                std::vector<FlatGroupMap::Entry>().swap(maps[src].slots);\n"
-             << "            });\n"
-             << "        }\n"
-             << "        for (auto& th : mts) th.join();\n"
+             << "            if (src >= nthreads) return;\n"
+             << "            FlatGroupMap& dm = maps[dst];\n"
+             << "            for (auto& e : maps[src].slots) {\n"
+             << "                if (!e.hash) continue;\n"
+             << "                dm.get_or_insert(e.key, e.hash).merge(e.val);\n"
+             << "            }\n"
+             << "            std::vector<FlatGroupMap::Entry>().swap(maps[src].slots);\n"
+             << "        };\n"
+             << "        warp_parallel(npairs, m_fn);\n"
              << "    }\n"
              << "    FlatGroupMap& merged = maps[0];\n"
              << "    std::vector<OutputRow> rows; rows.reserve(merged.count);\n"
@@ -2795,7 +2890,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
         int64_t est_pp = std::max<int64_t>(256, (p_.est_groups / 64) * 2 + 256);
         out_ << "    std::vector<std::vector<OutputRow>> part_rows(kParts);\n"
              << "    std::atomic<size_t> next_p{0};\n"
-             << "    auto p_worker = [&]() {\n"
+             << "    auto p_worker = [&](unsigned) {\n"
              << "        for (;;) {\n"
              << "            size_t pid = next_p.fetch_add(1, std::memory_order_relaxed);\n"
              << "            if (pid >= kParts) break;\n"
@@ -2827,7 +2922,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
              << "                const GroupKey& gk = e.key; AggState& st = e.val;\n";
         emit_group_entry_to_row("                ");
         out_ << "            }\n        }\n    };\n"
-             << "    { std::vector<std::thread> ts; for (unsigned t=0;t<nthreads;++t) ts.emplace_back(p_worker); for (auto& th:ts) th.join(); }\n"
+             << "    warp_parallel(nthreads, p_worker);\n"
              << "    size_t total_out = 0; for (auto& pr : part_rows) total_out += pr.size();\n"
              << "    std::vector<OutputRow> rows; rows.reserve(total_out);\n"
              << "    for (auto& pr : part_rows) rows.insert(rows.end(), pr.begin(), pr.end());\n";
@@ -2935,7 +3030,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                  << "            uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << pk_col << "[i]) - kDWLo);\n"
                  << "            if (u < kWParts) ++c[u];\n"
                  << "        }\n    };\n"
-                 << "    if (wbt <= 1) { dw_cnt_fn(0); } else { std::vector<std::thread> ts; for (unsigned t=0;t<wbt;++t) ts.emplace_back(dw_cnt_fn,t); for (auto& th:ts) th.join(); }\n"
+                 << "    warp_parallel(wbt, dw_cnt_fn);\n"
                  << "    std::vector<size_t> dw_off(kWParts + 1, 0);\n"
                  << "    size_t dw_tot = 0;\n"
                  << "    for (size_t b = 0; b < kWParts; ++b) {\n"
@@ -2953,10 +3048,10 @@ static inline int32_t gs_utf8_len(const GSView& g) {
                  << "            uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << pk_col << "[i]) - kDWLo);\n"
                  << "            if (u < kWParts) dst[pos[u]++] = static_cast<int32_t>(i);\n"
                  << "        }\n    };\n"
-                 << "    if (wbt <= 1) { dw_scat_fn(0); } else { std::vector<std::thread> ts; for (unsigned t=0;t<wbt;++t) ts.emplace_back(dw_scat_fn,t); for (auto& th:ts) th.join(); }\n"
+                 << "    warp_parallel(wbt, dw_scat_fn);\n"
                  << "    std::vector<std::vector<OutputRow>> wp_out(kWParts);\n"
                  << "    std::atomic<size_t> next_wp{0};\n"
-                 << "    auto w_worker = [&]() {\n"
+                 << "    auto w_worker = [&](unsigned) {\n"
                  << "        std::vector<WinRow> buf_vec;\n"
                  << "        for (;;) {\n"
                  << "            size_t pid = next_wp.fetch_add(1, std::memory_order_relaxed);\n"
@@ -3013,7 +3108,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
 
             out_ << "    std::vector<std::vector<OutputRow>> wp_out(kWParts);\n"
                  << "    std::atomic<size_t> next_wp{0};\n"
-                 << "    auto w_worker = [&]() {\n"
+                 << "    auto w_worker = [&](unsigned) {\n"
                  << "        for (;;) {\n"
                  << "            size_t pid = next_wp.fetch_add(1, std::memory_order_relaxed);\n"
                  << "            if (pid >= kWParts) break;\n"
@@ -3345,7 +3440,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
         } else {
             out_ << "                outv.push_back(row);\n            }\n        }\n    };\n";
         }
-        out_ << "    if (kWParts == 1 || nthreads <= 1) { w_worker(); } else { std::vector<std::thread> ts; for (unsigned t=0;t<nthreads;++t) ts.emplace_back(w_worker); for (auto& th:ts) th.join(); }\n";
+        out_ << "    warp_parallel(kWParts == 1 ? 1U : nthreads, w_worker);\n";
         if (dense_win_csr) out_ << "    std::free(dw_rows);\n";
         out_ << "    size_t total_out = 0; for (auto& v : wp_out) total_out += v.size();\n"
              << "    std::vector<OutputRow> rows; rows.reserve(total_out);\n"
@@ -3452,7 +3547,11 @@ static inline int32_t gs_utf8_len(const GSView& g) {
         }
     }
 
-    void emit_output_writer() {
+    void emit_output_writer_fn() {
+        out_ << "static __attribute__((noinline)) void post_sort_limit(std::vector<OutputRow>& rows) {\n";
+        emit_post_sort_limit();
+        out_ << "}\n\n";
+        out_ << "static __attribute__((noinline)) void write_output_rows(const std::vector<OutputRow>& rows, const char* out_dir, bool quiet, double exec_ms) {\n";
         out_ << "    if (out_dir) {\n        const size_t n_out = rows.size();\n";
         for (size_t vi = 0; vi < visible_out_indices_.size(); ++vi) {
             size_t oi = visible_out_indices_[vi];
@@ -3516,7 +3615,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
             if (oc.expr->nullable) out_ << "            }\n";
         }
         out_ << "            std::putchar('\\n');\n        }\n"
-             << "        if (!quiet) std::fprintf(stderr, \"warpdb: rows=%zu exec_ms=%.3f\\n\", rows.size(), exec_ms);\n    }\n";
+             << "        if (!quiet) std::fprintf(stderr, \"warpdb: rows=%zu exec_ms=%.3f\\n\", rows.size(), exec_ms);\n    }\n}\n\n";
     }
 
     void emit_main() {
@@ -3542,8 +3641,7 @@ static inline int32_t gs_utf8_len(const GSView& g) {
              << "    const char* out_dir = nullptr;\n"
              << "    const char* rg_file = nullptr;\n"
              << "    int64_t rg_size = " << p_.probe_table->row_group_size << "LL;\n"
-             << "    unsigned nthreads = std::thread::hardware_concurrency();\n"
-             << "    if (nthreads == 0) nthreads = 8;\n"
+             << "    unsigned nthreads = warp_hw_threads();\n"
              << "    bool quiet = false;\n"
              << "    bool serve_mode = false;\n";
         for (const auto& kv : p_.params) {
@@ -3602,20 +3700,10 @@ static inline int32_t gs_utf8_len(const GSView& g) {
         }
 
         out_ << "    auto run_once = [&]() {\n"
-             << "    std::vector<int32_t> active_rgs;\n"
-             << "    if (rg_file) {\n"
-             << "        MmapBuf rg_mb; rg_mb.open_ro(rg_file);\n"
-             << "        size_t nrg_in = rg_mb.bytes / sizeof(int32_t);\n"
-             << "        const int32_t* p_rg = static_cast<const int32_t*>(rg_mb.ptr);\n"
-             << "        active_rgs.assign(p_rg, p_rg + nrg_in);\n"
-             << "        if (rg_mb.ptr && rg_mb.bytes > 0) ::munmap(rg_mb.ptr, rg_mb.bytes);\n"
-             << "    } else {\n"
-             << "        int32_t total_rgs = t_rows[0] > 0 ? static_cast<int32_t>((t_rows[0] + rg_size - 1) / rg_size) : 0;\n"
-             << "        active_rgs.resize(total_rgs); for (int32_t g = 0; g < total_rgs; ++g) active_rgs[g] = g;\n"
-             << "    }\n"
+             << "    std::vector<int32_t> active_rgs = load_active_rgs(rg_file, t_rows[0], rg_size);\n"
              << "    if (active_rgs.size() < nthreads && !active_rgs.empty()) nthreads = static_cast<unsigned>(active_rgs.size());\n"
              << "    if (nthreads == 0) nthreads = 1;\n"
-             << "    auto t_exec_start = std::chrono::steady_clock::now();\n";
+             << "    double t_exec_start = warp_now_ms();\n";
 
         if (!p_.joins.empty()) emit_join_builds();
 
@@ -3632,10 +3720,9 @@ static inline int32_t gs_utf8_len(const GSView& g) {
             emit_unaggregated_scan();
         }
 
-        emit_post_sort_limit();
-        out_ << "    auto t_exec_end = std::chrono::steady_clock::now();\n"
-             << "    double exec_ms = std::chrono::duration<double, std::milli>(t_exec_end - t_exec_start).count();\n";
-        emit_output_writer();
+        out_ << "    post_sort_limit(rows);\n"
+             << "    double exec_ms = warp_now_ms() - t_exec_start;\n"
+             << "    write_output_rows(rows, out_dir, quiet, exec_ms);\n";
         out_ << "    };\n"
              << "    if (!serve_mode) { run_once(); std::fflush(nullptr); _exit(0); }\n"
              << "    char req_line[8192];\n"

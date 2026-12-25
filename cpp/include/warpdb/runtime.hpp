@@ -38,6 +38,12 @@ struct ExecStats {
 struct ExecResult {
     ResultTable table;
     ExecStats stats;
+    ExecResult() = default;
+    ExecResult(const ExecResult&) = default;
+    ExecResult(ExecResult&&) noexcept = default;
+    ExecResult& operator=(const ExecResult&) = default;
+    ExecResult& operator=(ExecResult&&) noexcept = default;
+    inline ~ExecResult() = default;
 };
 
 struct ExecOptions {

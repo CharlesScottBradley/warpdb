@@ -17,7 +17,7 @@ LIB_SRCS := $(CORE_SRCS) cpp/src/capi.cpp
 INC_FLAGS := -Icpp/include
 WARN_FLAGS := -Wall -Wextra -Werror
 
-.PHONY: all cli lib clean
+.PHONY: all cli lib perf-audit clean
 
 all: cli lib
 
@@ -26,6 +26,9 @@ build:
 
 cli: build
 	$(FTLC) -std=c++23 -O3 $(WARN_FLAGS) $(INC_FLAGS) $(CLI_SRCS) -o build/warpdb
+
+perf-audit: build
+	$(FTLC) -std=c++23 -O3 -Wperf $(INC_FLAGS) $(CLI_SRCS) -o build/warpdb.perf_tmp && rm -f build/warpdb.perf_tmp
 
 lib: build
 	$(CXX_SHARED) -std=c++23 -O3 -fPIC $(WARN_FLAGS) $(INC_FLAGS) $(SHARED_FLAGS) $(LIB_SRCS) -o build/libwarpdb.$(LIB_EXT) -pthread

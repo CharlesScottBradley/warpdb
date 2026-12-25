@@ -1619,34 +1619,58 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         for (const auto& ag : plan.aggregates) if (ag.func == "COUNT_DISTINCT") has_cd = true;
 
         int64_t est = 64;
+        auto key_bounds = [&](const ExprIRPtr& g_ir, int64_t& lo_out, int64_t& hi_out) -> bool {
+            if (!g_ir || g_ir->nullable || g_ir->kind != ExprIR::Kind::ColRef) return false;
+            const auto& cm = binder.slots[static_cast<size_t>(g_ir->table_slot)].table->columns[static_cast<size_t>(g_ir->col_index)];
+            if (cm.dtype == WarpType::DICT_STRING && !cm.dict_values.empty()) {
+                lo_out = 0;
+                hi_out = static_cast<int64_t>(cm.dict_values.size()) - 1;
+                return true;
+            }
+            if (is_integer(cm.dtype) && !cm.zone_maps.empty()) {
+                bool any_b = false;
+                int64_t lo = 0, hi = 0;
+                for (const auto& z : cm.zone_maps) {
+                    if (z.has_bounds && !z.is_float) {
+                        if (!any_b) { lo = z.min_i; hi = z.max_i; any_b = true; }
+                        else { if (z.min_i < lo) lo = z.min_i; if (z.max_i > hi) hi = z.max_i; }
+                    }
+                }
+                if (any_b && hi >= lo) { lo_out = lo; hi_out = hi; return true; }
+            }
+            return false;
+        };
         if (plan.group_keys.size() == 1) {
             const auto& g_ir = std::get<1>(plan.group_keys[0]);
-            if (g_ir->kind == ExprIR::Kind::ColRef) {
-                const auto& cm = binder.slots[static_cast<size_t>(g_ir->table_slot)].table->columns[static_cast<size_t>(g_ir->col_index)];
-                if (cm.dtype == WarpType::DICT_STRING) {
-                    est = std::max<int64_t>(16, static_cast<int64_t>(cm.dict_values.size()));
-                    if (!g_ir->nullable && !has_cd && est <= 262144 && !cm.dict_values.empty()) {
-                        plan.dense_agg_range = std::make_pair(0LL, static_cast<int64_t>(cm.dict_values.size()) - 1);
-                    }
-                } else if (is_integer(cm.dtype) && !cm.zone_maps.empty()) {
-                    bool any_b = false;
-                    int64_t lo = 0, hi = 0;
-                    for (const auto& z : cm.zone_maps) {
-                        if (z.has_bounds && !z.is_float) {
-                            if (!any_b) { lo = z.min_i; hi = z.max_i; any_b = true; }
-                            else { if (z.min_i < lo) lo = z.min_i; if (z.max_i > hi) hi = z.max_i; }
-                        }
-                    }
-                    if (any_b && hi >= lo) {
-                        int64_t span = hi - lo + 1;
-                        est = std::min(plan.probe_table->num_rows, span);
-                        if (!g_ir->nullable && !has_cd && span <= 262144) {
-                            plan.dense_agg_range = std::make_pair(lo, hi);
-                        }
-                    }
-                } else if (cm.dtype == WarpType::GERMAN_STRING) {
-                    est = std::min<int64_t>(plan.probe_table->num_rows, 65536);
+            int64_t lo = 0, hi = 0;
+            if (key_bounds(g_ir, lo, hi)) {
+                int64_t span = hi - lo + 1;
+                est = std::min(plan.probe_table->num_rows, std::max<int64_t>(16, span));
+                if (!has_cd && span <= 262144) {
+                    plan.dense_agg_range = std::make_pair(lo, hi);
+                    plan.dense_agg_key_ranges.push_back({lo, hi});
                 }
+            } else if (g_ir->kind == ExprIR::Kind::ColRef && g_ir->dtype == WarpType::GERMAN_STRING) {
+                est = std::min<int64_t>(plan.probe_table->num_rows, 65536);
+            }
+        } else if (!has_cd && plan.group_keys.size() >= 2 && plan.group_keys.size() <= 4) {
+            std::vector<std::pair<int64_t, int64_t>> kr;
+            int64_t prod = 1;
+            bool all_ok = true;
+            for (const auto& gk : plan.group_keys) {
+                int64_t lo = 0, hi = 0;
+                if (!key_bounds(std::get<1>(gk), lo, hi)) { all_ok = false; break; }
+                int64_t sp = hi - lo + 1;
+                if (sp <= 0 || prod > 8192 / sp) { all_ok = false; break; }
+                prod *= sp;
+                kr.push_back({lo, hi});
+            }
+            if (all_ok && prod <= 8192) {
+                plan.dense_agg_range = std::make_pair(0LL, prod - 1);
+                plan.dense_agg_key_ranges = std::move(kr);
+                est = prod;
+            } else {
+                est = std::min<int64_t>(plan.probe_table->num_rows, 4096);
             }
         } else {
             est = std::min<int64_t>(plan.probe_table->num_rows, 4096);

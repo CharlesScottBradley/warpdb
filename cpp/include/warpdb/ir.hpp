@@ -186,6 +186,7 @@ struct QueryPlan {
     ZoneMapStats zone_maps;
     int64_t est_groups = 1;
     std::optional<std::pair<int64_t, int64_t>> dense_agg_range;
+    std::vector<std::pair<int64_t, int64_t>> dense_agg_key_ranges;
     bool is_aggregate = false;
     bool has_windows = false;
     bool distinct = false;

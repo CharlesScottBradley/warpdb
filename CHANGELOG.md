@@ -2,6 +2,16 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [0.3.1] - 2026-12-25
+
+### Changed & Optimized (FTLC-Native Compiler Alignment)
+- **POSIX Header Diet in Generated Query Code (`cpp/src/codegen.cpp`):** Replaced `<thread>` and `<chrono>` with `<pthread.h>` (`warp_parallel`, executing `tid = 0` on the calling thread) and `<time.h>` (`clock_gettime(CLOCK_MONOTONIC)`), cutting median FTLC TPC-H compile latency from `36.25 ms` to `22.13 ms` on ARM64 Linux (`39%` faster) and from `29.02 ms` to `20.51-21.45 ms` on Apple Silicon macOS (`26%-59%` faster).
+- **FTLC Inliner & Caller-Cap Calibration (`cpp/src/{codegen,csv_io,runtime}.cpp`, `cpp/include/warpdb/runtime.hpp`, `Makefile`):**
+  - Extracted `load_active_rgs`, `post_sort_limit`, and `write_output_rows` as `__attribute__((noinline))` functions and marked cold setup (`MmapBuf::open_ro`, `write_bin_file`, `FlatGroupMap::grow`) `noinline`, keeping hot query workers below FTLC's `4,000` IR-instruction `caller_cap` (`0` register spill slots across all 22 TPC-H queries).
+  - Marked hot loop callees (`try_parse_int64`, `is_null_token`, `OutputRowLess::operator()`) explicitly `inline` to qualify for FTLC's `200`-instruction loop inlining budget, passed `--cache=off` to FTLC so it skips redundant caching on top of WarpDB's own content-addressed cache, and added a `make perf-audit` (`-Wperf`) target.
+- **Multi-Key Packed Dense Array `GROUP BY` (`cpp/include/warpdb/ir.hpp`, `cpp/src/{planner,codegen}.cpp`):** Generalized direct-indexed dense-array aggregation to `1..4` bounded integer/`DICT_STRING` group keys (`<= 8,192` Cartesian slots, e.g., TPC-H `Q01`'s `3 x 2 = 6` slots in `768 B` L1 cache with branchless discarded sink-slot updates), accelerating `Q01` to `3.37 ms` SF1 (`3.81x` vs DuckDB) / `28.78 ms` SF10 (`3.07x`) on ARM64 Linux and `2.70 ms` SF1 (`2.95x`) / `22.44 ms` SF10 (`2.66x`) on macOS.
+- **Updated Locked Benchmarks (`results/m3_*.json`, `M3_VERDICT.md`):** Re-verified `245/245` tests on both platforms; lifted ARM64 Linux TPC-H SF1 geomean to **`1.608x`** (`17/22` wins) and SF10 to **`1.047x`** (`15/22` wins), macOS TPC-H SF1 to **`1.163x`** FTLC / **`1.414x`** Clang, and macOS `Q7` (`10M` window) to **`62.40 ms`** FTLC (`2.59x` vs DuckDB, `1.86x` vs Polars).
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

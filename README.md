@@ -2,7 +2,7 @@
 
 **FTLC-powered native C++23 compiled analytical SQL engine with Neumann operator fusion, full 22-query TPC-H coverage, zero-dependency Parquet/CSV I/O, Umbra 16-byte German strings, Arrow C Data Interface export, interactive zero-Python CLI REPL, and zero-FFI inline C++23 UDFs.**
 
-**Version:** `0.3.0` | **License:** MIT + NO CLAUDE License (`MITNC-1.0`, SPDX `LicenseRef-MITNC-1.0`) | **Author:** Charles Scott Bradley (Copyright 2026)
+**Version:** `0.3.1` | **License:** MIT + NO CLAUDE License (`MITNC-1.0`, SPDX `LicenseRef-MITNC-1.0`) | **Author:** Charles Scott Bradley (Copyright 2026)
 
 ---
 
@@ -10,7 +10,7 @@
 
 Analytical databases typically choose between vectorized interpretation (`DuckDB`, `Polars`), which avoids compile lag at the cost of intermediate vectors and slow Python UDF boundaries, or LLVM JIT compilation (`HyPer`, `SingleStore`), which pays `100` to `2,000 ms` per query to compile.
 
-`WarpDB` implements its entire columnar storage engine, Parquet v1/v2 and CSV I/O, SQL parser, cost-based join-graph optimizer, subquery decorrelator, Neumann C++23 code generator, persistent catalog, interactive REPL, and compiler/session driver in zero-dependency C++23 (`cpp/`). Every SQL query and inline C++23 UDF compiles directly into a flat, morsel-driven multi-threaded C++23 standalone `mmap()` executable using Rysana's **FTLC** (`-std=c++23 -O3`) as default backend (`29-36 ms` median TPC-H compile), with portable `clang++` and `g++` fallbacks:
+`WarpDB` implements its entire columnar storage engine, Parquet v1/v2 and CSV I/O, SQL parser, cost-based join-graph optimizer, subquery decorrelator, Neumann C++23 code generator, persistent catalog, interactive REPL, and compiler/session driver in zero-dependency C++23 (`cpp/`). Every SQL query and inline C++23 UDF compiles directly into a flat, morsel-driven multi-threaded C++23 standalone `mmap()` executable using Rysana's **FTLC** (`-std=c++23 -O3 --cache=off`) as default backend (`20.5-22.1 ms` median TPC-H compile), with portable `clang++` and `g++` fallbacks:
 
 1. **Native C++23 Storage, Umbra German Strings, & Direct Parquet/CSV Engine (`cpp/src/{storage,parquet_io,csv_io}.cpp`):**
    - Contiguous 64-byte-aligned `.warpdb` `mmap` format supporting `int32`, `int64`, `float32`, `float64`, `bool`, `date32`, `dict_string`, and native open-domain UTF-8 **Umbra 16-byte German strings** (`len`, 4-byte inline big-endian prefix, 8-byte inline tail or heap offset), byte validity maps, and `65,536`-row-group `[min, max, null_count]` zone maps (including 4-byte prefix bounds).
@@ -22,7 +22,7 @@ Analytical databases typically choose between vectorized interpretation (`DuckDB
    - **Neumann/Kemper Subquery Decorrelation & Magic-Set SIP:** Automatically unnests correlated `EXISTS` (`SEMI JOIN`), `NOT EXISTS` (`ANTI JOIN`), large `IN`/`NOT IN` (`SEMI`/`ANTI`), and correlated scalar aggregate subqueries (pushing selective outer filters and `SEMI` joins into the inner grouped query), plus 1-level derived-table view merging.
    - **Parallel Execution Engine:** 64-partition parallel hash-join builds, parallel CSR `PerfectJoinTable`, Yannakakis reverse-order build-side semi-join reduction, inverted mark-table `SEMI` joins, parallel 2-pass CSR `ASOF JOIN`, dense-partition CSR + LSB radix-sort Window Functions, and 1-entry streaming RLE pre-aggregation on integer-keyed radix `GROUP BY`.
 3. **Standalone FTLC-Compiled CLI REPL & `libwarpdb` C ABI (`cpp/src/{cli_main,capi}.cpp`, `src/warpdb/native.py`):**
-   - `build/warpdb`: Zero-Python standalone CLI and interactive REPL (`warpdb [db_dir]`, `warpdb query`, `warpdb import`, `warpdb compile`) compiled by `ftlc -std=c++23 -O3 -Wall -Wextra -Werror` (`0` warnings) in **`208.6 ms`** on ARM64 Linux (`1,097.5 KB`, **`0.14 ms`** startup) and **`280.2 ms`** on macOS (`1,163.1 KB`, **`4.58 ms`** startup).
+   - `build/warpdb`: Zero-Python standalone CLI and interactive REPL (`warpdb [db_dir]`, `warpdb query`, `warpdb import`, `warpdb compile`) compiled by `ftlc -std=c++23 -O3 -Wall -Wextra -Werror` (`0` warnings) in **`189.8 ms`** on ARM64 Linux (`1,107.3 KB`, **`0.14 ms`** startup) and **`158.2 ms`** on macOS (`1,179.2 KB`, **`2.61 ms`** startup).
    - `build/libwarpdb.{dylib,so}`: Stable C ABI (`cpp/include/warpdb/warpdb_c.h`) with zero-copy **Apache Arrow C Data Interface** export (`warpdb_result_export_arrow`) wrapped by a thin Python client maintaining 100% Milestone 1 and 2 API compatibility.
 
 ---
@@ -91,14 +91,14 @@ Full results and gate verdicts are locked in [M3_VERDICT.md](M3_VERDICT.md), [re
 - **Cross-Platform Parity & UB Verification:** **`245 / 245`** tests pass on both Apple Silicon macOS (`ftlc` + `clang++`) and ARM64 Linux (`ftlc` + `g++`), covering all 183 M1+M2 tests, `22/22` official TPC-H queries (`<= 1.16e-13` max relative diff at SF1 and SF10), `ftlc --diff-opt` UB verification (`0` diffs), DuckDB/PyArrow/Polars Parquet (`UNCOMPRESSED`/`SNAPPY`/`ZSTD`) and CSV direct queries, `COPY TO`, persistent catalog CTAS/VIEWs, and zero-Python CLI REPL.
 - **Official 22-Query TPC-H Shootout vs. Warm In-Memory `DuckDB 2.0.1`:**
   - **ARM64 Linux (`20` cores):**
-    - **SF1 (`22/22`):** `WarpDB (FTLC)` **`1.454x` geomean speedup** (`15/22` wins, `284.40 ms` total vs. DuckDB `307.63 ms`, median compile **`36.25 ms`**); `WarpDB (GCC)` **`1.122x`** (`13/22` wins).
-    - **SF10 (`60M` `lineitem` rows, `22/22`):** `WarpDB (FTLC)` **`1.035x` geomean speedup** (`15/22` wins, median compile **`32.36 ms`**), including `Q01` (`2.15x`), `Q04` (`1.42x`), `Q06` (`1.56x`), `Q12` (`1.71x`), `Q13` (`1.62x`), `Q14` (`2.67x`), `Q17` (`1.25x`), `Q19` (`2.17x`), `Q20` (`1.11x`), and `Q22` (`1.62x`).
+    - **SF1 (`22/22`):** `WarpDB (FTLC)` **`1.608x` geomean speedup** (`17/22` wins, `267.36 ms` total vs. DuckDB `317.46 ms`, median compile **`22.13 ms`**); `WarpDB (GCC)` **`1.217x`** (`13/22` wins).
+    - **SF10 (`60M` `lineitem` rows, `22/22`):** `WarpDB (FTLC)` **`1.047x` geomean speedup** (`15/22` wins, median compile **`28.66 ms`**), including `Q01` (`3.07x`), `Q02` (`1.24x`), `Q03` (`1.24x`), `Q04` (`1.67x`), `Q06` (`1.47x`), `Q12` (`1.76x`), `Q13` (`1.71x`), `Q14` (`2.79x`), `Q15` (`1.30x`), `Q17` (`1.22x`), `Q19` (`2.12x`), `Q20` (`1.37x`), and `Q22` (`1.48x`).
   - **Apple Silicon macOS (`18` cores):**
-    - **SF1 (`22/22`):** `WarpDB (FTLC)` **`1.099x` geomean speedup** (`13/22` wins, median compile **`29.02 ms`**); `WarpDB (Clang)` **`1.409x` geomean speedup** (`14/22` wins, `181.27 ms` total vs. DuckDB `195.85 ms`).
-    - **SF10 (`60M` `lineitem` rows, `22/22`):** `WarpDB (FTLC)` `0.784x` geomean (`8/22` wins: `Q01 2.41x`, `Q06 1.51x`, `Q12 1.27x`, `Q13 1.36x`, `Q14 1.95x`, `Q16 1.54x`, `Q19 1.96x`, `Q22 1.22x`).
+    - **SF1 (`22/22`):** `WarpDB (FTLC)` **`1.163x` geomean speedup** (`12/22` wins, median compile **`21.45 ms`**); `WarpDB (Clang)` **`1.414x` geomean speedup** (`15/22` wins, `148.66 ms` total vs. DuckDB `163.24 ms`).
+    - **SF10 (`60M` `lineitem` rows, `22/22`):** `WarpDB (FTLC)` `0.694x` geomean (`6/22` wins: `Q01 2.66x`, `Q06 1.30x`, `Q12 1.38x`, `Q13 1.39x`, `Q14 2.02x`, `Q16 1.02x`, median compile **`20.51 ms`**).
 - **M2 Operator Gap Closure (`Q5` & `Q7`):**
-  - `Q7` (`10M` partitioned window): `WarpDB (FTLC)` **`108.09 ms`** on ARM64 Linux (`1.66x` faster than DuckDB `179.53 ms`, `1.42x` faster than Polars `152.97 ms`) and **`110.01 ms`** (`88.15 ms` Clang) on macOS (`2.65x` faster than DuckDB `291.46 ms`, `2.91x` faster than Polars `320.55 ms`).
-  - `Q5` (`20M` Umbra German Strings): `WarpDB (FTLC)` **`32.26 ms`** on ARM64 Linux (`1.39x` faster than Polars `44.96 ms`) and **`28.68 ms`** on macOS (`1.12x` faster than Polars `32.14 ms`), while DuckDB remains faster on `Q5` (`22.42-23.09 ms`).
+  - `Q7` (`10M` partitioned window): `WarpDB (FTLC)` **`107.13 ms`** on ARM64 Linux (`1.68x` faster than DuckDB `180.45 ms`, `1.38x` faster than Polars `148.30 ms`) and **`62.40 ms`** (`56.51 ms` Clang) on macOS (`2.59x` faster than DuckDB `161.79 ms`, `1.86x` faster than Polars `116.02 ms`).
+  - `Q5` (`20M` Umbra German Strings): `WarpDB (FTLC)` **`32.17 ms`** on ARM64 Linux (`1.41x` faster than Polars `45.50 ms`) and **`21.38 ms`** (`18.73 ms` Clang, beating both DuckDB `19.79 ms` and Polars `19.52 ms`) on macOS.
 
 ---
 

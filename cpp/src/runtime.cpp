@@ -575,7 +575,7 @@ Session::CompileArtifact Session::compile_cpp(
 
     std::vector<std::string> cmd;
     if (b == "ftlc") {
-        cmd = {comp_bin, "-std=c++23", "-O3", "--diagnostics-format=json"};
+        cmd = {comp_bin, "-std=c++23", "-O3", "--cache=off", "--diagnostics-format=json"};
         if (emit_facts) cmd.push_back("--facts=" + facts_path);
         cmd.push_back(src_path);
         cmd.push_back("-o");

@@ -20,7 +20,7 @@ namespace warpdb {
 
 namespace {
 
-bool try_parse_int64(std::string_view s, int64_t& out) {
+inline bool try_parse_int64(std::string_view s, int64_t& out) {
     if (s.empty()) return false;
     size_t i = 0;
     bool neg = false;
@@ -45,7 +45,7 @@ bool try_parse_int64(std::string_view s, int64_t& out) {
     return true;
 }
 
-bool try_parse_double(std::string_view s, double& out) {
+inline bool try_parse_double(std::string_view s, double& out) {
     if (s.empty()) return false;
     char buf[128];
     if (s.size() >= sizeof(buf)) return false;
@@ -58,7 +58,7 @@ bool try_parse_double(std::string_view s, double& out) {
     return true;
 }
 
-bool try_parse_date(std::string_view s, int32_t& out) {
+inline bool try_parse_date(std::string_view s, int32_t& out) {
     if (s.size() != 10 || s[4] != '-' || s[7] != '-') return false;
     for (int idx : {0, 1, 2, 3, 5, 6, 8, 9}) {
         if (!std::isdigit(static_cast<unsigned char>(s[static_cast<size_t>(idx)]))) return false;
@@ -71,13 +71,13 @@ bool try_parse_date(std::string_view s, int32_t& out) {
     }
 }
 
-bool try_parse_bool(std::string_view s, uint8_t& out) {
+inline bool try_parse_bool(std::string_view s, uint8_t& out) {
     if (s == "true" || s == "TRUE" || s == "True") { out = 1; return true; }
     if (s == "false" || s == "FALSE" || s == "False") { out = 0; return true; }
     return false;
 }
 
-bool is_null_token(std::string_view s) {
+inline bool is_null_token(std::string_view s) {
     return s.empty() || s == "NULL" || s == "null" || s == "\\N" || s == "NA";
 }
 
