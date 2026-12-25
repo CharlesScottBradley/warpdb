@@ -10,7 +10,7 @@ else
   SHARED_FLAGS := -shared
 endif
 
-CORE_SRCS := cpp/src/storage.cpp cpp/src/parser.cpp cpp/src/planner.cpp cpp/src/codegen.cpp cpp/src/runtime.cpp
+CORE_SRCS := cpp/src/storage.cpp cpp/src/csv_io.cpp cpp/src/parquet_io.cpp cpp/src/parser.cpp cpp/src/planner.cpp cpp/src/codegen.cpp cpp/src/runtime.cpp
 CLI_SRCS := $(CORE_SRCS) cpp/src/cli_main.cpp
 LIB_SRCS := $(CORE_SRCS) cpp/src/capi.cpp
 

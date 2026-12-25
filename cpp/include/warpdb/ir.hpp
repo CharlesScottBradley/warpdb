@@ -113,6 +113,11 @@ struct WindowSpec {
     bool nullable = false;
 };
 
+struct BuildSemiCheck {
+    int32_t target_join_idx = -1;
+    std::vector<ExprIRPtr> keys;
+};
+
 struct JoinStep {
     std::string join_type; // INNER, LEFT, FULL, SEMI, ANTI, CROSS, ASOF, LEFT_ASOF
     std::shared_ptr<TableMeta> build_table;
@@ -122,6 +127,7 @@ struct JoinStep {
     std::vector<WarpType> key_types;
     ExprIRPtr build_filter;
     ExprIRPtr post_filter;
+    std::vector<BuildSemiCheck> build_semi_checks;
     std::optional<std::pair<int64_t, int64_t>> perfect_join_range;
     std::string asof_op; // ">=", "<=", ">", "<"
     ExprIRPtr asof_probe_expr;

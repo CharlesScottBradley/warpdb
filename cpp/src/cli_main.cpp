@@ -1,6 +1,9 @@
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -46,6 +49,15 @@ std::string format_cell(const warpdb::ResultColumn& col, int64_t row) {
     return "";
 }
 
+void print_box_border(const std::vector<size_t>& widths) {
+    std::putchar('+');
+    for (size_t w : widths) {
+        for (size_t k = 0; k < w + 2; ++k) std::putchar('-');
+        std::putchar('+');
+    }
+    std::putchar('\n');
+}
+
 void print_result(const warpdb::ExecResult& res, const std::string& fmt) {
     const auto& tbl = res.table;
     if (fmt == "csv") {
@@ -86,7 +98,8 @@ void print_result(const warpdb::ExecResult& res, const std::string& fmt) {
         std::fputs("\n]\n", stdout);
         return;
     }
-    // Clean table format
+
+    // Box or clean table format
     std::vector<size_t> widths(tbl.columns.size(), 0);
     for (size_t c = 0; c < tbl.columns.size(); ++c) widths[c] = tbl.columns[c].name.size();
     int64_t show_rows = tbl.num_rows < 100 ? tbl.num_rows : 100;
@@ -97,45 +110,101 @@ void print_result(const warpdb::ExecResult& res, const std::string& fmt) {
             if (grid[static_cast<size_t>(r)][c].size() > widths[c]) widths[c] = grid[static_cast<size_t>(r)][c].size();
         }
     }
-    for (size_t c = 0; c < tbl.columns.size(); ++c) {
-        if (c) std::fputs(" | ", stdout);
-        std::printf("%-*s", static_cast<int>(widths[c]), tbl.columns[c].name.c_str());
-    }
-    std::putchar('\n');
-    for (size_t c = 0; c < tbl.columns.size(); ++c) {
-        if (c) std::fputs("-+-", stdout);
-        for (size_t k = 0; k < widths[c]; ++k) std::putchar('-');
-    }
-    std::putchar('\n');
-    for (int64_t r = 0; r < show_rows; ++r) {
+
+    if (fmt == "box") {
+        print_box_border(widths);
+        std::putchar('|');
         for (size_t c = 0; c < tbl.columns.size(); ++c) {
-            if (c) std::fputs(" | ", stdout);
-            std::printf("%-*s", static_cast<int>(widths[c]), grid[static_cast<size_t>(r)][c].c_str());
+            std::printf(" %-*s |", static_cast<int>(widths[c]), tbl.columns[c].name.c_str());
         }
         std::putchar('\n');
+        print_box_border(widths);
+        for (int64_t r = 0; r < show_rows; ++r) {
+            std::putchar('|');
+            for (size_t c = 0; c < tbl.columns.size(); ++c) {
+                std::printf(" %-*s |", static_cast<int>(widths[c]), grid[static_cast<size_t>(r)][c].c_str());
+            }
+            std::putchar('\n');
+        }
+        print_box_border(widths);
+    } else {
+        for (size_t c = 0; c < tbl.columns.size(); ++c) {
+            if (c) std::fputs(" | ", stdout);
+            std::printf("%-*s", static_cast<int>(widths[c]), tbl.columns[c].name.c_str());
+        }
+        std::putchar('\n');
+        for (size_t c = 0; c < tbl.columns.size(); ++c) {
+            if (c) std::fputs("-+-", stdout);
+            for (size_t k = 0; k < widths[c]; ++k) std::putchar('-');
+        }
+        std::putchar('\n');
+        for (int64_t r = 0; r < show_rows; ++r) {
+            for (size_t c = 0; c < tbl.columns.size(); ++c) {
+                if (c) std::fputs(" | ", stdout);
+                std::printf("%-*s", static_cast<int>(widths[c]), grid[static_cast<size_t>(r)][c].c_str());
+            }
+            std::putchar('\n');
+        }
     }
     if (tbl.num_rows > show_rows) {
         std::printf("... (%lld more rows)\n", static_cast<long long>(tbl.num_rows - show_rows));
     }
 }
 
+std::string trim_ws(std::string_view s) {
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return std::string(s.substr(a, b - a));
+}
+
 void print_help() {
     std::puts(
-        "WarpDB Native C++23 Analytical SQL Engine (v0.2.0)\n"
+        "WarpDB Native C++23 Analytical SQL Engine (v0.3.0)\n"
         "Usage:\n"
         "  warpdb --version\n"
-        "  warpdb [--db <dir>] [--table name=dir ...] [-c \"SQL\"] [--format table|csv|json] [--backend ftlc|clang|gcc]\n"
+        "  warpdb [db_dir]                                                # Interactive SQL REPL\n"
+        "  warpdb [query] [--db <dir>] [--table name=dir ...] -c \"SQL\" [--format box|table|csv|json] [--backend ftlc|clang|gcc]\n"
+        "  warpdb import <file.parquet|file.csv> --as <name> --db <dir> [--format parquet|csv]\n"
         "  warpdb compile <query.sql | -c \"SQL\"> --table name=dir ... -o <out_bin> [--backend ftlc|clang|gcc]\n"
         "  warpdb explain [--analyze] [--db <dir>] [--table name=dir ...] -c \"SQL\"\n"
         "  warpdb info --db <dir>\n"
+        "\nREPL Dot-Commands:\n"
+        "  .tables              List registered tables and views\n"
+        "  .schema [table]      Show table column schemas\n"
+        "  .timer on|off        Toggle per-query timing telemetry\n"
+        "  .backend <name>      Switch compiler backend (ftlc, clang, gcc)\n"
+        "  .mode <fmt>          Set output mode (box, table, csv, json)\n"
+        "  .explain <SQL>       Print physical query plan\n"
+        "  .quit / .exit        Exit REPL\n"
     );
+}
+
+void print_schema(const warpdb::Session& sess, const std::string& filter_tbl) {
+    std::vector<std::string> names;
+    for (const auto& kv : sess.tables()) {
+        if (filter_tbl.empty() || warpdb::to_lower(filter_tbl) == kv.first) names.push_back(kv.first);
+    }
+    std::sort(names.begin(), names.end());
+    for (const auto& tn : names) {
+        const auto& tm = sess.tables().at(tn);
+        std::printf("TABLE %s (%lld rows):\n", tm->name.c_str(), static_cast<long long>(tm->num_rows));
+        for (const auto& cm : tm->columns) {
+            std::printf("  %-20s %-12s %s\n", cm.name.c_str(), warpdb::warp_type_name(cm.dtype), cm.has_nulls ? "NULLABLE" : "NOT NULL");
+        }
+    }
+    for (const auto& kv : sess.views()) {
+        if (filter_tbl.empty() || warpdb::to_lower(filter_tbl) == kv.first) {
+            std::printf("VIEW %s AS %s;\n", kv.first.c_str(), kv.second.c_str());
+        }
+    }
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc >= 2 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-V") == 0)) {
-        std::puts("warpdb 0.2.0 (native C++23)");
+        std::puts("warpdb 0.3.0 (native C++23)");
         return 0;
     }
     if (argc >= 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
@@ -145,7 +214,9 @@ int main(int argc, char** argv) {
 
     std::string mode = "query";
     int start_i = 1;
-    if (argc >= 2 && (std::strcmp(argv[1], "compile") == 0 || std::strcmp(argv[1], "explain") == 0 || std::strcmp(argv[1], "info") == 0)) {
+    if (argc >= 2 && (std::strcmp(argv[1], "query") == 0 || std::strcmp(argv[1], "compile") == 0 ||
+                      std::strcmp(argv[1], "explain") == 0 || std::strcmp(argv[1], "info") == 0 ||
+                      std::strcmp(argv[1], "import") == 0)) {
         mode = argv[1];
         start_i = 2;
     }
@@ -153,8 +224,12 @@ int main(int argc, char** argv) {
     std::string db_dir;
     std::string backend;
     std::string format = "table";
+    bool format_explicit = false;
     std::string sql;
     std::string out_bin;
+    std::string import_file;
+    std::string import_as;
+    std::string import_fmt;
     bool analyze = false;
     bool quiet = false;
     std::vector<std::pair<std::string, std::string>> tables;
@@ -163,9 +238,10 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--db" && i + 1 < argc) db_dir = argv[++i];
         else if (a == "--backend" && i + 1 < argc) backend = argv[++i];
-        else if (a == "--format" && i + 1 < argc) format = argv[++i];
+        else if (a == "--format" && i + 1 < argc) { format = argv[++i]; format_explicit = true; import_fmt = format; }
         else if ((a == "-c" || a == "--sql") && i + 1 < argc) sql = argv[++i];
         else if ((a == "-o" || a == "--output") && i + 1 < argc) out_bin = argv[++i];
+        else if (a == "--as" && i + 1 < argc) import_as = argv[++i];
         else if (a == "--analyze") analyze = true;
         else if (a == "--quiet") quiet = true;
         else if (a == "--table" && i + 1 < argc) {
@@ -176,14 +252,40 @@ int main(int argc, char** argv) {
                 return 2;
             }
             tables.emplace_back(spec.substr(0, eq), spec.substr(eq + 1));
-        } else if (a[0] != '-' && sql.empty()) {
-            sql = warpdb::read_file_text(a);
+        } else if (!a.empty() && a[0] != '-') {
+            if (mode == "import" && import_file.empty()) {
+                import_file = a;
+            } else if (mode == "query" && argc == 2 && db_dir.empty() && sql.empty()) {
+                // Single positional arg: if existing SQL file -> run it; otherwise treat as persistent db_dir for REPL!
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(a, ec)) sql = warpdb::read_file_text(a);
+                else db_dir = a;
+            } else if (sql.empty()) {
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(a, ec)) sql = warpdb::read_file_text(a);
+                else sql = a;
+            }
         }
     }
 
     try {
         warpdb::Session sess(db_dir, backend);
         for (const auto& kv : tables) sess.register_table_dir(kv.first, kv.second);
+
+        if (mode == "import") {
+            if (import_file.empty() || import_as.empty() || db_dir.empty()) {
+                std::fprintf(stderr, "warpdb import requires <file> --as <name> --db <dir>\n");
+                return 2;
+            }
+            sess.import_file_as_table(import_file, import_as, format_explicit ? import_fmt : "");
+            if (!quiet) {
+                auto tm = sess.tables().at(warpdb::to_lower(import_as));
+                std::printf("Imported %s as '%s' (%lld rows, %zu cols)\n",
+                            import_file.c_str(), tm->name.c_str(),
+                            static_cast<long long>(tm->num_rows), tm->columns.size());
+            }
+            return 0;
+        }
 
         if (mode == "info") {
             for (const auto& kv : sess.tables()) {
@@ -192,6 +294,9 @@ int main(int argc, char** argv) {
                             static_cast<long long>(kv.second->num_rows),
                             kv.second->columns.size(),
                             kv.second->path.c_str());
+            }
+            for (const auto& kv : sess.views()) {
+                std::printf("%s: VIEW (%s)\n", kv.first.c_str(), kv.second.c_str());
             }
             return 0;
         }
@@ -235,17 +340,100 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        // Interactive REPL
-        std::puts("WarpDB 0.2.0 interactive SQL shell (type .quit to exit)");
+        // Interactive REPL (box mode default, multi-line `;`-terminated SQL, dot-commands)
+        if (!format_explicit) format = "box";
+        bool timer_on = false;
+        if (!quiet) {
+            std::printf("WarpDB 0.3.0 interactive SQL shell (backend=%s, type .help or .quit)\n", sess.default_backend().c_str());
+        }
+        std::string buf;
         std::string line;
         while (true) {
-            std::fputs("warpdb> ", stdout);
-            std::fflush(stdout);
+            if (!quiet) {
+                std::fputs(buf.empty() ? "warpdb> " : "   ...> ", stdout);
+                std::fflush(stdout);
+            }
             if (!std::getline(std::cin, line)) break;
-            if (line == ".quit" || line == ".exit" || line == "quit" || line == "exit") break;
-            if (line.empty()) continue;
+            std::string t = trim_ws(line);
+            if (buf.empty() && t.empty()) continue;
+
+            if (buf.empty() && t[0] == '.') {
+                if (t == ".quit" || t == ".exit") break;
+                if (t == ".help") { print_help(); continue; }
+                if (t == ".tables") {
+                    auto res = sess.execute("SHOW TABLES");
+                    print_result(res, format);
+                    continue;
+                }
+                if (t == ".schema" || t.rfind(".schema ", 0) == 0) {
+                    std::string arg = (t.size() > 8) ? trim_ws(t.substr(8)) : "";
+                    print_schema(sess, arg);
+                    continue;
+                }
+                if (t.rfind(".timer", 0) == 0) {
+                    std::string arg = warpdb::to_lower(trim_ws(t.substr(6)));
+                    if (arg == "on" || arg == "1" || arg == "true") timer_on = true;
+                    else if (arg == "off" || arg == "0" || arg == "false") timer_on = false;
+                    else timer_on = !timer_on;
+                    std::printf("Timer: %s\n", timer_on ? "on" : "off");
+                    continue;
+                }
+                if (t.rfind(".backend ", 0) == 0) {
+                    std::string nb = warpdb::to_lower(trim_ws(t.substr(9)));
+                    sess.set_default_backend(nb);
+                    std::printf("Backend: %s\n", sess.default_backend().c_str());
+                    continue;
+                }
+                if (t.rfind(".mode ", 0) == 0) {
+                    std::string nm = warpdb::to_lower(trim_ws(t.substr(6)));
+                    if (nm == "box" || nm == "table" || nm == "csv" || nm == "json") {
+                        format = nm;
+                        std::printf("Mode: %s\n", format.c_str());
+                    } else {
+                        std::fprintf(stderr, "Unknown mode: %s (use box, table, csv, json)\n", nm.c_str());
+                    }
+                    continue;
+                }
+                if (t.rfind(".explain ", 0) == 0) {
+                    std::string eq = trim_ws(t.substr(9));
+                    try {
+                        auto res = sess.execute("EXPLAIN " + eq);
+                        if (res.table.num_rows > 0 && !res.table.columns.empty()) {
+                            std::puts(format_cell(res.table.columns[0], 0).c_str());
+                        }
+                    } catch (const std::exception& ex) {
+                        std::fprintf(stderr, "Error: %s\n", ex.what());
+                    }
+                    continue;
+                }
+                std::fprintf(stderr, "Unknown dot-command: %s (try .help)\n", t.c_str());
+                continue;
+            }
+
+            if (buf.empty() && (t == "quit" || t == "exit")) break;
+            if (!buf.empty()) buf.push_back('\n');
+            buf += line;
+            std::string trimmed = trim_ws(buf);
+            if (!trimmed.empty() && trimmed.back() == ';') {
+                try {
+                    auto res = sess.execute(trimmed);
+                    print_result(res, format);
+                    if (timer_on) {
+                        std::printf("Run Time: plan=%.2fms compile=%.2fms exec=%.2fms wall=%.2fms backend=%s\n",
+                                    res.stats.parse_plan_codegen_ms, res.stats.compile_ms,
+                                    res.stats.exec_ms, res.stats.wall_exec_ms, res.stats.backend.c_str());
+                    }
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr, "Error: %s\n", ex.what());
+                }
+                buf.clear();
+            }
+        }
+        // Execute any trailing non-semicolon-terminated statement on EOF
+        std::string rem = trim_ws(buf);
+        if (!rem.empty()) {
             try {
-                auto res = sess.execute(line);
+                auto res = sess.execute(rem);
                 print_result(res, format);
             } catch (const std::exception& ex) {
                 std::fprintf(stderr, "Error: %s\n", ex.what());

@@ -203,7 +203,7 @@ private:
 
 class Parser {
 public:
-    explicit Parser(std::vector<Token> toks) : toks_(std::move(toks)) {}
+    explicit Parser(std::vector<Token> toks, std::string_view raw_sql = "") : toks_(std::move(toks)), raw_sql_(raw_sql) {}
 
     ParsedStmt parse_stmt() {
         ParsedStmt out;
@@ -215,12 +215,89 @@ public:
             expect(TokKind::Eof);
             return out;
         }
-        if (check_kw("CREATE")) {
-            out.kind = ParsedStmt::Kind::CreateUdf;
-            out.udf = parse_create_udf();
+        if (check_kw("SHOW")) {
+            next();
+            expect_kw("TABLES");
+            out.kind = ParsedStmt::Kind::ShowTables;
             match(TokKind::Semicolon);
             expect(TokKind::Eof);
             return out;
+        }
+        if (check_kw("DESCRIBE") || check_kw("DESC")) {
+            next();
+            out.kind = ParsedStmt::Kind::DescribeTable;
+            out.target_name = parse_ident_name();
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
+        if (check_kw("DROP")) {
+            next();
+            if (match_kw("TABLE")) out.kind = ParsedStmt::Kind::DropTable;
+            else if (match_kw("VIEW")) out.kind = ParsedStmt::Kind::DropView;
+            else err("Expected TABLE or VIEW after DROP");
+            if (match_kw("IF")) { expect_kw("EXISTS"); out.if_exists_or_not_exists = true; }
+            out.target_name = parse_ident_name();
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
+        if (check_kw("COPY")) {
+            out.kind = ParsedStmt::Kind::CopyTo;
+            out.copy_to = parse_copy_to();
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
+        if (check_kw("CREATE")) {
+            size_t save = i_;
+            next();
+            bool repl = false;
+            bool temp = false;
+            if (match_kw("OR")) { expect_kw("REPLACE"); repl = true; }
+            if (match_kw("TEMP") || match_kw("TEMPORARY")) temp = true;
+            if (check_kw("FUNCTION")) {
+                i_ = save;
+                out.kind = ParsedStmt::Kind::CreateUdf;
+                out.udf = parse_create_udf();
+                match(TokKind::Semicolon);
+                expect(TokKind::Eof);
+                return out;
+            }
+            if (match_kw("TABLE")) {
+                out.kind = ParsedStmt::Kind::CreateTableAs;
+                out.replace = repl;
+                out.temporary = temp;
+                if (match_kw("IF")) { expect_kw("NOT"); expect_kw("EXISTS"); out.if_exists_or_not_exists = true; }
+                out.target_name = parse_ident_name();
+                expect_kw("AS");
+                out.query = parse_query();
+                match(TokKind::Semicolon);
+                expect(TokKind::Eof);
+                return out;
+            }
+            if (match_kw("VIEW")) {
+                out.kind = ParsedStmt::Kind::CreateView;
+                out.replace = repl;
+                out.temporary = temp;
+                if (match_kw("IF")) { expect_kw("NOT"); expect_kw("EXISTS"); out.if_exists_or_not_exists = true; }
+                out.target_name = parse_ident_name();
+                expect_kw("AS");
+                // Capture query AST and raw SQL slice after AS for persistent views
+                size_t as_pos = raw_sql_.find(" AS ");
+                if (as_pos == std::string_view::npos) as_pos = raw_sql_.find(" as ");
+                if (as_pos == std::string_view::npos) as_pos = raw_sql_.find("\nAS ");
+                if (as_pos != std::string_view::npos) {
+                    std::string vs(raw_sql_.substr(as_pos + 4));
+                    while (!vs.empty() && (vs.back() == ';' || std::isspace(static_cast<unsigned char>(vs.back())))) vs.pop_back();
+                    out.view_sql = vs;
+                }
+                out.query = parse_query();
+                match(TokKind::Semicolon);
+                expect(TokKind::Eof);
+                return out;
+            }
+            err("Expected FUNCTION, TABLE, or VIEW after CREATE");
         }
         out.kind = ParsedStmt::Kind::Query;
         out.query = parse_query();
@@ -231,6 +308,7 @@ public:
 
 private:
     std::vector<Token> toks_;
+    std::string_view raw_sql_;
     size_t i_ = 0;
 
     const Token& cur(size_t off = 0) const {
@@ -323,6 +401,37 @@ private:
         return u;
     }
 
+    CopyToStmt parse_copy_to() {
+        expect_kw("COPY");
+        CopyToStmt c;
+        if (match(TokKind::LParen)) {
+            c.query = parse_query();
+            expect(TokKind::RParen, "')'");
+        } else {
+            c.table_name = parse_ident_name();
+        }
+        expect_kw("TO");
+        if (!check(TokKind::StrLit)) err("Expected output file path string after TO");
+        c.path = next().text;
+        // Infer default format from extension
+        std::string lp = to_lower(c.path);
+        if (lp.size() >= 8 && lp.substr(lp.size() - 8) == ".parquet") c.format = "parquet";
+        else if (lp.size() >= 4 && lp.substr(lp.size() - 4) == ".csv") c.format = "csv";
+        else c.format = "csv";
+        if (match(TokKind::LParen)) {
+            while (!check(TokKind::RParen) && !check(TokKind::Eof)) {
+                if (match_kw("FORMAT")) {
+                    c.format = to_lower(parse_ident_name());
+                } else {
+                    next();
+                }
+                match(TokKind::Comma);
+            }
+            expect(TokKind::RParen, "')'");
+        }
+        return c;
+    }
+
     QueryStmtPtr parse_query() {
         auto q = std::make_shared<QueryStmt>();
         if (match_kw("WITH")) {
@@ -330,6 +439,13 @@ private:
             for (;;) {
                 CteAst cte;
                 cte.name = parse_ident_name();
+                if (match(TokKind::LParen)) {
+                    for (;;) {
+                        cte.col_aliases.push_back(parse_ident_name());
+                        if (!match(TokKind::Comma)) break;
+                    }
+                    expect(TokKind::RParen, "')'");
+                }
                 expect_kw("AS");
                 expect(TokKind::LParen, "'('");
                 cte.query = parse_query();
@@ -339,12 +455,24 @@ private:
             }
         }
         q->branches.push_back(parse_select());
-        while (match_kw("UNION")) {
-            bool is_all = match_kw("ALL");
-            q->union_all.push_back(is_all);
-            q->branches.push_back(parse_select());
+        for (;;) {
+            if (match_kw("UNION")) {
+                bool is_all = match_kw("ALL");
+                q->set_ops.push_back(is_all ? "UNION_ALL" : "UNION");
+                q->branches.push_back(parse_select());
+            } else if (match_kw("INTERSECT")) {
+                bool is_all = match_kw("ALL");
+                q->set_ops.push_back(is_all ? "INTERSECT_ALL" : "INTERSECT");
+                q->branches.push_back(parse_select());
+            } else if (match_kw("EXCEPT")) {
+                bool is_all = match_kw("ALL");
+                q->set_ops.push_back(is_all ? "EXCEPT_ALL" : "EXCEPT");
+                q->branches.push_back(parse_select());
+            } else {
+                break;
+            }
         }
-        // If UNION present, move trailing ORDER BY / LIMIT / OFFSET from last branch to outer query
+        // If set op present, move trailing ORDER BY / LIMIT / OFFSET from last branch to outer query
         if (q->branches.size() > 1) {
             auto& last = q->branches.back();
             q->outer_order_by = std::move(last->order_by);
@@ -357,6 +485,23 @@ private:
         return q;
     }
 
+    static std::string infer_file_format(const std::string& p) {
+        std::string lp = to_lower(p);
+        if (lp.size() >= 8 && lp.substr(lp.size() - 8) == ".parquet") return "parquet";
+        if (lp.size() >= 4 && lp.substr(lp.size() - 4) == ".pq") return "parquet";
+        return "csv";
+    }
+
+    static std::string file_stem_alias(const std::string& p) {
+        size_t s = p.find_last_of("/\\");
+        std::string base = (s == std::string::npos) ? p : p.substr(s + 1);
+        size_t d = base.find_last_of('.');
+        if (d != std::string::npos && d > 0) base = base.substr(0, d);
+        std::string out;
+        for (char c : base) out.push_back(std::isalnum(static_cast<unsigned char>(c)) ? c : '_');
+        return out.empty() ? "_file" : out;
+    }
+
     TableSourceAst parse_table_source() {
         TableSourceAst ts;
         if (match(TokKind::LParen)) {
@@ -364,6 +509,32 @@ private:
             expect(TokKind::RParen, "')'");
             ts.alias = parse_optional_alias();
             if (ts.alias.empty()) ts.alias = "_sub";
+            if (match(TokKind::LParen)) {
+                for (;;) {
+                    ts.col_aliases.push_back(parse_ident_name());
+                    if (!match(TokKind::Comma)) break;
+                }
+                expect(TokKind::RParen, "')'");
+            }
+            return ts;
+        }
+        if (check(TokKind::StrLit)) {
+            ts.file_path = next().text;
+            ts.file_format = infer_file_format(ts.file_path);
+            ts.alias = parse_optional_alias();
+            if (ts.alias.empty()) ts.alias = file_stem_alias(ts.file_path);
+            return ts;
+        }
+        if ((check_kw("READ_PARQUET") || check_kw("READ_CSV") || check_kw("READ_CSV_AUTO")) && cur(1).kind == TokKind::LParen) {
+            std::string fn = next().upper;
+            expect(TokKind::LParen, "'('");
+            if (!check(TokKind::StrLit)) err("Expected file path string inside " + fn + "(...)");
+            ts.file_path = next().text;
+            ts.file_format = (fn == "READ_PARQUET") ? "parquet" : "csv";
+            while (!check(TokKind::RParen) && !check(TokKind::Eof)) next();
+            expect(TokKind::RParen, "')'");
+            ts.alias = parse_optional_alias();
+            if (ts.alias.empty()) ts.alias = file_stem_alias(ts.file_path);
             return ts;
         }
         ts.table_name = parse_ident_name();
@@ -439,7 +610,7 @@ private:
                         jtype = "ASOF";
                     }
                 } else if (match(TokKind::Comma)) {
-                    jtype = "CROSS";
+                    jtype = "COMMA";
                 } else {
                     break;
                 }
@@ -448,7 +619,7 @@ private:
                 j.right = parse_table_source();
                 if (match_kw("ON")) {
                     j.on_expr = parse_expr();
-                } else if (jtype != "CROSS") {
+                } else if (jtype != "CROSS" && jtype != "COMMA") {
                     err("Expected ON clause for " + jtype + " JOIN");
                 }
                 s->joins.push_back(std::move(j));
@@ -903,9 +1074,24 @@ private:
                 fn->sval = to_upper(name);
                 if (!check(TokKind::RParen)) {
                     if (match_kw("DISTINCT")) fn->distinct = true;
-                    for (;;) {
+                    if ((fn->sval == "SUBSTRING" || fn->sval == "SUBSTR")) {
                         fn->args.push_back(parse_expr());
-                        if (!match(TokKind::Comma)) break;
+                        if (match_kw("FROM")) {
+                            fn->args.push_back(parse_expr());
+                            if (match_kw("FOR")) {
+                                fn->args.push_back(parse_expr());
+                            }
+                        } else if (match(TokKind::Comma)) {
+                            for (;;) {
+                                fn->args.push_back(parse_expr());
+                                if (!match(TokKind::Comma)) break;
+                            }
+                        }
+                    } else {
+                        for (;;) {
+                            fn->args.push_back(parse_expr());
+                            if (!match(TokKind::Comma)) break;
+                        }
                     }
                 }
                 expect(TokKind::RParen, "')'");
@@ -941,7 +1127,7 @@ private:
 ParsedStmt parse_sql(std::string_view sql) {
     Lexer lex(sql);
     auto toks = lex.tokenize();
-    Parser p(std::move(toks));
+    Parser p(std::move(toks), sql);
     return p.parse_stmt();
 }
 

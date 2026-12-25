@@ -2,6 +2,26 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [0.3.0] - 2026-12-25
+
+### Added
+- **Full 22-Query Official TPC-H SQL Compiler (`cpp/src/{parser,planner,codegen,runtime}.cpp`):**
+  - Parser & SQL surface: implicit SQL-89 comma joins, OR-branch common-conjunct factoring (TPC-H Q19), derived-table and CTE explicit column alias lists (`AS c_orders (c_custkey, c_count)`), `LEFT`/`RIGHT`/`FULL OUTER JOIN`, `SUBSTRING(s FROM start FOR len)`, `DATE_TRUNC`, `INTERSECT [ALL]`, `EXCEPT [ALL]`, `CREATE [TEMP] TABLE ... AS SELECT`, `CREATE [TEMP] VIEW ... AS SELECT`, `DROP TABLE`/`VIEW`, `SHOW TABLES`, `DESCRIBE`, `COPY (...) TO '...' (FORMAT PARQUET|CSV)`, and `read_parquet(...)` / `read_csv(...)`.
+  - Automatic Neumann/Kemper subquery decorrelation: correlated `EXISTS` -> `SEMI JOIN`, correlated `NOT EXISTS` -> `ANTI JOIN`, large `IN`/`NOT IN` -> hash `SEMI`/`ANTI JOIN`, correlated scalar aggregate subqueries -> grouped materialization + `INNER JOIN` with **Magic-Set Semi-Join Pushdown (SIP)**, plus 1-level derived-table view merging (fusing TPC-H `Q07`, `Q08`, `Q09`, and `Q22` into single-pass pipelines).
+  - Cost-based multi-way join-graph reordering, selectivity-aware probe selection, 64-partition parallel hash-join build with `SEMI`/`ANTI` key deduplication, parallel 64-slice CSR `PerfectJoinTable`, Yannakakis reverse-order build-side semi-join reduction, inverted mark-table `SEMI` join (TPC-H `Q04`), `memchr`/`memcmp` constant `LIKE '%A%'` / `LIKE '%A%B%'` specialization, and 1-entry streaming RLE pre-aggregation on integer-keyed radix `GROUP BY`.
+- **Zero-Dependency C++23 Parquet v1/v2 & RFC-4180 CSV Engine (`cpp/include/warpdb/{parquet_io,csv_io}.hpp`, `cpp/src/{parquet_io,csv_io}.cpp`):**
+  - Pure C++23 Thrift Compact Protocol Parquet v1/v2 reader and writer supporting `UNCOMPRESSED`, pure-C++23 `SNAPPY`, and runtime `dlopen` `ZSTD`; `PLAIN`, `RLE_DICTIONARY`, `PLAIN_DICTIONARY`, `RLE`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, and `DELTA_BYTE_ARRAY`; `DECIMAL`, `DATE`, `NULL` validity, and UTF-8 strings. Interoperability verified on files produced by DuckDB, PyArrow v1/v2, and Polars.
+  - Pure C++23 RFC-4180 CSV reader and writer with type inference, quoted fields, and `NULL`s, usable directly via `FROM 'file.parquet'` / `FROM 'file.csv'` and `COPY TO` without Python.
+- **Persistent Multi-Table/View Catalog & Interactive Standalone CLI REPL (`cpp/src/{runtime,cli_main}.cpp`):**
+  - Persistent `catalog.json` storing tables and SQL views across sessions (`CREATE TABLE AS`, `CREATE VIEW`, `DROP`, `warpdb import`).
+  - Interactive `./build/warpdb [db_dir]` REPL with multi-line `;`-terminated SQL, box/table/csv/json output formatting, and dot-commands (`.tables`, `.schema`, `.timer`, `.backend`, `.mode`, `.explain`, `.help`, `.quit`), compiling with `ftlc -std=c++23 -O3 -Wall -Wextra -Werror` (`0` warnings) in `208.6 ms` (ARM64 Linux, `1,097.5 KB`, `0.14 ms` startup) and `280.2 ms` (macOS, `1,163.1 KB`, `4.58 ms` startup).
+- **Q5 & Q7 Codegen Breakthroughs (`cpp/src/codegen.cpp`, `bench/run_m3_q5_q7.py`, `results/m3_q5_q7_*.json`):**
+  - Dense-partition parallel CSR with compact `int32_t` row-ID scatter and 2-pass LSB radix sort cut `Q7` (`10M` Window) to `108.09 ms` on ARM64 Linux (`1.66x` vs DuckDB, `1.42x` vs Polars) and `110.01 ms` FTLC / `88.15 ms` Clang on macOS (`2.65x` vs DuckDB, `2.91x` vs Polars).
+  - Direct `DiskGS` prefix rejection and inline 8-byte `gs_eq` improved `Q5` (`20M` German Strings) to `32.26 ms` on Linux (`1.39x` vs Polars) and `28.68 ms` on macOS (`1.12x` vs Polars).
+- **Cross-Platform Verification & Official TPC-H SF1/SF10 Shootout (`tests/test_m3_*.py`, `bench/run_tpch_shootout.py`, `results/m3_tpch_*.json`, `M3_VERDICT.md`):**
+  - Expanded test suite to `245/245` passing tests on both Apple Silicon macOS and ARM64 Linux (`22/22` TPC-H parity `<= 1.16e-13`, `0` `ftlc --diff-opt` UB diffs, `0` M1/M2 regressions).
+  - Beat warm in-memory `DuckDB 2.0.1` geomean across all 22 official TPC-H queries at SF1 on both ARM64 Linux (`1.454x` FTLC, `15/22` wins, `36.25 ms` median compile; `1.122x` GCC) and macOS (`1.099x` FTLC, `13/22` wins, `29.02 ms` median compile; `1.409x` Clang), and at SF10 on ARM64 Linux (`1.035x` FTLC, `15/22` wins, `32.36 ms` median compile).
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

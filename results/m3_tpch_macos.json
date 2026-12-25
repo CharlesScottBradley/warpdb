@@ -1,0 +1,1101 @@
+{
+  "version": "0.3.0",
+  "platform": "Darwin",
+  "machine": "arm64",
+  "cpu_count": 18,
+  "duckdb_version": "2.0.1",
+  "fallback_backend": "clang",
+  "cli": {
+    "cli_ftlc_build_ms": 280.2,
+    "cli_binary_kb": 1163.1,
+    "cli_startup_ms": 4.58
+  },
+  "elapsed_sec": 73.08,
+  "results": {
+    "sf1": {
+      "summary": {
+        "scale_factor": 1,
+        "queries_passed": 22,
+        "duckdb_total_ms": 195.85,
+        "warpdb_ftlc_total_warm_ms": 235.21,
+        "warpdb_ftlc_geomean_speedup": 1.099,
+        "warpdb_ftlc_wins_count": 13,
+        "warpdb_ftlc_median_compile_ms": 29.02,
+        "warpdb_clang_total_warm_ms": 181.27,
+        "warpdb_clang_geomean_speedup": 1.409,
+        "warpdb_clang_wins_count": 14
+      },
+      "queries": {
+        "Q01": {
+          "duckdb_ms": 9.2,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.149,
+            "compile_ms": 29.39,
+            "cold_exec_ms": 10.49,
+            "cold_total_ms": 188.45,
+            "cold_total_inproc_ms": 39.88,
+            "warm_exec_ms": 7.06,
+            "warm_wall_ms": 8.38,
+            "warm_py_total_ms": 9.94,
+            "binary_kb": 147.2,
+            "rows": 4,
+            "max_rel_diff": 5.97e-14
+          },
+          "speedup_ftlc_vs_duckdb": 1.3,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.141,
+            "compile_ms": 831.01,
+            "cold_exec_ms": 8.66,
+            "cold_total_ms": 986.25,
+            "cold_total_inproc_ms": 839.67,
+            "warm_exec_ms": 3.98,
+            "warm_wall_ms": 5.32,
+            "warm_py_total_ms": 6.67,
+            "binary_kb": 72.8,
+            "rows": 4,
+            "max_rel_diff": 5.815e-14
+          },
+          "speedup_clang_vs_duckdb": 2.31
+        },
+        "Q02": {
+          "duckdb_ms": 4.51,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.233,
+            "compile_ms": 56.59,
+            "cold_exec_ms": 6.41,
+            "cold_total_ms": 370.3,
+            "cold_total_inproc_ms": 63.0,
+            "warm_exec_ms": 6.6,
+            "warm_wall_ms": 18.32,
+            "warm_py_total_ms": 20.84,
+            "binary_kb": 179.5,
+            "rows": 100,
+            "max_rel_diff": 2.184e-16
+          },
+          "speedup_ftlc_vs_duckdb": 0.68,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.167,
+            "compile_ms": 1905.83,
+            "cold_exec_ms": 6.77,
+            "cold_total_ms": 2207.15,
+            "cold_total_inproc_ms": 1912.6,
+            "warm_exec_ms": 6.22,
+            "warm_wall_ms": 17.42,
+            "warm_py_total_ms": 20.16,
+            "binary_kb": 94.7,
+            "rows": 100,
+            "max_rel_diff": 2.184e-16
+          },
+          "speedup_clang_vs_duckdb": 0.73
+        },
+        "Q03": {
+          "duckdb_ms": 7.57,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.102,
+            "compile_ms": 25.64,
+            "cold_exec_ms": 8.36,
+            "cold_total_ms": 177.37,
+            "cold_total_inproc_ms": 34.0,
+            "warm_exec_ms": 5.02,
+            "warm_wall_ms": 5.42,
+            "warm_py_total_ms": 6.34,
+            "binary_kb": 163.3,
+            "rows": 10,
+            "max_rel_diff": 1.584e-16
+          },
+          "speedup_ftlc_vs_duckdb": 1.51,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.101,
+            "compile_ms": 826.17,
+            "cold_exec_ms": 8.77,
+            "cold_total_ms": 997.71,
+            "cold_total_inproc_ms": 834.95,
+            "warm_exec_ms": 3.82,
+            "warm_wall_ms": 4.52,
+            "warm_py_total_ms": 5.43,
+            "binary_kb": 76.6,
+            "rows": 10,
+            "max_rel_diff": 1.567e-16
+          },
+          "speedup_clang_vs_duckdb": 1.98
+        },
+        "Q04": {
+          "duckdb_ms": 5.82,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.164,
+            "compile_ms": 22.72,
+            "cold_exec_ms": 7.61,
+            "cold_total_ms": 154.32,
+            "cold_total_inproc_ms": 30.32,
+            "warm_exec_ms": 4.58,
+            "warm_wall_ms": 4.84,
+            "warm_py_total_ms": 5.63,
+            "binary_kb": 163.3,
+            "rows": 5,
+            "max_rel_diff": 0.0
+          },
+          "speedup_ftlc_vs_duckdb": 1.27,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.061,
+            "compile_ms": 656.52,
+            "cold_exec_ms": 6.51,
+            "cold_total_ms": 809.11,
+            "cold_total_inproc_ms": 663.03,
+            "warm_exec_ms": 3.99,
+            "warm_wall_ms": 4.43,
+            "warm_py_total_ms": 5.18,
+            "binary_kb": 58.1,
+            "rows": 5,
+            "max_rel_diff": 0.0
+          },
+          "speedup_clang_vs_duckdb": 1.46
+        },
+        "Q05": {
+          "duckdb_ms": 6.89,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.124,
+            "compile_ms": 26.88,
+            "cold_exec_ms": 11.05,
+            "cold_total_ms": 169.02,
+            "cold_total_inproc_ms": 37.93,
+            "warm_exec_ms": 8.12,
+            "warm_wall_ms": 8.76,
+            "warm_py_total_ms": 9.61,
+            "binary_kb": 179.5,
+            "rows": 5,
+            "max_rel_diff": 2.685e-16
+          },
+          "speedup_ftlc_vs_duckdb": 0.85,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.12,
+            "compile_ms": 1040.03,
+            "cold_exec_ms": 10.1,
+            "cold_total_ms": 1233.65,
+            "cold_total_inproc_ms": 1050.13,
+            "warm_exec_ms": 5.78,
+            "warm_wall_ms": 6.32,
+            "warm_py_total_ms": 7.1,
+            "binary_kb": 79.4,
+            "rows": 5,
+            "max_rel_diff": 2.864e-16
+          },
+          "speedup_clang_vs_duckdb": 1.19
+        },
+        "Q06": {
+          "duckdb_ms": 2.02,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.079,
+            "compile_ms": 20.37,
+            "cold_exec_ms": 3.91,
+            "cold_total_ms": 150.13,
+            "cold_total_inproc_ms": 24.28,
+            "warm_exec_ms": 1.53,
+            "warm_wall_ms": 1.87,
+            "warm_py_total_ms": 2.57,
+            "binary_kb": 131.1,
+            "rows": 1,
+            "max_rel_diff": 1.21e-16
+          },
+          "speedup_ftlc_vs_duckdb": 1.32,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.056,
+            "compile_ms": 486.01,
+            "cold_exec_ms": 3.59,
+            "cold_total_ms": 634.15,
+            "cold_total_inproc_ms": 489.6,
+            "warm_exec_ms": 1.1,
+            "warm_wall_ms": 1.49,
+            "warm_py_total_ms": 2.2,
+            "binary_kb": 37.5,
+            "rows": 1,
+            "max_rel_diff": 2.42e-16
+          },
+          "speedup_clang_vs_duckdb": 1.84
+        },
+        "Q07": {
+          "duckdb_ms": 7.5,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.18,
+            "compile_ms": 25.8,
+            "cold_exec_ms": 20.52,
+            "cold_total_ms": 178.71,
+            "cold_total_inproc_ms": 46.33,
+            "warm_exec_ms": 16.16,
+            "warm_wall_ms": 18.13,
+            "warm_py_total_ms": 19.18,
+            "binary_kb": 179.5,
+            "rows": 4,
+            "max_rel_diff": 1.419e-16
+          },
+          "speedup_ftlc_vs_duckdb": 0.46,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.14,
+            "compile_ms": 972.19,
+            "cold_exec_ms": 18.05,
+            "cold_total_ms": 1137.35,
+            "cold_total_inproc_ms": 990.24,
+            "warm_exec_ms": 12.61,
+            "warm_wall_ms": 13.06,
+            "warm_py_total_ms": 13.92,
+            "binary_kb": 96.3,
+            "rows": 4,
+            "max_rel_diff": 0.0
+          },
+          "speedup_clang_vs_duckdb": 0.6
+        },
+        "Q08": {
+          "duckdb_ms": 6.72,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.167,
+            "compile_ms": 28.07,
+            "cold_exec_ms": 9.2,
+            "cold_total_ms": 225.45,
+            "cold_total_inproc_ms": 37.27,
+            "warm_exec_ms": 5.73,
+            "warm_wall_ms": 6.91,
+            "warm_py_total_ms": 7.78,
+            "binary_kb": 179.5,
+            "rows": 2,
+            "max_rel_diff": 6.939e-18
+          },
+          "speedup_ftlc_vs_duckdb": 1.17,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.128,
+            "compile_ms": 1127.89,
+            "cold_exec_ms": 9.19,
+            "cold_total_ms": 1284.56,
+            "cold_total_inproc_ms": 1137.08,
+            "warm_exec_ms": 3.82,
+            "warm_wall_ms": 4.35,
+            "warm_py_total_ms": 5.17,
+            "binary_kb": 97.8,
+            "rows": 2,
+            "max_rel_diff": 6.939e-18
+          },
+          "speedup_clang_vs_duckdb": 1.76
+        },
+        "Q09": {
+          "duckdb_ms": 17.5,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.123,
+            "compile_ms": 27.98,
+            "cold_exec_ms": 25.65,
+            "cold_total_ms": 202.07,
+            "cold_total_inproc_ms": 53.63,
+            "warm_exec_ms": 20.07,
+            "warm_wall_ms": 22.39,
+            "warm_py_total_ms": 23.43,
+            "binary_kb": 179.5,
+            "rows": 175,
+            "max_rel_diff": 3.764e-16
+          },
+          "speedup_ftlc_vs_duckdb": 0.87,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.181,
+            "compile_ms": 1073.26,
+            "cold_exec_ms": 19.38,
+            "cold_total_ms": 1245.72,
+            "cold_total_inproc_ms": 1092.64,
+            "warm_exec_ms": 13.41,
+            "warm_wall_ms": 13.97,
+            "warm_py_total_ms": 14.82,
+            "binary_kb": 96.9,
+            "rows": 175,
+            "max_rel_diff": 3.304e-16
+          },
+          "speedup_clang_vs_duckdb": 1.31
+        },
+        "Q10": {
+          "duckdb_ms": 12.23,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.186,
+            "compile_ms": 29.38,
+            "cold_exec_ms": 17.75,
+            "cold_total_ms": 200.7,
+            "cold_total_inproc_ms": 47.13,
+            "warm_exec_ms": 11.44,
+            "warm_wall_ms": 12.68,
+            "warm_py_total_ms": 13.86,
+            "binary_kb": 179.5,
+            "rows": 20,
+            "max_rel_diff": 1.99e-16
+          },
+          "speedup_ftlc_vs_duckdb": 1.07,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.129,
+            "compile_ms": 1006.9,
+            "cold_exec_ms": 14.67,
+            "cold_total_ms": 1168.08,
+            "cold_total_inproc_ms": 1021.57,
+            "warm_exec_ms": 8.48,
+            "warm_wall_ms": 9.32,
+            "warm_py_total_ms": 10.39,
+            "binary_kb": 93.9,
+            "rows": 20,
+            "max_rel_diff": 2.1e-16
+          },
+          "speedup_clang_vs_duckdb": 1.44
+        },
+        "Q11": {
+          "duckdb_ms": 3.16,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.147,
+            "compile_ms": 52.53,
+            "cold_exec_ms": 2.55,
+            "cold_total_ms": 305.7,
+            "cold_total_inproc_ms": 55.08,
+            "warm_exec_ms": 2.87,
+            "warm_wall_ms": 121.33,
+            "warm_py_total_ms": 147.36,
+            "binary_kb": 147.2,
+            "rows": 1048,
+            "max_rel_diff": 2.219e-16
+          },
+          "speedup_ftlc_vs_duckdb": 1.1,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.107,
+            "compile_ms": 1344.43,
+            "cold_exec_ms": 5.93,
+            "cold_total_ms": 1640.35,
+            "cold_total_inproc_ms": 1350.36,
+            "warm_exec_ms": 1.77,
+            "warm_wall_ms": 6.85,
+            "warm_py_total_ms": 8.03,
+            "binary_kb": 59.3,
+            "rows": 1048,
+            "max_rel_diff": 2.219e-16
+          },
+          "speedup_clang_vs_duckdb": 1.79
+        },
+        "Q12": {
+          "duckdb_ms": 5.9,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.156,
+            "compile_ms": 22.87,
+            "cold_exec_ms": 10.99,
+            "cold_total_ms": 203.9,
+            "cold_total_inproc_ms": 33.86,
+            "warm_exec_ms": 9.01,
+            "warm_wall_ms": 11.69,
+            "warm_py_total_ms": 12.45,
+            "binary_kb": 147.2,
+            "rows": 2,
+            "max_rel_diff": 0.0
+          },
+          "speedup_ftlc_vs_duckdb": 0.65,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.085,
+            "compile_ms": 664.73,
+            "cold_exec_ms": 11.3,
+            "cold_total_ms": 824.84,
+            "cold_total_inproc_ms": 676.03,
+            "warm_exec_ms": 6.59,
+            "warm_wall_ms": 7.11,
+            "warm_py_total_ms": 7.87,
+            "binary_kb": 57.6,
+            "rows": 2,
+            "max_rel_diff": 0.0
+          },
+          "speedup_clang_vs_duckdb": 0.9
+        },
+        "Q13": {
+          "duckdb_ms": 22.0,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.044,
+            "compile_ms": 51.73,
+            "cold_exec_ms": 34.43,
+            "cold_total_ms": 365.34,
+            "cold_total_inproc_ms": 86.16,
+            "warm_exec_ms": 28.41,
+            "warm_wall_ms": 37.57,
+            "warm_py_total_ms": 39.84,
+            "binary_kb": 147.2,
+            "rows": 42,
+            "max_rel_diff": 0.0
+          },
+          "speedup_ftlc_vs_duckdb": 0.77,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.049,
+            "compile_ms": 1251.35,
+            "cold_exec_ms": 24.86,
+            "cold_total_ms": 1590.31,
+            "cold_total_inproc_ms": 1276.21,
+            "warm_exec_ms": 24.32,
+            "warm_wall_ms": 33.31,
+            "warm_py_total_ms": 35.39,
+            "binary_kb": 38.9,
+            "rows": 42,
+            "max_rel_diff": 0.0
+          },
+          "speedup_clang_vs_duckdb": 0.9
+        },
+        "Q14": {
+          "duckdb_ms": 6.55,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.104,
+            "compile_ms": 22.75,
+            "cold_exec_ms": 4.84,
+            "cold_total_ms": 180.5,
+            "cold_total_inproc_ms": 27.59,
+            "warm_exec_ms": 2.5,
+            "warm_wall_ms": 2.88,
+            "warm_py_total_ms": 3.81,
+            "binary_kb": 147.2,
+            "rows": 1,
+            "max_rel_diff": 8.675e-16
+          },
+          "speedup_ftlc_vs_duckdb": 2.62,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.106,
+            "compile_ms": 548.36,
+            "cold_exec_ms": 4.43,
+            "cold_total_ms": 696.14,
+            "cold_total_inproc_ms": 552.8,
+            "warm_exec_ms": 1.51,
+            "warm_wall_ms": 1.88,
+            "warm_py_total_ms": 2.61,
+            "binary_kb": 39.3,
+            "rows": 1,
+            "max_rel_diff": 8.675e-16
+          },
+          "speedup_clang_vs_duckdb": 4.34
+        },
+        "Q15": {
+          "duckdb_ms": 4.05,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.128,
+            "compile_ms": 75.0,
+            "cold_exec_ms": 4.41,
+            "cold_total_ms": 444.33,
+            "cold_total_inproc_ms": 79.41,
+            "warm_exec_ms": 3.83,
+            "warm_wall_ms": 16.37,
+            "warm_py_total_ms": 18.64,
+            "binary_kb": 147.2,
+            "rows": 1,
+            "max_rel_diff": 1.313e-16
+          },
+          "speedup_ftlc_vs_duckdb": 1.06,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.076,
+            "compile_ms": 1752.44,
+            "cold_exec_ms": 4.05,
+            "cold_total_ms": 2212.2,
+            "cold_total_inproc_ms": 1756.49,
+            "warm_exec_ms": 4.17,
+            "warm_wall_ms": 17.5,
+            "warm_py_total_ms": 20.2,
+            "binary_kb": 56.9,
+            "rows": 1,
+            "max_rel_diff": 0.0
+          },
+          "speedup_clang_vs_duckdb": 0.97
+        },
+        "Q16": {
+          "duckdb_ms": 13.12,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.201,
+            "compile_ms": 51.89,
+            "cold_exec_ms": 7.12,
+            "cold_total_ms": 312.05,
+            "cold_total_inproc_ms": 59.01,
+            "warm_exec_ms": 5.18,
+            "warm_wall_ms": 9.6,
+            "warm_py_total_ms": 11.17,
+            "binary_kb": 163.3,
+            "rows": 18314,
+            "max_rel_diff": 0.0
+          },
+          "speedup_ftlc_vs_duckdb": 2.53,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.169,
+            "compile_ms": 1255.64,
+            "cold_exec_ms": 9.08,
+            "cold_total_ms": 1563.28,
+            "cold_total_inproc_ms": 1264.72,
+            "warm_exec_ms": 5.58,
+            "warm_wall_ms": 9.61,
+            "warm_py_total_ms": 11.09,
+            "binary_kb": 74.9,
+            "rows": 18314,
+            "max_rel_diff": 0.0
+          },
+          "speedup_clang_vs_duckdb": 2.35
+        },
+        "Q17": {
+          "duckdb_ms": 6.33,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.145,
+            "compile_ms": 51.2,
+            "cold_exec_ms": 7.5,
+            "cold_total_ms": 321.21,
+            "cold_total_inproc_ms": 58.69,
+            "warm_exec_ms": 6.76,
+            "warm_wall_ms": 16.09,
+            "warm_py_total_ms": 17.97,
+            "binary_kb": 147.2,
+            "rows": 1,
+            "max_rel_diff": 5.012e-16
+          },
+          "speedup_ftlc_vs_duckdb": 0.94,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.104,
+            "compile_ms": 1357.61,
+            "cold_exec_ms": 9.02,
+            "cold_total_ms": 1668.08,
+            "cold_total_inproc_ms": 1366.63,
+            "warm_exec_ms": 8.37,
+            "warm_wall_ms": 18.27,
+            "warm_py_total_ms": 20.11,
+            "binary_kb": 57.0,
+            "rows": 1,
+            "max_rel_diff": 1.671e-16
+          },
+          "speedup_clang_vs_duckdb": 0.76
+        },
+        "Q18": {
+          "duckdb_ms": 13.4,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.128,
+            "compile_ms": 64.09,
+            "cold_exec_ms": 28.07,
+            "cold_total_ms": 413.66,
+            "cold_total_inproc_ms": 92.17,
+            "warm_exec_ms": 27.13,
+            "warm_wall_ms": 42.53,
+            "warm_py_total_ms": 44.89,
+            "binary_kb": 179.5,
+            "rows": 57,
+            "max_rel_diff": 2.194e-16
+          },
+          "speedup_ftlc_vs_duckdb": 0.49,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.132,
+            "compile_ms": 1952.42,
+            "cold_exec_ms": 18.05,
+            "cold_total_ms": 2293.69,
+            "cold_total_inproc_ms": 1970.47,
+            "warm_exec_ms": 16.53,
+            "warm_wall_ms": 29.63,
+            "warm_py_total_ms": 31.62,
+            "binary_kb": 76.9,
+            "rows": 57,
+            "max_rel_diff": 2.194e-16
+          },
+          "speedup_clang_vs_duckdb": 0.81
+        },
+        "Q19": {
+          "duckdb_ms": 10.22,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.211,
+            "compile_ms": 24.4,
+            "cold_exec_ms": 5.04,
+            "cold_total_ms": 182.9,
+            "cold_total_inproc_ms": 29.44,
+            "warm_exec_ms": 2.15,
+            "warm_wall_ms": 2.47,
+            "warm_py_total_ms": 3.28,
+            "binary_kb": 147.2,
+            "rows": 1,
+            "max_rel_diff": 1.51e-16
+          },
+          "speedup_ftlc_vs_duckdb": 4.76,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.249,
+            "compile_ms": 574.72,
+            "cold_exec_ms": 3.67,
+            "cold_total_ms": 728.91,
+            "cold_total_inproc_ms": 578.39,
+            "warm_exec_ms": 1.83,
+            "warm_wall_ms": 2.16,
+            "warm_py_total_ms": 3.06,
+            "binary_kb": 39.3,
+            "rows": 1,
+            "max_rel_diff": 0.0
+          },
+          "speedup_clang_vs_duckdb": 5.59
+        },
+        "Q20": {
+          "duckdb_ms": 7.34,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.074,
+            "compile_ms": 95.87,
+            "cold_exec_ms": 6.01,
+            "cold_total_ms": 668.9,
+            "cold_total_inproc_ms": 101.88,
+            "warm_exec_ms": 6.0,
+            "warm_wall_ms": 21.24,
+            "warm_py_total_ms": 24.94,
+            "binary_kb": 163.3,
+            "rows": 186,
+            "max_rel_diff": 0.0
+          },
+          "speedup_ftlc_vs_duckdb": 1.22,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.096,
+            "compile_ms": 2434.81,
+            "cold_exec_ms": 5.79,
+            "cold_total_ms": 3055.46,
+            "cold_total_inproc_ms": 2440.6,
+            "warm_exec_ms": 5.1,
+            "warm_wall_ms": 20.85,
+            "warm_py_total_ms": 24.71,
+            "binary_kb": 74.9,
+            "rows": 186,
+            "max_rel_diff": 0.0
+          },
+          "speedup_clang_vs_duckdb": 1.44
+        },
+        "Q21": {
+          "duckdb_ms": 12.03,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.112,
+            "compile_ms": 28.67,
+            "cold_exec_ms": 57.71,
+            "cold_total_ms": 263.79,
+            "cold_total_inproc_ms": 86.37,
+            "warm_exec_ms": 51.56,
+            "warm_wall_ms": 58.74,
+            "warm_py_total_ms": 59.57,
+            "binary_kb": 195.6,
+            "rows": 100,
+            "max_rel_diff": 0.0
+          },
+          "speedup_ftlc_vs_duckdb": 0.23,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.124,
+            "compile_ms": 1253.83,
+            "cold_exec_ms": 50.08,
+            "cold_total_ms": 1505.62,
+            "cold_total_inproc_ms": 1303.91,
+            "warm_exec_ms": 39.5,
+            "warm_wall_ms": 44.87,
+            "warm_py_total_ms": 45.87,
+            "binary_kb": 98.2,
+            "rows": 100,
+            "max_rel_diff": 0.0
+          },
+          "speedup_clang_vs_duckdb": 0.3
+        },
+        "Q22": {
+          "duckdb_ms": 11.76,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.125,
+            "compile_ms": 58.41,
+            "cold_exec_ms": 4.12,
+            "cold_total_ms": 381.45,
+            "cold_total_inproc_ms": 62.53,
+            "warm_exec_ms": 3.5,
+            "warm_wall_ms": 7.88,
+            "warm_py_total_ms": 9.15,
+            "binary_kb": 147.2,
+            "rows": 7,
+            "max_rel_diff": 4.105e-16
+          },
+          "speedup_ftlc_vs_duckdb": 3.36,
+          "warpdb_clang": {
+            "parse_plan_codegen_ms": 0.101,
+            "compile_ms": 1288.83,
+            "cold_exec_ms": 6.09,
+            "cold_total_ms": 1581.45,
+            "cold_total_inproc_ms": 1294.92,
+            "warm_exec_ms": 2.79,
+            "warm_wall_ms": 6.99,
+            "warm_py_total_ms": 8.33,
+            "binary_kb": 74.8,
+            "rows": 7,
+            "max_rel_diff": 4.105e-16
+          },
+          "speedup_clang_vs_duckdb": 4.21
+        }
+      }
+    },
+    "sf10": {
+      "summary": {
+        "scale_factor": 10,
+        "queries_passed": 22,
+        "duckdb_total_ms": 1454.06,
+        "warpdb_ftlc_total_warm_ms": 2495.34,
+        "warpdb_ftlc_geomean_speedup": 0.784,
+        "warpdb_ftlc_wins_count": 8,
+        "warpdb_ftlc_median_compile_ms": 49.96
+      },
+      "queries": {
+        "Q01": {
+          "duckdb_ms": 188.65,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.231,
+            "compile_ms": 46.97,
+            "cold_exec_ms": 111.76,
+            "cold_total_ms": 380.26,
+            "cold_total_inproc_ms": 158.73,
+            "warm_exec_ms": 78.3,
+            "warm_wall_ms": 80.05,
+            "warm_py_total_ms": 81.91,
+            "binary_kb": 147.2,
+            "rows": 4,
+            "max_rel_diff": 1.035e-13
+          },
+          "speedup_ftlc_vs_duckdb": 2.41
+        },
+        "Q02": {
+          "duckdb_ms": 16.29,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.319,
+            "compile_ms": 98.49,
+            "cold_exec_ms": 268.96,
+            "cold_total_ms": 789.48,
+            "cold_total_inproc_ms": 367.45,
+            "warm_exec_ms": 28.43,
+            "warm_wall_ms": 48.97,
+            "warm_py_total_ms": 52.85,
+            "binary_kb": 179.5,
+            "rows": 100,
+            "max_rel_diff": 1.835e-16
+          },
+          "speedup_ftlc_vs_duckdb": 0.57
+        },
+        "Q03": {
+          "duckdb_ms": 46.01,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.192,
+            "compile_ms": 42.63,
+            "cold_exec_ms": 90.46,
+            "cold_total_ms": 342.12,
+            "cold_total_inproc_ms": 133.08,
+            "warm_exec_ms": 65.02,
+            "warm_wall_ms": 72.59,
+            "warm_py_total_ms": 73.97,
+            "binary_kb": 163.3,
+            "rows": 10,
+            "max_rel_diff": 1.401e-16
+          },
+          "speedup_ftlc_vs_duckdb": 0.71
+        },
+        "Q04": {
+          "duckdb_ms": 49.71,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.142,
+            "compile_ms": 44.06,
+            "cold_exec_ms": 78.46,
+            "cold_total_ms": 326.32,
+            "cold_total_inproc_ms": 122.52,
+            "warm_exec_ms": 58.25,
+            "warm_wall_ms": 58.71,
+            "warm_py_total_ms": 59.82,
+            "binary_kb": 163.3,
+            "rows": 5,
+            "max_rel_diff": 0.0
+          },
+          "speedup_ftlc_vs_duckdb": 0.85
+        },
+        "Q05": {
+          "duckdb_ms": 54.25,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.235,
+            "compile_ms": 47.67,
+            "cold_exec_ms": 155.2,
+            "cold_total_ms": 433.45,
+            "cold_total_inproc_ms": 202.87,
+            "warm_exec_ms": 140.88,
+            "warm_wall_ms": 147.41,
+            "warm_py_total_ms": 148.64,
+            "binary_kb": 179.5,
+            "rows": 5,
+            "max_rel_diff": 2.22e-16
+          },
+          "speedup_ftlc_vs_duckdb": 0.39
+        },
+        "Q06": {
+          "duckdb_ms": 18.04,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.17,
+            "compile_ms": 35.37,
+            "cold_exec_ms": 37.82,
+            "cold_total_ms": 348.01,
+            "cold_total_inproc_ms": 73.19,
+            "warm_exec_ms": 11.96,
+            "warm_wall_ms": 12.49,
+            "warm_py_total_ms": 13.56,
+            "binary_kb": 131.1,
+            "rows": 1,
+            "max_rel_diff": 1.938e-16
+          },
+          "speedup_ftlc_vs_duckdb": 1.51
+        },
+        "Q07": {
+          "duckdb_ms": 43.48,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.349,
+            "compile_ms": 48.19,
+            "cold_exec_ms": 269.1,
+            "cold_total_ms": 600.62,
+            "cold_total_inproc_ms": 317.28,
+            "warm_exec_ms": 241.98,
+            "warm_wall_ms": 253.6,
+            "warm_py_total_ms": 255.0,
+            "binary_kb": 179.5,
+            "rows": 4,
+            "max_rel_diff": 2.234e-16
+          },
+          "speedup_ftlc_vs_duckdb": 0.18
+        },
+        "Q08": {
+          "duckdb_ms": 47.23,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.322,
+            "compile_ms": 50.15,
+            "cold_exec_ms": 84.23,
+            "cold_total_ms": 418.54,
+            "cold_total_inproc_ms": 134.38,
+            "warm_exec_ms": 53.29,
+            "warm_wall_ms": 57.98,
+            "warm_py_total_ms": 59.38,
+            "binary_kb": 179.5,
+            "rows": 2,
+            "max_rel_diff": 2.082e-17
+          },
+          "speedup_ftlc_vs_duckdb": 0.89
+        },
+        "Q09": {
+          "duckdb_ms": 181.04,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.256,
+            "compile_ms": 51.8,
+            "cold_exec_ms": 301.16,
+            "cold_total_ms": 628.04,
+            "cold_total_inproc_ms": 352.96,
+            "warm_exec_ms": 256.64,
+            "warm_wall_ms": 276.69,
+            "warm_py_total_ms": 278.23,
+            "binary_kb": 179.5,
+            "rows": 175,
+            "max_rel_diff": 7.661e-16
+          },
+          "speedup_ftlc_vs_duckdb": 0.71
+        },
+        "Q10": {
+          "duckdb_ms": 101.68,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.269,
+            "compile_ms": 49.77,
+            "cold_exec_ms": 211.06,
+            "cold_total_ms": 490.9,
+            "cold_total_inproc_ms": 260.83,
+            "warm_exec_ms": 171.75,
+            "warm_wall_ms": 174.84,
+            "warm_py_total_ms": 176.64,
+            "binary_kb": 179.5,
+            "rows": 20,
+            "max_rel_diff": 1.7e-16
+          },
+          "speedup_ftlc_vs_duckdb": 0.59
+        },
+        "Q11": {
+          "duckdb_ms": 9.59,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.119,
+            "compile_ms": 76.26,
+            "cold_exec_ms": 18.78,
+            "cold_total_ms": 437.5,
+            "cold_total_inproc_ms": 95.04,
+            "warm_exec_ms": 16.6,
+            "warm_wall_ms": 193.76,
+            "warm_py_total_ms": 231.05,
+            "binary_kb": 163.3,
+            "rows": 0,
+            "max_rel_diff": 0.0
+          },
+          "speedup_ftlc_vs_duckdb": 0.58
+        },
+        "Q12": {
+          "duckdb_ms": 36.96,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.153,
+            "compile_ms": 32.14,
+            "cold_exec_ms": 47.07,
+            "cold_total_ms": 245.98,
+            "cold_total_inproc_ms": 79.21,
+            "warm_exec_ms": 29.13,
+            "warm_wall_ms": 30.36,
+            "warm_py_total_ms": 31.39,
+            "binary_kb": 147.2,
+            "rows": 2,
+            "max_rel_diff": 0.0
+          },
+          "speedup_ftlc_vs_duckdb": 1.27
+        },
+        "Q13": {
+          "duckdb_ms": 150.87,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.104,
+            "compile_ms": 72.96,
+            "cold_exec_ms": 111.16,
+            "cold_total_ms": 576.24,
+            "cold_total_inproc_ms": 184.11,
+            "warm_exec_ms": 110.56,
+            "warm_wall_ms": 145.17,
+            "warm_py_total_ms": 156.03,
+            "binary_kb": 147.2,
+            "rows": 46,
+            "max_rel_diff": 0.0
+          },
+          "speedup_ftlc_vs_duckdb": 1.36
+        },
+        "Q14": {
+          "duckdb_ms": 36.78,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.162,
+            "compile_ms": 35.93,
+            "cold_exec_ms": 43.8,
+            "cold_total_ms": 329.28,
+            "cold_total_inproc_ms": 79.74,
+            "warm_exec_ms": 18.83,
+            "warm_wall_ms": 19.31,
+            "warm_py_total_ms": 20.36,
+            "binary_kb": 147.2,
+            "rows": 1,
+            "max_rel_diff": 8.536e-16
+          },
+          "speedup_ftlc_vs_duckdb": 1.95
+        },
+        "Q15": {
+          "duckdb_ms": 24.76,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.096,
+            "compile_ms": 102.93,
+            "cold_exec_ms": 38.49,
+            "cold_total_ms": 750.96,
+            "cold_total_inproc_ms": 141.41,
+            "warm_exec_ms": 33.69,
+            "warm_wall_ms": 166.75,
+            "warm_py_total_ms": 186.98,
+            "binary_kb": 147.2,
+            "rows": 1,
+            "max_rel_diff": 2.122e-16
+          },
+          "speedup_ftlc_vs_duckdb": 0.74
+        },
+        "Q16": {
+          "duckdb_ms": 71.63,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.176,
+            "compile_ms": 63.33,
+            "cold_exec_ms": 47.44,
+            "cold_total_ms": 416.72,
+            "cold_total_inproc_ms": 110.77,
+            "warm_exec_ms": 46.47,
+            "warm_wall_ms": 59.3,
+            "warm_py_total_ms": 61.72,
+            "binary_kb": 163.3,
+            "rows": 27840,
+            "max_rel_diff": 0.0
+          },
+          "speedup_ftlc_vs_duckdb": 1.54
+        },
+        "Q17": {
+          "duckdb_ms": 29.85,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.118,
+            "compile_ms": 66.16,
+            "cold_exec_ms": 43.77,
+            "cold_total_ms": 497.29,
+            "cold_total_inproc_ms": 109.93,
+            "warm_exec_ms": 44.57,
+            "warm_wall_ms": 69.55,
+            "warm_py_total_ms": 71.97,
+            "binary_kb": 147.2,
+            "rows": 1,
+            "max_rel_diff": 1.413e-16
+          },
+          "speedup_ftlc_vs_duckdb": 0.67
+        },
+        "Q18": {
+          "duckdb_ms": 119.5,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.158,
+            "compile_ms": 79.65,
+            "cold_exec_ms": 301.18,
+            "cold_total_ms": 778.55,
+            "cold_total_inproc_ms": 380.83,
+            "warm_exec_ms": 307.72,
+            "warm_wall_ms": 351.96,
+            "warm_py_total_ms": 354.8,
+            "binary_kb": 179.5,
+            "rows": 100,
+            "max_rel_diff": 1.178e-16
+          },
+          "speedup_ftlc_vs_duckdb": 0.39
+        },
+        "Q19": {
+          "duckdb_ms": 71.79,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.465,
+            "compile_ms": 40.42,
+            "cold_exec_ms": 56.64,
+            "cold_total_ms": 311.16,
+            "cold_total_inproc_ms": 97.06,
+            "warm_exec_ms": 36.56,
+            "warm_wall_ms": 37.04,
+            "warm_py_total_ms": 38.32,
+            "binary_kb": 147.2,
+            "rows": 1,
+            "max_rel_diff": 0.0
+          },
+          "speedup_ftlc_vs_duckdb": 1.96
+        },
+        "Q20": {
+          "duckdb_ms": 39.5,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.097,
+            "compile_ms": 147.01,
+            "cold_exec_ms": 54.94,
+            "cold_total_ms": 1027.1,
+            "cold_total_inproc_ms": 201.95,
+            "warm_exec_ms": 47.51,
+            "warm_wall_ms": 80.35,
+            "warm_py_total_ms": 86.17,
+            "binary_kb": 163.3,
+            "rows": 1804,
+            "max_rel_diff": 0.0
+          },
+          "speedup_ftlc_vs_duckdb": 0.83
+        },
+        "Q21": {
+          "duckdb_ms": 86.27,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.208,
+            "compile_ms": 42.04,
+            "cold_exec_ms": 653.11,
+            "cold_total_ms": 1033.08,
+            "cold_total_inproc_ms": 695.15,
+            "warm_exec_ms": 672.42,
+            "warm_wall_ms": 778.63,
+            "warm_py_total_ms": 780.22,
+            "binary_kb": 195.6,
+            "rows": 100,
+            "max_rel_diff": 0.0
+          },
+          "speedup_ftlc_vs_duckdb": 0.13
+        },
+        "Q22": {
+          "duckdb_ms": 30.18,
+          "warpdb_ftlc": {
+            "parse_plan_codegen_ms": 0.135,
+            "compile_ms": 80.14,
+            "cold_exec_ms": 25.79,
+            "cold_total_ms": 481.21,
+            "cold_total_inproc_ms": 105.93,
+            "warm_exec_ms": 24.78,
+            "warm_wall_ms": 127.78,
+            "warm_py_total_ms": 150.09,
+            "binary_kb": 147.2,
+            "rows": 7,
+            "max_rel_diff": 4.408e-16
+          },
+          "speedup_ftlc_vs_duckdb": 1.22
+        }
+      }
+    }
+  }
+}

@@ -89,7 +89,11 @@ public:
     std::pair<bool, std::string> verify_diff_opt(const std::string& source_path, const std::vector<std::string>& run_args);
 
     std::string default_backend() const { return backend_; }
+    void set_default_backend(const std::string& b) { backend_ = to_lower(b); }
+    const std::string& db_dir() const { return db_dir_; }
     const std::unordered_map<std::string, std::shared_ptr<TableMeta>>& tables() const { return tables_; }
+    const std::unordered_map<std::string, std::string>& views() const { return views_; }
+    void import_file_as_table(const std::string& file_path, const std::string& table_name, const std::string& format = "");
     void close_workers();
 
 private:
@@ -99,6 +103,8 @@ private:
     size_t max_workers_ = 8;
     uint64_t tmp_seq_ = 0;
     std::unordered_map<std::string, std::shared_ptr<TableMeta>> tables_;
+    std::unordered_map<std::string, std::string> views_; // lower_name -> SELECT SQL
+    std::unordered_map<std::string, std::shared_ptr<TableMeta>> file_cache_; // path|mtime|size -> temp TableMeta
     std::unordered_map<std::string, std::shared_ptr<UdfSpec>> udfs_;
     struct WorkerEntry {
         std::string key;
@@ -144,7 +150,19 @@ private:
     ExprAstPtr resolve_subqueries_in_expr(
         const ExprAstPtr& expr,
         const ExecOptions& opts,
-        std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables);
+        std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
+        SelectStmt* enclosing_stmt = nullptr,
+        std::vector<std::string>* temp_dirs = nullptr,
+        double* extra_compile_ms = nullptr,
+        double* extra_exec_ms = nullptr,
+        double* extra_wall_ms = nullptr);
+
+    void save_views_catalog() const;
+    void load_views_catalog();
+    void materialize_file_source(
+        TableSourceAst& ts,
+        std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
+        std::vector<std::string>& temp_dirs);
 };
 
 }  // namespace warpdb

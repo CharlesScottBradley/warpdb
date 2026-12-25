@@ -89,12 +89,15 @@ struct SelectItemAst {
 
 struct TableSourceAst {
     std::string table_name;
+    std::string file_path;   // non-empty for FROM 'file.parquet' / read_parquet(...) / read_csv(...)
+    std::string file_format; // "parquet", "csv", or ""
     QueryStmtPtr subquery;
     std::string alias;
+    std::vector<std::string> col_aliases;
 };
 
 struct JoinAst {
-    std::string join_type; // INNER, LEFT, RIGHT, FULL, SEMI, ANTI, CROSS, ASOF, LEFT_ASOF
+    std::string join_type; // INNER, LEFT, RIGHT, FULL, SEMI, ANTI, CROSS, COMMA, ASOF, LEFT_ASOF
     TableSourceAst right;
     ExprAstPtr on_expr;
 };
@@ -115,13 +118,14 @@ struct SelectStmt {
 
 struct CteAst {
     std::string name;
+    std::vector<std::string> col_aliases;
     QueryStmtPtr query;
 };
 
 struct QueryStmt {
     std::vector<CteAst> ctes;
     std::vector<SelectStmtPtr> branches;
-    std::vector<bool> union_all; // size == branches.size() - 1
+    std::vector<std::string> set_ops; // size == branches.size() - 1: UNION, UNION_ALL, INTERSECT, INTERSECT_ALL, EXCEPT, EXCEPT_ALL
     std::vector<OrderAst> outer_order_by;
     std::optional<int64_t> outer_limit;
     int64_t outer_offset = 0;
@@ -134,11 +138,36 @@ struct CreateUdfStmt {
     std::string body;
 };
 
+struct CopyToStmt {
+    QueryStmtPtr query;
+    std::string table_name;
+    std::string path;
+    std::string format; // "parquet" or "csv"
+};
+
 struct ParsedStmt {
-    enum class Kind { Query, CreateUdf, Explain, ExplainAnalyze };
-    Kind kind = Kind::Query;
+    enum class Kind {
+        Query,
+        CreateUdf,
+        CreateTableAs,
+        CreateView,
+        DropTable,
+        DropView,
+        CopyTo,
+        ShowTables,
+        DescribeTable,
+        Explain,
+        ExplainAnalyze,
+    };
     QueryStmtPtr query;
     CreateUdfStmt udf;
+    CopyToStmt copy_to;
+    std::string target_name;
+    std::string view_sql;
+    Kind kind = Kind::Query;
+    bool replace = false;
+    bool if_exists_or_not_exists = false;
+    bool temporary = false;
 };
 
 }  // namespace warpdb
