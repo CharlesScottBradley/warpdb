@@ -135,18 +135,29 @@ def _bench_warpdb(
     ref_rows: Sequence[Tuple[Any, ...]],
     n_warm: int = 3,
 ) -> Dict[str, Any]:
-    # Cold compile + execute (use_cache=False)
-    r_cold = con.sql(sql, backend=backend, use_cache=False)
+    # Cold compile + one-shot execute (use_cache=False, fresh posix_spawn process)
+    r_cold = con.sql(sql, backend=backend, use_cache=False, use_worker=False)
     cold_rows = r_cold.fetchall()
     diff = _max_abs_diff(cold_rows, ref_rows)
     assert diff <= 1e-6, f"Parity failure on {backend}: diff={diff}\ngot={cold_rows[:3]}\nref={ref_rows[:3]}"
 
-    # Populate cache once, then measure warm executions
-    _ = con.sql(sql, backend=backend, use_cache=True)
+    # Populate binary cache + warm one-shot runs (fresh posix_spawn process per query, no daemon)
+    _ = con.sql(sql, backend=backend, use_cache=True, use_worker=False)
+    oneshot_execs = []
+    oneshot_walls = []
+    for _ in range(n_warm):
+        ro = con.sql(sql, backend=backend, use_cache=True, use_worker=False)
+        assert ro.stats.cache_hit
+        oneshot_execs.append(ro.stats.exec_ms)
+        oneshot_walls.append(ro.stats.wall_exec_ms)
+
+    # Warm persistent session worker runs (matching DuckDB/Polars persistent in-memory sessions)
+    rw_init = con.sql(sql, backend=backend, use_cache=True, use_worker=True)
+    assert _max_abs_diff(rw_init.fetchall(), ref_rows) <= 1e-6
     warm_execs = []
     warm_walls = []
     for _ in range(n_warm):
-        rw = con.sql(sql, backend=backend, use_cache=True)
+        rw = con.sql(sql, backend=backend, use_cache=True, use_worker=True)
         assert rw.stats.cache_hit
         warm_execs.append(rw.stats.exec_ms)
         warm_walls.append(rw.stats.wall_exec_ms)
@@ -157,6 +168,8 @@ def _bench_warpdb(
         "cold_wall_exec_ms": round(r_cold.stats.wall_exec_ms, 2),
         "cold_total_ms": round(r_cold.stats.compile_ms + r_cold.stats.wall_exec_ms, 2),
         "cold_total_inproc_ms": round(r_cold.stats.compile_ms + r_cold.stats.exec_ms, 2),
+        "warm_oneshot_exec_ms": round(float(np.median(oneshot_execs)), 2),
+        "warm_oneshot_wall_ms": round(float(np.median(oneshot_walls)), 2),
         "warm_exec_ms": round(float(np.median(warm_execs)), 2),
         "warm_wall_exec_ms": round(float(np.median(warm_walls)), 2),
         "binary_kb": round(r_cold.stats.binary_bytes / 1024.0, 1),
@@ -461,7 +474,7 @@ def main() -> None:
     }
 
     payload = {
-        "version": "0.1.0",
+        "version": "0.1.1",
         "platform": platform.system(),
         "machine": platform.machine(),
         "cpu_count": os.cpu_count(),
@@ -476,6 +489,7 @@ def main() -> None:
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    wcon.close()
     shutil.rmtree(cache_dir, ignore_errors=True)
     dcon.close()
 

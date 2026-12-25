@@ -107,6 +107,49 @@ class CppCodegen:
         self._tmp_id += 1
         return f"_{prefix}{self._tmp_id}"
 
+    def _expr_cse_key(self, e: ExprIR) -> Optional[str]:
+        if isinstance(e, ColRefIR):
+            return f"C:{e.table_alias}.{e.col_meta.index}"
+        if isinstance(e, LitIR):
+            return f"L:{e.dtype.value}:{e.is_null}:{e.value!r}"
+        if isinstance(e, ParamIR):
+            return f"P:{e.index}"
+        if isinstance(e, CastIR):
+            ak = self._expr_cse_key(e.arg)
+            return f"Cast:{e.target_type.value}({ak})" if ak else None
+        if isinstance(e, UnaryIR):
+            ak = self._expr_cse_key(e.arg)
+            return f"U:{e.op}({ak})" if ak else None
+        if isinstance(e, BinaryIR):
+            lk = self._expr_cse_key(e.left)
+            rk = self._expr_cse_key(e.right)
+            return f"B:{e.op}({lk},{rk})" if (lk and rk) else None
+        if isinstance(e, UdfCallIR):
+            aks = [self._expr_cse_key(a) for a in e.args]
+            if all(aks):
+                return f"UDF:{e.udf.cpp_fn_name}({','.join(aks)})"
+        return None
+
+    def _is_branchless_safe(self, e: Optional[ExprIR]) -> bool:
+        """True iff `e` is non-null, pure, and free of trapping ops/UDFs so eager bitwise `&`/`|` is safe."""
+        if e is None or e.nullable:
+            return False
+        if isinstance(e, (LitIR, ParamIR, ColRefIR, GroupKeyRefIR, AggRefIR)):
+            return True
+        if isinstance(e, CastIR):
+            return self._is_branchless_safe(e.arg)
+        if isinstance(e, UnaryIR):
+            if e.op in ("IS_NULL", "IS_NOT_NULL", "NOT", "NEG", "ABS", "FLOOR", "CEIL", "ROUND"):
+                return self._is_branchless_safe(e.arg)
+            return False
+        if isinstance(e, BinaryIR):
+            if e.op in ("AND", "OR", "=", "!=", "<", "<=", ">", ">=", "+", "-", "*"):
+                return self._is_branchless_safe(e.left) and self._is_branchless_safe(e.right)
+            return False
+        if isinstance(e, (InListIR, LikeIR)):
+            return self._is_branchless_safe(e.arg)
+        return False
+
     def _emit_expr(
         self,
         e: ExprIR,
@@ -117,6 +160,8 @@ class CppCodegen:
         in_agg_post: bool = False,
         agg_var: str = "st",
         key_var: str = "gk",
+        cse_cache: Optional[Dict[str, Tuple[str, str]]] = None,
+        branchless: bool = False,
     ) -> Tuple[str, str]:
         """Emit C++ statements computing `e`, returning `(val_expr, valid_expr)`."""
         if isinstance(e, LitIR):
@@ -166,13 +211,13 @@ class CppCodegen:
             return f"{agg_var}.a{ai}", f"({agg_var}.a{ai}_has != 0)"
 
         if isinstance(e, CastIR):
-            av, aok = self._emit_expr(e.arg, stmts, l_idx=l_idx, r_idx=r_idx, in_agg_post=in_agg_post, agg_var=agg_var, key_var=key_var)
+            av, aok = self._emit_expr(e.arg, stmts, l_idx=l_idx, r_idx=r_idx, in_agg_post=in_agg_post, agg_var=agg_var, key_var=key_var, cse_cache=cse_cache, branchless=branchless)
             if e.target_type is WarpType.BOOL:
                 return f"uint8_t(({av}) != 0)", aok
             return f"static_cast<{e.target_type.cpp_type}>({av})", aok
 
         if isinstance(e, UnaryIR):
-            av, aok = self._emit_expr(e.arg, stmts, l_idx=l_idx, r_idx=r_idx, in_agg_post=in_agg_post, agg_var=agg_var, key_var=key_var)
+            av, aok = self._emit_expr(e.arg, stmts, l_idx=l_idx, r_idx=r_idx, in_agg_post=in_agg_post, agg_var=agg_var, key_var=key_var, cse_cache=cse_cache, branchless=branchless)
             if e.op == "IS_NULL":
                 if aok == "true":
                     return "uint8_t(0)", "true"
@@ -210,10 +255,12 @@ class CppCodegen:
             raise ValueError(f"Unsupported unary op: {e.op}")
 
         if isinstance(e, BinaryIR):
-            lv, lok = self._emit_expr(e.left, stmts, l_idx=l_idx, r_idx=r_idx, in_agg_post=in_agg_post, agg_var=agg_var, key_var=key_var)
-            rv, rok = self._emit_expr(e.right, stmts, l_idx=l_idx, r_idx=r_idx, in_agg_post=in_agg_post, agg_var=agg_var, key_var=key_var)
+            lv, lok = self._emit_expr(e.left, stmts, l_idx=l_idx, r_idx=r_idx, in_agg_post=in_agg_post, agg_var=agg_var, key_var=key_var, cse_cache=cse_cache, branchless=branchless)
+            rv, rok = self._emit_expr(e.right, stmts, l_idx=l_idx, r_idx=r_idx, in_agg_post=in_agg_post, agg_var=agg_var, key_var=key_var, cse_cache=cse_cache, branchless=branchless)
             if e.op == "AND":
                 if lok == "true" and rok == "true":
+                    if branchless and self._is_branchless_safe(e.left) and self._is_branchless_safe(e.right):
+                        return f"uint8_t(int(({lv}) != 0) & int(({rv}) != 0))", "true"
                     return f"uint8_t((({lv}) != 0) && (({rv}) != 0))", "true"
                 v_var = self._fresh("andv")
                 ok_var = self._fresh("andok")
@@ -224,6 +271,8 @@ class CppCodegen:
                 return v_var, ok_var
             if e.op == "OR":
                 if lok == "true" and rok == "true":
+                    if branchless and self._is_branchless_safe(e.left) and self._is_branchless_safe(e.right):
+                        return f"uint8_t(int(({lv}) != 0) | int(({rv}) != 0))", "true"
                     return f"uint8_t((({lv}) != 0) || (({rv}) != 0))", "true"
                 v_var = self._fresh("orv")
                 ok_var = self._fresh("orok")
@@ -332,22 +381,30 @@ class CppCodegen:
             return res_v, res_ok
 
         if isinstance(e, UdfCallIR):
+            ckey = self._expr_cse_key(e) if cse_cache is not None else None
+            if ckey is not None and ckey in cse_cache:
+                return cse_cache[ckey]
             arg_vals: List[str] = []
             arg_oks: List[str] = []
             for a, expected_t in zip(e.args, e.udf.arg_types):
-                av, aok = self._emit_expr(a, stmts, l_idx=l_idx, r_idx=r_idx, in_agg_post=in_agg_post, agg_var=agg_var, key_var=key_var)
+                av, aok = self._emit_expr(a, stmts, l_idx=l_idx, r_idx=r_idx, in_agg_post=in_agg_post, agg_var=agg_var, key_var=key_var, cse_cache=cse_cache)
                 arg_vals.append(f"static_cast<{expected_t.cpp_type}>({av})")
                 if aok != "true":
                     arg_oks.append(f"({aok})")
             all_ok = " && ".join(arg_oks) if arg_oks else "true"
             call_str = f"{e.udf.cpp_fn_name}({', '.join(arg_vals)})"
-            if all_ok == "true":
-                return call_str, "true"
             res_v = self._fresh("udfv")
-            ok_v = self._fresh("udfok")
-            stmts.append(f"bool {ok_v} = ({all_ok});")
-            stmts.append(f"{e.dtype.cpp_type} {res_v} = {ok_v} ? {call_str} : {e.dtype.cpp_type}(0);")
-            return res_v, ok_v
+            if all_ok == "true":
+                stmts.append(f"{e.dtype.cpp_type} {res_v} = {call_str};")
+                out_pair = (res_v, "true")
+            else:
+                ok_v = self._fresh("udfok")
+                stmts.append(f"bool {ok_v} = ({all_ok});")
+                stmts.append(f"{e.dtype.cpp_type} {res_v} = {ok_v} ? {call_str} : {e.dtype.cpp_type}(0);")
+                out_pair = (res_v, ok_v)
+            if ckey is not None and cse_cache is not None:
+                cse_cache[ckey] = out_pair
+            return out_pair
 
         raise ValueError(f"Unsupported ExprIR node in codegen: {type(e).__name__}")
 
@@ -423,15 +480,14 @@ class CppCodegen:
         if (::fstat(fd, &st) != 0) { ::close(fd); std::exit(2); }
         bytes = static_cast<size_t>(st.st_size);
         if (bytes > 0) {
-            ptr = ::mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+            ptr = ::mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
             if (ptr == MAP_FAILED) { ::close(fd); std::fprintf(stderr, "warpdb: mmap failed %s\\n", path); std::exit(2); }
-#ifdef MADV_SEQUENTIAL
+#if defined(__linux__) && defined(MADV_SEQUENTIAL)
             ::madvise(ptr, bytes, MADV_SEQUENTIAL);
 #endif
         }
         ::close(fd);
     }
-    ~MmapBuf() { if (ptr && bytes) ::munmap(ptr, bytes); }
 };
 
 static inline uint64_t warp_mix64(uint64_t x) {
@@ -627,6 +683,45 @@ static void write_bin_file(const char* dir, const char* fname, const void* data,
     def _emit_join_structs(self, lines: List[str]) -> None:
         jp = self.plan.join
         assert jp is not None
+        if jp.perfect_join_range is not None:
+            j_lo, j_hi = jp.perfect_join_range
+            j_span = j_hi - j_lo + 1
+            lines.append(f"static constexpr int64_t kJoinLo = {j_lo}LL;")
+            lines.append(f"static constexpr uint64_t kJoinSpan = {j_span}ULL;")
+            lines.append(
+                """struct PerfectJoinTable {
+    std::vector<uint64_t> bits;
+    std::vector<int32_t> head;
+    std::vector<int32_t> row_ids;
+    std::vector<int32_t> next_node;
+
+    void init(size_t est_rows) {
+        bits.assign((kJoinSpan + 63ULL) / 64ULL, 0ULL);
+        head.assign(kJoinSpan, -1);
+        row_ids.reserve(est_rows);
+        next_node.reserve(est_rows);
+    }
+    inline void insert(int64_t key, int32_t row_id) {
+        uint64_t u = static_cast<uint64_t>(key - kJoinLo);
+        if (u >= kJoinSpan) return;
+        bits[u >> 6] |= (1ULL << (u & 63));
+        int32_t node = static_cast<int32_t>(row_ids.size());
+        row_ids.push_back(row_id);
+        next_node.push_back(head[u]);
+        head[u] = node;
+    }
+    inline int bit_contains(uint64_t u) const {
+        uint64_t us = (u < kJoinSpan) ? u : 0ULL;
+        return int(u < kJoinSpan) & int((bits[us >> 6] >> (us & 63)) & 1ULL);
+    }
+    inline int32_t find_head_key(int64_t key) const {
+        uint64_t u = static_cast<uint64_t>(key - kJoinLo);
+        return bit_contains(u) ? head[u] : -1;
+    }
+};
+"""
+            )
+            return
         lines.append("struct JoinKey {")
         for ki, kt in enumerate(jp.key_types):
             lines.append(f"    {kt.cpp_type} k{ki} = 0;")
@@ -696,18 +791,23 @@ static void write_bin_file(const char* dir, const char* fname, const void* data,
             idx = (idx + 1) & mask;
         }
     }
-    inline int32_t find_head(const JoinKey& k, uint64_t h) const {
-        if (use_bloom) {
-            uint64_t w = (h >> 16) & bloom_mask;
-            uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63));
-            if ((bloom[w] & m) != m) return -1;
-        }
+    inline int bloom_may_contain(uint64_t h) const {
+        if (!use_bloom) return 1;
+        uint64_t w = (h >> 16) & bloom_mask;
+        uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63));
+        return ((bloom[w] & m) == m) ? 1 : 0;
+    }
+    inline int32_t find_head_no_bloom(const JoinKey& k, uint64_t h) const {
         size_t idx = h & mask;
         while (buckets[idx].hash) {
             if (buckets[idx].hash == h && buckets[idx].key == k) return buckets[idx].head;
             idx = (idx + 1) & mask;
         }
         return -1;
+    }
+    inline int32_t find_head(const JoinKey& k, uint64_t h) const {
+        if (!bloom_may_contain(h)) return -1;
+        return find_head_no_bloom(k, h);
     }
 };
 """
@@ -832,6 +932,7 @@ static void write_bin_file(const char* dir, const char* fname, const void* data,
         lines.append("    unsigned nthreads = std::thread::hardware_concurrency();")
         lines.append("    if (nthreads == 0) nthreads = 8;")
         lines.append("    bool quiet = false;")
+        lines.append("    bool serve_mode = false;")
         for pidx, ptype in sorted(p.params.items()):
             lines.append(f"    {ptype.cpp_type} param_{pidx} = 0;")
 
@@ -847,12 +948,14 @@ static void write_bin_file(const char* dir, const char* fname, const void* data,
             lines.append('        else if (std::strcmp(argv[a], "--right-rows") == 0 && a + 1 < argc) r_rows = std::strtoll(argv[++a], nullptr, 10);')
         lines.append('        else if (std::strcmp(argv[a], "--threads") == 0 && a + 1 < argc) nthreads = static_cast<unsigned>(std::strtoul(argv[++a], nullptr, 10));')
         lines.append('        else if (std::strcmp(argv[a], "--quiet") == 0) quiet = true;')
+        lines.append('        else if (std::strcmp(argv[a], "--serve") == 0) serve_mode = true;')
         for pidx, ptype in sorted(p.params.items()):
             if ptype.is_float:
                 lines.append(f'        else if (std::strcmp(argv[a], "--p{pidx}") == 0 && a + 1 < argc) param_{pidx} = static_cast<{ptype.cpp_type}>(std::strtod(argv[++a], nullptr));')
             else:
                 lines.append(f'        else if (std::strcmp(argv[a], "--p{pidx}") == 0 && a + 1 < argc) param_{pidx} = static_cast<{ptype.cpp_type}>(std::strtoll(argv[++a], nullptr, 10));')
         lines.append("    }")
+        lines.append("    unsigned default_nthreads = nthreads;")
         lines.append('    if (!l_dir) { std::fprintf(stderr, "warpdb: missing --left <dir>\\n"); return 2; }')
         if p.join is not None:
             lines.append('    if (!r_dir) { std::fprintf(stderr, "warpdb: missing --right <dir>\\n"); return 2; }')
@@ -875,13 +978,15 @@ static void write_bin_file(const char* dir, const char* fname, const void* data,
                     lines.append(f"    MmapBuf r_mv{ci}; std::snprintf(fpath, sizeof(fpath), \"%s/{cm.valid_file}\", r_dir); r_mv{ci}.open_ro(fpath);")
                     lines.append(f"    const uint8_t* __restrict r_c{ci}_v = static_cast<const uint8_t*>(r_mv{ci}.ptr);")
 
-        # Load active row-group list (zone-map pruning!)
+        # Wrap query execution in `run_once` so both one-shot CLI and persistent `--serve` reuse hot mmap PTEs
+        lines.append("    auto run_once = [&]() {")
         lines.append("    std::vector<int32_t> active_rgs;")
         lines.append("    if (rg_file) {")
         lines.append("        MmapBuf rg_mb; rg_mb.open_ro(rg_file);")
         lines.append("        size_t nrg_in = rg_mb.bytes / sizeof(int32_t);")
         lines.append("        const int32_t* p_rg = static_cast<const int32_t*>(rg_mb.ptr);")
         lines.append("        active_rgs.assign(p_rg, p_rg + nrg_in);")
+        lines.append("        if (rg_mb.ptr && rg_mb.bytes > 0) ::munmap(rg_mb.ptr, rg_mb.bytes);")
         lines.append("    } else {")
         lines.append("        int32_t total_rgs = l_rows > 0 ? static_cast<int32_t>((l_rows + rg_size - 1) / rg_size) : 0;")
         lines.append("        active_rgs.resize(total_rgs);")
@@ -920,42 +1025,265 @@ static void write_bin_file(const char* dir, const char* fname, const void* data,
 
         # Stage 4: Write zero-copy result files or standalone stdout table
         self._emit_output_writer(lines, visible_outputs)
-        lines.append("    return 0;")
+        lines.append("    };")
+        lines.append("    if (!serve_mode) {")
+        lines.append("        run_once();")
+        lines.append("        std::fflush(nullptr);")
+        lines.append("        _exit(0);")
+        lines.append("    }")
+        lines.append("    char req_line[8192];")
+        lines.append("    while (std::fgets(req_line, sizeof(req_line), stdin)) {")
+        lines.append("        size_t rlen = std::strlen(req_line);")
+        lines.append("        while (rlen > 0 && (req_line[rlen - 1] == '\\n' || req_line[rlen - 1] == '\\r')) req_line[--rlen] = '\\0';")
+        lines.append('        if (rlen == 0 || std::strcmp(req_line, "QUIT") == 0) break;')
+        lines.append("        char* fields[64]; int nf = 0;")
+        lines.append("        char* cur_p = req_line;")
+        lines.append("        while (nf < 64) {")
+        lines.append("            fields[nf++] = cur_p;")
+        lines.append("            char* tab = std::strchr(cur_p, '\\t');")
+        lines.append("            if (!tab) break;")
+        lines.append("            *tab = '\\0'; cur_p = tab + 1;")
+        lines.append("        }")
+        lines.append("        if (nf < 3) break;")
+        lines.append("        out_dir = fields[0];")
+        lines.append('        rg_file = (std::strcmp(fields[1], "-") == 0) ? nullptr : fields[1];')
+        lines.append("        unsigned req_t = static_cast<unsigned>(std::strtoul(fields[2], nullptr, 10));")
+        lines.append("        nthreads = (req_t > 0) ? req_t : default_nthreads;")
+        for p_ord, (pidx, ptype) in enumerate(sorted(p.params.items())):
+            fidx = 3 + p_ord
+            if ptype.is_float:
+                lines.append(f"        if (nf > {fidx}) param_{pidx} = static_cast<{ptype.cpp_type}>(std::strtod(fields[{fidx}], nullptr));")
+            else:
+                lines.append(f"        if (nf > {fidx}) param_{pidx} = static_cast<{ptype.cpp_type}>(std::strtoll(fields[{fidx}], nullptr, 10));")
+        lines.append("        run_once();")
+        lines.append('        std::fputs("OK\\n", stdout);')
+        lines.append("        std::fflush(stdout);")
+        lines.append("    }")
+        lines.append("    std::fflush(nullptr);")
+        lines.append("    _exit(0);")
         lines.append("}")
 
     def _emit_join_build(self, lines: List[str]) -> None:
         jp = self.plan.join
         assert jp is not None
+        if jp.perfect_join_range is not None:
+            lines.append("    PerfectJoinTable jht;")
+            lines.append("    jht.init(static_cast<size_t>(r_rows > 1024 ? r_rows / 4 : r_rows));")
+            lines.append("    for (int64_t r_row = 0; r_row < r_rows; ++r_row) {")
+            if jp.build_filter is not None:
+                bf_stmts: List[str] = []
+                bv, bok = self._emit_expr(jp.build_filter, bf_stmts, l_idx="0", r_idx="r_row")
+                for s in bf_stmts:
+                    lines.append(f"        {s}")
+                lines.append(f"        if (!(({bok}) && (({bv}) != 0))) continue;")
+            k_stmts: List[str] = []
+            kv, kok = self._emit_expr(jp.build_keys[0], k_stmts, l_idx="0", r_idx="r_row")
+            for s in k_stmts:
+                lines.append(f"        {s}")
+            if kok != "true":
+                lines.append(f"        if (!({kok})) continue;")
+            lines.append(f"        jht.insert(static_cast<int64_t>({kv}), static_cast<int32_t>(r_row));")
+            lines.append("    }")
+            return
+
         lines.append("    JoinBuildTable jht;")
-        lines.append(f"    jht.init(static_cast<size_t>(r_rows), {'true' if jp.use_bloom_filter else 'false'});")
-        lines.append("    for (int64_t r_row = 0; r_row < r_rows; ++r_row) {")
         if jp.build_filter is not None:
+            # Two-step filtered build: size hash table & L1/L2 Bloom filter to exact surviving rows
+            lines.append("    struct BuildRowTmp { JoinKey k; uint64_t h; int32_t row_id; };")
+            lines.append("    std::vector<BuildRowTmp> b_surv;")
+            lines.append("    b_surv.reserve(static_cast<size_t>(r_rows > 1024 ? r_rows / 4 : r_rows));")
+            lines.append("    for (int64_t r_row = 0; r_row < r_rows; ++r_row) {")
             bf_stmts: List[str] = []
             bv, bok = self._emit_expr(jp.build_filter, bf_stmts, l_idx="0", r_idx="r_row")
             for s in bf_stmts:
                 lines.append(f"        {s}")
             lines.append(f"        if (!(({bok}) && (({bv}) != 0))) continue;")
-        lines.append("        JoinKey jk{};")
-        k_stmts: List[str] = []
-        k_null_guards: List[str] = []
-        for ki, (bk, kt) in enumerate(zip(jp.build_keys, jp.key_types)):
-            kv, kok = self._emit_expr(bk, k_stmts, l_idx="0", r_idx="r_row")
-            if kok != "true":
-                k_null_guards.append(f"({kok})")
-            k_stmts.append(f"jk.k{ki} = static_cast<{kt.cpp_type}>({kv});")
-        for s in k_stmts:
-            lines.append(f"        {s}")
-        if k_null_guards:
-            lines.append(f"        if (!({' && '.join(k_null_guards)})) continue;")
-        lines.append("        jht.insert(jk, hash_join_key(jk), static_cast<int32_t>(r_row));")
-        lines.append("    }")
+            lines.append("        JoinKey jk{};")
+            k_stmts: List[str] = []
+            k_null_guards: List[str] = []
+            for ki, (bk, kt) in enumerate(zip(jp.build_keys, jp.key_types)):
+                kv, kok = self._emit_expr(bk, k_stmts, l_idx="0", r_idx="r_row")
+                if kok != "true":
+                    k_null_guards.append(f"({kok})")
+                k_stmts.append(f"jk.k{ki} = static_cast<{kt.cpp_type}>({kv});")
+            for s in k_stmts:
+                lines.append(f"        {s}")
+            if k_null_guards:
+                lines.append(f"        if (!({' && '.join(k_null_guards)})) continue;")
+            lines.append("        b_surv.push_back({jk, hash_join_key(jk), static_cast<int32_t>(r_row)});")
+            lines.append("    }")
+            lines.append(f"    jht.init(b_surv.size(), {'true' if jp.use_bloom_filter else 'false'});")
+            lines.append("    for (const auto& br : b_surv) jht.insert(br.k, br.h, br.row_id);")
+        else:
+            lines.append(f"    jht.init(static_cast<size_t>(r_rows), {'true' if jp.use_bloom_filter else 'false'});")
+            lines.append("    for (int64_t r_row = 0; r_row < r_rows; ++r_row) {")
+            lines.append("        JoinKey jk{};")
+            k_stmts = []
+            k_null_guards = []
+            for ki, (bk, kt) in enumerate(zip(jp.build_keys, jp.key_types)):
+                kv, kok = self._emit_expr(bk, k_stmts, l_idx="0", r_idx="r_row")
+                if kok != "true":
+                    k_null_guards.append(f"({kok})")
+                k_stmts.append(f"jk.k{ki} = static_cast<{kt.cpp_type}>({kv});")
+            for s in k_stmts:
+                lines.append(f"        {s}")
+            if k_null_guards:
+                lines.append(f"        if (!({' && '.join(k_null_guards)})) continue;")
+            lines.append("        jht.insert(jk, hash_join_key(jk), static_cast<int32_t>(r_row));")
+            lines.append("    }")
 
     def _emit_probe_loop_wrapper(self, lines: List[str], body_lines: List[str], indent: str = "                ") -> None:
         """Emit probe-filter + optional join lookup wrapping `body_lines` (which see `i` and `r_row`)."""
         p = self.plan
-        if p.probe_filter is not None:
+        if p.join is not None and p.join.perfect_join_range is not None:
+            jp = p.join
+            pk_ir = jp.probe_keys[0]
+            fuse_perfect_inner = (
+                jp.join_type == "INNER"
+                and p.probe_filter is not None
+                and self._is_branchless_safe(p.probe_filter)
+                and self._is_branchless_safe(pk_ir)
+            )
+            if fuse_perfect_inner:
+                assert p.probe_filter is not None
+                pf_stmts: List[str] = []
+                pv, _ = self._emit_expr(p.probe_filter, pf_stmts, l_idx="i", r_idx="-1", branchless=True)
+                for s in pf_stmts:
+                    lines.append(f"{indent}{s}")
+                pk_stmts: List[str] = []
+                kv, _ = self._emit_expr(pk_ir, pk_stmts, l_idx="i", r_idx="-1", branchless=True)
+                for s in pk_stmts:
+                    lines.append(f"{indent}{s}")
+                lines.append(f"{indent}uint64_t _pu = static_cast<uint64_t>(static_cast<int64_t>({kv}) - kJoinLo);")
+                lines.append(f"{indent}if (!(int(({pv}) != 0) & jht.bit_contains(_pu))) continue;")
+                lines.append(f"{indent}int32_t _jn = jht.head[_pu];")
+            else:
+                if p.probe_filter is not None:
+                    pf_stmts = []
+                    use_bl = self._is_branchless_safe(p.probe_filter)
+                    pv, pok = self._emit_expr(p.probe_filter, pf_stmts, l_idx="i", r_idx="-1", branchless=use_bl)
+                    for s in pf_stmts:
+                        lines.append(f"{indent}{s}")
+                    lines.append(f"{indent}if (!(({pok}) && (({pv}) != 0))) continue;")
+                pk_stmts = []
+                kv, kok = self._emit_expr(pk_ir, pk_stmts, l_idx="i", r_idx="-1")
+                for s in pk_stmts:
+                    lines.append(f"{indent}{s}")
+                if kok != "true":
+                    lines.append(f"{indent}int32_t _jn = ({kok}) ? jht.find_head_key(static_cast<int64_t>({kv})) : -1;")
+                else:
+                    lines.append(f"{indent}int32_t _jn = jht.find_head_key(static_cast<int64_t>({kv}));")
+
+            if jp.join_type == "INNER":
+                lines.append(f"{indent}for (int32_t _cur = _jn; _cur >= 0; _cur = jht.next_node[_cur]) {{")
+                lines.append(f"{indent}    int64_t r_row = jht.row_ids[_cur];")
+                if p.post_join_filter is not None:
+                    pj_stmts: List[str] = []
+                    pjv, pjok = self._emit_expr(p.post_join_filter, pj_stmts, l_idx="i", r_idx="r_row")
+                    for s in pj_stmts:
+                        lines.append(f"{indent}    {s}")
+                    lines.append(f"{indent}    if (!(({pjok}) && (({pjv}) != 0))) continue;")
+                for b in body_lines:
+                    lines.append("    " + b)
+                lines.append(f"{indent}}}")
+            elif jp.join_type == "LEFT":
+                lines.append(f"{indent}bool _matched = false;")
+                lines.append(f"{indent}for (int32_t _cur = _jn; _cur >= 0; _cur = jht.next_node[_cur]) {{")
+                lines.append(f"{indent}    int64_t r_row = jht.row_ids[_cur];")
+                if p.post_join_filter is not None:
+                    pj_stmts = []
+                    pjv, pjok = self._emit_expr(p.post_join_filter, pj_stmts, l_idx="i", r_idx="r_row")
+                    for s in pj_stmts:
+                        lines.append(f"{indent}    {s}")
+                    lines.append(f"{indent}    if (!(({pjok}) && (({pjv}) != 0))) continue;")
+                lines.append(f"{indent}    _matched = true;")
+                for b in body_lines:
+                    lines.append("    " + b)
+                lines.append(f"{indent}}}")
+                lines.append(f"{indent}if (!_matched) {{")
+                lines.append(f"{indent}    int64_t r_row = -1;")
+                for b in body_lines:
+                    lines.append("    " + b)
+                lines.append(f"{indent}}}")
+            elif jp.join_type == "SEMI":
+                lines.append(f"{indent}bool _matched = false;")
+                lines.append(f"{indent}for (int32_t _cur = _jn; _cur >= 0; _cur = jht.next_node[_cur]) {{")
+                lines.append(f"{indent}    int64_t r_row = jht.row_ids[_cur];")
+                if p.post_join_filter is not None:
+                    pj_stmts = []
+                    pjv, pjok = self._emit_expr(p.post_join_filter, pj_stmts, l_idx="i", r_idx="r_row")
+                    for s in pj_stmts:
+                        lines.append(f"{indent}    {s}")
+                    lines.append(f"{indent}    if (!(({pjok}) && (({pjv}) != 0))) continue;")
+                lines.append(f"{indent}    _matched = true; break;")
+                lines.append(f"{indent}}}")
+                lines.append(f"{indent}if (_matched) {{")
+                lines.append(f"{indent}    int64_t r_row = -1;")
+                for b in body_lines:
+                    lines.append("    " + b)
+                lines.append(f"{indent}}}")
+            elif jp.join_type == "ANTI":
+                lines.append(f"{indent}bool _matched = false;")
+                lines.append(f"{indent}for (int32_t _cur = _jn; _cur >= 0; _cur = jht.next_node[_cur]) {{")
+                lines.append(f"{indent}    int64_t r_row = jht.row_ids[_cur];")
+                if p.post_join_filter is not None:
+                    pj_stmts = []
+                    pjv, pjok = self._emit_expr(p.post_join_filter, pj_stmts, l_idx="i", r_idx="r_row")
+                    for s in pj_stmts:
+                        lines.append(f"{indent}    {s}")
+                    lines.append(f"{indent}    if (!(({pjok}) && (({pjv}) != 0))) continue;")
+                lines.append(f"{indent}    _matched = true; break;")
+                lines.append(f"{indent}}}")
+                lines.append(f"{indent}if (!_matched) {{")
+                lines.append(f"{indent}    int64_t r_row = -1;")
+                for b in body_lines:
+                    lines.append("    " + b)
+                lines.append(f"{indent}}}")
+            return
+
+        fuse_bloom_filter = (
+            p.join is not None
+            and p.join.join_type == "INNER"
+            and p.join.use_bloom_filter
+            and p.probe_filter is not None
+            and self._is_branchless_safe(p.probe_filter)
+            and all(self._is_branchless_safe(pk) for pk in p.join.probe_keys)
+        )
+        if fuse_bloom_filter:
+            assert p.join is not None and p.probe_filter is not None
+            jp = p.join
             pf_stmts: List[str] = []
-            pv, pok = self._emit_expr(p.probe_filter, pf_stmts, l_idx="i", r_idx="-1")
+            pv, _ = self._emit_expr(p.probe_filter, pf_stmts, l_idx="i", r_idx="-1", branchless=True)
+            for s in pf_stmts:
+                lines.append(f"{indent}{s}")
+            lines.append(f"{indent}int32_t _pf_ok = (({pv}) != 0) ? 1 : 0;")
+            lines.append(f"{indent}JoinKey pjk{{}};")
+            pk_stmts: List[str] = []
+            for ki, (pk, kt) in enumerate(zip(jp.probe_keys, jp.key_types)):
+                kv, _ = self._emit_expr(pk, pk_stmts, l_idx="i", r_idx="-1", branchless=True)
+                pk_stmts.append(f"pjk.k{ki} = static_cast<{kt.cpp_type}>({kv});")
+            for s in pk_stmts:
+                lines.append(f"{indent}{s}")
+            lines.append(f"{indent}uint64_t _pjh = hash_join_key(pjk);")
+            lines.append(f"{indent}if (!(_pf_ok & jht.bloom_may_contain(_pjh))) continue;")
+            lines.append(f"{indent}int32_t _jn = jht.find_head_no_bloom(pjk, _pjh);")
+            lines.append(f"{indent}for (int32_t _cur = _jn; _cur >= 0; _cur = jht.next_node[_cur]) {{")
+            lines.append(f"{indent}    int64_t r_row = jht.row_ids[_cur];")
+            if p.post_join_filter is not None:
+                pj_stmts: List[str] = []
+                pjv, pjok = self._emit_expr(p.post_join_filter, pj_stmts, l_idx="i", r_idx="r_row")
+                for s in pj_stmts:
+                    lines.append(f"{indent}    {s}")
+                lines.append(f"{indent}    if (!(({pjok}) && (({pjv}) != 0))) continue;")
+            for b in body_lines:
+                lines.append("    " + b)
+            lines.append(f"{indent}}}")
+            return
+
+        if p.probe_filter is not None:
+            pf_stmts = []
+            use_bl = self._is_branchless_safe(p.probe_filter)
+            pv, pok = self._emit_expr(p.probe_filter, pf_stmts, l_idx="i", r_idx="-1", branchless=use_bl)
             for s in pf_stmts:
                 lines.append(f"{indent}{s}")
             lines.append(f"{indent}if (!(({pok}) && (({pv}) != 0))) continue;")
@@ -1060,7 +1388,7 @@ static void write_bin_file(const char* dir, const char* fname, const void* data,
             elif a.func == "SUM":
                 ct = a.dtype.cpp_type
                 lines.append(f"        {ct} s{ai}_0 = 0, s{ai}_1 = 0, s{ai}_2 = 0, s{ai}_3 = 0;")
-                lines.append(f"        int64_t h{ai} = 0;")
+                lines.append(f"        int64_t h{ai}_0 = 0, h{ai}_1 = 0, h{ai}_2 = 0, h{ai}_3 = 0;")
             elif a.func == "AVG":
                 lines.append(f"        double s{ai}_0 = 0.0, s{ai}_1 = 0.0, s{ai}_2 = 0.0, s{ai}_3 = 0.0;")
                 lines.append(f"        int64_t c{ai}_0 = 0, c{ai}_1 = 0, c{ai}_2 = 0, c{ai}_3 = 0;")
@@ -1074,8 +1402,9 @@ static void write_bin_file(const char* dir, const char* fname, const void* data,
         for lane in range(4):
             idx = f"(i + {lane})"
             lane_stmts: List[str] = []
+            lane_cse: Dict[str, Tuple[str, str]] = {}
             if p.probe_filter is not None:
-                fv, _ = self._emit_expr(p.probe_filter, lane_stmts, l_idx=idx)
+                fv, _ = self._emit_expr(p.probe_filter, lane_stmts, l_idx=idx, cse_cache=lane_cse, branchless=True)
                 cond_var = f"_ok_{lane}"
                 lane_stmts.append(f"int32_t {cond_var} = (({fv}) != 0) ? 1 : 0;")
             else:
@@ -1085,17 +1414,17 @@ static void write_bin_file(const char* dir, const char* fname, const void* data,
                     lane_stmts.append(f"c{ai}_{lane} += {cond_var};")
                 elif a.func == "SUM":
                     assert a.arg is not None
-                    av, _ = self._emit_expr(a.arg, lane_stmts, l_idx=idx)
+                    av, _ = self._emit_expr(a.arg, lane_stmts, l_idx=idx, cse_cache=lane_cse, branchless=True)
                     ct = a.dtype.cpp_type
                     if p.probe_filter is not None:
                         lane_stmts.append(f"s{ai}_{lane} += {cond_var} ? static_cast<{ct}>({av}) : {ct}(0);")
-                        lane_stmts.append(f"h{ai} += {cond_var};")
+                        lane_stmts.append(f"h{ai}_{lane} += {cond_var};")
                     else:
                         lane_stmts.append(f"s{ai}_{lane} += static_cast<{ct}>({av});")
-                        lane_stmts.append(f"h{ai} += 1;")
+                        lane_stmts.append(f"h{ai}_{lane} += 1;")
                 elif a.func == "AVG":
                     assert a.arg is not None
-                    av, _ = self._emit_expr(a.arg, lane_stmts, l_idx=idx)
+                    av, _ = self._emit_expr(a.arg, lane_stmts, l_idx=idx, cse_cache=lane_cse, branchless=True)
                     if p.probe_filter is not None:
                         lane_stmts.append(f"s{ai}_{lane} += {cond_var} ? double({av}) : 0.0;")
                         lane_stmts.append(f"c{ai}_{lane} += {cond_var};")
@@ -1107,19 +1436,20 @@ static void write_bin_file(const char* dir, const char* fname, const void* data,
         lines.append("            }")
         lines.append("            for (; i < hi; ++i) {")
         tail_stmts: List[str] = []
+        tail_cse: Dict[str, Tuple[str, str]] = {}
         if p.probe_filter is not None:
-            fv, _ = self._emit_expr(p.probe_filter, tail_stmts, l_idx="i")
+            fv, _ = self._emit_expr(p.probe_filter, tail_stmts, l_idx="i", cse_cache=tail_cse, branchless=True)
             tail_stmts.append(f"if (({fv}) == 0) continue;")
         for ai, a in enumerate(p.aggregates):
             if a.func in ("COUNT_STAR", "COUNT"):
                 tail_stmts.append(f"c{ai}_0 += 1;")
             elif a.func == "SUM":
                 assert a.arg is not None
-                av, _ = self._emit_expr(a.arg, tail_stmts, l_idx="i")
-                tail_stmts.append(f"s{ai}_0 += static_cast<{a.dtype.cpp_type}>({av}); h{ai} += 1;")
+                av, _ = self._emit_expr(a.arg, tail_stmts, l_idx="i", cse_cache=tail_cse, branchless=True)
+                tail_stmts.append(f"s{ai}_0 += static_cast<{a.dtype.cpp_type}>({av}); h{ai}_0 += 1;")
             elif a.func == "AVG":
                 assert a.arg is not None
-                av, _ = self._emit_expr(a.arg, tail_stmts, l_idx="i")
+                av, _ = self._emit_expr(a.arg, tail_stmts, l_idx="i", cse_cache=tail_cse, branchless=True)
                 tail_stmts.append(f"s{ai}_0 += double({av}); c{ai}_0 += 1;")
         for s in tail_stmts:
             lines.append(f"                {s}")
@@ -1130,7 +1460,7 @@ static void write_bin_file(const char* dir, const char* fname, const void* data,
                 lines.append(f"        st.a{ai} = c{ai}_0 + c{ai}_1 + c{ai}_2 + c{ai}_3;")
             elif a.func == "SUM":
                 lines.append(f"        st.a{ai} = (s{ai}_0 + s{ai}_1) + (s{ai}_2 + s{ai}_3);")
-                lines.append(f"        st.a{ai}_has = (h{ai} > 0) ? 1 : 0;")
+                lines.append(f"        st.a{ai}_has = ((h{ai}_0 | h{ai}_1 | h{ai}_2 | h{ai}_3) != 0) ? 1 : 0;")
             elif a.func == "AVG":
                 lines.append(f"        st.a{ai}_sum = (s{ai}_0 + s{ai}_1) + (s{ai}_2 + s{ai}_3);")
                 lines.append(f"        st.a{ai}_cnt = c{ai}_0 + c{ai}_1 + c{ai}_2 + c{ai}_3;")
@@ -1211,11 +1541,21 @@ static void write_bin_file(const char* dir, const char* fname, const void* data,
         k_lo, k_hi = p.dense_agg_range
         span = k_hi - k_lo + 1
         g_ir = p.group_keys[0][1]
+        use_branchless_sink = (
+            p.join is None
+            and p.probe_filter is not None
+            and self._is_branchless_safe(p.probe_filter)
+            and self._is_branchless_safe(g_ir)
+            and span <= 8192
+            and not any(a.func == "COUNT_DISTINCT" for a in p.aggregates)
+            and all((a.arg is None or self._is_branchless_safe(a.arg)) for a in p.aggregates)
+        )
+        alloc_span = span + 1 if use_branchless_sink else span
         lines.append(f"    constexpr int64_t kDenseLo = {k_lo}LL;")
         lines.append(f"    constexpr size_t kDenseSpan = {span}ULL;")
         lines.append("    std::vector<std::vector<AggState>> d_aggs(nthreads);")
         lines.append("    std::vector<std::vector<uint8_t>> d_seen(nthreads);")
-        lines.append("    for (unsigned t = 0; t < nthreads; ++t) { d_aggs[t].resize(kDenseSpan); d_seen[t].assign(kDenseSpan, 0); }")
+        lines.append(f"    for (unsigned t = 0; t < nthreads; ++t) {{ d_aggs[t].resize({alloc_span}ULL); d_seen[t].assign({alloc_span}ULL, 0); }}")
         lines.append("    std::atomic<size_t> next_rg{0};")
         lines.append("    auto worker = [&](unsigned tid) {")
         lines.append("        AggState* __restrict my_a = d_aggs[tid].data();")
@@ -1226,16 +1566,34 @@ static void write_bin_file(const char* dir, const char* fname, const void* data,
         lines.append("            int64_t lo = static_cast<int64_t>(active_rgs[pos]) * rg_size;")
         lines.append("            int64_t hi = std::min(l_rows, lo + rg_size);")
         lines.append("            for (int64_t i = lo; i < hi; ++i) {")
-        body: List[str] = []
-        k_sub: List[str] = []
-        kv, _ = self._emit_expr(g_ir, k_sub, l_idx="i", r_idx="r_row")
-        for s in k_sub:
-            body.append(f"                {s}")
-        body.append(f"                size_t _slot = static_cast<size_t>(static_cast<int64_t>({kv}) - kDenseLo);")
-        body.append("                my_s[_slot] = 1;")
-        body.append("                AggState& st = my_a[_slot];")
-        self._emit_agg_update_lines(body, "st", "                ")
-        self._emit_probe_loop_wrapper(lines, body, "                ")
+        if use_branchless_sink:
+            assert p.probe_filter is not None
+            pf_stmts: List[str] = []
+            pv, _ = self._emit_expr(p.probe_filter, pf_stmts, l_idx="i", r_idx="-1", branchless=True)
+            for s in pf_stmts:
+                lines.append(f"                {s}")
+            k_sub: List[str] = []
+            kv, _ = self._emit_expr(g_ir, k_sub, l_idx="i", r_idx="-1", branchless=True)
+            for s in k_sub:
+                lines.append(f"                {s}")
+            lines.append(f"                size_t _raw_slot = static_cast<size_t>(static_cast<int64_t>({kv}) - kDenseLo);")
+            lines.append(f"                size_t _slot = (({pv}) != 0) ? _raw_slot : kDenseSpan;")
+            lines.append("                my_s[_slot] = 1;")
+            lines.append("                AggState& st = my_a[_slot];")
+            agg_body: List[str] = []
+            self._emit_agg_update_lines(agg_body, "st", "                ")
+            lines.extend(agg_body)
+        else:
+            body: List[str] = []
+            k_sub = []
+            kv, _ = self._emit_expr(g_ir, k_sub, l_idx="i", r_idx="r_row")
+            for s in k_sub:
+                body.append(f"                {s}")
+            body.append(f"                size_t _slot = static_cast<size_t>(static_cast<int64_t>({kv}) - kDenseLo);")
+            body.append("                my_s[_slot] = 1;")
+            body.append("                AggState& st = my_a[_slot];")
+            self._emit_agg_update_lines(body, "st", "                ")
+            self._emit_probe_loop_wrapper(lines, body, "                ")
         lines.append("            }")
         lines.append("        }")
         lines.append("    };")

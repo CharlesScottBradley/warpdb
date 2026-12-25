@@ -7,7 +7,7 @@ from .storage import ROW_GROUP_SIZE, TableHandle, ingest_object, open_table, wri
 from .types import ColumnMeta, WarpType
 from .udf import CppUdfSpec, make_udf_spec
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "ROW_GROUP_SIZE",

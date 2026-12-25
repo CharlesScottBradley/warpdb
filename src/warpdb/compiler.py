@@ -7,10 +7,52 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+def spawn_capture(cmd: Sequence[str], *, capture_stdout: bool = False) -> Tuple[int, str, str]:
+    """Run a child executable without `fork()` via `os.posix_spawn()` to avoid macOS page-table copies."""
+    if not (hasattr(os, "posix_spawn") and hasattr(os, "POSIX_SPAWN_OPEN")):
+        proc = subprocess.run(list(cmd), capture_output=True, text=True)
+        return proc.returncode, proc.stdout, proc.stderr
+
+    exe = cmd[0]
+    if not os.path.isabs(exe):
+        exe = shutil.which(exe) or exe
+
+    err_fd, err_path = tempfile.mkstemp(prefix="warpdb_err_")
+    os.close(err_fd)
+    out_path: Optional[str] = None
+    if capture_stdout:
+        out_fd, out_path = tempfile.mkstemp(prefix="warpdb_out_")
+        os.close(out_fd)
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    actions = [
+        (os.POSIX_SPAWN_OPEN, 2, err_path, flags, 0o600),
+        (os.POSIX_SPAWN_OPEN, 1, out_path if out_path is not None else os.devnull, flags, 0o600),
+    ]
+    try:
+        pid = os.posix_spawn(exe, list(cmd), os.environ, file_actions=actions)
+        _, status = os.waitpid(pid, 0)
+        rc = os.waitstatus_to_exitcode(status)
+        stdout_s = Path(out_path).read_text(encoding="utf-8", errors="replace") if out_path is not None else ""
+        stderr_s = Path(err_path).read_text(encoding="utf-8", errors="replace") if rc != 0 else ""
+        return rc, stdout_s, stderr_s
+    finally:
+        try:
+            os.unlink(err_path)
+        except OSError:
+            pass
+        if out_path is not None:
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
 
 
 class CompileError(RuntimeError):
@@ -130,20 +172,20 @@ def compile_cpp_source(
         cmd = [comp_bin, "-std=c++20", "-O3", "-pthread", str(src_path), "-o", str(bin_path)]
 
     t0 = time.perf_counter()
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    rc, stdout_s, stderr_s = spawn_capture(cmd, capture_stdout=False)
     compile_ms = (time.perf_counter() - t0) * 1000.0
 
-    if proc.returncode != 0:
+    if rc != 0:
         diags: List[Dict[str, Any]] = []
         if b == "ftlc":
-            for ln in proc.stderr.splitlines():
+            for ln in stderr_s.splitlines():
                 ln = ln.strip()
                 if ln.startswith("{") and ln.endswith("}"):
                     try:
                         diags.append(json.loads(ln))
                     except Exception:
                         pass
-        msg = f"WarpDB compilation failed ({b}, exit {proc.returncode}):\n{proc.stderr.strip() or proc.stdout.strip()}"
+        msg = f"WarpDB compilation failed ({b}, exit {rc}):\n{stderr_s.strip() or stdout_s.strip()}"
         raise CompileError(msg, diagnostics=diags)
 
     facts_obj = None

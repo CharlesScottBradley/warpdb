@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "warpdb"
-version = "0.1.0"
+version = "0.1.1"
 description = "FTLC-powered compiled analytical SQL engine with Neumann operator fusion, zero-copy mmap columnar storage, and zero-FFI inline C++23 UDFs"
 readme = "README.md"
 requires-python = ">=3.10"

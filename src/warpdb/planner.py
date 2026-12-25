@@ -129,6 +129,7 @@ class JoinPlan:
     build_filter: Optional[ExprIR] = None
     swapped: bool = False  # True if INNER join swapped original left/right so smaller table builds
     use_bloom_filter: bool = True
+    perfect_join_range: Optional[Tuple[int, int]] = None
 
 
 @dataclass
@@ -581,6 +582,22 @@ class SQLPlanner:
                     post_conj.append(c)
             if not p_keys:
                 raise ValueError("JOIN ON must contain at least one equality predicate between left and right tables")
+            # Detect textbook Perfect Hash Join eligibility (bounded single integer build key <= 2M span)
+            perfect_range: Optional[Tuple[int, int]] = None
+            if (
+                len(b_keys) == 1
+                and k_types[0] in (WarpType.INT32, WarpType.INT64, WarpType.DATE32)
+                and isinstance(b_keys[0], ColRefIR)
+                and b_keys[0].col_meta.zone_maps
+            ):
+                mins = [z[0] for z in b_keys[0].col_meta.zone_maps if z[0] is not None]
+                maxs = [z[1] for z in b_keys[0].col_meta.zone_maps if z[1] is not None]
+                if mins and maxs:
+                    j_lo = int(min(mins))
+                    j_hi = int(max(maxs))
+                    if 0 < (j_hi - j_lo + 1) <= 2_097_152:
+                        perfect_range = (j_lo, j_hi)
+
             # For LEFT JOIN, any right-side table column becomes nullable after join
             join_plan = JoinPlan(
                 join_type=join_type,
@@ -593,6 +610,7 @@ class SQLPlanner:
                 build_filter=_combine_conjuncts(build_conj),
                 swapped=swapped,
                 use_bloom_filter=(join_type in ("INNER", "SEMI", "ANTI")),
+                perfect_join_range=perfect_range,
             )
 
         probe_filter = _combine_conjuncts(probe_conj)

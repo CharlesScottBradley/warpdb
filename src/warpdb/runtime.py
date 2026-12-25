@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import atexit
+from collections import OrderedDict
 import json
+import os
 import re
+import signal
 import tempfile
 import time
 from dataclasses import dataclass
@@ -16,7 +20,7 @@ import sqlglot
 from sqlglot import exp
 
 from .codegen import generate_query_cpp
-from .compiler import CompileArtifact, compile_cpp_source, default_backend
+from .compiler import CompileArtifact, compile_cpp_source, default_backend, spawn_capture
 from .planner import OutputCol, QueryPlan, SQLPlanner, parse_date_literal
 from .storage import TableHandle, ingest_object, write_arrow_table
 from .types import WarpType, warp_to_arrow
@@ -141,9 +145,14 @@ def format_explain(plan: QueryPlan, stats: Optional[ExecutionStats] = None) -> s
     )
     if plan.join is not None:
         jp = plan.join
+        jmode = (
+            f"PERFECT HASH JOIN (span={jp.perfect_join_range[1] - jp.perfect_join_range[0] + 1:,})"
+            if jp.perfect_join_range is not None
+            else f"HASH JOIN (bloom_pushdown={jp.use_bloom_filter})"
+        )
         lines.append(
-            f"  Join: {jp.join_type} HASH JOIN build={jp.build_table.name} ({jp.build_table.num_rows:,} rows, "
-            f"swapped={jp.swapped}, bloom_pushdown={jp.use_bloom_filter})"
+            f"  Join: {jp.join_type} {jmode} build={jp.build_table.name} ({jp.build_table.num_rows:,} rows, "
+            f"swapped={jp.swapped})"
         )
         lines.append(f"  Pruned Build Cols: {[c.name for c in plan.build_cols_used]}")
     if plan.is_aggregate:
@@ -187,6 +196,81 @@ def format_explain(plan: QueryPlan, stats: Optional[ExecutionStats] = None) -> s
     return "\n".join(lines)
 
 
+class _PersistentWorker:
+    """Zero-fork persistent `--serve` query worker keeping column mmap PTEs hot across warm queries."""
+
+    def __init__(self, cmd: List[str]) -> None:
+        self.pid: Optional[int] = None
+        self._in_f: Any = None
+        self._out_f: Any = None
+        if hasattr(os, "posix_spawn") and hasattr(os, "POSIX_SPAWN_DUP2"):
+            r_in, w_in = os.pipe()
+            r_out, w_out = os.pipe()
+            actions = [
+                (os.POSIX_SPAWN_DUP2, r_in, 0),
+                (os.POSIX_SPAWN_DUP2, w_out, 1),
+                (os.POSIX_SPAWN_CLOSE, r_in),
+                (os.POSIX_SPAWN_CLOSE, w_in),
+                (os.POSIX_SPAWN_CLOSE, r_out),
+                (os.POSIX_SPAWN_CLOSE, w_out),
+            ]
+            try:
+                self.pid = os.posix_spawn(cmd[0], cmd, os.environ, file_actions=actions)
+            except Exception:
+                for fd in (r_in, w_in, r_out, w_out):
+                    os.close(fd)
+                raise
+            os.close(r_in)
+            os.close(w_out)
+            self._in_f = os.fdopen(w_in, "w", encoding="utf-8", buffering=1)
+            self._out_f = os.fdopen(r_out, "r", encoding="utf-8", buffering=1)
+        else:
+            import subprocess
+
+            self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+            self.pid = self._proc.pid
+            self._in_f = self._proc.stdin
+            self._out_f = self._proc.stdout
+
+    def request(self, line: str) -> None:
+        self._in_f.write(line + "\n")
+        self._in_f.flush()
+        resp = self._out_f.readline()
+        if resp.strip() != "OK":
+            raise RuntimeError(f"WarpDB persistent worker failed (got {resp!r})")
+
+    def close(self) -> None:
+        if self._in_f is not None:
+            try:
+                self._in_f.write("QUIT\n")
+                self._in_f.flush()
+            except Exception:
+                pass
+            try:
+                self._in_f.close()
+            except Exception:
+                pass
+            self._in_f = None
+        if self._out_f is not None:
+            try:
+                self._out_f.close()
+            except Exception:
+                pass
+            self._out_f = None
+        if self.pid is not None:
+            try:
+                os.waitpid(self.pid, 0)
+            except ChildProcessError:
+                pass
+            except Exception:
+                try:
+                    os.kill(self.pid, signal.SIGTERM)
+                    os.waitpid(self.pid, 0)
+                except Exception:
+                    pass
+            self.pid = None
+
+
 class Connection:
     """DuckDB-ergonomic WarpDB session owning `.warpdb` tables, C++23 UDFs, and query cache."""
 
@@ -197,6 +281,8 @@ class Connection:
         backend: Optional[str] = None,
         cache_dir: Optional[Union[str, Path]] = None,
         threads: Optional[int] = None,
+        persistent_workers: bool = True,
+        max_workers: int = 8,
     ) -> None:
         self._tmp_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
         if db_dir is None:
@@ -210,8 +296,12 @@ class Connection:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.backend = backend if backend is not None else default_backend()
         self.threads = threads
+        self.persistent_workers = persistent_workers
+        self.max_workers = max(1, int(max_workers))
+        self._workers: "OrderedDict[Tuple[str, str, int, str, int], _PersistentWorker]" = OrderedDict()
         self.tables: Dict[str, TableHandle] = {}
         self.udfs: Dict[str, CppUdfSpec] = {}
+        atexit.register(self._close_workers)
 
         # Auto-discover persisted tables in db_dir
         for child in self.db_dir.iterdir():
@@ -221,7 +311,13 @@ class Connection:
                 h = open_table(child)
                 self.tables[h.name.lower()] = h
 
+    def _close_workers(self) -> None:
+        while self._workers:
+            _, w = self._workers.popitem(last=False)
+            w.close()
+
     def close(self) -> None:
+        self._close_workers()
         if self._tmp_ctx is not None:
             self._tmp_ctx.cleanup()
             self._tmp_ctx = None
@@ -260,6 +356,7 @@ class Connection:
         use_cache: bool = True,
         emit_facts: bool = False,
         threads: Optional[int] = None,
+        use_worker: Optional[bool] = None,
     ) -> QueryResult:
         """Execute SQL (SELECT, WITH CTE, EXPLAIN [ANALYZE], or CREATE FUNCTION ... LANGUAGE CPP)."""
         q_strip = query.strip()
@@ -303,7 +400,15 @@ class Connection:
             emit_facts=emit_facts,
         )
 
-        return self._run_artifact(plan, art, p_map, extra_compile_ms=cte_compile_ms, threads=th)
+        worker_enabled = (self.persistent_workers if use_worker is None else use_worker) and use_cache
+        return self._run_artifact(
+            plan,
+            art,
+            p_map,
+            extra_compile_ms=cte_compile_ms,
+            threads=th,
+            use_worker=worker_enabled,
+        )
 
     def compile_standalone(
         self,
@@ -353,10 +458,17 @@ class Connection:
             for cte in with_clause.expressions:
                 cte_name = cte.alias_or_name
                 cte_sql = cte.this.sql(dialect="duckdb")
-                sub_con = Connection(self.db_dir, backend=backend or self.backend, cache_dir=self.cache_dir, threads=threads)
+                sub_con = Connection(
+                    self.db_dir,
+                    backend=backend or self.backend,
+                    cache_dir=self.cache_dir,
+                    threads=threads,
+                    persistent_workers=False,
+                )
                 sub_con.tables = dict(local_tables)
                 sub_con.udfs = dict(self.udfs)
                 sub_res = sub_con.sql(cte_sql, params=p_map, backend=backend or self.backend, use_cache=use_cache, threads=threads)
+                sub_con.close()
                 cte_compile_ms += sub_res.stats.compile_ms
                 cte_dir = self.db_dir / f"_cte_{cte_name.lower()}"
                 local_tables[cte_name.lower()] = write_arrow_table(sub_res.arrow(), cte_dir, cte_name)
@@ -368,6 +480,31 @@ class Connection:
         planner = SQLPlanner(local_tables, self.udfs)
         return planner.plan(final_sql, params=p_map), cte_compile_ms
 
+    def _get_or_start_worker(self, plan: QueryPlan, art: CompileArtifact) -> _PersistentWorker:
+        r_path = str(plan.join.build_table.path) if plan.join is not None else ""
+        r_rows = int(plan.join.build_table.num_rows) if plan.join is not None else 0
+        key = (str(art.binary_path), str(plan.probe_table.path), int(plan.probe_table.num_rows), r_path, r_rows)
+        w = self._workers.get(key)
+        if w is not None:
+            self._workers.move_to_end(key)
+            return w
+        while len(self._workers) >= self.max_workers:
+            _, old_w = self._workers.popitem(last=False)
+            old_w.close()
+        cmd = [
+            str(art.binary_path),
+            "--serve",
+            "--left",
+            str(plan.probe_table.path),
+            "--left-rows",
+            str(plan.probe_table.num_rows),
+        ]
+        if plan.join is not None:
+            cmd.extend(["--right", r_path, "--right-rows", str(r_rows)])
+        w = _PersistentWorker(cmd)
+        self._workers[key] = w
+        return w
+
     def _run_artifact(
         self,
         plan: QueryPlan,
@@ -376,43 +513,62 @@ class Connection:
         *,
         extra_compile_ms: float = 0.0,
         threads: Optional[int] = None,
+        use_worker: bool = False,
     ) -> QueryResult:
-        import subprocess
-
         visible_outputs = [o for o in plan.outputs if not o.name.startswith("__ord_")]
         with tempfile.TemporaryDirectory(prefix="warpdb_run_") as tmp:
             out_dir = Path(tmp) / "out"
             out_dir.mkdir()
-            cmd: List[str] = [
-                str(art.binary_path),
-                "--left",
-                str(plan.probe_table.path),
-                "--left-rows",
-                str(plan.probe_table.num_rows),
-                "--out-dir",
-                str(out_dir),
-            ]
-            if plan.join is not None:
-                cmd.extend(["--right", str(plan.join.build_table.path), "--right-rows", str(plan.join.build_table.num_rows)])
-            if threads is not None:
-                cmd.extend(["--threads", str(threads)])
-            # Write active row-group list if zone maps pruned anything (or table has 0 active groups)
             zm = plan.zone_maps
+            rg_path_str: Optional[str] = None
             if zm.pruned_row_groups > 0:
                 rg_path = Path(tmp) / "active_rgs.bin"
                 arr_rg = np.asarray(zm.active_rg_indices, dtype="<i4")
                 arr_rg.tofile(rg_path)
-                cmd.extend(["--rg-file", str(rg_path)])
+                rg_path_str = str(rg_path)
+
+            param_vals: List[Tuple[int, str]] = []
             for pidx, ptype in sorted(plan.params.items()):
                 if pidx not in p_map:
                     raise ValueError(f"Missing parameter binding for ${pidx}")
-                cmd.extend(_format_param_cli(pidx, p_map[pidx], ptype, plan))
+                _, val_s = _format_param_cli(pidx, p_map[pidx], ptype, plan)
+                param_vals.append((pidx, val_s))
 
-            t0 = time.perf_counter()
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            wall_exec_ms = (time.perf_counter() - t0) * 1000.0
-            if proc.returncode != 0:
-                raise RuntimeError(f"WarpDB binary failed (exit {proc.returncode}): {proc.stderr.strip()}")
+            if use_worker:
+                fields = [
+                    str(out_dir),
+                    rg_path_str if rg_path_str is not None else "-",
+                    str(threads if threads is not None else 0),
+                ] + [v for _, v in param_vals]
+                req_line = "\t".join(fields)
+                t0 = time.perf_counter()
+                worker = self._get_or_start_worker(plan, art)
+                worker.request(req_line)
+                wall_exec_ms = (time.perf_counter() - t0) * 1000.0
+            else:
+                cmd: List[str] = [
+                    str(art.binary_path),
+                    "--left",
+                    str(plan.probe_table.path),
+                    "--left-rows",
+                    str(plan.probe_table.num_rows),
+                    "--out-dir",
+                    str(out_dir),
+                ]
+                if plan.join is not None:
+                    cmd.extend(["--right", str(plan.join.build_table.path), "--right-rows", str(plan.join.build_table.num_rows)])
+                if threads is not None:
+                    cmd.extend(["--threads", str(threads)])
+                if rg_path_str is not None:
+                    cmd.extend(["--rg-file", rg_path_str])
+                for pidx, val_s in param_vals:
+                    cmd.extend([f"--p{pidx}", val_s])
+
+                t0 = time.perf_counter()
+                rc, _, stderr_s = spawn_capture(cmd, capture_stdout=False)
+                wall_exec_ms = (time.perf_counter() - t0) * 1000.0
+                if rc != 0:
+                    raise RuntimeError(f"WarpDB binary failed (exit {rc}): {stderr_s.strip()}")
 
             tbl, exec_ms = _read_result_dir(out_dir, visible_outputs)
             tot_compile = art.compile_ms + extra_compile_ms
@@ -439,5 +595,6 @@ def connect(
     backend: Optional[str] = None,
     cache_dir: Optional[Union[str, Path]] = None,
     threads: Optional[int] = None,
+    persistent_workers: bool = True,
 ) -> Connection:
-    return Connection(db_dir, backend=backend, cache_dir=cache_dir, threads=threads)
+    return Connection(db_dir, backend=backend, cache_dir=cache_dir, threads=threads, persistent_workers=persistent_workers)

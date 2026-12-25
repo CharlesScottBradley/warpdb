@@ -2,6 +2,18 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [0.1.1] - 2026-12-25
+
+### Changed & Optimized
+- **Zero-`fork()` Process Launching (`src/warpdb/compiler.py`, `src/warpdb/runtime.py`):** Replaced `subprocess.run()` with `os.posix_spawn()` (`spawn_capture`) to eliminate macOS multi-GB parent page-table copy overhead during compilation and query launch, cutting median macOS FTLC compile latency from `44.01 ms` to `19.12 ms` (`25.8x` faster than `clang++`).
+- **Persistent `--serve` Session Workers (`src/warpdb/codegen.py`, `src/warpdb/runtime.py`):** Added opt-out persistent `--serve` worker mode (`persistent_workers=True` default on `Connection`, LRU-bounded, cleanly closed on `con.close()`) keeping column `mmap` PTEs hot across warm and parameterized queries, plus fast `_exit(0)` in one-shot mode.
+- **Branchless Codegen, Intra-Row UDF CSE, & Perfect Hash Join (`src/warpdb/planner.py`, `src/warpdb/codegen.py`):**
+  - Switched `MmapBuf` to `MAP_SHARED` and Linux-guarded `MADV_SEQUENTIAL`.
+  - Added pure non-null branchless bitwise `&`/`|` predicates, independent 4-lane SUM presence accumulators, and discarded sink-slot branchless dense-array `GROUP BY`.
+  - Added intra-row UDF Common Subexpression Elimination (`cse_cache`) so repeated UDF calls in `WHERE` and `SELECT` execute once per row.
+  - Added exact-sized filtered hash-join build tables and zone-map-driven `PerfectJoinTable` (direct array + 1-bit presence bitmap for bounded single integer join keys `<= 2M` span).
+- **Cross-Platform Shootout & Tests (`tests/test_zone_maps_and_cache.py`, `bench/run_m1_shootout.py`, `results/`, `M1_VERDICT.md`):** Expanded suite to `89/89` passing tests on both platforms and achieved a clean 5-for-5 warm sweep over `DuckDB 2.0.1` and `Polars 2.2.0` on both ARM64 Linux (`Q1 7.65 ms`, `Q2a 10.27 ms`, `Q2b 32.45 ms`, `Q3 10.94 ms`, `Q4 30.11 ms` / `116.8x` cold vs. DuckDB Py UDF) and Apple Silicon macOS (`Q1 4.41 ms`, `Q2a 7.03 ms`, `Q2b 15.61 ms`, `Q3 10.08 ms`, `Q4 22.21 ms`).
+
 ## [0.1.0] - 2026-12-25
 
 ### Added
