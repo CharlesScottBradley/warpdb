@@ -1,0 +1,150 @@
+#pragma once
+
+#include <cstdint>
+#include <list>
+#include <map>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "warpdb/ir.hpp"
+#include "warpdb/storage.hpp"
+
+namespace warpdb {
+
+struct CompileError : public std::runtime_error {
+    std::string diagnostics_json;
+    CompileError(const std::string& msg, std::string diag_json = "[]")
+        : std::runtime_error(msg), diagnostics_json(std::move(diag_json)) {}
+};
+
+struct ExecStats {
+    std::string backend;
+    double parse_plan_codegen_ms = 0.0;
+    double compile_ms = 0.0;
+    double exec_ms = 0.0;
+    double wall_exec_ms = 0.0;
+    int64_t binary_bytes = 0;
+    int64_t rows_returned = 0;
+    std::string facts_json;
+    int32_t row_groups_total = 0;
+    int32_t row_groups_scanned = 0;
+    int32_t row_groups_pruned = 0;
+    bool cache_hit = false;
+    bool use_radix_agg = false;
+};
+
+struct ExecResult {
+    ResultTable table;
+    ExecStats stats;
+};
+
+struct ExecOptions {
+    std::string backend;           // empty = session default
+    bool use_cache = true;
+    bool emit_facts = false;
+    int32_t threads = 0;           // 0 = session default / hw concurrency
+    int32_t use_worker = -1;       // -1 = session default, 0 = one-shot, 1 = persistent worker
+    std::map<int32_t, ParamValue> params;
+};
+
+class PersistentWorker;
+
+class Session {
+public:
+    Session(
+        const std::string& db_dir,
+        const std::string& backend = "",
+        const std::string& cache_dir = "",
+        int32_t threads = 0,
+        bool persistent_workers = true,
+        size_t max_workers = 8);
+    ~Session();
+
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
+
+    void register_table_dir(const std::string& name, const std::string& dir_path);
+    void register_cpp_udf(
+        const std::string& name,
+        const std::vector<std::pair<std::string, WarpType>>& args,
+        WarpType ret_type,
+        const std::string& body,
+        const std::string& helpers = "");
+
+    ExecResult execute(const std::string& sql, const ExecOptions& opts = {});
+
+    std::string generate_cpp_for_sql(
+        const std::string& sql,
+        bool bake_table_paths = true,
+        const std::map<int32_t, ParamValue>& params = {});
+
+    int64_t compile_standalone(
+        const std::string& sql,
+        const std::string& output_binary_path,
+        const std::string& backend = "",
+        bool bake_table_paths = true);
+
+    std::pair<bool, std::string> verify_diff_opt(const std::string& source_path, const std::vector<std::string>& run_args);
+
+    std::string default_backend() const { return backend_; }
+    const std::unordered_map<std::string, std::shared_ptr<TableMeta>>& tables() const { return tables_; }
+    void close_workers();
+
+private:
+    std::string db_dir_;
+    std::string cache_dir_;
+    std::string backend_;
+    size_t max_workers_ = 8;
+    uint64_t tmp_seq_ = 0;
+    std::unordered_map<std::string, std::shared_ptr<TableMeta>> tables_;
+    std::unordered_map<std::string, std::shared_ptr<UdfSpec>> udfs_;
+    struct WorkerEntry {
+        std::string key;
+        std::unique_ptr<PersistentWorker> worker;
+    };
+    std::list<WorkerEntry> workers_;
+    int32_t threads_ = 0;
+    bool persistent_workers_ = true;
+    bool owns_tmp_db_ = false;
+
+    std::string resolve_compiler(const std::string& backend) const;
+    std::string pick_default_backend() const;
+
+    struct CompileArtifact {
+        std::string binary_path;
+        std::string source_path;
+        std::string backend;
+        double compile_ms = 0.0;
+        bool cache_hit = false;
+        int64_t binary_bytes = 0;
+        std::string facts_json;
+    };
+
+    CompileArtifact compile_cpp(
+        const std::string& cpp_src,
+        const std::string& backend,
+        bool use_cache,
+        bool emit_facts,
+        const std::string& explicit_out_path = "");
+
+    PersistentWorker* get_or_start_worker(const QueryPlan& plan, const CompileArtifact& art);
+
+    ExecResult execute_query_stmt(
+        const QueryStmt& qstmt,
+        const ExecOptions& opts,
+        std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables);
+
+    ExecResult execute_select_stmt(
+        const SelectStmt& stmt,
+        const ExecOptions& opts,
+        std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables);
+
+    ExprAstPtr resolve_subqueries_in_expr(
+        const ExprAstPtr& expr,
+        const ExecOptions& opts,
+        std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables);
+};
+
+}  // namespace warpdb

@@ -1,0 +1,332 @@
+{
+  "version": "0.2.0",
+  "platform": "Darwin",
+  "machine": "arm64",
+  "cpu_count": 18,
+  "duckdb_version": "2.0.1",
+  "polars_version": "2.2.0",
+  "fallback_backend": "clang",
+  "elapsed_sec": 22.94,
+  "kill_gates": {
+    "gate_m2_1_native_cli": {
+      "cli_ftlc_build_ms": 128.0,
+      "cli_binary_kb": 856.8,
+      "cli_startup_ms": 3.95,
+      "median_cpp_parse_plan_codegen_ms": 0.067,
+      "passed": true
+    },
+    "gate_m2_3_m1_non_regression": {
+      "m1_sweep_count": 5,
+      "median_ftlc_compile_ms": 25.56,
+      "passed": true
+    },
+    "gate_m2_4_m2_operators": {
+      "beats_at_least_one_count": 3,
+      "beats_both_count": 2,
+      "passed": true
+    }
+  },
+  "benchmarks": {
+    "Q1_scan_agg_50m": {
+      "rows": 50000000,
+      "warpdb_ftlc": {
+        "parse_plan_codegen_ms": 0.064,
+        "compile_ms": 19.41,
+        "cold_exec_ms": 16.93,
+        "cold_wall_exec_ms": 144.57,
+        "cold_total_ms": 163.98,
+        "cold_total_inproc_ms": 36.34,
+        "warm_oneshot_exec_ms": 15.07,
+        "warm_oneshot_wall_ms": 21.22,
+        "warm_exec_ms": 6.27,
+        "warm_wall_exec_ms": 6.59,
+        "binary_kb": 131.1,
+        "max_rel_diff": 0.0
+      },
+      "warpdb_clang": {
+        "parse_plan_codegen_ms": 0.067,
+        "compile_ms": 491.03,
+        "cold_exec_ms": 17.07,
+        "cold_wall_exec_ms": 162.63,
+        "cold_total_ms": 653.65,
+        "cold_total_inproc_ms": 508.1,
+        "warm_oneshot_exec_ms": 17.3,
+        "warm_oneshot_wall_ms": 26.8,
+        "warm_exec_ms": 4.85,
+        "warm_wall_exec_ms": 5.21,
+        "binary_kb": 37.5,
+        "max_rel_diff": 0.0
+      },
+      "duckdb_ms": 9.8,
+      "polars_ms": 6.41
+    },
+    "Q2a_groupby_256_50m": {
+      "rows": 50000000,
+      "warpdb_ftlc": {
+        "parse_plan_codegen_ms": 0.054,
+        "compile_ms": 20.27,
+        "cold_exec_ms": 19.81,
+        "cold_wall_exec_ms": 163.16,
+        "cold_total_ms": 183.44,
+        "cold_total_inproc_ms": 40.08,
+        "warm_oneshot_exec_ms": 19.75,
+        "warm_oneshot_wall_ms": 29.56,
+        "warm_exec_ms": 8.47,
+        "warm_wall_exec_ms": 8.97,
+        "binary_kb": 147.2,
+        "max_rel_diff": 0.0
+      },
+      "warpdb_clang": {
+        "parse_plan_codegen_ms": 0.056,
+        "compile_ms": 612.42,
+        "cold_exec_ms": 20.85,
+        "cold_wall_exec_ms": 207.05,
+        "cold_total_ms": 819.47,
+        "cold_total_inproc_ms": 633.28,
+        "warm_oneshot_exec_ms": 19.73,
+        "warm_oneshot_wall_ms": 29.41,
+        "warm_exec_ms": 6.6,
+        "warm_wall_exec_ms": 7.08,
+        "binary_kb": 55.7,
+        "max_rel_diff": 0.0
+      },
+      "duckdb_ms": 15.1,
+      "polars_ms": 20.55
+    },
+    "Q2b_groupby_100k_50m": {
+      "rows": 50000000,
+      "warpdb_ftlc": {
+        "parse_plan_codegen_ms": 0.046,
+        "compile_ms": 28.96,
+        "cold_exec_ms": 29.61,
+        "cold_wall_exec_ms": 188.68,
+        "cold_total_ms": 217.64,
+        "cold_total_inproc_ms": 58.57,
+        "warm_oneshot_exec_ms": 28.01,
+        "warm_oneshot_wall_ms": 34.86,
+        "warm_exec_ms": 18.92,
+        "warm_wall_exec_ms": 19.7,
+        "binary_kb": 147.2,
+        "max_rel_diff": 0.0
+      },
+      "warpdb_clang": {
+        "parse_plan_codegen_ms": 0.043,
+        "compile_ms": 657.47,
+        "cold_exec_ms": 28.48,
+        "cold_wall_exec_ms": 166.41,
+        "cold_total_ms": 823.88,
+        "cold_total_inproc_ms": 685.95,
+        "warm_oneshot_exec_ms": 25.59,
+        "warm_oneshot_wall_ms": 34.59,
+        "warm_exec_ms": 15.95,
+        "warm_wall_exec_ms": 16.32,
+        "binary_kb": 57.0,
+        "max_rel_diff": 0.0
+      },
+      "duckdb_ms": 104.83,
+      "polars_ms": 85.93
+    },
+    "Q3_hash_join_50m_x_1m": {
+      "fact_rows": 50000000,
+      "dim_rows": 1000000,
+      "warpdb_ftlc": {
+        "parse_plan_codegen_ms": 0.071,
+        "compile_ms": 22.73,
+        "cold_exec_ms": 27.81,
+        "cold_wall_exec_ms": 181.21,
+        "cold_total_ms": 203.94,
+        "cold_total_inproc_ms": 50.54,
+        "warm_oneshot_exec_ms": 24.16,
+        "warm_oneshot_wall_ms": 32.97,
+        "warm_exec_ms": 13.12,
+        "warm_wall_exec_ms": 13.54,
+        "binary_kb": 147.2,
+        "max_rel_diff": 0.0
+      },
+      "warpdb_clang": {
+        "parse_plan_codegen_ms": 0.057,
+        "compile_ms": 592.88,
+        "cold_exec_ms": 23.4,
+        "cold_wall_exec_ms": 165.2,
+        "cold_total_ms": 758.08,
+        "cold_total_inproc_ms": 616.28,
+        "warm_oneshot_exec_ms": 21.35,
+        "warm_oneshot_wall_ms": 30.04,
+        "warm_exec_ms": 12.04,
+        "warm_wall_exec_ms": 12.44,
+        "binary_kb": 55.4,
+        "max_rel_diff": 0.0
+      },
+      "duckdb_ms": 13.87,
+      "polars_ms": 14.36
+    },
+    "Q4_black_scholes_udf_10m": {
+      "rows": 10000000,
+      "warpdb_ftlc": {
+        "parse_plan_codegen_ms": 0.071,
+        "compile_ms": 25.56,
+        "cold_exec_ms": 29.71,
+        "cold_wall_exec_ms": 172.48,
+        "cold_total_ms": 198.05,
+        "cold_total_inproc_ms": 55.28,
+        "warm_oneshot_exec_ms": 26.8,
+        "warm_oneshot_wall_ms": 33.47,
+        "warm_exec_ms": 26.94,
+        "warm_wall_exec_ms": 27.38,
+        "binary_kb": 147.2,
+        "max_rel_diff": 2.95608e-07
+      },
+      "warpdb_clang": {
+        "parse_plan_codegen_ms": 0.065,
+        "compile_ms": 545.6,
+        "cold_exec_ms": 19.38,
+        "cold_wall_exec_ms": 160.36,
+        "cold_total_ms": 705.95,
+        "cold_total_inproc_ms": 564.98,
+        "warm_oneshot_exec_ms": 18.61,
+        "warm_oneshot_wall_ms": 25.38,
+        "warm_exec_ms": 15.82,
+        "warm_wall_exec_ms": 16.43,
+        "binary_kb": 37.6,
+        "max_rel_diff": 2.95608e-07
+      },
+      "duckdb_pure_sql_ms": 50.64,
+      "speedup_warm_vs_duckdb_pure_sql": 1.88
+    },
+    "Q5_german_string_20m": {
+      "rows": 20000000,
+      "warpdb_ftlc": {
+        "parse_plan_codegen_ms": 0.108,
+        "compile_ms": 27.52,
+        "cold_exec_ms": 38.19,
+        "cold_wall_exec_ms": 191.28,
+        "cold_total_ms": 218.8,
+        "cold_total_inproc_ms": 65.71,
+        "warm_oneshot_exec_ms": 37.12,
+        "warm_oneshot_wall_ms": 49.81,
+        "warm_exec_ms": 29.92,
+        "warm_wall_exec_ms": 30.38,
+        "binary_kb": 147.2,
+        "max_rel_diff": 0.0
+      },
+      "warpdb_clang": {
+        "parse_plan_codegen_ms": 0.041,
+        "compile_ms": 751.36,
+        "cold_exec_ms": 35.09,
+        "cold_wall_exec_ms": 177.7,
+        "cold_total_ms": 929.06,
+        "cold_total_inproc_ms": 786.45,
+        "warm_oneshot_exec_ms": 33.07,
+        "warm_oneshot_wall_ms": 43.17,
+        "warm_exec_ms": 21.96,
+        "warm_wall_exec_ms": 22.7,
+        "binary_kb": 57.3,
+        "max_rel_diff": 0.0
+      },
+      "duckdb_ms": 22.56,
+      "polars_ms": 29.48
+    },
+    "Q6_star_join_3way_20m": {
+      "fact_rows": 20000000,
+      "dim1_rows": 1000000,
+      "dim2_rows": 100000,
+      "warpdb_ftlc": {
+        "parse_plan_codegen_ms": 0.066,
+        "compile_ms": 24.58,
+        "cold_exec_ms": 14.82,
+        "cold_wall_exec_ms": 214.45,
+        "cold_total_ms": 239.03,
+        "cold_total_inproc_ms": 39.4,
+        "warm_oneshot_exec_ms": 13.07,
+        "warm_oneshot_wall_ms": 18.16,
+        "warm_exec_ms": 8.64,
+        "warm_wall_exec_ms": 9.06,
+        "binary_kb": 147.2,
+        "max_rel_diff": 0.0
+      },
+      "warpdb_clang": {
+        "parse_plan_codegen_ms": 0.064,
+        "compile_ms": 613.8,
+        "cold_exec_ms": 14.95,
+        "cold_wall_exec_ms": 157.57,
+        "cold_total_ms": 771.37,
+        "cold_total_inproc_ms": 628.75,
+        "warm_oneshot_exec_ms": 12.64,
+        "warm_oneshot_wall_ms": 20.16,
+        "warm_exec_ms": 8.25,
+        "warm_wall_exec_ms": 8.69,
+        "binary_kb": 57.1,
+        "max_rel_diff": 0.0
+      },
+      "duckdb_ms": 8.07,
+      "polars_ms": 17.46
+    },
+    "Q7_window_10m": {
+      "rows": 10000000,
+      "warpdb_ftlc": {
+        "parse_plan_codegen_ms": 0.067,
+        "compile_ms": 35.41,
+        "cold_exec_ms": 142.37,
+        "cold_wall_exec_ms": 317.19,
+        "cold_total_ms": 352.6,
+        "cold_total_inproc_ms": 177.78,
+        "warm_oneshot_exec_ms": 140.83,
+        "warm_oneshot_wall_ms": 155.51,
+        "warm_exec_ms": 143.51,
+        "warm_wall_exec_ms": 144.21,
+        "binary_kb": 147.2,
+        "max_rel_diff": 0.0
+      },
+      "warpdb_clang": {
+        "parse_plan_codegen_ms": 0.062,
+        "compile_ms": 834.79,
+        "cold_exec_ms": 106.85,
+        "cold_wall_exec_ms": 267.05,
+        "cold_total_ms": 1101.84,
+        "cold_total_inproc_ms": 941.64,
+        "warm_oneshot_exec_ms": 109.27,
+        "warm_oneshot_wall_ms": 126.53,
+        "warm_exec_ms": 102.29,
+        "warm_wall_exec_ms": 102.86,
+        "binary_kb": 58.0,
+        "max_rel_diff": 0.0
+      },
+      "duckdb_ms": 190.33,
+      "polars_ms": 175.06
+    },
+    "Q8_asof_join_10m_x_10m": {
+      "trade_rows": 10000000,
+      "quote_rows": 10000000,
+      "warpdb_ftlc": {
+        "parse_plan_codegen_ms": 0.069,
+        "compile_ms": 36.71,
+        "cold_exec_ms": 71.5,
+        "cold_wall_exec_ms": 246.26,
+        "cold_total_ms": 282.97,
+        "cold_total_inproc_ms": 108.21,
+        "warm_oneshot_exec_ms": 69.2,
+        "warm_oneshot_wall_ms": 77.5,
+        "warm_exec_ms": 63.06,
+        "warm_wall_exec_ms": 65.54,
+        "binary_kb": 147.2,
+        "max_rel_diff": 0.0
+      },
+      "warpdb_clang": {
+        "parse_plan_codegen_ms": 0.056,
+        "compile_ms": 760.88,
+        "cold_exec_ms": 53.08,
+        "cold_wall_exec_ms": 193.93,
+        "cold_total_ms": 954.81,
+        "cold_total_inproc_ms": 813.96,
+        "warm_oneshot_exec_ms": 49.63,
+        "warm_oneshot_wall_ms": 60.86,
+        "warm_exec_ms": 41.42,
+        "warm_wall_exec_ms": 41.93,
+        "binary_kb": 56.7,
+        "max_rel_diff": 0.0
+      },
+      "duckdb_ms": 211.77,
+      "polars_ms": 304.24
+    }
+  }
+}

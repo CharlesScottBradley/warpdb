@@ -1,0 +1,189 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "warpdb/ast.hpp"
+#include "warpdb/storage.hpp"
+#include "warpdb/types.hpp"
+
+namespace warpdb {
+
+struct UdfSpec {
+    std::string name;
+    std::string cpp_fn_name;
+    std::vector<std::pair<std::string, WarpType>> args;
+    WarpType ret_type = WarpType::FLOAT64;
+    std::string body;
+    std::string helpers;
+
+    std::string emit_cpp() const {
+        std::string out;
+        if (!helpers.empty()) {
+            out += helpers + "\n";
+        }
+        out += "static inline " + std::string(cpp_type_name(ret_type)) + " " + cpp_fn_name + "(";
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (i > 0) out += ", ";
+            out += std::string(cpp_type_name(args[i].second)) + " " + args[i].first;
+        }
+        out += ") {\n" + body + "\n}";
+        return out;
+    }
+};
+
+struct ExprIR;
+using ExprIRPtr = std::shared_ptr<ExprIR>;
+
+struct ExprIR {
+    enum class Kind {
+        Lit,
+        Param,
+        ColRef,
+        GroupKeyRef,
+        AggRef,
+        WinRef,
+        Unary,
+        Binary,
+        Cast,
+        Coalesce,
+        Case,
+        InList,
+        Like,
+        UdfCall,
+        StringFunc,
+        DateFunc,
+    };
+
+    int64_t ival = 0;
+    double dval = 0.0;
+    std::string sval;
+    std::string col_name;
+    std::vector<std::string> dict_values;
+    std::string op;
+    std::vector<int32_t> matched_dict_codes; // pre-matched codes for dict_string LIKE
+    ExprIRPtr left;
+    ExprIRPtr right;
+    std::vector<ExprIRPtr> args;
+    std::vector<std::pair<ExprIRPtr, ExprIRPtr>> whens;
+    std::shared_ptr<UdfSpec> udf;
+    Kind kind = Kind::Lit;
+    WarpType dtype = WarpType::INT64;
+    int32_t param_index = 0;
+    int32_t table_slot = 0;  // 0 = probe, j+1 = build table of join j
+    int32_t col_index = 0;
+    int32_t ref_index = 0;
+    bool nullable = false;
+    bool is_null = false;
+    bool bval = false;
+    bool col_has_nulls = false;
+    bool negated = false;
+    bool case_insensitive = false;
+};
+
+struct AggSpec {
+    std::string func; // COUNT_STAR, COUNT, SUM, AVG, MIN, MAX, COUNT_DISTINCT
+    ExprIRPtr arg;
+    WarpType dtype = WarpType::INT64;
+    bool nullable = false;
+};
+
+struct WindowOrderKey {
+    ExprIRPtr expr;
+    bool desc = false;
+    bool nulls_first = false;
+};
+
+struct WindowSpec {
+    std::string func; // ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, SUM, COUNT, COUNT_STAR, AVG, MIN, MAX
+    ExprIRPtr arg;
+    int64_t lag_offset = 1;
+    ExprIRPtr default_expr;
+    std::vector<ExprIRPtr> partition_by;
+    std::vector<WindowOrderKey> order_by;
+    FrameBoundAst frame_start{FrameBoundAst::Kind::UnboundedPreceding, 0};
+    FrameBoundAst frame_end{FrameBoundAst::Kind::CurrentRow, 0};
+    WarpType dtype = WarpType::INT64;
+    bool has_frame = false;
+    bool nullable = false;
+};
+
+struct JoinStep {
+    std::string join_type; // INNER, LEFT, FULL, SEMI, ANTI, CROSS, ASOF, LEFT_ASOF
+    std::shared_ptr<TableMeta> build_table;
+    std::string build_alias;
+    std::vector<ExprIRPtr> probe_keys;
+    std::vector<ExprIRPtr> build_keys;
+    std::vector<WarpType> key_types;
+    ExprIRPtr build_filter;
+    ExprIRPtr post_filter;
+    std::optional<std::pair<int64_t, int64_t>> perfect_join_range;
+    std::string asof_op; // ">=", "<=", ">", "<"
+    ExprIRPtr asof_probe_expr;
+    ExprIRPtr asof_build_expr;
+    int32_t table_slot = 1;
+    WarpType asof_type = WarpType::INT64;
+    bool swapped = false;
+    bool use_bloom_filter = true;
+};
+
+struct OutputCol {
+    std::string name;
+    ExprIRPtr expr;
+    std::vector<std::string> dict_values;
+    bool hidden_order_col = false;
+};
+
+struct OrderItem {
+    int32_t col_index = 0;
+    bool desc = false;
+    bool nulls_first = false;
+};
+
+struct ZoneMapStats {
+    int32_t total_row_groups = 0;
+    int32_t active_row_groups = 0;
+    int32_t pruned_row_groups = 0;
+    std::vector<int32_t> active_rg_indices;
+};
+
+struct ParamValue {
+    WarpType dtype = WarpType::INT64;
+    bool is_null = false;
+    int64_t ival = 0;
+    double dval = 0.0;
+    std::string sval;
+};
+
+struct QueryPlan {
+    std::shared_ptr<TableMeta> probe_table;
+    std::string probe_alias;
+    std::vector<JoinStep> joins;
+    ExprIRPtr probe_filter;
+    ExprIRPtr post_join_filter;
+    std::vector<std::tuple<std::string, ExprIRPtr, std::vector<std::string>>> group_keys;
+    std::vector<AggSpec> aggregates;
+    ExprIRPtr having;
+    std::vector<WindowSpec> windows;
+    std::vector<OutputCol> outputs;
+    std::vector<OrderItem> order_by;
+    std::optional<int64_t> limit;
+    int64_t offset = 0;
+    std::vector<std::vector<ColumnMeta>> cols_used_per_slot;
+    std::vector<std::shared_ptr<UdfSpec>> udfs_used;
+    std::map<int32_t, WarpType> params;
+    ZoneMapStats zone_maps;
+    int64_t est_groups = 1;
+    std::optional<std::pair<int64_t, int64_t>> dense_agg_range;
+    bool is_aggregate = false;
+    bool has_windows = false;
+    bool distinct = false;
+    bool use_radix_agg = false;
+};
+
+}  // namespace warpdb

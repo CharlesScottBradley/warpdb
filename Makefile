@@ -1,0 +1,34 @@
+UNAME_S := $(shell uname -s)
+FTLC ?= $(HOME)/.ftlc/bin/ftlc
+ifeq ($(UNAME_S),Darwin)
+  CXX_SHARED ?= clang++
+  LIB_EXT := dylib
+  SHARED_FLAGS := -dynamiclib -install_name @rpath/libwarpdb.dylib
+else
+  CXX_SHARED ?= g++
+  LIB_EXT := so
+  SHARED_FLAGS := -shared
+endif
+
+CORE_SRCS := cpp/src/storage.cpp cpp/src/parser.cpp cpp/src/planner.cpp cpp/src/codegen.cpp cpp/src/runtime.cpp
+CLI_SRCS := $(CORE_SRCS) cpp/src/cli_main.cpp
+LIB_SRCS := $(CORE_SRCS) cpp/src/capi.cpp
+
+INC_FLAGS := -Icpp/include
+WARN_FLAGS := -Wall -Wextra -Werror
+
+.PHONY: all cli lib clean
+
+all: cli lib
+
+build:
+	mkdir -p build
+
+cli: build
+	$(FTLC) -std=c++23 -O3 $(WARN_FLAGS) $(INC_FLAGS) $(CLI_SRCS) -o build/warpdb
+
+lib: build
+	$(CXX_SHARED) -std=c++23 -O3 -fPIC $(WARN_FLAGS) $(INC_FLAGS) $(SHARED_FLAGS) $(LIB_SRCS) -o build/libwarpdb.$(LIB_EXT) -pthread
+
+clean:
+	rm -rf build

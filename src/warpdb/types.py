@@ -1,4 +1,4 @@
-"""Core type system for WarpDB columnar storage, planner, and C++23 codegen."""
+"""Core type system for WarpDB columnar storage and native C++23 engine."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ class WarpType(str, Enum):
     BOOL = "bool"
     DATE32 = "date32"
     DICT_STRING = "dict_string"
+    GERMAN_STRING = "string"
 
     @property
     def cpp_type(self) -> str:
@@ -51,7 +52,7 @@ class WarpType(str, Enum):
 
     @property
     def is_string(self) -> bool:
-        return self is WarpType.DICT_STRING
+        return self in (WarpType.DICT_STRING, WarpType.GERMAN_STRING)
 
 
 _CPP_TYPES: Dict[WarpType, str] = {
@@ -62,6 +63,7 @@ _CPP_TYPES: Dict[WarpType, str] = {
     WarpType.BOOL: "uint8_t",
     WarpType.DATE32: "int32_t",
     WarpType.DICT_STRING: "int32_t",
+    WarpType.GERMAN_STRING: "GSView",
 }
 
 _NP_DTYPES: Dict[WarpType, np.dtype] = {
@@ -72,6 +74,7 @@ _NP_DTYPES: Dict[WarpType, np.dtype] = {
     WarpType.BOOL: np.dtype("u1"),
     WarpType.DATE32: np.dtype("<i4"),
     WarpType.DICT_STRING: np.dtype("<i4"),
+    WarpType.GERMAN_STRING: np.dtype([("len", "<u4"), ("prefix", "<u4"), ("tail_or_off", "<u8")]),
 }
 
 
@@ -115,13 +118,15 @@ def sql_type_to_warp(sql_type_name: str) -> WarpType:
     if t in ("DATE", "DATE32"):
         return WarpType.DATE32
     if t in ("VARCHAR", "TEXT", "STRING", "CHAR"):
-        return WarpType.DICT_STRING
+        return WarpType.GERMAN_STRING
     raise ValueError(f"Unsupported SQL type: {sql_type_name!r}")
 
 
 def promote_numeric(a: WarpType, b: WarpType) -> WarpType:
     if a == b:
         return a
+    if a is WarpType.GERMAN_STRING or b is WarpType.GERMAN_STRING:
+        return WarpType.GERMAN_STRING
     if a is WarpType.FLOAT64 or b is WarpType.FLOAT64:
         return WarpType.FLOAT64
     if a is WarpType.FLOAT32 or b is WarpType.FLOAT32:
@@ -150,7 +155,7 @@ def warp_to_arrow(wt: WarpType) -> pa.DataType:
         return pa.bool_()
     if wt is WarpType.DATE32:
         return pa.date32()
-    if wt is WarpType.DICT_STRING:
+    if wt in (WarpType.DICT_STRING, WarpType.GERMAN_STRING):
         return pa.string()
     raise ValueError(f"Unknown WarpType: {wt}")
 
@@ -163,5 +168,6 @@ class ColumnMeta:
     has_nulls: bool
     data_file: str
     valid_file: str | None
+    blob_file: str | None = None
     dict_values: tuple[str, ...] = ()
     zone_maps: tuple[tuple[int | float | None, int | float | None, int], ...] = ()

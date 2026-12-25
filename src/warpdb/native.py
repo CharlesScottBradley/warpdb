@@ -1,0 +1,230 @@
+"""Thin ctypes + Arrow C Data Interface bridge to native C++23 `libwarpdb`."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import platform
+import subprocess
+from pathlib import Path
+from typing import Any, List, Optional, Tuple
+
+import numpy as np
+import pyarrow as pa
+
+
+class _ArrowSchema(ctypes.Structure):
+    _fields_ = [
+        ("format", ctypes.c_char_p),
+        ("name", ctypes.c_char_p),
+        ("metadata", ctypes.c_char_p),
+        ("flags", ctypes.c_int64),
+        ("n_children", ctypes.c_int64),
+        ("children", ctypes.c_void_p),
+        ("dictionary", ctypes.c_void_p),
+        ("release", ctypes.c_void_p),
+        ("private_data", ctypes.c_void_p),
+    ]
+
+
+class _ArrowArray(ctypes.Structure):
+    _fields_ = [
+        ("length", ctypes.c_int64),
+        ("null_count", ctypes.c_int64),
+        ("offset", ctypes.c_int64),
+        ("n_buffers", ctypes.c_int64),
+        ("n_children", ctypes.c_int64),
+        ("buffers", ctypes.c_void_p),
+        ("children", ctypes.c_void_p),
+        ("dictionary", ctypes.c_void_p),
+        ("release", ctypes.c_void_p),
+        ("private_data", ctypes.c_void_p),
+    ]
+
+
+_LIB: Optional[ctypes.CDLL] = None
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def native_lib_path() -> Path:
+    ext = "dylib" if platform.system() == "Darwin" else "so"
+    return repo_root() / "build" / f"libwarpdb.{ext}"
+
+
+def native_cli_path() -> Path:
+    return repo_root() / "build" / "warpdb"
+
+
+def get_lib() -> ctypes.CDLL:
+    global _LIB
+    if _LIB is not None:
+        return _LIB
+
+    lib_p = native_lib_path()
+    if not lib_p.is_file():
+        subprocess.run(["make", "lib"], cwd=str(repo_root()), check=True)
+    if not lib_p.is_file():
+        raise FileNotFoundError(f"Native libwarpdb not found at {lib_p}")
+
+    lib = ctypes.CDLL(str(lib_p))
+
+    lib.warpdb_open.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_int32]
+    lib.warpdb_open.restype = ctypes.c_void_p
+
+    lib.warpdb_close.argtypes = [ctypes.c_void_p]
+    lib.warpdb_close.restype = None
+
+    lib.warpdb_default_backend.argtypes = [ctypes.c_void_p]
+    lib.warpdb_default_backend.restype = ctypes.c_char_p
+
+    lib.warpdb_register_table.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    lib.warpdb_register_table.restype = ctypes.c_int32
+
+    lib.warpdb_register_udf.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+    ]
+    lib.warpdb_register_udf.restype = ctypes.c_int32
+
+    lib.warpdb_execute.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    lib.warpdb_execute.restype = ctypes.c_void_p
+
+    lib.warpdb_result_export_arrow.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_ArrowSchema),
+        ctypes.POINTER(_ArrowArray),
+    ]
+    lib.warpdb_result_export_arrow.restype = ctypes.c_int32
+
+    lib.warpdb_result_stats_json.argtypes = [ctypes.c_void_p]
+    lib.warpdb_result_stats_json.restype = ctypes.c_char_p
+
+    lib.warpdb_result_num_rows.argtypes = [ctypes.c_void_p]
+    lib.warpdb_result_num_rows.restype = ctypes.c_int64
+
+    lib.warpdb_result_free.argtypes = [ctypes.c_void_p]
+    lib.warpdb_result_free.restype = None
+
+    lib.warpdb_compile_standalone.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_int32,
+    ]
+    lib.warpdb_compile_standalone.restype = ctypes.c_int64
+
+    lib.warpdb_generate_cpp.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int32]
+    lib.warpdb_generate_cpp.restype = ctypes.c_void_p
+
+    lib.warpdb_diff_opt.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.warpdb_diff_opt.restype = ctypes.c_int32
+
+    lib.warpdb_write_german_col.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.warpdb_write_german_col.restype = ctypes.c_int32
+
+    lib.warpdb_write_german_col64.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.warpdb_write_german_col64.restype = ctypes.c_int32
+
+    lib.warpdb_last_error.argtypes = []
+    lib.warpdb_last_error.restype = ctypes.c_char_p
+
+    lib.warpdb_last_diagnostics_json.argtypes = []
+    lib.warpdb_last_diagnostics_json.restype = ctypes.c_char_p
+
+    lib.warpdb_free_string.argtypes = [ctypes.c_void_p]
+    lib.warpdb_free_string.restype = None
+
+    _LIB = lib
+    return lib
+
+
+def last_error(lib: ctypes.CDLL) -> Tuple[str, List[Any]]:
+    msg = (lib.warpdb_last_error() or b"Unknown native WarpDB error").decode("utf-8", errors="replace")
+    diag_raw = (lib.warpdb_last_diagnostics_json() or b"[]").decode("utf-8", errors="replace")
+    try:
+        diags = json.loads(diag_raw)
+    except Exception:
+        diags = []
+    return msg, diags if isinstance(diags, list) else []
+
+
+def export_result_to_arrow(lib: ctypes.CDLL, res_ptr: int) -> pa.Table:
+    schema = _ArrowSchema()
+    array = _ArrowArray()
+    rc = lib.warpdb_result_export_arrow(res_ptr, ctypes.byref(schema), ctypes.byref(array))
+    if rc != 0:
+        msg, _ = last_error(lib)
+        raise RuntimeError(f"Arrow C export failed: {msg}")
+    batch = pa.RecordBatch._import_from_c(ctypes.addressof(array), ctypes.addressof(schema))
+    return pa.Table.from_batches([batch])
+
+
+def write_german_col_native(
+    arr: pa.Array,
+    valid_np: Optional[np.ndarray],
+    data_path: Path,
+    blob_path: Path,
+    row_group_size: int,
+) -> List[List[Any]]:
+    """Encode an Arrow string/large_string array into Umbra 16-byte German strings via native C++23."""
+    lib = get_lib()
+    if pa.types.is_string_view(arr.type) or pa.types.is_dictionary(arr.type):
+        arr = arr.cast(pa.string())
+    if arr.offset != 0:
+        arr = pa.array(arr.to_pylist(), type=arr.type)
+    n = len(arr)
+    is_large = pa.types.is_large_string(arr.type)
+    bufs = arr.buffers()
+    off_buf = bufs[1]
+    data_buf = bufs[2]
+    off_ptr = off_buf.address if off_buf is not None else 0
+    bytes_ptr = data_buf.address if data_buf is not None else 0
+    valid_c = valid_np.ctypes.data if valid_np is not None else 0
+
+    zones_ptr = ctypes.c_void_p()
+    fn = lib.warpdb_write_german_col64 if is_large else lib.warpdb_write_german_col
+    rc = fn(
+        n,
+        off_ptr,
+        bytes_ptr,
+        valid_c,
+        str(data_path).encode("utf-8"),
+        str(blob_path).encode("utf-8"),
+        row_group_size,
+        ctypes.byref(zones_ptr),
+    )
+    if rc != 0:
+        msg, _ = last_error(lib)
+        raise RuntimeError(f"Native German string write failed: {msg}")
+    try:
+        z_str = ctypes.cast(zones_ptr, ctypes.c_char_p).value.decode("utf-8") if zones_ptr.value else "[]"
+        return json.loads(z_str)
+    finally:
+        if zones_ptr.value:
+            lib.warpdb_free_string(zones_ptr)

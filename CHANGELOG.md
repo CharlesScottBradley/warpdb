@@ -2,6 +2,20 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [0.2.0] - 2026-12-25
+
+### Added
+- **Pure C++23 Storage Engine & Umbra 16-Byte German Strings (`cpp/include/warpdb/{types,german_string,json_mini,storage}.hpp`, `cpp/src/storage.cpp`):** Zero-dependency C++23 `.warpdb` v2 reader/writer with native open-domain UTF-8 16-byte Umbra German strings (`len`, 4-byte inline big-endian prefix, 8-byte inline tail or heap offset into `col_X.blob.bin`), 4-byte prefix `[min_prefix, max_prefix]` zone maps, and automatic German-string ingestion in `src/warpdb/storage.py`.
+- **Zero-Dependency C++23 SQL Parser, Binder, & Multi-Way Optimizer (`cpp/include/warpdb/{ast,ir,parser,planner}.hpp`, `cpp/src/{parser,planner}.cpp`):** Recursive-descent + Pratt parser and typed relational planner executing in `0.067-0.086 ms` per query (removing `sqlglot` from runtime dependencies). Added multi-way joins (2 to 8+ tables), `RIGHT`/`FULL`/`CROSS` joins, `ASOF JOIN` / `LEFT ASOF JOIN`, Window Functions (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `SUM`, `COUNT`, `AVG`, `MIN`, `MAX` with `OVER (PARTITION BY ... ORDER BY ... ROWS BETWEEN ...)`), `UNION`/`UNION ALL`, derived tables, scalar/`IN`/`EXISTS` subqueries, `DATE`/`INTERVAL`/`EXTRACT`, and UTF-8 string functions (`LENGTH`, `SUBSTRING`, `LOWER`, `UPPER`, `CONCAT`, `TRIM`, `LIKE`/`ILIKE`).
+- **Native C++23 Neumann Codegen & Runtime (`cpp/include/warpdb/{codegen,runtime}.hpp`, `cpp/src/{codegen,runtime}.cpp`):** Ported all Milestone 1 fast paths natively into C++23 alongside pipelined multi-way hash joins, parallel 2-pass CSR `ASOF JOIN`, parallel partitioned window execution with consecutive sort deduplication and partition Top-K heap pushdown, zero-`fork()` `posix_spawn()` compiler driver, and persistent `--serve` worker pool.
+- **Standalone FTLC-Compiled CLI & `libwarpdb` C ABI with Arrow C Data Interface (`cpp/include/warpdb/warpdb_c.h`, `cpp/src/{capi,cli_main}.cpp`, `Makefile`, `scripts/build_native.py`):**
+  - `build/warpdb` compiles with `ftlc -std=c++23 -O3 -Wall -Wextra -Werror` (`0` warnings) in `128.0 ms` (macOS, `856.8 KB`, `3.95 ms` startup) and `159.4 ms` (ARM64 Linux, `793.1 KB`, `0.33 ms` startup) with zero Python dependency.
+  - `build/libwarpdb.{dylib,so}` exports query results zero-copy via the Apache Arrow C Data Interface (`warpdb_result_export_arrow`), wrapped by a thin `ctypes` client (`src/warpdb/native.py`) maintaining 100% Milestone 1 Python API compatibility.
+- **Milestone 2 Parity & 9-Query Shootout (`tests/test_m2_*.py`, `bench/run_m2_shootout.py`, `results/m2_shootout_*.json`, `M2_VERDICT.md`):** Expanded suite to `183/183` passing tests on both Apple Silicon macOS and ARM64 Linux (`0` DuckDB mismatches, `0` `ftlc --diff-opt` UB diffs). Preserved `5/5` M1 warm sweep on both platforms and beat warm incumbents on new M2 operators (`Q6` 3-way star join `10.25 ms` Linux #1; `Q7` 10M window `143.51 ms` macOS #1 / `171.97 ms` Linux faster than DuckDB; `Q8` `10M x 10M` `ASOF JOIN` `58.10 ms` Linux / `63.06 ms` macOS, `3.36x-3.97x` faster than DuckDB and `4.82x-6.17x` faster than Polars).
+
+### Removed
+- Removed legacy Python `src/warpdb/planner.py`, `src/warpdb/udf.py`, and the `sqlglot` runtime dependency from `pyproject.toml`.
+
 ## [0.1.1] - 2026-12-25
 
 ### Changed & Optimized

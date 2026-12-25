@@ -1,0 +1,606 @@
+#include "warpdb/warpdb_c.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "warpdb/german_string.hpp"
+#include "warpdb/json_mini.hpp"
+#include "warpdb/runtime.hpp"
+#include "warpdb/storage.hpp"
+#include "warpdb/types.hpp"
+
+struct warpdb_session {
+    std::unique_ptr<warpdb::Session> impl;
+    std::string backend_buf;
+};
+
+struct warpdb_result {
+    warpdb::ExecResult impl;
+    std::string stats_json;
+};
+
+namespace {
+
+thread_local std::string g_last_error;
+thread_local std::string g_last_diag_json = "[]";
+
+void set_error(const std::string& msg, const std::string& diag = "[]") {
+    g_last_error = msg;
+    g_last_diag_json = diag;
+}
+
+void clear_error() {
+    g_last_error.clear();
+    g_last_diag_json = "[]";
+}
+
+char* dup_cstr(const std::string& s) {
+    char* p = static_cast<char*>(std::malloc(s.size() + 1));
+    if (p) {
+        std::memcpy(p, s.data(), s.size());
+        p[s.size()] = '\0';
+    }
+    return p;
+}
+
+std::string build_stats_json(const warpdb::ExecStats& st) {
+    std::ostringstream oss;
+    oss << "{\"backend\":" << warpdb::json_escape(st.backend)
+        << ",\"parse_plan_codegen_ms\":" << st.parse_plan_codegen_ms
+        << ",\"compile_ms\":" << st.compile_ms
+        << ",\"exec_ms\":" << st.exec_ms
+        << ",\"wall_exec_ms\":" << st.wall_exec_ms
+        << ",\"cold_total_ms\":" << (st.compile_ms + st.exec_ms)
+        << ",\"cache_hit\":" << (st.cache_hit ? "true" : "false")
+        << ",\"binary_bytes\":" << st.binary_bytes
+        << ",\"rows_returned\":" << st.rows_returned
+        << ",\"row_groups_total\":" << st.row_groups_total
+        << ",\"row_groups_scanned\":" << st.row_groups_scanned
+        << ",\"row_groups_pruned\":" << st.row_groups_pruned
+        << ",\"use_radix_agg\":" << (st.use_radix_agg ? "true" : "false")
+        << ",\"facts\":" << (st.facts_json.empty() ? "null" : st.facts_json)
+        << "}";
+    return oss.str();
+}
+
+// Arrow C Data Interface schema/array holders with clean ownership transfer
+struct ArrowSchemaPriv {
+    std::string format;
+    std::string name;
+    std::vector<std::unique_ptr<ArrowSchema>> children;
+    std::vector<ArrowSchema*> child_ptrs;
+};
+
+void release_arrow_schema(struct ArrowSchema* s) {
+    if (!s || !s->release) return;
+    if (s->children) {
+        for (int64_t i = 0; i < s->n_children; ++i) {
+            if (s->children[i] && s->children[i]->release) s->children[i]->release(s->children[i]);
+        }
+    }
+    auto* priv = static_cast<ArrowSchemaPriv*>(s->private_data);
+    delete priv;
+    s->private_data = nullptr;
+    s->release = nullptr;
+}
+
+struct ArrowArrayPriv {
+    std::vector<uint8_t> validity_bitmap;
+    std::vector<uint8_t> owned_data;     // for bool bit-packing or string bytes
+    std::vector<int64_t> offsets64;      // for large_string (U)
+    std::vector<int32_t> offsets32;      // for string (u)
+    std::vector<const void*> buffers;
+    std::vector<std::unique_ptr<ArrowArray>> children;
+    std::vector<ArrowArray*> child_ptrs;
+};
+
+void release_arrow_array(struct ArrowArray* a) {
+    if (!a || !a->release) return;
+    if (a->children) {
+        for (int64_t i = 0; i < a->n_children; ++i) {
+            if (a->children[i] && a->children[i]->release) a->children[i]->release(a->children[i]);
+        }
+    }
+    auto* priv = static_cast<ArrowArrayPriv*>(a->private_data);
+    delete priv;
+    a->private_data = nullptr;
+    a->release = nullptr;
+}
+
+const char* arrow_format_for(warpdb::WarpType dt, bool large_str) {
+    switch (dt) {
+        case warpdb::WarpType::INT32: return "i";
+        case warpdb::WarpType::INT64: return "l";
+        case warpdb::WarpType::FLOAT32: return "f";
+        case warpdb::WarpType::FLOAT64: return "g";
+        case warpdb::WarpType::BOOL: return "b";
+        case warpdb::WarpType::DATE32: return "tdD";
+        case warpdb::WarpType::DICT_STRING:
+        case warpdb::WarpType::GERMAN_STRING:
+            return large_str ? "U" : "u";
+    }
+    return "l";
+}
+
+template <typename OffT>
+int32_t encode_german_col_impl(
+    int64_t n_rows,
+    const OffT* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    const char* blob_path,
+    int64_t rg_size,
+    char** out_zones_json) {
+    try {
+        std::vector<warpdb::GermanString> dgs(static_cast<size_t>(n_rows));
+        std::vector<char> blob;
+        if (n_rows > 0) {
+            int64_t total_b = static_cast<int64_t>(offsets[n_rows] - offsets[0]);
+            if (total_b > 0) blob.reserve(static_cast<size_t>(total_b));
+        }
+        for (int64_t i = 0; i < n_rows; ++i) {
+            if (valid && valid[i] == 0) {
+                dgs[static_cast<size_t>(i)] = warpdb::GermanString{};
+                continue;
+            }
+            OffT s0 = offsets[i];
+            OffT s1 = offsets[i + 1];
+            size_t len = (s1 > s0) ? static_cast<size_t>(s1 - s0) : 0U;
+            const char* p = bytes + s0;
+            dgs[static_cast<size_t>(i)] = warpdb::gs_encode(std::string_view(p, len), blob);
+        }
+        warpdb::write_file_bytes_aligned(data_path, dgs.data(), dgs.size() * sizeof(warpdb::GermanString));
+        warpdb::write_file_bytes_aligned(blob_path, blob.data(), blob.size());
+
+        // Compute 4-byte prefix zone maps
+        std::ostringstream zos;
+        zos << "[";
+        int64_t n_rg = (n_rows > 0) ? ((n_rows + rg_size - 1) / rg_size) : 0;
+        for (int64_t g = 0; g < n_rg; ++g) {
+            if (g > 0) zos << ",";
+            int64_t lo = g * rg_size;
+            int64_t hi = std::min(n_rows, lo + rg_size);
+            bool any = false;
+            uint32_t pmin = 0xFFFFFFFFU, pmax = 0;
+            int64_t nulls = 0;
+            for (int64_t i = lo; i < hi; ++i) {
+                if (valid && valid[i] == 0) { ++nulls; continue; }
+                uint32_t p = dgs[static_cast<size_t>(i)].prefix;
+                if (!any) { pmin = pmax = p; any = true; }
+                else { if (p < pmin) pmin = p; if (p > pmax) pmax = p; }
+            }
+            if (!any) zos << "[null,null," << nulls << "]";
+            else zos << "[" << pmin << "," << pmax << "," << nulls << "]";
+        }
+        zos << "]";
+        if (out_zones_json) *out_zones_json = dup_cstr(zos.str());
+        clear_error();
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+warpdb_session_t* warpdb_open(
+    const char* db_dir,
+    const char* backend,
+    const char* cache_dir,
+    int32_t threads,
+    int32_t persistent_workers) {
+    try {
+        clear_error();
+        auto* s = new warpdb_session();
+        s->impl = std::make_unique<warpdb::Session>(
+            db_dir ? db_dir : "",
+            backend ? backend : "",
+            cache_dir ? cache_dir : "",
+            threads,
+            persistent_workers != 0);
+        s->backend_buf = s->impl->default_backend();
+        return s;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return nullptr;
+    }
+}
+
+void warpdb_close(warpdb_session_t* sess) {
+    delete sess;
+}
+
+const char* warpdb_default_backend(warpdb_session_t* sess) {
+    if (!sess || !sess->impl) return "";
+    return sess->backend_buf.c_str();
+}
+
+int32_t warpdb_register_table(warpdb_session_t* sess, const char* name, const char* dir_path) {
+    try {
+        clear_error();
+        sess->impl->register_table_dir(name ? name : "", dir_path ? dir_path : "");
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_register_udf(
+    warpdb_session_t* sess,
+    const char* name,
+    const char* args_json,
+    const char* ret_type,
+    const char* body,
+    const char* helpers) {
+    try {
+        clear_error();
+        std::vector<std::pair<std::string, warpdb::WarpType>> args;
+        if (args_json && *args_json) {
+            auto j = warpdb::parse_json(args_json);
+            if (j.is_array()) {
+                for (const auto& item : j.arr) {
+                    if (item.is_array() && item.arr.size() >= 2) {
+                        args.emplace_back(item.arr[0].sval, warpdb::sql_type_to_warp(item.arr[1].sval));
+                    }
+                }
+            }
+        }
+        sess->impl->register_cpp_udf(
+            name ? name : "",
+            args,
+            warpdb::sql_type_to_warp(ret_type ? ret_type : "DOUBLE"),
+            body ? body : "",
+            helpers ? helpers : "");
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+warpdb_result_t* warpdb_execute(warpdb_session_t* sess, const char* sql, const char* options_json) {
+    try {
+        clear_error();
+        warpdb::ExecOptions opts;
+        if (options_json && *options_json) {
+            auto j = warpdb::parse_json(options_json);
+            if (j.is_object()) {
+                if (j.has("backend") && j.at("backend").is_string()) opts.backend = j.at("backend").sval;
+                if (j.has("use_cache") && j.at("use_cache").is_bool()) opts.use_cache = j.at("use_cache").bval;
+                if (j.has("emit_facts") && j.at("emit_facts").is_bool()) opts.emit_facts = j.at("emit_facts").bval;
+                if (j.has("threads") && j.at("threads").is_number()) opts.threads = static_cast<int32_t>(j.at("threads").as_int());
+                if (j.has("use_worker") && j.at("use_worker").is_number()) opts.use_worker = static_cast<int32_t>(j.at("use_worker").as_int());
+                if (j.has("params") && j.at("params").is_object()) {
+                    for (const auto& kv : j.at("params").obj) {
+                        int32_t pidx = static_cast<int32_t>(std::strtol(kv.first.c_str(), nullptr, 10));
+                        warpdb::ParamValue pv;
+                        const auto& v = kv.second;
+                        if (v.is_null()) { pv.is_null = true; }
+                        else if (v.is_bool()) { pv.dtype = warpdb::WarpType::BOOL; pv.ival = v.bval ? 1 : 0; }
+                        else if (v.is_int()) { pv.dtype = warpdb::WarpType::INT64; pv.ival = v.ival; pv.dval = static_cast<double>(v.ival); }
+                        else if (v.is_double()) { pv.dtype = warpdb::WarpType::FLOAT64; pv.dval = v.dval; pv.ival = static_cast<int64_t>(v.dval); }
+                        else if (v.is_string()) { pv.dtype = warpdb::WarpType::GERMAN_STRING; pv.sval = v.sval; }
+                        opts.params[pidx] = pv;
+                    }
+                }
+            }
+        }
+        auto* r = new warpdb_result();
+        r->impl = sess->impl->execute(sql ? sql : "", opts);
+        r->stats_json = build_stats_json(r->impl.stats);
+        return r;
+    } catch (const warpdb::CompileError& cex) {
+        set_error(cex.what(), cex.diagnostics_json);
+        return nullptr;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return nullptr;
+    }
+}
+
+int32_t warpdb_result_export_arrow(
+    warpdb_result_t* res,
+    struct ArrowSchema* out_schema,
+    struct ArrowArray* out_array) {
+    try {
+        clear_error();
+        if (!res || !out_schema || !out_array) { set_error("Null argument to warpdb_result_export_arrow"); return -1; }
+        const auto& tbl = res->impl.table;
+        int64_t n_rows = tbl.num_rows;
+        size_t n_cols = tbl.columns.size();
+
+        auto* spriv = new ArrowSchemaPriv();
+        spriv->format = "+s";
+        spriv->name = "";
+
+        auto* apriv = new ArrowArrayPriv();
+        apriv->buffers = {nullptr}; // struct array has 1 buffer (validity = null)
+
+        for (size_t c = 0; c < n_cols; ++c) {
+            const auto& col = tbl.columns[c];
+            auto cs = std::make_unique<ArrowSchema>();
+            std::memset(cs.get(), 0, sizeof(ArrowSchema));
+            auto* c_spriv = new ArrowSchemaPriv();
+
+            auto ca = std::make_unique<ArrowArray>();
+            std::memset(ca.get(), 0, sizeof(ArrowArray));
+            auto* c_apriv = new ArrowArrayPriv();
+
+            // Build Arrow validity bitmap if nullable
+            int64_t null_cnt = 0;
+            if (col.nullable && n_rows > 0 && !col.valid.empty()) {
+                size_t nb = static_cast<size_t>((n_rows + 7) / 8);
+                c_apriv->validity_bitmap.assign(nb, 0);
+                for (int64_t i = 0; i < n_rows; ++i) {
+                    if (col.valid[static_cast<size_t>(i)] != 0) {
+                        c_apriv->validity_bitmap[static_cast<size_t>(i >> 3)] |= static_cast<uint8_t>(1U << (i & 7));
+                    } else {
+                        ++null_cnt;
+                    }
+                }
+            }
+
+            bool use_large_str = false;
+            if (col.dtype == warpdb::WarpType::GERMAN_STRING || col.dtype == warpdb::WarpType::DICT_STRING) {
+                // Compute total string bytes to choose 32-bit vs 64-bit offsets cleanly
+                uint64_t tot_bytes = 0;
+                if (col.dtype == warpdb::WarpType::GERMAN_STRING) {
+                    const auto* dgs = reinterpret_cast<const warpdb::GermanString*>(col.data.data());
+                    for (int64_t i = 0; i < n_rows; ++i) {
+                        if (!col.nullable || col.valid.empty() || col.valid[static_cast<size_t>(i)] != 0) {
+                            tot_bytes += dgs[i].len;
+                        }
+                    }
+                } else {
+                    const auto* codes = reinterpret_cast<const int32_t*>(col.data.data());
+                    for (int64_t i = 0; i < n_rows; ++i) {
+                        if (!col.nullable || col.valid.empty() || col.valid[static_cast<size_t>(i)] != 0) {
+                            int32_t code = codes[i];
+                            if (code >= 0 && static_cast<size_t>(code) < col.dict_values.size()) {
+                                tot_bytes += col.dict_values[static_cast<size_t>(code)].size();
+                            }
+                        }
+                    }
+                }
+                use_large_str = (tot_bytes > 1500000000ULL);
+                c_apriv->owned_data.resize(static_cast<size_t>(tot_bytes));
+                if (use_large_str) c_apriv->offsets64.resize(static_cast<size_t>(n_rows + 1));
+                else c_apriv->offsets32.resize(static_cast<size_t>(n_rows + 1));
+
+                uint64_t cur = 0;
+                if (col.dtype == warpdb::WarpType::GERMAN_STRING) {
+                    const auto* dgs = reinterpret_cast<const warpdb::GermanString*>(col.data.data());
+                    const char* blob = col.blob.data();
+                    for (int64_t i = 0; i < n_rows; ++i) {
+                        if (use_large_str) c_apriv->offsets64[static_cast<size_t>(i)] = static_cast<int64_t>(cur);
+                        else c_apriv->offsets32[static_cast<size_t>(i)] = static_cast<int32_t>(cur);
+                        if (!col.nullable || col.valid.empty() || col.valid[static_cast<size_t>(i)] != 0) {
+                            const auto& g = dgs[i];
+                            if (g.len > 0) {
+                                if (g.len <= 12) {
+                                    uint8_t* dst = c_apriv->owned_data.data() + cur;
+                                    if (g.len >= 1) dst[0] = static_cast<uint8_t>((g.prefix >> 24) & 0xFFU);
+                                    if (g.len >= 2) dst[1] = static_cast<uint8_t>((g.prefix >> 16) & 0xFFU);
+                                    if (g.len >= 3) dst[2] = static_cast<uint8_t>((g.prefix >> 8) & 0xFFU);
+                                    if (g.len >= 4) dst[3] = static_cast<uint8_t>(g.prefix & 0xFFU);
+                                    if (g.len > 4) std::memcpy(dst + 4, g.inline_tail, g.len - 4);
+                                } else {
+                                    std::memcpy(c_apriv->owned_data.data() + cur, blob + g.offset, g.len);
+                                }
+                                cur += g.len;
+                            }
+                        }
+                    }
+                } else {
+                    const auto* codes = reinterpret_cast<const int32_t*>(col.data.data());
+                    for (int64_t i = 0; i < n_rows; ++i) {
+                        if (use_large_str) c_apriv->offsets64[static_cast<size_t>(i)] = static_cast<int64_t>(cur);
+                        else c_apriv->offsets32[static_cast<size_t>(i)] = static_cast<int32_t>(cur);
+                        if (!col.nullable || col.valid.empty() || col.valid[static_cast<size_t>(i)] != 0) {
+                            int32_t code = codes[i];
+                            if (code >= 0 && static_cast<size_t>(code) < col.dict_values.size()) {
+                                const auto& s = col.dict_values[static_cast<size_t>(code)];
+                                if (!s.empty()) {
+                                    std::memcpy(c_apriv->owned_data.data() + cur, s.data(), s.size());
+                                    cur += s.size();
+                                }
+                            }
+                        }
+                    }
+                }
+                if (use_large_str) c_apriv->offsets64[static_cast<size_t>(n_rows)] = static_cast<int64_t>(cur);
+                else c_apriv->offsets32[static_cast<size_t>(n_rows)] = static_cast<int32_t>(cur);
+
+                c_apriv->buffers = {
+                    null_cnt > 0 ? c_apriv->validity_bitmap.data() : nullptr,
+                    use_large_str ? static_cast<const void*>(c_apriv->offsets64.data()) : static_cast<const void*>(c_apriv->offsets32.data()),
+                    c_apriv->owned_data.data(),
+                };
+            } else if (col.dtype == warpdb::WarpType::BOOL) {
+                size_t nb = static_cast<size_t>((n_rows + 7) / 8);
+                c_apriv->owned_data.assign(nb, 0);
+                for (int64_t i = 0; i < n_rows; ++i) {
+                    if (col.data[static_cast<size_t>(i)] != 0) {
+                        c_apriv->owned_data[static_cast<size_t>(i >> 3)] |= static_cast<uint8_t>(1U << (i & 7));
+                    }
+                }
+                c_apriv->buffers = {
+                    null_cnt > 0 ? c_apriv->validity_bitmap.data() : nullptr,
+                    c_apriv->owned_data.data(),
+                };
+            } else {
+                // Move raw typed numeric/date buffer directly into Arrow ownership (zero copy!)
+                c_apriv->owned_data = col.data;
+                c_apriv->buffers = {
+                    null_cnt > 0 ? c_apriv->validity_bitmap.data() : nullptr,
+                    c_apriv->owned_data.data(),
+                };
+            }
+
+            c_spriv->format = arrow_format_for(col.dtype, use_large_str);
+            c_spriv->name = col.name;
+            cs->format = c_spriv->format.c_str();
+            cs->name = c_spriv->name.c_str();
+            cs->flags = col.nullable ? ARROW_FLAG_NULLABLE : 0;
+            cs->release = release_arrow_schema;
+            cs->private_data = c_spriv;
+
+            ca->length = n_rows;
+            ca->null_count = null_cnt;
+            ca->offset = 0;
+            ca->n_buffers = static_cast<int64_t>(c_apriv->buffers.size());
+            ca->buffers = c_apriv->buffers.data();
+            ca->release = release_arrow_array;
+            ca->private_data = c_apriv;
+
+            spriv->child_ptrs.push_back(cs.get());
+            spriv->children.push_back(std::move(cs));
+            apriv->child_ptrs.push_back(ca.get());
+            apriv->children.push_back(std::move(ca));
+        }
+
+        std::memset(out_schema, 0, sizeof(ArrowSchema));
+        out_schema->format = spriv->format.c_str();
+        out_schema->name = spriv->name.c_str();
+        out_schema->n_children = static_cast<int64_t>(n_cols);
+        out_schema->children = spriv->child_ptrs.empty() ? nullptr : spriv->child_ptrs.data();
+        out_schema->release = release_arrow_schema;
+        out_schema->private_data = spriv;
+
+        std::memset(out_array, 0, sizeof(ArrowArray));
+        out_array->length = n_rows;
+        out_array->null_count = 0;
+        out_array->offset = 0;
+        out_array->n_buffers = 1;
+        out_array->buffers = apriv->buffers.data();
+        out_array->n_children = static_cast<int64_t>(n_cols);
+        out_array->children = apriv->child_ptrs.empty() ? nullptr : apriv->child_ptrs.data();
+        out_array->release = release_arrow_array;
+        out_array->private_data = apriv;
+
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+const char* warpdb_result_stats_json(warpdb_result_t* res) {
+    if (!res) return "{}";
+    return res->stats_json.c_str();
+}
+
+int64_t warpdb_result_num_rows(warpdb_result_t* res) {
+    if (!res) return 0;
+    return res->impl.table.num_rows;
+}
+
+void warpdb_result_free(warpdb_result_t* res) {
+    delete res;
+}
+
+int64_t warpdb_compile_standalone(
+    warpdb_session_t* sess,
+    const char* sql,
+    const char* out_bin_path,
+    const char* backend,
+    int32_t bake_table_paths) {
+    try {
+        clear_error();
+        return sess->impl->compile_standalone(
+            sql ? sql : "",
+            out_bin_path ? out_bin_path : "",
+            backend ? backend : "",
+            bake_table_paths != 0);
+    } catch (const warpdb::CompileError& cex) {
+        set_error(cex.what(), cex.diagnostics_json);
+        return -1;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+char* warpdb_generate_cpp(warpdb_session_t* sess, const char* sql, int32_t bake_table_paths) {
+    try {
+        clear_error();
+        std::string src = sess->impl->generate_cpp_for_sql(sql ? sql : "", bake_table_paths != 0);
+        return dup_cstr(src);
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return nullptr;
+    }
+}
+
+int32_t warpdb_diff_opt(
+    warpdb_session_t* sess,
+    const char* source_path,
+    const char* run_args_json,
+    char** out_msg) {
+    try {
+        clear_error();
+        std::vector<std::string> args;
+        if (run_args_json && *run_args_json) {
+            auto j = warpdb::parse_json(run_args_json);
+            if (j.is_array()) {
+                for (const auto& it : j.arr) args.push_back(it.sval);
+            }
+        }
+        auto [ok, msg] = sess->impl->verify_diff_opt(source_path ? source_path : "", args);
+        if (out_msg) *out_msg = dup_cstr(msg);
+        return ok ? 0 : 1;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        if (out_msg) *out_msg = dup_cstr(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_write_german_col(
+    int64_t n_rows,
+    const int32_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    const char* blob_path,
+    int64_t row_group_size,
+    char** out_zones_json) {
+    return encode_german_col_impl<int32_t>(n_rows, offsets, bytes, valid, data_path, blob_path, row_group_size, out_zones_json);
+}
+
+int32_t warpdb_write_german_col64(
+    int64_t n_rows,
+    const int64_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    const char* blob_path,
+    int64_t row_group_size,
+    char** out_zones_json) {
+    return encode_german_col_impl<int64_t>(n_rows, offsets, bytes, valid, data_path, blob_path, row_group_size, out_zones_json);
+}
+
+const char* warpdb_last_error(void) {
+    return g_last_error.c_str();
+}
+
+const char* warpdb_last_diagnostics_json(void) {
+    return g_last_diag_json.c_str();
+}
+
+void warpdb_free_string(char* s) {
+    std::free(s);
+}
+
+}  // extern "C"

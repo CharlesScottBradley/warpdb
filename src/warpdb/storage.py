@@ -1,21 +1,22 @@
-"""Zero-copy mmap-backed `.warpdb` columnar table storage with per-row-group zone maps."""
+"""Zero-copy mmap-backed `.warpdb` v2 columnar table storage with zone maps and Umbra 16-byte German strings."""
 
 from __future__ import annotations
 
 import json
-import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.csv as pa_csv
 import pyarrow.parquet as pa_parquet
 
-from .types import ColumnMeta, WarpType, arrow_type_to_warp
+from .native import write_german_col_native
+from .types import ColumnMeta, WarpType, arrow_type_to_warp, warp_to_arrow
 
 ROW_GROUP_SIZE = 65_536
+DICT_CARDINALITY_LIMIT = 4_096
 
 
 @dataclass
@@ -58,13 +59,33 @@ class TableHandle:
         for c in self.columns:
             names.append(c.name)
             if self.num_rows == 0:
-                arrays.append(pa.array([], type=pa.string() if c.dtype is WarpType.DICT_STRING else pa.from_numpy_dtype(c.dtype.np_dtype) if c.dtype not in (WarpType.BOOL, WarpType.DATE32) else (pa.bool_() if c.dtype is WarpType.BOOL else pa.date32())))
+                arrays.append(pa.array([], type=warp_to_arrow(c.dtype)))
                 continue
-            raw = np.fromfile(self.data_path(c), dtype=c.dtype.np_dtype, count=self.num_rows)
             mask: Optional[np.ndarray] = None
             if c.has_nulls and c.valid_file is not None:
                 valid = np.fromfile(self.path / c.valid_file, dtype=np.uint8, count=self.num_rows)
                 mask = valid == 0
+            if c.dtype is WarpType.GERMAN_STRING:
+                raw_gs = np.fromfile(self.data_path(c), dtype=c.dtype.np_dtype, count=self.num_rows)
+                blob = (self.path / c.blob_file).read_bytes() if c.blob_file else b""
+                vals: List[Optional[str]] = []
+                for idx in range(self.num_rows):
+                    if mask is not None and mask[idx]:
+                        vals.append(None)
+                        continue
+                    ln = int(raw_gs["len"][idx])
+                    if ln == 0:
+                        vals.append("")
+                    elif ln <= 12:
+                        pfx = int(raw_gs["prefix"][idx]).to_bytes(4, "big")
+                        tail = int(raw_gs["tail_or_off"][idx]).to_bytes(8, "little")
+                        vals.append((pfx + tail)[:ln].decode("utf-8", errors="replace"))
+                    else:
+                        off = int(raw_gs["tail_or_off"][idx])
+                        vals.append(blob[off : off + ln].decode("utf-8", errors="replace"))
+                arrays.append(pa.array(vals, type=pa.string()))
+                continue
+            raw = np.fromfile(self.data_path(c), dtype=c.dtype.np_dtype, count=self.num_rows)
             if c.dtype is WarpType.DICT_STRING:
                 dict_arr = pa.array(list(c.dict_values), type=pa.string())
                 idx_arr = pa.array(raw, mask=mask, type=pa.int32())
@@ -104,7 +125,6 @@ def _compute_zone_maps(
         else:
             null_cnt = 0
         if is_float:
-            # Ignore NaN in zone-map min/max; if any NaN exists, disable zone skipping safely via None
             if np.isnan(chunk).any():
                 zones.append([None, None, null_cnt])
                 continue
@@ -122,12 +142,10 @@ def _write_aligned_array(path: Path, arr: np.ndarray) -> None:
     with open(path, "wb") as f:
         if arr_c.nbytes > 0:
             f.write(memoryview(arr_c).cast("B"))
-            # Pad to 64-byte alignment so mmap reads are always aligned
             rem = arr_c.nbytes & 63
             if rem:
                 f.write(b"\x00" * (64 - rem))
         else:
-            # Ensure non-empty file so mmap(PROT_READ) never returns EINVAL
             f.write(b"\x00" * 64)
 
 
@@ -137,8 +155,9 @@ def write_arrow_table(
     name: str,
     *,
     row_group_size: int = ROW_GROUP_SIZE,
+    string_mode: str = "auto",
 ) -> TableHandle:
-    """Serialize a PyArrow Table into a zero-copy `.warpdb` mmap columnar directory."""
+    """Serialize a PyArrow Table into a zero-copy `.warpdb` v2 mmap columnar directory."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     num_rows = int(table.num_rows)
     cols_meta_json: List[Dict[str, Any]] = []
@@ -153,23 +172,44 @@ def write_arrow_table(
         valid_np: Optional[np.ndarray] = None
         valid_file: Optional[str] = None
         if has_nulls:
-            # 1 byte per row: 1 = valid, 0 = NULL
             valid_np = (~arr.is_null().to_numpy(zero_copy_only=False)).astype(np.uint8)
             valid_file = f"col_{idx}.valid.bin"
             _write_aligned_array(dest_dir / valid_file, valid_np)
 
         dict_values: List[str] = []
+        blob_file: Optional[str] = None
+        data_file = f"col_{idx}.data.bin"
+
         if wt is WarpType.DICT_STRING:
-            if pa.types.is_dictionary(arr.type):
-                dict_arr = arr
+            use_german = False
+            if string_mode == "german":
+                use_german = True
+            elif string_mode == "auto" and not pa.types.is_dictionary(arr.type):
+                # Check sample / cardinality: high-cardinality strings use Umbra 16-byte German strings
+                if num_rows > DICT_CARDINALITY_LIMIT:
+                    sample_n = min(num_rows, 50_000)
+                    uniq_sample = len(arr.slice(0, sample_n).unique())
+                    if uniq_sample > DICT_CARDINALITY_LIMIT:
+                        use_german = True
+            if use_german:
+                wt = WarpType.GERMAN_STRING
+                blob_file = f"col_{idx}.blob.bin"
+                zones = write_german_col_native(arr, valid_np, dest_dir / data_file, dest_dir / blob_file, row_group_size)
             else:
-                dict_arr = arr.dictionary_encode()
-            dict_py = dict_arr.dictionary.to_pylist()
-            dict_values = ["" if v is None else str(v) for v in dict_py]
-            indices = dict_arr.indices
-            if has_nulls:
-                indices = indices.fill_null(0)
-            data_np = indices.to_numpy(zero_copy_only=False).astype(wt.np_dtype, copy=False)
+                dict_arr = arr if pa.types.is_dictionary(arr.type) else arr.dictionary_encode()
+                if string_mode == "auto" and len(dict_arr.dictionary) > DICT_CARDINALITY_LIMIT:
+                    wt = WarpType.GERMAN_STRING
+                    blob_file = f"col_{idx}.blob.bin"
+                    zones = write_german_col_native(arr, valid_np, dest_dir / data_file, dest_dir / blob_file, row_group_size)
+                else:
+                    dict_py = dict_arr.dictionary.to_pylist()
+                    dict_values = ["" if v is None else str(v) for v in dict_py]
+                    indices = dict_arr.indices
+                    if has_nulls:
+                        indices = indices.fill_null(0)
+                    data_np = indices.to_numpy(zero_copy_only=False).astype(wt.np_dtype, copy=False)
+                    _write_aligned_array(dest_dir / data_file, data_np)
+                    zones = _compute_zone_maps(data_np, valid_np, row_group_size, is_float=False)
         elif wt is WarpType.DATE32:
             if pa.types.is_date64(arr.type):
                 arr = arr.cast(pa.date32())
@@ -177,9 +217,13 @@ def write_arrow_table(
             if has_nulls:
                 raw_i32 = raw_i32.fill_null(0)
             data_np = raw_i32.to_numpy(zero_copy_only=False).astype(wt.np_dtype, copy=False)
+            _write_aligned_array(dest_dir / data_file, data_np)
+            zones = _compute_zone_maps(data_np, valid_np, row_group_size, is_float=False)
         elif wt is WarpType.BOOL:
             a_fill = arr.fill_null(False) if has_nulls else arr
             data_np = a_fill.to_numpy(zero_copy_only=False).astype(np.uint8, copy=False)
+            _write_aligned_array(dest_dir / data_file, data_np)
+            zones = _compute_zone_maps(data_np, valid_np, row_group_size, is_float=False)
         else:
             if pa.types.is_decimal(arr.type):
                 arr = arr.cast(pa.float64())
@@ -187,11 +231,9 @@ def write_arrow_table(
                 fill_val = 0.0 if wt.is_float else 0
                 arr = arr.fill_null(fill_val)
             data_np = arr.to_numpy(zero_copy_only=False).astype(wt.np_dtype, copy=False)
+            _write_aligned_array(dest_dir / data_file, data_np)
+            zones = _compute_zone_maps(data_np, valid_np, row_group_size, is_float=wt.is_float)
 
-        data_file = f"col_{idx}.data.bin"
-        _write_aligned_array(dest_dir / data_file, data_np)
-
-        zones = _compute_zone_maps(data_np, valid_np, row_group_size, is_float=wt.is_float)
         cols_meta_json.append(
             {
                 "index": idx,
@@ -200,6 +242,7 @@ def write_arrow_table(
                 "has_nulls": has_nulls,
                 "data_file": data_file,
                 "valid_file": valid_file,
+                "blob_file": blob_file,
                 "dict_values": dict_values,
                 "zone_maps": zones,
             }
@@ -212,13 +255,14 @@ def write_arrow_table(
                 has_nulls=has_nulls,
                 data_file=data_file,
                 valid_file=valid_file,
+                blob_file=blob_file,
                 dict_values=tuple(dict_values),
                 zone_maps=tuple((z[0], z[1], int(z[2])) for z in zones),
             )
         )
 
     meta_payload = {
-        "version": 1,
+        "version": 2,
         "name": name,
         "num_rows": num_rows,
         "row_group_size": int(row_group_size),
@@ -285,7 +329,6 @@ def write_numpy_columns(
             wt = WarpType.FLOAT64
             data_np = np.asarray(raw_arr, dtype=wt.np_dtype)
         else:
-            # Fallback via Arrow for object/string/int8/etc.
             arr_pa = pa.array(raw_arr)
             wt = arrow_type_to_warp(arr_pa.type)
             if wt is WarpType.DICT_STRING:
@@ -318,6 +361,7 @@ def write_numpy_columns(
                 "has_nulls": has_nulls,
                 "data_file": data_file,
                 "valid_file": valid_file,
+                "blob_file": None,
                 "dict_values": dict_values,
                 "zone_maps": zones,
             }
@@ -330,13 +374,14 @@ def write_numpy_columns(
                 has_nulls=has_nulls,
                 data_file=data_file,
                 valid_file=valid_file,
+                blob_file=None,
                 dict_values=tuple(dict_values),
                 zone_maps=tuple((z[0], z[1], int(z[2])) for z in zones),
             )
         )
 
     meta_payload = {
-        "version": 1,
+        "version": 2,
         "name": name,
         "num_rows": num_rows,
         "row_group_size": int(row_group_size),
@@ -354,26 +399,26 @@ def write_numpy_columns(
 
 
 def open_table(table_dir: Union[str, Path], name: Optional[str] = None) -> TableHandle:
-    """Open an existing `.warpdb` columnar directory from `table.meta.json`."""
     p = Path(table_dir)
     meta = json.loads((p / "table.meta.json").read_text(encoding="utf-8"))
     cols_meta: List[ColumnMeta] = []
-    for cm in meta["columns"]:
+    for c in meta["columns"]:
         cols_meta.append(
             ColumnMeta(
-                index=int(cm["index"]),
-                name=str(cm["name"]),
-                dtype=WarpType(cm["dtype"]),
-                has_nulls=bool(cm["has_nulls"]),
-                data_file=str(cm["data_file"]),
-                valid_file=cm.get("valid_file"),
-                dict_values=tuple(cm.get("dict_values", [])),
-                zone_maps=tuple((z[0], z[1], int(z[2])) for z in cm.get("zone_maps", [])),
+                index=int(c["index"]),
+                name=str(c["name"]),
+                dtype=WarpType(c["dtype"]),
+                has_nulls=bool(c["has_nulls"]),
+                data_file=str(c["data_file"]),
+                valid_file=c.get("valid_file"),
+                blob_file=c.get("blob_file"),
+                dict_values=tuple(c.get("dict_values", ())),
+                zone_maps=tuple((z[0], z[1], int(z[2])) for z in c.get("zone_maps", ())),
             )
         )
-    tbl_name = name if name is not None else str(meta["name"])
+    tname = name if name is not None else str(meta["name"])
     return TableHandle(
-        name=tbl_name,
+        name=tname,
         path=p,
         num_rows=int(meta["num_rows"]),
         row_group_size=int(meta.get("row_group_size", ROW_GROUP_SIZE)),
@@ -382,8 +427,8 @@ def open_table(table_dir: Union[str, Path], name: Optional[str] = None) -> Table
     )
 
 
-def ingest_object(obj: Any, dest_dir: Path, name: str) -> TableHandle:
-    """Ingest Parquet/CSV path, PyArrow Table, Polars/Pandas DataFrame, or NumPy column dict."""
+def ingest_object(obj: Any, dest_dir: Path, name: str, *, string_mode: str = "auto") -> TableHandle:
+    """Ingest Parquet path, CSV path, PyArrow Table, Polars DF, Pandas DF, or NumPy dict."""
     if isinstance(obj, TableHandle):
         return obj
     if isinstance(obj, (str, Path)):
@@ -391,22 +436,19 @@ def ingest_object(obj: Any, dest_dir: Path, name: str) -> TableHandle:
         if p.is_dir() and (p / "table.meta.json").exists():
             return open_table(p, name=name)
         suf = p.suffix.lower()
-        if suf == ".parquet":
-            return write_arrow_table(pa_parquet.read_table(p), dest_dir, name)
-        if suf == ".csv":
-            return write_arrow_table(pa_csv.read_csv(p), dest_dir, name)
-        raise ValueError(f"Unsupported table file path: {p}")
+        if suf in (".parquet", ".pq"):
+            return write_arrow_table(pa_parquet.read_table(p), dest_dir, name, string_mode=string_mode)
+        if suf in (".csv", ".tsv"):
+            return write_arrow_table(pa_csv.read_csv(p), dest_dir, name, string_mode=string_mode)
+        raise ValueError(f"Unsupported file format for WarpDB ingestion: {p}")
     if isinstance(obj, pa.Table):
-        return write_arrow_table(obj, dest_dir, name)
+        return write_arrow_table(obj, dest_dir, name, string_mode=string_mode)
     if isinstance(obj, Mapping):
-        # Dict of numpy arrays or Python lists
-        if obj and all(isinstance(v, np.ndarray) for v in obj.values()):
+        if all(isinstance(v, np.ndarray) for v in obj.values()):
             return write_numpy_columns(obj, dest_dir, name)
-        return write_arrow_table(pa.table(dict(obj)), dest_dir, name)
-    # Polars DataFrame
-    if hasattr(obj, "to_arrow") and callable(obj.to_arrow):
-        return write_arrow_table(obj.to_arrow(), dest_dir, name)
-    # Pandas DataFrame
-    if obj.__class__.__module__.startswith("pandas"):
-        return write_arrow_table(pa.Table.from_pandas(obj, preserve_index=False), dest_dir, name)
-    raise TypeError(f"Cannot ingest object of type {type(obj).__name__} into WarpDB")
+        return write_arrow_table(pa.table(dict(obj)), dest_dir, name, string_mode=string_mode)
+    if hasattr(obj, "to_arrow"):
+        return write_arrow_table(obj.to_arrow(), dest_dir, name, string_mode=string_mode)
+    if type(obj).__name__ == "DataFrame" and hasattr(obj, "columns"):
+        return write_arrow_table(pa.Table.from_pandas(obj, preserve_index=False), dest_dir, name, string_mode=string_mode)
+    raise TypeError(f"Unsupported object type for WarpDB register(): {type(obj).__name__}")
