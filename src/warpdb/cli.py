@@ -1,0 +1,82 @@
+"""Command-line interface for WarpDB (`warpdb run`, `warpdb compile`, `warpdb explain`)."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+from .runtime import connect
+
+
+def _parse_table_args(pairs: List[str]) -> List[tuple[str, str]]:
+    out = []
+    for item in pairs:
+        if "=" not in item:
+            raise ValueError(f"--table expects NAME=PATH, got {item!r}")
+        k, v = item.split("=", 1)
+        out.append((k.strip(), v.strip()))
+    return out
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="warpdb", description="FTLC-powered compiled analytical SQL engine.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    for name in ("run", "compile", "explain"):
+        sp = sub.add_parser(name)
+        sp.add_argument("sql_or_file", help="SQL query string or path to a .sql file")
+        sp.add_argument("--table", action="append", default=[], help="Register table NAME=PATH (.warpdb dir, .parquet, or .csv)")
+        sp.add_argument("--backend", default=None, choices=["ftlc", "clang", "gcc"])
+        if name == "compile":
+            sp.add_argument("-o", "--output", required=True, help="Output standalone executable path")
+            sp.add_argument("--no-bake-paths", action="store_true", help="Do not bake default table paths into binary")
+        if name == "explain":
+            sp.add_argument("--analyze", action="store_true", help="Run EXPLAIN ANALYZE with FTLC --facts")
+
+    args = parser.parse_args(argv)
+    q_raw = args.sql_or_file
+    if Path(q_raw).is_file():
+        sql_text = Path(q_raw).read_text(encoding="utf-8")
+    else:
+        sql_text = q_raw
+
+    with connect(backend=args.backend) as con:
+        for tname, tpath in _parse_table_args(args.table):
+            con.register(tname, tpath)
+
+        if args.cmd == "compile":
+            art, _ = con.compile_standalone(
+                sql_text,
+                args.output,
+                backend=args.backend,
+                bake_table_paths=not args.no_bake_paths,
+            )
+            print(
+                f"compiled {art.binary_path} ({art.binary_bytes / 1024:.1f} KB, "
+                f"backend={art.backend}, compile_ms={art.compile_ms:.2f})"
+            )
+            return 0
+
+        if args.cmd == "explain":
+            prefix = "EXPLAIN ANALYZE " if args.analyze else "EXPLAIN "
+            res = con.sql(prefix + sql_text, backend=args.backend)
+            print(res.fetchone()[0])
+            return 0
+
+        res = con.sql(sql_text, backend=args.backend)
+        tbl = res.arrow()
+        print(",".join(tbl.column_names))
+        for row in res.fetchall():
+            print(",".join("NULL" if v is None else str(v) for v in row))
+        print(
+            f"# rows={res.num_rows} backend={res.stats.backend} "
+            f"compile_ms={res.stats.compile_ms:.2f} exec_ms={res.stats.exec_ms:.2f}",
+            file=sys.stderr,
+        )
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

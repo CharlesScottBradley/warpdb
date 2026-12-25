@@ -1,0 +1,167 @@
+"""Core type system for WarpDB columnar storage, planner, and C++23 codegen."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+from typing import Dict
+
+import numpy as np
+import pyarrow as pa
+
+
+class WarpType(str, Enum):
+    INT32 = "int32"
+    INT64 = "int64"
+    FLOAT32 = "float32"
+    FLOAT64 = "float64"
+    BOOL = "bool"
+    DATE32 = "date32"
+    DICT_STRING = "dict_string"
+
+    @property
+    def cpp_type(self) -> str:
+        return _CPP_TYPES[self]
+
+    @property
+    def np_dtype(self) -> np.dtype:
+        return _NP_DTYPES[self]
+
+    @property
+    def itemsize(self) -> int:
+        return int(self.np_dtype.itemsize)
+
+    @property
+    def is_integer(self) -> bool:
+        return self in (WarpType.INT32, WarpType.INT64, WarpType.DATE32)
+
+    @property
+    def is_float(self) -> bool:
+        return self in (WarpType.FLOAT32, WarpType.FLOAT64)
+
+    @property
+    def is_numeric(self) -> bool:
+        return self in (
+            WarpType.INT32,
+            WarpType.INT64,
+            WarpType.FLOAT32,
+            WarpType.FLOAT64,
+            WarpType.BOOL,
+        )
+
+    @property
+    def is_string(self) -> bool:
+        return self is WarpType.DICT_STRING
+
+
+_CPP_TYPES: Dict[WarpType, str] = {
+    WarpType.INT32: "int32_t",
+    WarpType.INT64: "int64_t",
+    WarpType.FLOAT32: "float",
+    WarpType.FLOAT64: "double",
+    WarpType.BOOL: "uint8_t",
+    WarpType.DATE32: "int32_t",
+    WarpType.DICT_STRING: "int32_t",
+}
+
+_NP_DTYPES: Dict[WarpType, np.dtype] = {
+    WarpType.INT32: np.dtype("<i4"),
+    WarpType.INT64: np.dtype("<i8"),
+    WarpType.FLOAT32: np.dtype("<f4"),
+    WarpType.FLOAT64: np.dtype("<f8"),
+    WarpType.BOOL: np.dtype("u1"),
+    WarpType.DATE32: np.dtype("<i4"),
+    WarpType.DICT_STRING: np.dtype("<i4"),
+}
+
+
+def arrow_type_to_warp(arrow_type: pa.DataType) -> WarpType:
+    if pa.types.is_int8(arrow_type) or pa.types.is_int16(arrow_type) or pa.types.is_int32(arrow_type):
+        return WarpType.INT32
+    if pa.types.is_uint8(arrow_type) or pa.types.is_uint16(arrow_type):
+        return WarpType.INT32
+    if pa.types.is_int64(arrow_type) or pa.types.is_uint32(arrow_type) or pa.types.is_uint64(arrow_type):
+        return WarpType.INT64
+    if pa.types.is_float16(arrow_type) or pa.types.is_float32(arrow_type):
+        return WarpType.FLOAT32
+    if pa.types.is_float64(arrow_type) or pa.types.is_decimal(arrow_type):
+        return WarpType.FLOAT64
+    if pa.types.is_boolean(arrow_type):
+        return WarpType.BOOL
+    if pa.types.is_date32(arrow_type) or pa.types.is_date64(arrow_type):
+        return WarpType.DATE32
+    if (
+        pa.types.is_string(arrow_type)
+        or pa.types.is_large_string(arrow_type)
+        or pa.types.is_string_view(arrow_type)
+        or pa.types.is_dictionary(arrow_type)
+    ):
+        return WarpType.DICT_STRING
+    raise TypeError(f"Unsupported Arrow type for WarpDB: {arrow_type}")
+
+
+def sql_type_to_warp(sql_type_name: str) -> WarpType:
+    t = sql_type_name.strip().upper()
+    if t in ("INT", "INTEGER", "INT4", "INT32", "SMALLINT", "TINYINT"):
+        return WarpType.INT32
+    if t in ("BIGINT", "INT8", "INT64", "LONG"):
+        return WarpType.INT64
+    if t in ("FLOAT", "REAL", "FLOAT4", "FLOAT32"):
+        return WarpType.FLOAT32
+    if t in ("DOUBLE", "DOUBLE PRECISION", "FLOAT8", "FLOAT64", "DECIMAL", "NUMERIC"):
+        return WarpType.FLOAT64
+    if t in ("BOOL", "BOOLEAN"):
+        return WarpType.BOOL
+    if t in ("DATE", "DATE32"):
+        return WarpType.DATE32
+    if t in ("VARCHAR", "TEXT", "STRING", "CHAR"):
+        return WarpType.DICT_STRING
+    raise ValueError(f"Unsupported SQL type: {sql_type_name!r}")
+
+
+def promote_numeric(a: WarpType, b: WarpType) -> WarpType:
+    if a == b:
+        return a
+    if a is WarpType.FLOAT64 or b is WarpType.FLOAT64:
+        return WarpType.FLOAT64
+    if a is WarpType.FLOAT32 or b is WarpType.FLOAT32:
+        if a is WarpType.INT64 or b is WarpType.INT64:
+            return WarpType.FLOAT64
+        return WarpType.FLOAT32
+    if a is WarpType.INT64 or b is WarpType.INT64:
+        return WarpType.INT64
+    if a is WarpType.INT32 or b is WarpType.INT32:
+        return WarpType.INT32
+    if a is WarpType.DATE32 and b is WarpType.DATE32:
+        return WarpType.DATE32
+    return WarpType.FLOAT64
+
+
+def warp_to_arrow(wt: WarpType) -> pa.DataType:
+    if wt is WarpType.INT32:
+        return pa.int32()
+    if wt is WarpType.INT64:
+        return pa.int64()
+    if wt is WarpType.FLOAT32:
+        return pa.float32()
+    if wt is WarpType.FLOAT64:
+        return pa.float64()
+    if wt is WarpType.BOOL:
+        return pa.bool_()
+    if wt is WarpType.DATE32:
+        return pa.date32()
+    if wt is WarpType.DICT_STRING:
+        return pa.string()
+    raise ValueError(f"Unknown WarpType: {wt}")
+
+
+@dataclass(frozen=True)
+class ColumnMeta:
+    index: int
+    name: str
+    dtype: WarpType
+    has_nulls: bool
+    data_file: str
+    valid_file: str | None
+    dict_values: tuple[str, ...] = ()
+    zone_maps: tuple[tuple[int | float | None, int | float | None, int], ...] = ()

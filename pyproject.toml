@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "warpdb"
+version = "0.1.0"
+description = "FTLC-powered compiled analytical SQL engine with Neumann operator fusion, zero-copy mmap columnar storage, and zero-FFI inline C++23 UDFs"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
+authors = [
+  { name = "Charles Scott Bradley" },
+]
+dependencies = [
+  "numpy>=1.26.0",
+  "pyarrow>=15.0.0",
+  "sqlglot>=25.0.0",
+]
+
+[project.optional-dependencies]
+bench = [
+  "duckdb>=1.1.0",
+  "polars>=1.0.0",
+]
+dev = [
+  "pytest>=8.0.0",
+  "duckdb>=1.1.0",
+  "polars>=1.0.0",
+]
+
+[project.scripts]
+warpdb = "warpdb.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
