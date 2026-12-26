@@ -982,7 +982,7 @@ std::optional<ExecResult> Session::try_execute_fastpath(
             ResultColumn rc;
             rc.name = stmt.items[0].alias.empty() ? "count_star" : stmt.items[0].alias;
             rc.dtype = WarpType::INT64;
-            int64_t cnt = tm.num_rows;
+            int64_t cnt = tm.live_rows();
             rc.data.assign(reinterpret_cast<const uint8_t*>(&cnt), reinterpret_cast<const uint8_t*>(&cnt) + 8);
             rt.columns.push_back(std::move(rc));
 
@@ -1005,7 +1005,8 @@ std::optional<ExecResult> Session::try_execute_fastpath(
     }
 
     // Case 3: Unfiltered SELECT [cols | *] FROM t LIMIT k [OFFSET o] (k <= 1024)
-    if (!stmt.limit.has_value() || *stmt.limit > 1024 || *stmt.limit < 0 || stmt.offset < 0) {
+    if (!stmt.limit.has_value() || *stmt.limit > 1024 || *stmt.limit < 0 || stmt.offset < 0 ||
+        tm.deleted_count > 0 || tm.needs_v4_materialize()) {
         return std::nullopt;
     }
 

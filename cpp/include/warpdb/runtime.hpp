@@ -27,6 +27,7 @@ struct ExecStats {
     double wall_exec_ms = 0.0;
     int64_t binary_bytes = 0;
     int64_t rows_returned = 0;
+    int64_t spilled_bytes = 0;
     std::string facts_json;
     int32_t row_groups_total = 0;
     int32_t row_groups_scanned = 0;
@@ -34,6 +35,7 @@ struct ExecStats {
     int32_t num_stages = 1;
     int32_t num_compiles = 1;
     int32_t temp_dirs_used = 0;
+    int32_t spill_files = 0;
     bool cache_hit = false;
     bool use_radix_agg = false;
 };
@@ -107,16 +109,30 @@ public:
     const std::unordered_map<std::string, std::string>& views() const { return views_; }
     void import_file_as_table(const std::string& file_path, const std::string& table_name, const std::string& format = "");
     void close_workers();
+    void cancel();
+    void clear_cancel();
+    bool is_cancelled() const;
+    uint64_t memory_limit_bytes() const { return memory_limit_bytes_; }
+    void set_memory_limit_bytes(uint64_t bytes) { memory_limit_bytes_ = bytes; }
+    const std::string& temp_directory() const { return temp_directory_; }
+    void set_temp_directory(const std::string& dir) { temp_directory_ = dir; }
+    int32_t threads() const { return threads_; }
+    void set_threads(int32_t t) { threads_ = t; }
 
 private:
     std::string db_dir_;
     std::string cache_dir_;
     std::string backend_;
+    std::string temp_directory_;
     size_t max_workers_ = 8;
     uint64_t tmp_seq_ = 0;
+    uint64_t memory_limit_bytes_ = 0;
+    int cancel_shm_fd_ = -1;
+    volatile uint32_t* cancel_flag_ptr_ = nullptr;
     std::unordered_map<std::string, std::shared_ptr<TableMeta>> tables_;
     std::unordered_map<std::string, std::string> views_; // lower_name -> SELECT SQL
     std::unordered_map<std::string, std::shared_ptr<TableMeta>> file_cache_; // path|mtime|size -> temp TableMeta
+    std::unordered_map<std::string, std::pair<uint64_t, std::shared_ptr<TableMeta>>> v4_shm_cache_;
     std::unordered_map<std::string, std::shared_ptr<UdfSpec>> udfs_;
     struct WorkerEntry {
         std::string key;
@@ -158,7 +174,7 @@ private:
         std::vector<std::string>& temp_dirs);
 
     ExecResult execute_multistage_plan(
-        const MultiStagePlan& msp,
+        MultiStagePlan& msp,
         const ExecOptions& opts,
         double ppc_ms,
         std::vector<std::string>& temp_dirs);
@@ -186,6 +202,11 @@ private:
     void save_views_catalog() const;
     void load_views_catalog();
     void unlink_table_shm(TableMeta& tm);
+    std::shared_ptr<TableMeta> pack_result_to_shm(const std::string& name, const ResultTable& rt);
+    void prepare_v4_scope_tables(
+        std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
+        bool force_materialize_tombstones);
+    void invalidate_v4_cache(const std::string& v4_root_dir);
     void materialize_file_source(
         TableSourceAst& ts,
         std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,

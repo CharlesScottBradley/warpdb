@@ -66,6 +66,8 @@ std::string build_stats_json(const warpdb::ExecStats& st) {
         << ",\"num_stages\":" << st.num_stages
         << ",\"num_compiles\":" << st.num_compiles
         << ",\"temp_dirs_used\":" << st.temp_dirs_used
+        << ",\"spilled_bytes\":" << st.spilled_bytes
+        << ",\"spill_files\":" << st.spill_files
         << ",\"use_radix_agg\":" << (st.use_radix_agg ? "true" : "false")
         << ",\"facts\":" << (st.facts_json.empty() ? "null" : st.facts_json)
         << "}";
@@ -230,6 +232,12 @@ warpdb_session_t* warpdb_open(
 
 void warpdb_close(warpdb_session_t* sess) {
     delete sess;
+}
+
+int32_t warpdb_cancel(warpdb_session_t* sess) {
+    if (!sess || !sess->impl) return -1;
+    sess->impl->cancel();
+    return 0;
 }
 
 const char* warpdb_default_backend(warpdb_session_t* sess) {

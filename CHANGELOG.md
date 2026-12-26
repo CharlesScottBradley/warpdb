@@ -2,6 +2,25 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [0.6.0] - 2026-12-26
+
+### Added & Optimized (Milestone 7: Stateful `.warpdb` v4 Storage, Full DML/WAL/MVCC, Out-of-Core Spilling, Cooperative Cancellation, & Performance Hunt #2)
+- **Stateful Multi-Segment `.warpdb` v4 Storage, Atomic Epoch Manifest, CRC32 WAL, & Inline Tombstones (`cpp/include/warpdb/{storage,v4_storage}.hpp`, `cpp/src/{v4_storage,storage,codegen_core,codegen_join,codegen_agg}.cpp`):**
+  - Added append-only multi-segment `.warpdb` v4 tables (`seg_XXXXXX/`), CRC32-checksummed binary `wal.bin` for micro-batch `INSERT VALUES`, per-segment 1-bit `tombstone.bin` deletion bitmaps, atomic `fsync -> rename -> fsync(dir)` `manifest.json` updates, POSIX `flock` MVCC coordination, and automatic epoch refresh across concurrent sessions.
+  - Emits inline 1-bit tombstone checks inside generated scan loops only on tombstoned tables (`0` instructions added to immutable `.warpdb` v1/v2/v3 scans), and computes exact `live_rows()` on zero-compile `COUNT(*)`.
+- **Full SQL DDL/DML, `VACUUM`, `CHECKPOINT`, `SET`, & `PRAGMA` (`cpp/include/warpdb/ast.hpp`, `cpp/src/{parser,runtime_catalog,runtime_exec}.cpp`):**
+  - Added `CREATE TABLE [IF NOT EXISTS]` (`NOT NULL`, `DEFAULT`), `INSERT INTO ... VALUES` (with column lists), `INSERT INTO ... SELECT`, `UPDATE ... SET ... [WHERE ...]`, `DELETE FROM ... [WHERE ...]`, `ALTER TABLE` (`ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN`, `RENAME TO`), `TRUNCATE TABLE`, `CHECKPOINT`, and `VACUUM [table] [ORDER BY col]` (compacting WAL + segments into one v3 segment, reclaiming old segments, and restoring `is_sorted = true`).
+  - Added `SET memory_limit`, `SET temp_directory`, `SET threads`, and `PRAGMA` (`memory_limit`, `temp_directory`, `threads`, `version`, `table_info`, `show_tables`).
+- **Out-of-Core Spilling Under `SET memory_limit` (`cpp/src/{codegen_core,codegen_join,codegen_agg,runtime_exec,capi}.cpp`, `src/warpdb/runtime.py`):**
+  - Added 64-partition spilling Radix Aggregation, 64-partition spilling Grace Hash Join (`INNER` and `LEFT`), and External K-Way Merge Sort spilling under `SET memory_limit` with `0` leaked `.spill` files, `0` emitted spill code when unconstrained, and `spilled_bytes`/`spill_files` reporting in `ExecutionStats` and `EXPLAIN ANALYZE`.
+- **Cooperative Kernel-SHM Query Cancellation (`cpp/include/warpdb/warpdb_c.h`, `cpp/src/{capi,cli_main,codegen_core,codegen_agg,codegen_join,codegen_stage,runtime_catalog,runtime_exec}.cpp`, `src/warpdb/{native,runtime}.py`):**
+  - Added a 64-byte immediately-unlinked SHM cancel flag inherited via `--cancel-fd` by both persistent `--serve` workers and one-shot binaries, wired to `con.cancel()`, `warpdb_cancel()`, and interactive CLI `SIGINT` (`sigaction` with `SA_RESTART`). Cancels `12M`-row scans in `2.17 ms` median on macOS and `2.41 ms` median on ARM64 Linux while keeping persistent workers healthy.
+- **Performance Hunt #2 (`cpp/include/warpdb/codegen_internal.hpp`, `cpp/src/{codegen_expr,codegen_agg}.cpp`):**
+  - Added parallel first-touch allocation for per-thread dense-array group tables and an overflow-proven L2/L3-resident shared atomic `int64_t` dense-array `SUM` path (`sh_sum` + 1-bit `sh_seen` bitset with parallel `__builtin_ctzll` extraction), cutting ARM64 Linux SF10 `Q15` from `26.44 ms` to **`12.94 ms`** (`2.04x` faster, `1.99x` vs. DuckDB `25.75 ms`).
+- **Cross-Platform Verification (`tests/test_m7_dml_wal_spill_cancel.py`, `bench/run_m7_stateful_spill_bench.py`, `results/m7_*.json`, `M7_VERDICT.md`):**
+  - Expanded test suite to **`396 / 396` PASS** on both Apple Silicon macOS (`ftlc 0.4.24` + `clang++`) and ARM64 Linux (`ftlc 0.4.24` + `g++`) with `0` warnings and `0` `ftlc --diff-opt` UB diffs.
+  - Locked TPC-H vs. warm in-memory `DuckDB 2.0.1` (`ftlc 0.4.24`): ARM64 Linux SF1 **`3.505x`** (`21/22` wins, `130.06 ms` vs. `318.05 ms`) and SF10 **`2.537x`** (**`22/22` clean sweep**, `635.93 ms` warm / `699.75 ms` wall vs. `1,391.75 ms`, beating GCC `675.35 ms`); Apple Silicon macOS SF1 **`2.359x`** (`20/22` wins, `100.30 ms`; Clang `3.239x`, `76.77 ms`) and SF10 **`1.822x`** (`20/22` wins, `564.92 ms`; Clang `2.366x`, `21/22`, `435.61 ms`).
+
 ## [0.5.0] - 2026-12-26
 
 ### Added & Optimized (Milestone 6: Daily-Driver Analytical SQL Engine, Pure-C++23 ZSTD/GZIP Parquet, Parallel NDJSON, Fast Path, & Performance Hunt #1)

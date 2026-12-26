@@ -14,12 +14,13 @@ std::string Codegen::generate() {
     return out_.str();
 }
 
-std::string Codegen::generate_preamble_only(bool u_gs, bool u_date, bool u_lz4, bool u_json, bool u_regex) {
+std::string Codegen::generate_preamble_only(bool u_gs, bool u_date, bool u_lz4, bool u_json, bool u_regex, bool u_spill) {
     uses_gs_ = u_gs;
     uses_date_ = u_date;
     uses_str_lz4_ = u_lz4;
     uses_json_ = u_json;
     uses_regex_ = u_regex;
+    uses_spill_ = u_spill;
     emit_headers_and_runtime();
     return out_.str();
 }
@@ -158,6 +159,17 @@ struct timespec ts{};
 return static_cast<double>(ts.tv_sec) * 1000.0 + static_cast<double>(ts.tv_nsec) * 1e-6;
 }
 
+static volatile uint32_t* g_warp_cancel_ptr = nullptr;
+static inline bool warp_is_cancelled() {
+    return g_warp_cancel_ptr && __atomic_load_n(g_warp_cancel_ptr, __ATOMIC_ACQUIRE) != 0U;
+}
+#define WARP_CANCELLED() warp_is_cancelled()
+static void warp_init_cancel_fd(int fd) {
+    if (fd < 0) return;
+    void* p = ::mmap(nullptr, 64, PROT_READ, MAP_SHARED, fd, 0);
+    if (p != MAP_FAILED) g_warp_cancel_ptr = static_cast<volatile uint32_t*>(p);
+}
+
 static inline unsigned warp_hw_threads() {
 long n = ::sysconf(_SC_NPROCESSORS_ONLN);
 return (n > 0 && n <= 256) ? static_cast<unsigned>(n) : 8U;
@@ -284,6 +296,37 @@ if (nbytes > 0) std::fwrite(data, 1, nbytes, f);
 std::fclose(f);
 }
 )";
+    if (uses_spill_) {
+        out_ << R"(#include <string>
+static std::atomic<int64_t> g_spill_bytes{0};
+static std::atomic<int32_t> g_spill_files{0};
+static uint64_t g_mem_limit = 0;
+static const char* g_spill_dir = "/tmp";
+
+static bool warp_spill_write_all(int fd, const void* buf, size_t nbytes) {
+    const auto* p = static_cast<const uint8_t*>(buf);
+    size_t off = 0;
+    while (off < nbytes) {
+        ssize_t n = ::write(fd, p + off, nbytes - off);
+        if (n <= 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    g_spill_bytes.fetch_add(static_cast<int64_t>(nbytes), std::memory_order_relaxed);
+    return true;
+}
+
+static size_t warp_spill_read_some(int fd, void* buf, size_t nbytes) {
+    auto* p = static_cast<uint8_t*>(buf);
+    size_t off = 0;
+    while (off < nbytes) {
+        ssize_t n = ::read(fd, p + off, nbytes - off);
+        if (n <= 0) break;
+        off += static_cast<size_t>(n);
+    }
+    return off;
+}
+)";
+    }
     if (uses_date_) {
         out_ << R"(
 static inline void warp_civil_from_days(int32_t z, int32_t& y, uint32_t& m, uint32_t& d) {
@@ -1519,6 +1562,15 @@ void Codegen::emit_output_row_struct() {
     out_ << "\n";
 }
 
+bool Codegen::can_spill_external_sort() const {
+    if (p_.memory_limit_bytes == 0 || p_.order_by.empty()) return false;
+    if (p_.limit.has_value() && (*p_.limit + p_.offset) <= 4096) return false;
+    for (const auto& oc : p_.outputs) {
+        if (oc.expr->dtype == WarpType::GERMAN_STRING) return false;
+    }
+    return true;
+}
+
 void Codegen::emit_post_sort_limit() {
     if (p_.distinct) {
         out_ << R"(    {
@@ -1547,6 +1599,81 @@ void Codegen::emit_post_sort_limit() {
                  << "            }\n        }\n"
                  << "        std::sort(heap.begin(), heap.end(), cmp); rows.swap(heap);\n"
                  << "    } else { std::sort(rows.begin(), rows.end(), OutputRowLess{}); }\n";
+        } else if (can_spill_external_sort()) {
+            out_ << R"(    {
+        size_t run_cap = std::max<size_t>(4096ULL, (g_mem_limit / 4ULL) / (sizeof(OutputRow) + 1ULL));
+        if (g_mem_limit > 0 && rows.size() > run_cap) {
+            OutputRowLess cmp{};
+            std::vector<std::string> run_paths;
+            long pid_v = static_cast<long>(::getpid());
+            size_t total_n = rows.size();
+            for (size_t off = 0, ridx = 0; off < total_n; off += run_cap, ++ridx) {
+                if (WARP_CANCELLED()) break;
+                size_t cnt = std::min(run_cap, total_n - off);
+                std::sort(rows.begin() + static_cast<ptrdiff_t>(off), rows.begin() + static_cast<ptrdiff_t>(off + cnt), cmp);
+                char rpath[1024];
+                std::snprintf(rpath, sizeof(rpath), "%s/warp_sort_%ld_%zu.spill", g_spill_dir, pid_v, ridx);
+                int fd = ::open(rpath, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+                if (fd >= 0) {
+                    warp_spill_write_all(fd, rows.data() + off, cnt * sizeof(OutputRow));
+                    ::close(fd);
+                    g_spill_files.fetch_add(1, std::memory_order_relaxed);
+                    run_paths.emplace_back(rpath);
+                }
+            }
+            std::vector<OutputRow>().swap(rows);
+            struct RunReader {
+                int fd = -1;
+                std::vector<OutputRow> buf;
+                size_t pos = 0;
+                size_t len = 0;
+                bool refill() {
+                    size_t got = warp_spill_read_some(fd, buf.data(), buf.size() * sizeof(OutputRow));
+                    len = got / sizeof(OutputRow);
+                    pos = 0;
+                    return len > 0;
+                }
+            };
+            size_t nr = run_paths.size();
+            std::vector<RunReader> readers(nr);
+            struct HeapNode { OutputRow row; size_t ridx; };
+            struct HeapCmp {
+                OutputRowLess less{};
+                bool operator()(const HeapNode& a, const HeapNode& b) const { return less(b.row, a.row); }
+            };
+            std::vector<HeapNode> heap;
+            heap.reserve(nr);
+            for (size_t r = 0; r < nr; ++r) {
+                readers[r].fd = ::open(run_paths[r].c_str(), O_RDONLY);
+                readers[r].buf.resize(4096);
+                if (readers[r].fd >= 0 && readers[r].refill()) {
+                    heap.push_back({readers[r].buf[readers[r].pos++], r});
+                }
+            }
+            HeapCmp hcmp{};
+            std::make_heap(heap.begin(), heap.end(), hcmp);
+            rows.reserve(total_n);
+            while (!heap.empty()) {
+                if (WARP_CANCELLED()) break;
+                std::pop_heap(heap.begin(), heap.end(), hcmp);
+                HeapNode top = heap.back();
+                heap.pop_back();
+                rows.push_back(top.row);
+                auto& rr = readers[top.ridx];
+                if (rr.pos < rr.len || rr.refill()) {
+                    heap.push_back({rr.buf[rr.pos++], top.ridx});
+                    std::push_heap(heap.begin(), heap.end(), hcmp);
+                }
+            }
+            for (size_t r = 0; r < nr; ++r) {
+                if (readers[r].fd >= 0) ::close(readers[r].fd);
+                ::unlink(run_paths[r].c_str());
+            }
+        } else {
+            std::sort(rows.begin(), rows.end(), OutputRowLess{});
+        }
+    }
+)";
         } else {
             out_ << "    std::sort(rows.begin(), rows.end(), OutputRowLess{});\n";
         }
@@ -1668,10 +1795,14 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                  << "; write_bin_file(out_dir, \"out_" << vi << ".valid.bin\", vb.data(), n_out); }\n";
         }
     }
-    out_ << "        char mpath[1024]; std::snprintf(mpath, sizeof(mpath), \"%s/result.meta.json\", out_dir);\n"
-         << "        FILE* mf = std::fopen(mpath, \"wb\");\n"
-         << "        if (mf) { std::fprintf(mf, \"{\\\"num_rows\\\": %zu, \\\"exec_ms\\\": %.4f}\\n\", n_out, exec_ms); std::fclose(mf); }\n"
-         << "    } else {\n";
+        out_ << "        char mpath[1024]; std::snprintf(mpath, sizeof(mpath), \"%s/result.meta.json\", out_dir);\n"
+             << "        FILE* mf = std::fopen(mpath, \"wb\");\n";
+        if (uses_spill_) {
+            out_ << "        if (mf) { std::fprintf(mf, \"{\\\"num_rows\\\": %zu, \\\"exec_ms\\\": %.4f, \\\"spilled_bytes\\\": %lld, \\\"spill_files\\\": %d}\\n\", n_out, exec_ms, static_cast<long long>(g_spill_bytes.load(std::memory_order_relaxed)), g_spill_files.load(std::memory_order_relaxed)); std::fclose(mf); }\n";
+        } else {
+            out_ << "        if (mf) { std::fprintf(mf, \"{\\\"num_rows\\\": %zu, \\\"exec_ms\\\": %.4f}\\n\", n_out, exec_ms); std::fclose(mf); }\n";
+        }
+        out_ << "    } else {\n";
     std::string hdr;
     for (size_t vi = 0; vi < visible_out_indices_.size(); ++vi) {
         if (vi) hdr += ",";
@@ -1765,8 +1896,13 @@ void Codegen::emit_main() {
     out_ << "        else if (std::strcmp(argv[a], \"--out-dir\") == 0 && a + 1 < argc) out_dir = argv[++a];\n"
          << "        else if (std::strcmp(argv[a], \"--rg-file\") == 0 && a + 1 < argc) rg_file = argv[++a];\n"
          << "        else if (std::strcmp(argv[a], \"--threads\") == 0 && a + 1 < argc) nthreads = static_cast<unsigned>(std::strtoul(argv[++a], nullptr, 10));\n"
+         << "        else if (std::strcmp(argv[a], \"--cancel-fd\") == 0 && a + 1 < argc) warp_init_cancel_fd(static_cast<int>(std::strtol(argv[++a], nullptr, 10)));\n"
          << "        else if (std::strcmp(argv[a], \"--quiet\") == 0) quiet = true;\n"
          << "        else if (std::strcmp(argv[a], \"--serve\") == 0) serve_mode = true;\n";
+    if (uses_spill_) {
+        out_ << "        else if (std::strcmp(argv[a], \"--mem-limit\") == 0 && a + 1 < argc) g_mem_limit = static_cast<uint64_t>(std::strtoull(argv[++a], nullptr, 10));\n"
+             << "        else if (std::strcmp(argv[a], \"--spill-dir\") == 0 && a + 1 < argc) g_spill_dir = argv[++a];\n";
+    }
     for (const auto& kv : p_.params) {
         if (kv.second == WarpType::GERMAN_STRING) {
             out_ << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) param_" << kv.first << " = gs_from_cstr(argv[++a]);\n";
@@ -1820,9 +1956,18 @@ void Codegen::emit_main() {
                 out_ << "    const uint8_t* __restrict " << pfx << "_v = static_cast<const uint8_t*>(" << pfx << "_mv.ptr);\n";
             }
         }
+        if (s == 0 && !stbl->tombstone_file.empty()) {
+            out_ << "    MmapBuf s0_tomb_mb; std::snprintf(fpath, sizeof(fpath), \"%s/" << stbl->tombstone_file << "\", t_dirs[0]); s0_tomb_mb.open_ro(fpath);\n";
+            out_ << "    const uint64_t* __restrict s0_tomb = static_cast<const uint64_t*>(s0_tomb_mb.ptr);\n";
+        }
     }
 
     out_ << "    auto run_once = [&]() {\n";
+    if (uses_spill_) {
+        out_ << "    if (g_mem_limit == 0) g_mem_limit = " << p_.memory_limit_bytes << "ULL;\n"
+             << "    g_spill_bytes.store(0, std::memory_order_relaxed);\n"
+             << "    g_spill_files.store(0, std::memory_order_relaxed);\n";
+    }
     if (bake_static_rgs_ && p_.zone_maps.pruned_row_groups > 0 && p_.params.empty()) {
         if (p_.zone_maps.active_rg_indices.empty()) {
             out_ << "    std::vector<int32_t> active_rgs;\n";
@@ -1877,9 +2022,9 @@ void Codegen::emit_main() {
         for (int32_t ls : lslots) out_ << "    lzc.rows_" << ls << " = t_rows[" << ls << "];\n";
     }
     out_ << "    double exec_ms = warp_now_ms() - t_exec_start;\n"
-         << "    write_output_rows(rows, out_dir, quiet, exec_ms, nthreads" << (lazy_out_lz4_cols_.empty() ? "" : ", lzc") << ");\n";
+         << "    if (!WARP_CANCELLED()) write_output_rows(rows, out_dir, quiet, exec_ms, nthreads" << (lazy_out_lz4_cols_.empty() ? "" : ", lzc") << ");\n";
     out_ << "    };\n"
-         << "    if (!serve_mode) { run_once(); std::fflush(nullptr); _exit(0); }\n"
+         << "    if (!serve_mode) { run_once(); std::fflush(nullptr); _exit(WARP_CANCELLED() ? 130 : 0); }\n"
          << "    char req_line[8192];\n"
          << "    while (std::fgets(req_line, sizeof(req_line), stdin)) {\n"
          << "        size_t rlen = std::strlen(req_line);\n"
@@ -1903,7 +2048,9 @@ void Codegen::emit_main() {
             out_ << "        if (nf > " << fidx << ") param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(std::strtoll(fields[" << fidx << "], nullptr, 10));\n";
         }
     }
-    out_ << "        run_once();\n        std::fputs(\"OK\\n\", stdout); std::fflush(stdout);\n    }\n"
+    out_ << "        run_once();\n"
+         << "        if (WARP_CANCELLED()) std::fputs(\"CANCELLED\\n\", stdout); else std::fputs(\"OK\\n\", stdout);\n"
+         << "        std::fflush(stdout);\n    }\n"
          << "    std::fflush(nullptr); _exit(0);\n}\n";
 }
 

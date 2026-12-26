@@ -67,7 +67,22 @@ int32_t Codegen::prefetch_target_join() const {
     return -1;
 }
 
+bool Codegen::use_grace_spill_join() const {
+    if (p_.memory_limit_bytes == 0 || p_.joins.size() != 1 || p_.has_windows || p_.witness.enabled ||
+        has_late_build_inverted() || is_inverted_semi()) {
+        return false;
+    }
+    const auto& js = p_.joins[0];
+    if (js.join_type != "INNER" && js.join_type != "LEFT") return false;
+    if (js.key_types.size() != 1 || js.key_types[0] == WarpType::GERMAN_STRING) return false;
+    if (!js.build_table || js.build_table->num_rows <= 0) return false;
+    // Trigger 64-partition Grace spill whenever estimated hash table exceeds 1/8 of memory_limit
+    return static_cast<uint64_t>(js.build_table->num_rows) * 24ULL > (p_.memory_limit_bytes / 8ULL);
+}
+
 bool Codegen::can_use_prefetch_batch_probe() const {
+    if (use_grace_spill_join()) return false;
+    if (!p_.probe_table->tombstone_file.empty()) return false;
     return prefetch_target_join() >= 0;
 }
 
@@ -779,6 +794,143 @@ void Codegen::emit_join_builds() {
              << "        for (size_t pid = 0; pid < 64ULL; ++pid) {\n"
              << "            const auto& pt = jht_0.parts[pid];\n"
              << "            for (size_t c = 0; c < pt.row_ids.size(); ++c) if (pt.matched[c].load(std::memory_order_relaxed)) semi_matched_rows.push_back(pt.row_ids[c]);\n"
+             << "        }\n"
+             << "    }\n";
+        return;
+    }
+
+    if (use_grace_spill_join()) {
+        const auto& js = p_.joins[0];
+        std::string kt = cpp_type_name(js.key_types[0]);
+        out_ << "    struct GraceRec { " << kt << " key; int32_t row_id; };\n"
+             << "    struct GraceState {\n"
+             << "        std::string b_paths[64];\n"
+             << "        std::string p_paths[64];\n"
+             << "        int64_t b_counts[64] = {};\n"
+             << "        int64_t p_counts[64] = {};\n"
+             << "        std::atomic<size_t> next_p{0};\n"
+             << "    } grace_st{};\n"
+             << "    {\n"
+             << "        long pid_v = static_cast<long>(::getpid());\n"
+             << "        int b_fds[64]; int p_fds[64];\n"
+             << "        pthread_mutex_t b_mtx[64]; pthread_mutex_t p_mtx[64];\n"
+             << "        for (size_t p = 0; p < 64ULL; ++p) {\n"
+             << "            char bp[1024], pp[1024];\n"
+             << "            std::snprintf(bp, sizeof(bp), \"%s/warp_ghjb_%ld_%zu.spill\", g_spill_dir, pid_v, p);\n"
+             << "            std::snprintf(pp, sizeof(pp), \"%s/warp_ghjp_%ld_%zu.spill\", g_spill_dir, pid_v, p);\n"
+             << "            grace_st.b_paths[p] = bp; grace_st.p_paths[p] = pp;\n"
+             << "            b_fds[p] = ::open(bp, O_CREAT | O_WRONLY | O_TRUNC, 0600);\n"
+             << "            p_fds[p] = ::open(pp, O_CREAT | O_WRONLY | O_TRUNC, 0600);\n"
+             << "            if (b_fds[p] >= 0) g_spill_files.fetch_add(1, std::memory_order_relaxed);\n"
+             << "            if (p_fds[p] >= 0) g_spill_files.fetch_add(1, std::memory_order_relaxed);\n"
+             << "            ::pthread_mutex_init(&b_mtx[p], nullptr); ::pthread_mutex_init(&p_mtx[p], nullptr);\n"
+             << "        }\n"
+             << "        unsigned bt = (nthreads > 1) ? nthreads : 1U;\n"
+             << "        auto part_b = [&](unsigned tid) {\n"
+             << "            std::vector<GraceRec> buf[64];\n"
+             << "            for (size_t p = 0; p < 64ULL; ++p) buf[p].reserve(2048);\n"
+             << "            int64_t rlo = (t_rows[1] * static_cast<int64_t>(tid)) / static_cast<int64_t>(bt);\n"
+             << "            int64_t rhi = (t_rows[1] * static_cast<int64_t>(tid + 1)) / static_cast<int64_t>(bt);\n"
+             << "            for (int64_t r_1 = rlo; r_1 < rhi; ++r_1) {\n"
+             << "                if ((r_1 & 65535LL) == 0 && WARP_CANCELLED()) break;\n";
+        if (js.build_filter) {
+            std::vector<std::string> bf;
+            auto [bv, bok] = emit_expr(js.build_filter, bf, "0", "st", "gk", "wr", nullptr, false, 1, "r_1");
+            for (const auto& s : bf) out_ << "                " << s << "\n";
+            out_ << "                if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
+        }
+        {
+            std::vector<std::string> bk;
+            auto [kv, kok] = emit_expr(js.build_keys[0], bk, "0", "st", "gk", "wr", nullptr, false, 1, "r_1");
+            for (const auto& s : bk) out_ << "                " << s << "\n";
+            if (kok != "true") out_ << "                if (!(" << kok << ")) continue;\n";
+            out_ << "                " << kt << " _gk = static_cast<" << kt << ">(" << kv << ");\n"
+                 << "                uint64_t _gh = warp_mix64(static_cast<uint64_t>(_gk));\n"
+                 << "                size_t _gp = static_cast<size_t>(_gh >> 58);\n"
+                 << "                buf[_gp].push_back({_gk, static_cast<int32_t>(r_1)});\n"
+                 << "                if (buf[_gp].size() >= 2048ULL) {\n"
+                 << "                    ::pthread_mutex_lock(&b_mtx[_gp]);\n"
+                 << "                    warp_spill_write_all(b_fds[_gp], buf[_gp].data(), buf[_gp].size() * sizeof(GraceRec));\n"
+                 << "                    grace_st.b_counts[_gp] += static_cast<int64_t>(buf[_gp].size());\n"
+                 << "                    ::pthread_mutex_unlock(&b_mtx[_gp]);\n"
+                 << "                    buf[_gp].clear();\n"
+                 << "                }\n";
+        }
+        out_ << "            }\n"
+             << "            for (size_t p = 0; p < 64ULL; ++p) {\n"
+             << "                if (!buf[p].empty()) {\n"
+             << "                    ::pthread_mutex_lock(&b_mtx[p]);\n"
+             << "                    warp_spill_write_all(b_fds[p], buf[p].data(), buf[p].size() * sizeof(GraceRec));\n"
+             << "                    grace_st.b_counts[p] += static_cast<int64_t>(buf[p].size());\n"
+             << "                    ::pthread_mutex_unlock(&b_mtx[p]);\n"
+             << "                }\n"
+             << "            }\n"
+             << "        };\n"
+             << "        warp_parallel(bt, part_b);\n"
+             << "        std::atomic<size_t> gp_rg{0};\n"
+             << "        auto part_p = [&](unsigned) {\n"
+             << "            std::vector<GraceRec> buf[64];\n"
+             << "            for (size_t p = 0; p < 64ULL; ++p) buf[p].reserve(2048);\n"
+             << "            for (;;) {\n"
+             << "                if (WARP_CANCELLED()) break;\n"
+             << "                size_t pos = gp_rg.fetch_add(1, std::memory_order_relaxed);\n"
+             << "                if (pos >= active_rgs.size()) break;\n"
+             << "                int64_t lo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"
+             << "                int64_t hi = std::min(t_rows[0], lo + rg_size);\n"
+             << "                for (int64_t i = lo; i < hi; ++i) {\n";
+        if (!p_.probe_table->tombstone_file.empty()) {
+            out_ << "                    if ((s0_tomb[i >> 6] >> (i & 63)) & 1ULL) continue;\n";
+        }
+        if (p_.probe_filter) {
+            std::vector<std::string> pf;
+            auto [pv, pok] = emit_expr(p_.probe_filter, pf);
+            for (const auto& s : pf) out_ << "                    " << s << "\n";
+            out_ << "                    if (!((" << pok << ") && ((" << pv << ") != 0))) continue;\n";
+        }
+        {
+            std::vector<std::string> pk;
+            auto [kv, kok] = emit_expr(js.probe_keys[0], pk);
+            for (const auto& s : pk) out_ << "                    " << s << "\n";
+            if (kok != "true") {
+                if (js.join_type == "LEFT") {
+                    out_ << "                    " << kt << " _gk = (" << kok << ") ? static_cast<" << kt << ">(" << kv << ") : static_cast<" << kt << ">(0);\n"
+                         << "                    uint64_t _gh = (" << kok << ") ? warp_mix64(static_cast<uint64_t>(_gk)) : 0ULL;\n";
+                } else {
+                    out_ << "                    if (!(" << kok << ")) continue;\n"
+                         << "                    " << kt << " _gk = static_cast<" << kt << ">(" << kv << ");\n"
+                         << "                    uint64_t _gh = warp_mix64(static_cast<uint64_t>(_gk));\n";
+                }
+            } else {
+                out_ << "                    " << kt << " _gk = static_cast<" << kt << ">(" << kv << ");\n"
+                     << "                    uint64_t _gh = warp_mix64(static_cast<uint64_t>(_gk));\n";
+            }
+            out_ << "                    size_t _gp = static_cast<size_t>(_gh >> 58);\n"
+                 << "                    buf[_gp].push_back({_gk, static_cast<int32_t>(i)});\n"
+                 << "                    if (buf[_gp].size() >= 2048ULL) {\n"
+                 << "                        ::pthread_mutex_lock(&p_mtx[_gp]);\n"
+                 << "                        warp_spill_write_all(p_fds[_gp], buf[_gp].data(), buf[_gp].size() * sizeof(GraceRec));\n"
+                 << "                        grace_st.p_counts[_gp] += static_cast<int64_t>(buf[_gp].size());\n"
+                 << "                        ::pthread_mutex_unlock(&p_mtx[_gp]);\n"
+                 << "                        buf[_gp].clear();\n"
+                 << "                    }\n";
+        }
+        out_ << "                }\n"
+             << "            }\n"
+             << "            for (size_t p = 0; p < 64ULL; ++p) {\n"
+             << "                if (!buf[p].empty()) {\n"
+             << "                    ::pthread_mutex_lock(&p_mtx[p]);\n"
+             << "                    warp_spill_write_all(p_fds[p], buf[p].data(), buf[p].size() * sizeof(GraceRec));\n"
+             << "                    grace_st.p_counts[p] += static_cast<int64_t>(buf[p].size());\n"
+             << "                    ::pthread_mutex_unlock(&p_mtx[p]);\n"
+             << "                }\n"
+             << "            }\n"
+             << "        };\n"
+             << "        warp_parallel(bt, part_p);\n"
+             << "        for (size_t p = 0; p < 64ULL; ++p) {\n"
+             << "            if (b_fds[p] >= 0) ::close(b_fds[p]);\n"
+             << "            if (p_fds[p] >= 0) ::close(p_fds[p]);\n"
+             << "            ::pthread_mutex_destroy(&b_mtx[p]);\n"
+             << "            ::pthread_mutex_destroy(&p_mtx[p]);\n"
              << "        }\n"
              << "    }\n";
         return;
@@ -1730,6 +1882,9 @@ void Codegen::emit_probe_pipeline(const std::vector<std::string>& leaf_body, con
         for (const auto& s : leaf_body) out_ << ind << s << "\n";
         return;
     }
+    if (!p_.probe_table->tombstone_file.empty()) {
+        out_ << ind << "if ((s0_tomb[i >> 6] >> (i & 63)) & 1ULL) continue;\n";
+    }
     // Check fast-path fusion for probe_filter + join 0 (Perfect Hash Join or Bloom)
     bool fused_j0 = false;
     if (!p_.joins.empty() && !(witness_collecting_ && join_handled_by_witness(0)) &&
@@ -2167,6 +2322,7 @@ void Codegen::emit_prefetch_batch_rg_loop(const std::vector<std::string>& body, 
 }
 
 bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const std::string& ind) {
+    if (!p_.probe_table->tombstone_file.empty()) return false;
     if (!p_.joins.empty() || !p_.probe_filter || p_.probe_filter->nullable || !probe_stream_lz4_cols_.empty()) {
         return false;
     }
@@ -2376,6 +2532,102 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
 }
 
 void Codegen::emit_morsel_scan(const std::vector<std::string>& body, bool bind_rg_out_vec) {
+    if (use_grace_spill_join()) {
+        const auto& js = p_.joins[0];
+        std::string kt = cpp_type_name(js.key_types[0]);
+        if (bind_rg_out_vec) out_ << "        auto& out_vec = rg_rows[tid];\n";
+        out_ << "        unsigned g_max_t = static_cast<unsigned>(std::max<uint64_t>(1ULL, std::min<uint64_t>(nthreads, g_mem_limit / (16ULL * 1024ULL * 1024ULL) + 1ULL)));\n"
+             << "        if (tid >= g_max_t) return;\n"
+             << "        std::vector<GraceRec> pchunk(16384);\n"
+             << "        for (;;) {\n"
+             << "            if (WARP_CANCELLED()) break;\n"
+             << "            size_t pid = grace_st.next_p.fetch_add(1, std::memory_order_relaxed);\n"
+             << "            if (pid >= 64ULL) break;\n"
+             << "            int64_t bc = grace_st.b_counts[pid];\n"
+             << "            int64_t pc = grace_st.p_counts[pid];\n"
+             << "            if (pc == 0 || (bc == 0 && " << (js.join_type == "LEFT" ? "false" : "true") << ")) {\n"
+             << "                ::unlink(grace_st.b_paths[pid].c_str()); ::unlink(grace_st.p_paths[pid].c_str());\n"
+             << "                continue;\n"
+             << "            }\n"
+             << "            size_t cap = 64ULL; while (cap < static_cast<size_t>(bc) * 2ULL + 16ULL) cap <<= 1;\n"
+             << "            size_t mask = cap - 1ULL;\n"
+             << "            std::vector<int32_t> buckets(cap, -1);\n"
+             << "            std::vector<" << kt << "> b_keys; b_keys.reserve(static_cast<size_t>(bc));\n"
+             << "            std::vector<int32_t> b_rids; b_rids.reserve(static_cast<size_t>(bc));\n"
+             << "            std::vector<int32_t> b_next; b_next.reserve(static_cast<size_t>(bc));\n"
+             << "            if (bc > 0) {\n"
+             << "                int bfd = ::open(grace_st.b_paths[pid].c_str(), O_RDONLY);\n"
+             << "                if (bfd >= 0) {\n"
+             << "                    std::vector<GraceRec> bbuf(static_cast<size_t>(bc));\n"
+             << "                    size_t got = warp_spill_read_some(bfd, bbuf.data(), bbuf.size() * sizeof(GraceRec));\n"
+             << "                    ::close(bfd);\n"
+             << "                    size_t bn = got / sizeof(GraceRec);\n"
+             << "                    for (size_t k = 0; k < bn; ++k) {\n"
+             << "                        uint64_t h = warp_mix64(static_cast<uint64_t>(bbuf[k].key));\n"
+             << "                        size_t sl = static_cast<size_t>(h) & mask;\n"
+             << "                        int32_t idx = static_cast<int32_t>(b_keys.size());\n"
+             << "                        b_keys.push_back(bbuf[k].key); b_rids.push_back(bbuf[k].row_id); b_next.push_back(buckets[sl]);\n"
+             << "                        buckets[sl] = idx;\n"
+             << "                    }\n"
+             << "                }\n"
+             << "            }\n"
+             << "            int pfd = ::open(grace_st.p_paths[pid].c_str(), O_RDONLY);\n"
+             << "            if (pfd >= 0) {\n"
+             << "                for (;;) {\n"
+             << "                    if (WARP_CANCELLED()) break;\n"
+             << "                    size_t got = warp_spill_read_some(pfd, pchunk.data(), pchunk.size() * sizeof(GraceRec));\n"
+             << "                    size_t pn = got / sizeof(GraceRec);\n"
+             << "                    if (pn == 0) break;\n"
+             << "                    for (size_t k = 0; k < pn; ++k) {\n"
+             << "                        [[maybe_unused]] int64_t i = static_cast<int64_t>(pchunk[k].row_id);\n"
+             << "                        " << kt << " _pk = pchunk[k].key;\n"
+             << "                        uint64_t _ph = warp_mix64(static_cast<uint64_t>(_pk));\n"
+             << "                        int32_t cur = buckets[static_cast<size_t>(_ph) & mask];\n"
+             << "                        bool matched_any = false;\n"
+             << "                        while (cur >= 0) {\n"
+             << "                            if (b_keys[static_cast<size_t>(cur)] == _pk) {\n"
+             << "                                [[maybe_unused]] int64_t r_1 = static_cast<int64_t>(b_rids[static_cast<size_t>(cur)]);\n";
+        if (js.post_filter) {
+            std::vector<std::string> pjs;
+            auto [pjv, pjok] = emit_expr(js.post_filter, pjs);
+            for (const auto& s : pjs) out_ << "                                " << s << "\n";
+            out_ << "                                if (!((" << pjok << ") && ((" << pjv << ") != 0))) { cur = b_next[static_cast<size_t>(cur)]; continue; }\n";
+        }
+        out_ << "                                matched_any = true;\n";
+        if (p_.post_join_filter) {
+            std::vector<std::string> pj;
+            auto [pv, pok] = emit_expr(p_.post_join_filter, pj);
+            for (const auto& s : pj) out_ << "                                " << s << "\n";
+            out_ << "                                if (!((" << pok << ") && ((" << pv << ") != 0))) { cur = b_next[static_cast<size_t>(cur)]; continue; }\n";
+        }
+        for (const auto& s : body) out_ << "                                " << s << "\n";
+        out_ << "                            }\n"
+             << "                            cur = b_next[static_cast<size_t>(cur)];\n"
+             << "                        }\n";
+        if (js.join_type == "LEFT") {
+            out_ << "                        if (!matched_any) {\n"
+                 << "                            [[maybe_unused]] int64_t r_1 = -1;\n";
+            if (p_.post_join_filter) {
+                std::vector<std::string> pj;
+                auto [pv, pok] = emit_expr(p_.post_join_filter, pj);
+                for (const auto& s : pj) out_ << "                            " << s << "\n";
+                out_ << "                            if ((" << pok << ") && ((" << pv << ") != 0)) {\n";
+                for (const auto& s : body) out_ << "                                " << s << "\n";
+                out_ << "                            }\n";
+            } else {
+                for (const auto& s : body) out_ << "                            " << s << "\n";
+            }
+            out_ << "                        }\n";
+        }
+        out_ << "                    }\n"
+             << "                }\n"
+             << "                ::close(pfd);\n"
+             << "            }\n"
+             << "            ::unlink(grace_st.b_paths[pid].c_str());\n"
+             << "            ::unlink(grace_st.p_paths[pid].c_str());\n"
+             << "        }\n";
+        return;
+    }
     if (p_.witness.enabled) {
         auto active_in = witness_active_inners();
         if (bind_rg_out_vec) out_ << "        auto& out_vec = rg_rows[tid];\n";
@@ -2460,6 +2712,7 @@ void Codegen::emit_morsel_scan(const std::vector<std::string>& body, bool bind_r
         return;
     }
     out_ << "        for (;;) {\n"
+         << "            if (WARP_CANCELLED()) break;\n"
          << "            size_t pos = next_rg.fetch_add(1, std::memory_order_relaxed);\n"
          << "            if (pos >= active_rgs.size()) break;\n"
          << "            int64_t lo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"

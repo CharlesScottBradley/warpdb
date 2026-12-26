@@ -257,6 +257,161 @@ public:
             expect(TokKind::Eof);
             return out;
         }
+        if (check_kw("INSERT")) {
+            next();
+            expect_kw("INTO");
+            out.kind = ParsedStmt::Kind::Insert;
+            out.insert_stmt.table_name = parse_ident_name();
+            if (match(TokKind::LParen)) {
+                do {
+                    out.insert_stmt.col_names.push_back(parse_ident_name());
+                } while (match(TokKind::Comma));
+                expect(TokKind::RParen);
+            }
+            if (match_kw("VALUES")) {
+                do {
+                    expect(TokKind::LParen);
+                    std::vector<ExprAstPtr> row;
+                    do {
+                        row.push_back(parse_expr());
+                    } while (match(TokKind::Comma));
+                    expect(TokKind::RParen);
+                    out.insert_stmt.values_rows.push_back(std::move(row));
+                } while (match(TokKind::Comma));
+            } else {
+                out.insert_stmt.query = parse_query();
+            }
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
+        if (check_kw("DELETE")) {
+            next();
+            expect_kw("FROM");
+            out.kind = ParsedStmt::Kind::Delete;
+            out.delete_stmt.table_name = parse_ident_name();
+            if (match_kw("WHERE")) {
+                out.delete_stmt.where_expr = parse_expr();
+            }
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
+        if (check_kw("UPDATE")) {
+            next();
+            out.kind = ParsedStmt::Kind::Update;
+            out.update_stmt.table_name = parse_ident_name();
+            expect_kw("SET");
+            do {
+                std::string cname = parse_ident_name();
+                expect(TokKind::Eq);
+                ExprAstPtr val = parse_expr();
+                out.update_stmt.assignments.emplace_back(std::move(cname), std::move(val));
+            } while (match(TokKind::Comma));
+            if (match_kw("WHERE")) {
+                out.update_stmt.where_expr = parse_expr();
+            }
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
+        if (check_kw("ALTER")) {
+            next();
+            expect_kw("TABLE");
+            out.kind = ParsedStmt::Kind::AlterTable;
+            out.alter_stmt.table_name = parse_ident_name();
+            if (match_kw("ADD")) {
+                match_kw("COLUMN");
+                if (match_kw("IF")) { expect_kw("NOT"); expect_kw("EXISTS"); out.alter_stmt.if_exists_or_not_exists = true; }
+                out.alter_stmt.action = AlterTableStmt::Action::AddColumn;
+                out.alter_stmt.col_def = parse_column_def();
+            } else if (match_kw("DROP")) {
+                match_kw("COLUMN");
+                if (match_kw("IF")) { expect_kw("EXISTS"); out.alter_stmt.if_exists_or_not_exists = true; }
+                out.alter_stmt.action = AlterTableStmt::Action::DropColumn;
+                out.alter_stmt.old_name = parse_ident_name();
+            } else if (match_kw("RENAME")) {
+                if (match_kw("TO")) {
+                    out.alter_stmt.action = AlterTableStmt::Action::RenameTable;
+                    out.alter_stmt.new_name = parse_ident_name();
+                } else {
+                    match_kw("COLUMN");
+                    out.alter_stmt.action = AlterTableStmt::Action::RenameColumn;
+                    out.alter_stmt.old_name = parse_ident_name();
+                    expect_kw("TO");
+                    out.alter_stmt.new_name = parse_ident_name();
+                }
+            } else {
+                err("Expected ADD, DROP, or RENAME after ALTER TABLE");
+            }
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
+        if (check_kw("TRUNCATE")) {
+            next();
+            match_kw("TABLE");
+            out.kind = ParsedStmt::Kind::TruncateTable;
+            out.target_name = parse_ident_name();
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
+        if (check_kw("VACUUM")) {
+            next();
+            out.kind = ParsedStmt::Kind::Vacuum;
+            if (!check(TokKind::Eof) && !check(TokKind::Semicolon) && !check_kw("ORDER")) {
+                out.vacuum_stmt.table_name = parse_ident_name();
+            }
+            if (match_kw("ORDER")) {
+                expect_kw("BY");
+                out.vacuum_stmt.order_by_col = parse_ident_name();
+                if (match_kw("DESC")) out.vacuum_stmt.desc = true;
+                else match_kw("ASC");
+            }
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
+        if (check_kw("CHECKPOINT")) {
+            next();
+            out.kind = ParsedStmt::Kind::Checkpoint;
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
+        if (check_kw("SET")) {
+            next();
+            out.kind = ParsedStmt::Kind::SetVar;
+            out.set_stmt.key = to_lower(parse_ident_name());
+            if (!match(TokKind::Eq)) expect_kw("TO");
+            if (check(TokKind::StrLit) || check(TokKind::IntLit) || check(TokKind::FloatLit) || check(TokKind::Ident)) {
+                out.set_stmt.value = next().text;
+            } else {
+                err("Expected value after SET " + out.set_stmt.key);
+            }
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
+        if (check_kw("PRAGMA")) {
+            next();
+            out.kind = ParsedStmt::Kind::Pragma;
+            out.pragma_stmt.name = to_lower(parse_ident_name());
+            if (match(TokKind::LParen)) {
+                if (check(TokKind::StrLit) || check(TokKind::IntLit) || check(TokKind::Ident)) {
+                    out.pragma_stmt.arg = next().text;
+                }
+                expect(TokKind::RParen);
+            } else if (match(TokKind::Eq)) {
+                if (check(TokKind::StrLit) || check(TokKind::IntLit) || check(TokKind::Ident)) {
+                    out.pragma_stmt.arg = next().text;
+                }
+            }
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
         if (check_kw("CREATE")) {
             size_t save = i_;
             next();
@@ -273,13 +428,21 @@ public:
                 return out;
             }
             if (match_kw("TABLE")) {
-                out.kind = ParsedStmt::Kind::CreateTableAs;
                 out.replace = repl;
                 out.temporary = temp;
                 if (match_kw("IF")) { expect_kw("NOT"); expect_kw("EXISTS"); out.if_exists_or_not_exists = true; }
                 out.target_name = parse_ident_name();
-                expect_kw("AS");
-                out.query = parse_query();
+                if (match(TokKind::LParen)) {
+                    out.kind = ParsedStmt::Kind::CreateTableDef;
+                    do {
+                        out.table_cols.push_back(parse_column_def());
+                    } while (match(TokKind::Comma));
+                    expect(TokKind::RParen);
+                } else {
+                    out.kind = ParsedStmt::Kind::CreateTableAs;
+                    expect_kw("AS");
+                    out.query = parse_query();
+                }
                 match(TokKind::Semicolon);
                 expect(TokKind::Eof);
                 return out;
@@ -399,6 +562,28 @@ private:
             if (out_scale) *out_scale = 3;
         }
         return t;
+    }
+
+    ColumnDefAst parse_column_def() {
+        ColumnDefAst cd;
+        cd.name = parse_ident_name();
+        cd.type_name = parse_type_name(&cd.decimal_precision, &cd.decimal_scale);
+        for (;;) {
+            if (match_kw("NOT")) {
+                expect_kw("NULL");
+                cd.not_null = true;
+            } else if (match_kw("NULL")) {
+                cd.not_null = false;
+            } else if (match_kw("PRIMARY")) {
+                expect_kw("KEY");
+                cd.not_null = true;
+            } else if (match_kw("DEFAULT")) {
+                cd.default_expr = parse_expr();
+            } else {
+                break;
+            }
+        }
+        return cd;
     }
 
     CreateUdfStmt parse_create_udf() {

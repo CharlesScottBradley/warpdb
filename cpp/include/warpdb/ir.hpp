@@ -225,6 +225,8 @@ struct QueryPlan {
     bool distinct = false;
     bool use_radix_agg = false;
     bool use_sorted_streaming_agg = false;
+    uint64_t memory_limit_bytes = 0;
+    std::string spill_dir;
 };
 
 struct DiskTableRef {
@@ -255,6 +257,8 @@ struct MultiStagePlan {
     std::vector<StageSpec> stages;
     std::map<int32_t, WarpType> params;
     ZoneMapStats root_zone_maps;
+    uint64_t memory_limit_bytes = 0;
+    std::string spill_dir;
 };
 
 }  // namespace warpdb

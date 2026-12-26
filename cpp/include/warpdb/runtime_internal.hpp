@@ -29,6 +29,7 @@
 #include "warpdb/parser.hpp"
 #include "warpdb/planner.hpp"
 #include "warpdb/runtime.hpp"
+#include "warpdb/v4_storage.hpp"
 
 extern char** environ;
 
@@ -76,7 +77,13 @@ public:
         std::fputc('\n', in_f_);
         std::fflush(in_f_);
         char resp[64] = {};
-        if (!std::fgets(resp, sizeof(resp), out_f_) || std::strncmp(resp, "OK", 2) != 0) {
+        if (!std::fgets(resp, sizeof(resp), out_f_)) {
+            throw std::runtime_error("WarpDB persistent worker returned error");
+        }
+        if (std::strncmp(resp, "CANCELLED", 9) == 0) {
+            throw std::runtime_error("Query cancelled");
+        }
+        if (std::strncmp(resp, "OK", 2) != 0) {
             throw std::runtime_error("WarpDB persistent worker returned error");
         }
     }

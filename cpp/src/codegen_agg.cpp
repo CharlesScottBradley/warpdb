@@ -3,6 +3,7 @@
 namespace warpdb::codegen_detail {
 
 bool Codegen::can_use_fast_4way_global_agg() const {
+    if (!p_.probe_table->tombstone_file.empty()) return false;
     if (!p_.is_aggregate || !p_.group_keys.empty() || !p_.joins.empty() || p_.has_windows || p_.aggregates.empty()) return false;
     for (const auto& a : p_.aggregates) {
         if (a.filter != nullptr) return false;
@@ -252,6 +253,7 @@ inline AggState& get_or_insert(const GroupKey& k, uint64_t h) {
 }
 
 bool Codegen::use_radix_rle() const {
+    if (p_.memory_limit_bytes > 0) return false;
     return p_.group_keys.size() == 1 && is_integer(std::get<1>(p_.group_keys[0])->dtype);
 }
 
@@ -416,6 +418,7 @@ void Codegen::emit_fast_4way_global_agg() {
         }
     }
     out_ << "        for (;;) {\n"
+         << "            if (WARP_CANCELLED()) break;\n"
          << "            size_t pos = next_rg.fetch_add(1, std::memory_order_relaxed);\n"
          << "            if (pos >= active_rgs.size()) break;\n"
          << "            int64_t lo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"
@@ -673,23 +676,22 @@ void Codegen::emit_dense_array_group_agg() {
         return 1;
     };
     bool use_sink = p_.joins.empty() && p_.probe_filter && is_branchless_safe(p_.probe_filter) &&
+                    p_.probe_table->tombstone_file.empty() &&
                     all_keys_bl && span <= 8192 && !has_cd && all_agg_bl &&
                     probe_stream_lz4_cols_.empty() && count_and_d(count_and_d, p_.probe_filter) < 3;
     uint64_t alloc_span = use_sink ? (span + 1) : span;
+
+    bool use_shared_atomic_i64 = (span >= 16384 && p_.joins.empty() && p_.aggregates.size() == 1 &&
+                                  p_.aggregates[0].func == "SUM" && p_.aggregates[0].filter == nullptr &&
+                                  p_.aggregates[0].arg && !p_.aggregates[0].arg->nullable &&
+                                  is_scaled_i128_agg(0) && scaled_agg_fits_i64_[0] != 0 &&
+                                  p_.fd_tracked_slots.empty());
 
     out_ << "    constexpr size_t kDenseSpan = " << span << "ULL;\n";
     for (size_t k = 0; k < nk; ++k) {
         out_ << "    constexpr int64_t kDenseLo_" << k << " = " << k_los[k] << "LL;\n";
         if (nk > 1 && k_strides[k] > 1) out_ << "    constexpr size_t kDenseStride_" << k << " = " << k_strides[k] << "ULL;\n";
     }
-    out_ << "    std::vector<std::vector<AggState>> d_aggs(nthreads);\n"
-         << "    std::vector<std::vector<uint8_t>> d_seen(nthreads);\n"
-         << "    for (unsigned t = 0; t < nthreads; ++t) { d_aggs[t].resize(" << alloc_span << "ULL); d_seen[t].assign(" << alloc_span << "ULL, 0); }\n"
-         << "    std::atomic<size_t> next_rg{0};\n"
-         << "    auto worker = [&](unsigned tid) {\n"
-         << "        AggState* __restrict my_a = d_aggs[tid].data();\n"
-         << "        uint8_t* __restrict my_s = d_seen[tid].data();\n";
-    emit_probe_lz4_decls("        ");
     auto emit_slot_expr = [&](std::vector<std::string>& stmts, bool branchless) -> std::string {
         std::string expr;
         for (size_t k = 0; k < nk; ++k) {
@@ -702,8 +704,84 @@ void Codegen::emit_dense_array_group_agg() {
         }
         return expr;
     };
+    auto emit_unpack_gk = [&](const std::string& ind) {
+        out_ << ind << "GroupKey gk{};\n";
+        if (nk == 1) {
+            const auto& g0 = std::get<1>(p_.group_keys[0]);
+            out_ << ind << "gk.k0 = static_cast<" << cpp_type_name(g0->dtype) << ">(kDenseLo_0 + static_cast<int64_t>(s));\n";
+        } else {
+            out_ << ind << "size_t _rem = s;\n";
+            for (size_t k = 0; k < nk; ++k) {
+                const auto& gk_ir = std::get<1>(p_.group_keys[k]);
+                if (k_strides[k] > 1) {
+                    out_ << ind << "gk.k" << k << " = static_cast<" << cpp_type_name(gk_ir->dtype)
+                         << ">(kDenseLo_" << k << " + static_cast<int64_t>(_rem / kDenseStride_" << k << ")); _rem %= kDenseStride_" << k << ";\n";
+                } else {
+                    out_ << ind << "gk.k" << k << " = static_cast<" << cpp_type_name(gk_ir->dtype)
+                         << ">(kDenseLo_" << k << " + static_cast<int64_t>(_rem));\n";
+                }
+            }
+        }
+    };
+
+    if (use_shared_atomic_i64) {
+        // Shared L2/L3-resident atomic int64_t accumulator + 1-bit seen bitset:
+        // shrinks 100K-slot working set by >80x vs per-thread __int128 tables and eliminates T-way merge.
+        out_ << "    std::vector<std::atomic<int64_t>> sh_sum(kDenseSpan);\n"
+             << "    constexpr size_t kSeenWords = (kDenseSpan + 63ULL) / 64ULL;\n"
+             << "    std::vector<std::atomic<uint64_t>> sh_seen(kSeenWords);\n"
+             << "    std::atomic<size_t> next_rg{0};\n"
+             << "    auto worker = [&](unsigned tid) {\n"
+             << "        (void)tid;\n";
+        emit_probe_lz4_decls("        ");
+        std::vector<std::string> body, ks;
+        std::string raw_slot = emit_slot_expr(ks, false);
+        for (const auto& s : ks) body.push_back(s);
+        body.push_back("size_t _slot = " + raw_slot + ";");
+        std::string sv = emit_scaled_i128_expr(p_.aggregates[0].arg, scaled_agg_scale_[0], body, "i", false);
+        body.push_back("sh_sum[_slot].fetch_add(static_cast<int64_t>(" + sv + "), std::memory_order_relaxed);");
+        body.push_back("uint64_t _sbit = 1ULL << (_slot & 63ULL);");
+        body.push_back("if ((sh_seen[_slot >> 6].load(std::memory_order_relaxed) & _sbit) == 0ULL) sh_seen[_slot >> 6].fetch_or(_sbit, std::memory_order_relaxed);");
+        emit_morsel_scan(body, false);
+        out_ << "    };\n";
+        emit_thread_launch();
+        out_ << "    std::vector<std::vector<OutputRow>> m_rows(nthreads);\n"
+             << "    auto m_worker = [&](unsigned tid) {\n"
+             << "        size_t wlo = (kSeenWords * tid) / nthreads;\n"
+             << "        size_t whi = (kSeenWords * (tid + 1)) / nthreads;\n"
+             << "        auto& rows = m_rows[tid];\n"
+             << "        for (size_t w = wlo; w < whi; ++w) {\n"
+             << "            uint64_t bits = sh_seen[w].load(std::memory_order_relaxed);\n"
+             << "            while (bits) {\n"
+             << "                unsigned b = static_cast<unsigned>(__builtin_ctzll(bits));\n"
+             << "                bits &= (bits - 1ULL);\n"
+             << "                size_t s = (w << 6) | b;\n"
+             << "                if (s >= kDenseSpan) break;\n"
+             << "                AggState st{};\n"
+             << "                st.a0 = static_cast<__int128>(sh_sum[s].load(std::memory_order_relaxed));\n"
+             << "                st.a0_has = 1;\n";
+        emit_unpack_gk("                ");
+        emit_group_entry_to_row("                ");
+        out_ << "            }\n        }\n    };\n"
+             << "    warp_parallel(nthreads, m_worker);\n"
+             << "    size_t total_out = 0; for (auto& v : m_rows) total_out += v.size();\n"
+             << "    std::vector<OutputRow> rows; rows.reserve(total_out);\n"
+             << "    for (auto& v : m_rows) rows.insert(rows.end(), v.begin(), v.end());\n";
+        return;
+    }
+
+    out_ << "    std::vector<std::vector<AggState>> d_aggs(nthreads);\n"
+         << "    std::vector<std::vector<uint8_t>> d_seen(nthreads);\n"
+         << "    std::atomic<size_t> next_rg{0};\n"
+         << "    auto worker = [&](unsigned tid) {\n"
+         << "        d_aggs[tid].resize(" << alloc_span << "ULL);\n"
+         << "        d_seen[tid].assign(" << alloc_span << "ULL, 0);\n"
+         << "        AggState* __restrict my_a = d_aggs[tid].data();\n"
+         << "        uint8_t* __restrict my_s = d_seen[tid].data();\n";
+    emit_probe_lz4_decls("        ");
     if (use_sink) {
         out_ << "        for (;;) {\n"
+             << "            if (WARP_CANCELLED()) break;\n"
              << "            size_t pos = next_rg.fetch_add(1, std::memory_order_relaxed);\n"
              << "            if (pos >= active_rgs.size()) break;\n"
              << "            int64_t lo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"
@@ -733,26 +811,6 @@ void Codegen::emit_dense_array_group_agg() {
         out_ << "    };\n";
     }
     emit_thread_launch();
-
-    auto emit_unpack_gk = [&](const std::string& ind) {
-        out_ << ind << "GroupKey gk{};\n";
-        if (nk == 1) {
-            const auto& g0 = std::get<1>(p_.group_keys[0]);
-            out_ << ind << "gk.k0 = static_cast<" << cpp_type_name(g0->dtype) << ">(kDenseLo_0 + static_cast<int64_t>(s));\n";
-        } else {
-            out_ << ind << "size_t _rem = s;\n";
-            for (size_t k = 0; k < nk; ++k) {
-                const auto& gk_ir = std::get<1>(p_.group_keys[k]);
-                if (k_strides[k] > 1) {
-                    out_ << ind << "gk.k" << k << " = static_cast<" << cpp_type_name(gk_ir->dtype)
-                         << ">(kDenseLo_" << k << " + static_cast<int64_t>(_rem / kDenseStride_" << k << ")); _rem %= kDenseStride_" << k << ";\n";
-                } else {
-                    out_ << ind << "gk.k" << k << " = static_cast<" << cpp_type_name(gk_ir->dtype)
-                         << ">(kDenseLo_" << k << " + static_cast<int64_t>(_rem));\n";
-                }
-            }
-        }
-    };
 
     if (span >= 4096) {
         out_ << "    std::vector<std::vector<OutputRow>> m_rows(nthreads);\n"
@@ -994,15 +1052,37 @@ void Codegen::emit_sorted_streaming_agg() {
          << "    flush_b();\n";
 }
 
+bool Codegen::can_spill_radix() const {
+    if (p_.memory_limit_bytes == 0 || use_radix_rle()) return false;
+    for (const auto& gk : p_.group_keys) {
+        if (std::get<1>(gk)->dtype == WarpType::GERMAN_STRING) return false;
+    }
+    for (const auto& a : p_.aggregates) {
+        if (a.arg && a.arg->dtype == WarpType::GERMAN_STRING) return false;
+    }
+    return true;
+}
+
 void Codegen::emit_radix_group_agg() {
     bool rle = use_radix_rle();
+    bool spill = can_spill_radix();
     out_ << "    constexpr size_t kParts = 64;\n"
-         << "    std::vector<std::vector<std::vector<RadixItem>>> t_parts(nthreads);\n"
-         << "    size_t res_p = (t_rows[0] >= 65536) ? std::min<size_t>(" << (rle ? "4096ULL" : "8192ULL")
-         << ", std::max<size_t>(" << (rle ? "256ULL" : "512ULL") << ", static_cast<size_t>(t_rows[0]) / (static_cast<size_t>(nthreads) * "
-         << (rle ? "256ULL" : "128ULL") << " + 1ULL))) : 0ULL;\n"
-         << "    for (unsigned t = 0; t < nthreads; ++t) { t_parts[t].resize(kParts); if (res_p) for (size_t p = 0; p < kParts; ++p) t_parts[t][p].reserve(res_p); }\n"
-         << "    std::atomic<size_t> next_rg{0};\n"
+         << "    std::vector<std::vector<std::vector<RadixItem>>> t_parts(nthreads);\n";
+    if (spill) {
+        out_ << "    std::string sp_paths[kParts];\n"
+             << "    int sp_fds[kParts];\n"
+             << "    pthread_mutex_t sp_mtx[kParts];\n"
+             << "    for (size_t p = 0; p < kParts; ++p) { sp_fds[p] = -1; ::pthread_mutex_init(&sp_mtx[p], nullptr); }\n"
+             << "    long sp_pid = static_cast<long>(::getpid());\n"
+             << "    size_t sp_thresh = std::max<size_t>(256ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(nthreads) * kParts * sizeof(RadixItem) + 1ULL));\n"
+             << "    for (unsigned t = 0; t < nthreads; ++t) { t_parts[t].resize(kParts); for (size_t p = 0; p < kParts; ++p) t_parts[t][p].reserve(std::min<size_t>(sp_thresh, 2048ULL)); }\n";
+    } else {
+        out_ << "    size_t res_p = (t_rows[0] >= 65536) ? std::min<size_t>(" << (rle ? "4096ULL" : "8192ULL")
+             << ", std::max<size_t>(" << (rle ? "256ULL" : "512ULL") << ", static_cast<size_t>(t_rows[0]) / (static_cast<size_t>(nthreads) * "
+             << (rle ? "256ULL" : "128ULL") << " + 1ULL))) : 0ULL;\n"
+             << "    for (unsigned t = 0; t < nthreads; ++t) { t_parts[t].resize(kParts); if (res_p) for (size_t p = 0; p < kParts; ++p) t_parts[t][p].reserve(res_p); }\n";
+    }
+    out_ << "    std::atomic<size_t> next_rg{0};\n"
          << "    auto worker = [&](unsigned tid) {\n"
          << "        auto& my_p = t_parts[tid];\n";
     emit_probe_lz4_decls("        ");
@@ -1046,35 +1126,51 @@ void Codegen::emit_radix_group_agg() {
             body.push_back("ri.fd_r_" + std::to_string(fds) + " = static_cast<int32_t>(" + rv + ");");
         }
         body.push_back("my_p[gh >> 58].push_back(ri);");
+        if (spill) {
+            body.push_back("{ size_t _sp = static_cast<size_t>(gh >> 58); if (my_p[_sp].size() >= sp_thresh) { "
+                           "::pthread_mutex_lock(&sp_mtx[_sp]); "
+                           "if (sp_fds[_sp] < 0) { char _p[1024]; std::snprintf(_p, sizeof(_p), \"%s/warp_agg_%ld_%zu.spill\", g_spill_dir, sp_pid, _sp); sp_paths[_sp] = _p; sp_fds[_sp] = ::open(_p, O_CREAT | O_WRONLY | O_TRUNC, 0600); if (sp_fds[_sp] >= 0) g_spill_files.fetch_add(1, std::memory_order_relaxed); } "
+                           "if (sp_fds[_sp] >= 0) warp_spill_write_all(sp_fds[_sp], my_p[_sp].data(), my_p[_sp].size() * sizeof(RadixItem)); "
+                           "::pthread_mutex_unlock(&sp_mtx[_sp]); my_p[_sp].clear(); } }");
+        }
     }
     emit_morsel_scan(body, false);
     out_ << (rle ? "        flush_rle();\n" : "") << "    };\n";
     emit_thread_launch();
+    if (spill) {
+        out_ << "    for (size_t p = 0; p < kParts; ++p) { if (sp_fds[p] >= 0) { ::close(sp_fds[p]); sp_fds[p] = -1; } ::pthread_mutex_destroy(&sp_mtx[p]); }\n";
+    }
 
     int64_t est_pp = std::max<int64_t>(256, (p_.est_groups / 64) * 2 + 256);
     out_ << "    std::vector<std::vector<OutputRow>> part_rows(kParts);\n"
          << "    std::atomic<size_t> next_p{0};\n"
          << "    auto p_worker = [&](unsigned) {\n"
          << "        for (;;) {\n"
+         << "            if (WARP_CANCELLED()) break;\n"
          << "            size_t pid = next_p.fetch_add(1, std::memory_order_relaxed);\n"
          << "            if (pid >= kParts) break;\n"
          << "            size_t p_cnt = 0;\n"
-         << "            for (unsigned t = 0; t < nthreads; ++t) p_cnt += t_parts[t][pid].size();\n"
-         << "            if (p_cnt == 0) continue;\n"
-         << "            size_t p_cap = std::max<size_t>(64ULL, std::min<size_t>(p_cnt * 2ULL, " << est_pp << "ULL));\n"
-         << "            FlatGroupMap gm(p_cap);\n"
-         << "            for (unsigned t = 0; t < nthreads; ++t) {\n"
-         << "                for (const auto& ri : t_parts[t][pid]) {\n";
-    if (rle) {
-        out_ << "                    gm.get_or_insert(ri.key, ri.hash).merge(ri.val);\n";
+         << "            for (unsigned t = 0; t < nthreads; ++t) p_cnt += t_parts[t][pid].size();\n";
+    if (spill) {
+        out_ << "            bool has_sp = !sp_paths[pid].empty();\n"
+             << "            if (p_cnt == 0 && !has_sp) continue;\n"
+             << "            size_t p_cap = std::max<size_t>(256ULL, std::min<size_t>((p_cnt + (has_sp ? 8192ULL : 0ULL)) * 2ULL, " << est_pp << "ULL));\n";
     } else {
-        out_ << "                    AggState& st = gm.get_or_insert(ri.key, ri.hash);\n";
+        out_ << "            if (p_cnt == 0) continue;\n"
+             << "            size_t p_cap = std::max<size_t>(64ULL, std::min<size_t>(p_cnt * 2ULL, " << est_pp << "ULL));\n";
+    }
+    out_ << "            FlatGroupMap gm(p_cap);\n"
+         << "            auto ingest_ri = [&](const RadixItem& ri) {\n";
+    if (rle) {
+        out_ << "                gm.get_or_insert(ri.key, ri.hash).merge(ri.val);\n";
+    } else {
+        out_ << "                AggState& st = gm.get_or_insert(ri.key, ri.hash);\n";
         for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
             const auto& a = p_.aggregates[ai];
             std::string aid = std::to_string(ai);
-            if (a.func == "COUNT_STAR") { out_ << "                    st.a" << aid << " += 1;\n"; continue; }
-            std::string in2 = "                    ";
-            if (a.arg->nullable) { out_ << "                    if (ri.vv" << aid << ") {\n"; in2 = "                        "; }
+            if (a.func == "COUNT_STAR") { out_ << "                st.a" << aid << " += 1;\n"; continue; }
+            std::string in2 = "                ";
+            if (a.arg->nullable) { out_ << "                if (ri.vv" << aid << ") {\n"; in2 = "                    "; }
             if (a.func == "COUNT") out_ << in2 << "st.a" << aid << " += 1;\n";
             else if (a.func == "SUM") {
                 std::string sum_ct = is_scaled_i128_agg(ai) ? "__int128" : cpp_type_name(a.dtype);
@@ -1088,21 +1184,47 @@ void Codegen::emit_radix_group_agg() {
             }
             else if (a.func == "MIN") out_ << in2 << "if (!st.a" << aid << "_has || " << lt_expr("ri.v" + aid, "st.a" + aid, a.dtype) << ") { st.a" << aid << " = ri.v" << aid << "; st.a" << aid << "_has = 1; }\n";
             else if (a.func == "MAX") out_ << in2 << "if (!st.a" << aid << "_has || " << gt_expr("ri.v" + aid, "st.a" + aid, a.dtype) << ") { st.a" << aid << " = ri.v" << aid << "; st.a" << aid << "_has = 1; }\n";
-            if (a.arg->nullable) out_ << "                    }\n";
+            if (a.arg->nullable) out_ << "                }\n";
         }
         for (int32_t fds : p_.fd_tracked_slots) {
-            out_ << "                    if (st.fd_r_" << fds << " < 0) st.fd_r_" << fds << " = ri.fd_r_" << fds << ";\n";
+            out_ << "                if (st.fd_r_" << fds << " < 0) st.fd_r_" << fds << " = ri.fd_r_" << fds << ";\n";
         }
     }
-    out_ << "                }\n                std::vector<RadixItem>().swap(t_parts[t][pid]);\n            }\n"
-         << "            auto& rows = part_rows[pid]; rows.reserve(gm.count);\n"
+    out_ << "            };\n"
+         << "            for (unsigned t = 0; t < nthreads; ++t) {\n"
+         << "                for (const auto& ri : t_parts[t][pid]) ingest_ri(ri);\n"
+         << "                std::vector<RadixItem>().swap(t_parts[t][pid]);\n"
+         << "            }\n";
+    if (spill) {
+        out_ << "            if (has_sp) {\n"
+             << "                int rfd = ::open(sp_paths[pid].c_str(), O_RDONLY);\n"
+             << "                if (rfd >= 0) {\n"
+             << "                    std::vector<RadixItem> rbuf(16384);\n"
+             << "                    for (;;) {\n"
+             << "                        if (WARP_CANCELLED()) break;\n"
+             << "                        size_t got = warp_spill_read_some(rfd, rbuf.data(), rbuf.size() * sizeof(RadixItem));\n"
+             << "                        size_t rn = got / sizeof(RadixItem);\n"
+             << "                        if (rn == 0) break;\n"
+             << "                        for (size_t k = 0; k < rn; ++k) ingest_ri(rbuf[k]);\n"
+             << "                    }\n"
+             << "                    ::close(rfd);\n"
+             << "                }\n"
+             << "                ::unlink(sp_paths[pid].c_str());\n"
+             << "            }\n";
+    }
+    out_ << "            auto& rows = part_rows[pid]; rows.reserve(gm.count);\n"
          << "            for (auto& e : gm.slots) {\n"
          << "                if (!e.hash) continue;\n"
          << "                const GroupKey& gk = e.key; AggState& st = e.val;\n";
     emit_group_entry_to_row("                ");
-    out_ << "            }\n        }\n    };\n"
-         << "    warp_parallel(nthreads, p_worker);\n"
-         << "    size_t total_out = 0; for (auto& pr : part_rows) total_out += pr.size();\n"
+    out_ << "            }\n        }\n    };\n";
+    if (spill) {
+        out_ << "    unsigned sp_wt = static_cast<unsigned>(std::max<uint64_t>(1ULL, std::min<uint64_t>(nthreads, g_mem_limit / (16ULL * 1024ULL * 1024ULL) + 1ULL)));\n"
+             << "    warp_parallel(sp_wt, p_worker);\n";
+    } else {
+        out_ << "    warp_parallel(nthreads, p_worker);\n";
+    }
+    out_ << "    size_t total_out = 0; for (auto& pr : part_rows) total_out += pr.size();\n"
          << "    std::vector<OutputRow> rows; rows.reserve(total_out);\n"
          << "    for (auto& pr : part_rows) rows.insert(rows.end(), pr.begin(), pr.end());\n";
 }
@@ -1651,7 +1773,7 @@ void Codegen::emit_window_pipeline() {
 }
 
 void Codegen::emit_unaggregated_scan() {
-    bool by_tid = p_.witness.enabled || is_inverted_semi() || has_late_build_inverted();
+    bool by_tid = p_.witness.enabled || is_inverted_semi() || has_late_build_inverted() || use_grace_spill_join();
     out_ << "    std::vector<std::vector<OutputRow>> rg_rows(" << (by_tid ? "nthreads" : "active_rgs.size()") << ");\n"
          << "    std::atomic<size_t> next_rg{0};\n"
          << "    auto worker = [&](unsigned tid) {\n"

@@ -87,6 +87,8 @@ class ExecutionStats:
     num_stages: int = 1
     num_compiles: int = 1
     temp_dirs_used: int = 0
+    spilled_bytes: int = 0
+    spill_files: int = 0
 
 
 class QueryResult:
@@ -203,6 +205,11 @@ class Connection:
         if rc != 0:
             msg, _ = last_error(self._lib)
             raise RuntimeError(f"Failed to register table {name!r}: {msg}")
+
+    def cancel(self) -> None:
+        """Cooperatively cancel any in-flight query on this connection (thread-safe)."""
+        if self._sess:
+            self._lib.warpdb_cancel(self._sess)
 
     def close(self) -> None:
         if self._sess:
@@ -379,6 +386,8 @@ class Connection:
             num_stages=int(st_d.get("num_stages", 1)),
             num_compiles=int(st_d.get("num_compiles", 1)),
             temp_dirs_used=int(st_d.get("temp_dirs_used", 0)),
+            spilled_bytes=int(st_d.get("spilled_bytes", 0)),
+            spill_files=int(st_d.get("spill_files", 0)),
         )
         plan = PlanSummary(use_radix_agg=bool(st_d.get("use_radix_agg", False)), sql=query, _con=self)
         return QueryResult(tbl, stats, plan)

@@ -227,9 +227,9 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
     }
     if (is_final) {
         out_ << "    double exec_ms = warp_now_ms() - t_exec_start;\n"
-             << "    write_output_rows(rows, out_dir, quiet, exec_ms, nthreads" << (lazy_out_lz4_cols_.empty() ? "" : ", lzc") << ");\n";
+             << "    if (!WARP_CANCELLED()) write_output_rows(rows, out_dir, quiet, exec_ms, nthreads" << (lazy_out_lz4_cols_.empty() ? "" : ", lzc") << ");\n";
     } else {
-        out_ << "    pack_stage_out(rows, sst.st_" << sid << (lazy_out_lz4_cols_.empty() ? "" : ", lzc") << ");\n";
+        out_ << "    if (!WARP_CANCELLED()) pack_stage_out(rows, sst.st_" << sid << (lazy_out_lz4_cols_.empty() ? "" : ", lzc") << ");\n";
     }
     out_ << "}\n} // namespace stg_" << sid << "\n\n";
     return out_.str();
@@ -245,7 +245,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         return generate_query_cpp(msp.stages[0].plan, bake_table_paths, bake_static_rgs);
     }
 
-    bool any_gs = false, any_date = false, any_lz4 = false, any_json = false, any_regex = false;
+    bool any_gs = false, any_date = false, any_lz4 = false, any_json = false, any_regex = false, any_spill = (msp.memory_limit_bytes > 0);
     std::map<std::string, std::shared_ptr<UdfSpec>> all_udfs;
     size_t n_disk = msp.disk_tables.size();
     std::vector<std::map<int32_t, ColumnMeta>> disk_cols(n_disk);
@@ -255,6 +255,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         if (codegen_detail::plan_uses_str_lz4(st.plan)) any_lz4 = true;
         if (codegen_detail::plan_uses_json_funcs(st.plan)) any_json = true;
         if (codegen_detail::plan_uses_regex_funcs(st.plan)) any_regex = true;
+        if (st.plan.memory_limit_bytes > 0) any_spill = true;
         for (const auto& u : st.plan.udfs_used) all_udfs[u->cpp_fn_name] = u;
         for (size_t s = 0; s < st.slot_inputs.size() && s < st.plan.cols_used_per_slot.size(); ++s) {
             if (!st.slot_inputs[s].is_stage) {
@@ -269,7 +270,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
     }
 
     std::ostringstream out;
-    out << codegen_detail::Codegen(msp.stages.back().plan, bake_table_paths).generate_preamble_only(any_gs, any_date, any_lz4, any_json, any_regex);
+    out << codegen_detail::Codegen(msp.stages.back().plan, bake_table_paths).generate_preamble_only(any_gs, any_date, any_lz4, any_json, any_regex, any_spill);
     for (const auto& kv : all_udfs) {
         out << kv.second->emit_cpp() << "\n\n";
     }
@@ -378,8 +379,13 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         << "        if (std::strcmp(argv[a], \"--out-dir\") == 0 && a + 1 < argc) out_dir = argv[++a];\n"
         << "        else if (std::strcmp(argv[a], \"--rg-file\") == 0 && a + 1 < argc) rg_file = argv[++a];\n"
         << "        else if (std::strcmp(argv[a], \"--threads\") == 0 && a + 1 < argc) nthreads = static_cast<unsigned>(std::strtoul(argv[++a], nullptr, 10));\n"
+        << "        else if (std::strcmp(argv[a], \"--cancel-fd\") == 0 && a + 1 < argc) warp_init_cancel_fd(static_cast<int>(std::strtol(argv[++a], nullptr, 10)));\n"
         << "        else if (std::strcmp(argv[a], \"--quiet\") == 0) quiet = true;\n"
         << "        else if (std::strcmp(argv[a], \"--serve\") == 0) serve_mode = true;\n";
+    if (any_spill) {
+        out << "        else if (std::strcmp(argv[a], \"--mem-limit\") == 0 && a + 1 < argc) g_mem_limit = static_cast<uint64_t>(std::strtoull(argv[++a], nullptr, 10));\n"
+            << "        else if (std::strcmp(argv[a], \"--spill-dir\") == 0 && a + 1 < argc) g_spill_dir = argv[++a];\n";
+    }
     for (size_t d = 0; d < n_disk; ++d) {
         out << "        else if (std::strcmp(argv[a], \"--t" << d << "\") == 0 && a + 1 < argc) t_dirs[" << d << "] = argv[++a];\n"
             << "        else if (std::strcmp(argv[a], \"--t" << d << "-rows\") == 0 && a + 1 < argc) din.d_rows[" << d << "] = std::strtoll(argv[++a], nullptr, 10);\n";
@@ -423,14 +429,19 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
     out << "    auto run_once = [&]() {\n"
         << "        StageStore sst{};\n"
         << "        double t_exec_start = warp_now_ms();\n";
+    if (any_spill) {
+        out << "        if (g_mem_limit == 0) g_mem_limit = " << msp.memory_limit_bytes << "ULL;\n"
+            << "        g_spill_bytes.store(0, std::memory_order_relaxed);\n"
+            << "        g_spill_files.store(0, std::memory_order_relaxed);\n";
+    }
     for (size_t si = 0; si < msp.stages.size(); ++si) {
         bool is_final = (si + 1 == msp.stages.size());
-        out << "        stg_" << msp.stages[si].stage_id << "::run(din, sst, prm, "
+        out << "        if (!WARP_CANCELLED()) stg_" << msp.stages[si].stage_id << "::run(din, sst, prm, "
             << (is_final ? "rg_file" : "nullptr") << ", nthreads, "
             << (is_final ? "out_dir" : "nullptr") << ", quiet, t_exec_start);\n";
     }
     out << "    };\n"
-        << "    if (!serve_mode) { run_once(); std::fflush(nullptr); _exit(0); }\n"
+        << "    if (!serve_mode) { run_once(); std::fflush(nullptr); _exit(WARP_CANCELLED() ? 130 : 0); }\n"
         << "    char req_line[8192];\n"
         << "    while (std::fgets(req_line, sizeof(req_line), stdin)) {\n"
         << "        size_t rlen = std::strlen(req_line);\n"
@@ -454,7 +465,9 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
             out << "        if (nf > " << fidx << ") prm.param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(std::strtoll(fields[" << fidx << "], nullptr, 10));\n";
         }
     }
-    out << "        run_once();\n        std::fputs(\"OK\\n\", stdout); std::fflush(stdout);\n    }\n"
+    out << "        run_once();\n"
+        << "        if (WARP_CANCELLED()) std::fputs(\"CANCELLED\\n\", stdout); else std::fputs(\"OK\\n\", stdout);\n"
+        << "        std::fflush(stdout);\n    }\n"
         << "    std::fflush(nullptr); _exit(0);\n}\n";
     return out.str();
 }

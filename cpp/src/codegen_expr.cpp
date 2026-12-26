@@ -5,6 +5,8 @@ namespace warpdb::codegen_detail {
 void Codegen::init_scaled_i128_aggs() {
     scaled_agg_scale_.assign(p_.aggregates.size(), -1);
     scaled_agg_wide_.assign(p_.aggregates.size(), 0);
+    scaled_agg_fits_i64_.assign(p_.aggregates.size(), 0);
+    double probe_rows = (p_.probe_table && p_.probe_table->num_rows > 0) ? static_cast<double>(p_.probe_table->num_rows) : 1.0;
     for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
         const auto& a = p_.aggregates[ai];
         if (a.filter != nullptr || (a.func != "SUM" && a.func != "AVG") || a.dtype != WarpType::FLOAT64 || !a.arg || is_decimal(a.arg->dtype)) {
@@ -16,6 +18,9 @@ void Codegen::init_scaled_i128_aggs() {
         if (analyze_scaled_i128(a.arg, sc, max_abs, uses_sc) && uses_sc && sc >= 0 && sc <= 9 && max_abs <= 1e27) {
             scaled_agg_scale_[ai] = sc;
             scaled_agg_wide_[ai] = (max_abs > 1e16) ? 1 : 0;
+            if (!scaled_agg_wide_[ai] && max_abs * probe_rows < 4.0e18) {
+                scaled_agg_fits_i64_[ai] = 1;
+            }
         }
     }
 }

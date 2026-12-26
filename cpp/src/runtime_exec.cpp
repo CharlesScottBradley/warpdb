@@ -1,4 +1,5 @@
 #include "warpdb/runtime_internal.hpp"
+#include <cmath>
 
 namespace warpdb {
 
@@ -139,11 +140,18 @@ std::vector<char> read_blob_vec(const std::string& path) {
     return buf;
 }
 
-ResultTable read_result_dir(const std::string& out_dir, const QueryPlan& plan, double& out_exec_ms) {
+ResultTable read_result_dir(
+    const std::string& out_dir,
+    const QueryPlan& plan,
+    double& out_exec_ms,
+    int64_t* out_spilled_bytes = nullptr,
+    int32_t* out_spill_files = nullptr) {
     std::string mtxt = read_file_text(out_dir + "/result.meta.json");
     JsonValue mj = parse_json(mtxt);
     int64_t n_rows = mj.at("num_rows").as_int();
     out_exec_ms = mj.at("exec_ms").as_double();
+    if (out_spilled_bytes) *out_spilled_bytes = mj.has("spilled_bytes") ? mj.at("spilled_bytes").as_int() : 0;
+    if (out_spill_files) *out_spill_files = mj.has("spill_files") ? static_cast<int32_t>(mj.at("spill_files").as_int()) : 0;
 
     ResultTable rt;
     rt.num_rows = n_rows;
@@ -543,6 +551,16 @@ PersistentWorker* Session::get_or_start_worker_tables(
     }
 
     std::vector<std::string> cmd = {art.binary_path, "--serve"};
+    if (cancel_shm_fd_ >= 0) {
+        cmd.push_back("--cancel-fd");
+        cmd.push_back(std::to_string(cancel_shm_fd_));
+    }
+    if (memory_limit_bytes_ > 0) {
+        cmd.push_back("--mem-limit");
+        cmd.push_back(std::to_string(memory_limit_bytes_));
+        cmd.push_back("--spill-dir");
+        cmd.push_back(temp_directory_.empty() ? "/tmp" : temp_directory_);
+    }
     for (size_t d = 0; d < disk_tables.size(); ++d) {
         std::string s = std::to_string(d);
         cmd.push_back("--t" + s);
@@ -1246,8 +1264,35 @@ ExecResult Session::execute_select_stmt(
     for (auto& it : resolved.items) it.expr = resolve_subqueries_in_expr(it.expr, opts, scope_tables, nullptr, &temp_dirs, &extra_compile_ms, &extra_exec_ms, &extra_wall_ms);
 
     auto t_ppc0 = std::chrono::steady_clock::now();
+    auto apply_mem_limit = [&](QueryPlan& qp) {
+        if (memory_limit_bytes_ == 0) return;
+        qp.memory_limit_bytes = memory_limit_bytes_;
+        qp.spill_dir = temp_directory_.empty() ? "/tmp" : temp_directory_;
+        if (qp.dense_agg_range.has_value()) {
+            uint64_t span = static_cast<uint64_t>(qp.dense_agg_range->second - qp.dense_agg_range->first + 1);
+            if (span * 64ULL * 16ULL > memory_limit_bytes_ / 2ULL) {
+                qp.dense_agg_range.reset();
+                qp.dense_agg_key_ranges.clear();
+            }
+        }
+        if (!qp.group_keys.empty() && !qp.use_sorted_streaming_agg && !qp.dense_agg_range.has_value()) {
+            bool pod_ok = true;
+            for (const auto& gk : qp.group_keys) {
+                if (std::get<1>(gk)->dtype == WarpType::GERMAN_STRING) pod_ok = false;
+            }
+            for (const auto& ag : qp.aggregates) {
+                if (ag.filter || (ag.arg && ag.arg->dtype == WarpType::GERMAN_STRING) ||
+                    (ag.func != "COUNT_STAR" && ag.func != "COUNT" && ag.func != "SUM" && ag.func != "AVG" &&
+                     ag.func != "MIN" && ag.func != "MAX")) {
+                    pod_ok = false;
+                }
+            }
+            if (pod_ok) qp.use_radix_agg = true;
+        }
+    };
     SQLPlanner planner(scope_tables, udfs_);
     QueryPlan plan = planner.plan_select(resolved, opts.params);
+    apply_mem_limit(plan);
     std::string cpp_src = generate_query_cpp(plan, false);
     double ppc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ppc0).count();
 
@@ -1309,12 +1354,20 @@ ExecResult Session::execute_select_stmt(
                 cmd.push_back(std::to_string(plan.joins[j].build_table->num_rows));
             }
             if (th > 0) { cmd.push_back("--threads"); cmd.push_back(std::to_string(th)); }
+            if (cancel_shm_fd_ >= 0) { cmd.push_back("--cancel-fd"); cmd.push_back(std::to_string(cancel_shm_fd_)); }
+            if (memory_limit_bytes_ > 0) {
+                cmd.push_back("--mem-limit"); cmd.push_back(std::to_string(memory_limit_bytes_));
+                cmd.push_back("--spill-dir"); cmd.push_back(temp_directory_.empty() ? "/tmp" : temp_directory_);
+            }
             if (!rg_path.empty()) { cmd.push_back("--rg-file"); cmd.push_back(rg_path); }
             for (const auto& pv : param_cli) { cmd.push_back("--p" + std::to_string(pv.first)); cmd.push_back(pv.second); }
 
             auto t0 = std::chrono::steady_clock::now();
             SpawnResult sr = posix_spawn_capture(cmd, false);
             wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (sr.exit_code == 130 || is_cancelled()) {
+                throw std::runtime_error("Query cancelled");
+            }
             if (sr.exit_code != 0) {
                 throw std::runtime_error("WarpDB binary failed (exit " + std::to_string(sr.exit_code) + "): " + sr.stderr_str);
             }
@@ -1326,7 +1379,9 @@ ExecResult Session::execute_select_stmt(
     }
 
     double exec_ms = 0.0;
-    ResultTable rt = read_result_dir(out_dir, plan, exec_ms);
+    int64_t spilled_b = 0;
+    int32_t spill_f = 0;
+    ResultTable rt = read_result_dir(out_dir, plan, exec_ms, &spilled_b, &spill_f);
     remove_dir_quiet(run_tmp);
     for (const auto& td : temp_dirs) remove_dir_quiet(td);
 
@@ -1346,6 +1401,8 @@ ExecResult Session::execute_select_stmt(
     er.stats.num_stages = 1;
     er.stats.num_compiles = 1 + static_cast<int32_t>(temp_dirs.size());
     er.stats.temp_dirs_used = static_cast<int32_t>(temp_dirs.size());
+    er.stats.spilled_bytes = spilled_b;
+    er.stats.spill_files = spill_f;
     er.stats.use_radix_agg = plan.use_radix_agg;
     er.stats.facts_json = art.facts_json;
     return er;
@@ -1868,10 +1925,39 @@ bool Session::try_build_multistage_plan(
 }
 
 ExecResult Session::execute_multistage_plan(
-    const MultiStagePlan& msp,
+    MultiStagePlan& msp,
     const ExecOptions& opts,
     double ppc_ms,
     std::vector<std::string>& temp_dirs) {
+    if (memory_limit_bytes_ > 0) {
+        msp.memory_limit_bytes = memory_limit_bytes_;
+        msp.spill_dir = temp_directory_.empty() ? "/tmp" : temp_directory_;
+        for (auto& st : msp.stages) {
+            st.plan.memory_limit_bytes = memory_limit_bytes_;
+            st.plan.spill_dir = msp.spill_dir;
+            if (st.plan.dense_agg_range.has_value()) {
+                uint64_t span = static_cast<uint64_t>(st.plan.dense_agg_range->second - st.plan.dense_agg_range->first + 1);
+                if (span * 64ULL * 16ULL > memory_limit_bytes_ / 2ULL) {
+                    st.plan.dense_agg_range.reset();
+                    st.plan.dense_agg_key_ranges.clear();
+                }
+            }
+            if (!st.plan.group_keys.empty() && !st.plan.use_sorted_streaming_agg && !st.plan.dense_agg_range.has_value()) {
+                bool pod_ok = true;
+                for (const auto& gk : st.plan.group_keys) {
+                    if (std::get<1>(gk)->dtype == WarpType::GERMAN_STRING) pod_ok = false;
+                }
+                for (const auto& ag : st.plan.aggregates) {
+                    if (ag.filter || (ag.arg && ag.arg->dtype == WarpType::GERMAN_STRING) ||
+                        (ag.func != "COUNT_STAR" && ag.func != "COUNT" && ag.func != "SUM" && ag.func != "AVG" &&
+                         ag.func != "MIN" && ag.func != "MAX")) {
+                        pod_ok = false;
+                    }
+                }
+                if (pod_ok) st.plan.use_radix_agg = true;
+            }
+        }
+    }
     auto t_cg0 = std::chrono::steady_clock::now();
     std::string cpp_src = generate_multistage_cpp(msp, false, true);
     ppc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cg0).count();
@@ -1943,12 +2029,20 @@ ExecResult Session::execute_multistage_plan(
                 cmd.push_back(std::to_string(cli_tables[d].meta->num_rows));
             }
             if (th > 0) { cmd.push_back("--threads"); cmd.push_back(std::to_string(th)); }
+            if (cancel_shm_fd_ >= 0) { cmd.push_back("--cancel-fd"); cmd.push_back(std::to_string(cancel_shm_fd_)); }
+            if (memory_limit_bytes_ > 0) {
+                cmd.push_back("--mem-limit"); cmd.push_back(std::to_string(memory_limit_bytes_));
+                cmd.push_back("--spill-dir"); cmd.push_back(temp_directory_.empty() ? "/tmp" : temp_directory_);
+            }
             if (!rg_path.empty()) { cmd.push_back("--rg-file"); cmd.push_back(rg_path); }
             for (const auto& pv : param_cli) { cmd.push_back("--p" + std::to_string(pv.first)); cmd.push_back(pv.second); }
 
             auto t0 = std::chrono::steady_clock::now();
             SpawnResult sr = posix_spawn_capture(cmd, false);
             wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (sr.exit_code == 130 || is_cancelled()) {
+                throw std::runtime_error("Query cancelled");
+            }
             if (sr.exit_code != 0) {
                 throw std::runtime_error("WarpDB binary failed (exit " + std::to_string(sr.exit_code) + "): " + sr.stderr_str);
             }
@@ -1960,7 +2054,9 @@ ExecResult Session::execute_multistage_plan(
     }
 
     double exec_ms = 0.0;
-    ResultTable rt = read_result_dir(out_dir, final_plan, exec_ms);
+    int64_t spilled_b = 0;
+    int32_t spill_f = 0;
+    ResultTable rt = read_result_dir(out_dir, final_plan, exec_ms, &spilled_b, &spill_f);
     remove_dir_quiet(run_tmp);
     for (const auto& td : temp_dirs) remove_dir_quiet(td);
 
@@ -1980,6 +2076,8 @@ ExecResult Session::execute_multistage_plan(
     er.stats.num_stages = static_cast<int32_t>(msp.stages.size());
     er.stats.num_compiles = 1;
     er.stats.temp_dirs_used = static_cast<int32_t>(temp_dirs.size());
+    er.stats.spilled_bytes = spilled_b;
+    er.stats.spill_files = spill_f;
     er.stats.use_radix_agg = final_plan.use_radix_agg;
     er.stats.facts_json = art.facts_json;
     return er;
@@ -2505,6 +2603,19 @@ ExecResult Session::execute_query_stmt(
         }
     }
 
+    // M7: Refresh/materialize any multi-segment, WAL-backed, or joined-tombstone .warpdb v4 tables
+    {
+        bool has_complex = !qstmt.ctes.empty() || qstmt.branches.size() > 1;
+        if (!has_complex && qstmt.branches.size() == 1) {
+            const auto& b0 = *qstmt.branches[0];
+            if (!b0.joins.empty()) has_complex = true;
+            for (const auto& it : b0.items) {
+                if (it.expr && it.expr->window.has_value()) { has_complex = true; break; }
+            }
+        }
+        prepare_v4_scope_tables(scope_tables, has_complex);
+    }
+
     // Fast-path: Single-Binary Multi-Stage In-RAM Fusion (zero temp disk, 1 compile, persistent --serve worker)
     {
         std::vector<std::string> msp_temps;
@@ -2616,10 +2727,328 @@ ExecResult Session::execute_query_stmt(
     }
 }
 
+static uint64_t parse_memory_limit_str(const std::string& raw) {
+    std::string s = to_lower(raw);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    if (s.empty() || s == "0" || s == "unlimited" || s == "none" || s == "off") return 0;
+    char* ep = nullptr;
+    double val = std::strtod(s.c_str(), &ep);
+    if (ep == s.c_str() || val < 0.0 || !std::isfinite(val)) {
+        throw std::runtime_error("Invalid memory_limit value: '" + raw + "'");
+    }
+    std::string unit = ep ? to_lower(std::string(ep)) : "";
+    while (!unit.empty() && std::isspace(static_cast<unsigned char>(unit.front()))) unit.erase(unit.begin());
+    uint64_t mult = 1ULL;
+    if (unit.empty() || unit == "b" || unit == "bytes") mult = 1ULL;
+    else if (unit == "k" || unit == "kb" || unit == "kib") mult = 1024ULL;
+    else if (unit == "m" || unit == "mb" || unit == "mib") mult = 1024ULL * 1024ULL;
+    else if (unit == "g" || unit == "gb" || unit == "gib") mult = 1024ULL * 1024ULL * 1024ULL;
+    else if (unit == "t" || unit == "tb" || unit == "tib") mult = 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+    else throw std::runtime_error("Unknown memory_limit unit: '" + unit + "'");
+    return static_cast<uint64_t>(val * static_cast<double>(mult));
+}
+
+struct DmlLitVal {
+    bool is_null = true;
+    bool is_str = false;
+    bool is_flt = false;
+    bool is_bool = false;
+    int64_t iv = 0;
+    double dv = 0.0;
+    std::string sv;
+};
+
+static DmlLitVal eval_dml_const_expr(const ExprAstPtr& e) {
+    DmlLitVal out;
+    if (!e || e->kind == ExprAst::Kind::LitNull) return out;
+    out.is_null = false;
+    if (e->kind == ExprAst::Kind::LitInt || e->kind == ExprAst::Kind::LitDate ||
+        e->kind == ExprAst::Kind::LitTimestamp || e->kind == ExprAst::Kind::LitTimestamptz ||
+        e->kind == ExprAst::Kind::LitTime) {
+        out.iv = e->ival;
+        out.dv = static_cast<double>(e->ival);
+        return out;
+    }
+    if (e->kind == ExprAst::Kind::LitFloat) {
+        out.is_flt = true;
+        out.dv = e->dval;
+        out.iv = static_cast<int64_t>(std::llround(e->dval));
+        return out;
+    }
+    if (e->kind == ExprAst::Kind::LitBool) {
+        out.is_bool = true;
+        out.iv = e->bval ? 1 : 0;
+        out.dv = e->bval ? 1.0 : 0.0;
+        return out;
+    }
+    if (e->kind == ExprAst::Kind::LitString) {
+        out.is_str = true;
+        out.sv = e->sval;
+        return out;
+    }
+    if (e->kind == ExprAst::Kind::Unary) {
+        auto v = eval_dml_const_expr(e->left);
+        if (v.is_null) return v;
+        if (e->sval == "-") {
+            v.iv = -v.iv;
+            v.dv = -v.dv;
+            return v;
+        }
+        if (e->sval == "+") return v;
+        if (e->sval == "NOT") {
+            v.is_bool = true;
+            v.iv = (v.iv == 0) ? 1 : 0;
+            v.dv = static_cast<double>(v.iv);
+            return v;
+        }
+    }
+    if (e->kind == ExprAst::Kind::Binary) {
+        auto l = eval_dml_const_expr(e->left);
+        auto r = eval_dml_const_expr(e->right);
+        if (l.is_null || r.is_null) return DmlLitVal{};
+        if (e->sval == "||") {
+            out.is_str = true;
+            out.sv = (l.is_str ? l.sv : std::to_string(l.iv)) + (r.is_str ? r.sv : std::to_string(r.iv));
+            return out;
+        }
+        if (l.is_flt || r.is_flt || e->sval == "/") {
+            out.is_flt = true;
+            if (e->sval == "+") out.dv = l.dv + r.dv;
+            else if (e->sval == "-") out.dv = l.dv - r.dv;
+            else if (e->sval == "*") out.dv = l.dv * r.dv;
+            else if (e->sval == "/") out.dv = (r.dv != 0.0) ? (l.dv / r.dv) : 0.0;
+            out.iv = static_cast<int64_t>(std::llround(out.dv));
+            return out;
+        }
+        if (e->sval == "+") out.iv = l.iv + r.iv;
+        else if (e->sval == "-") out.iv = l.iv - r.iv;
+        else if (e->sval == "*") out.iv = l.iv * r.iv;
+        else if (e->sval == "%") out.iv = (r.iv != 0) ? (l.iv % r.iv) : 0;
+        out.dv = static_cast<double>(out.iv);
+        return out;
+    }
+    if (e->kind == ExprAst::Kind::Cast) {
+        return eval_dml_const_expr(e->left);
+    }
+    throw std::runtime_error("Unsupported expression in VALUES / DEFAULT clause");
+}
+
+static V4ColSchema col_def_to_v4(const ColumnDefAst& cd) {
+    V4ColSchema sc;
+    sc.name = cd.name;
+    sc.source_name = cd.name;
+    std::string u = to_upper(cd.type_name);
+    if (u == "DECIMAL" || u == "NUMERIC") {
+        sc.decimal_precision = (cd.decimal_precision > 0) ? cd.decimal_precision : 18;
+        sc.decimal_scale = cd.decimal_scale;
+        sc.dtype = (sc.decimal_precision <= 18) ? WarpType::DECIMAL64 : WarpType::DECIMAL128;
+    } else {
+        sc.dtype = sql_type_to_warp(cd.type_name);
+    }
+    sc.not_null = cd.not_null;
+    if (cd.default_expr) {
+        sc.has_default = true;
+        auto dv = eval_dml_const_expr(cd.default_expr);
+        sc.default_is_null = dv.is_null;
+        if (!dv.is_null) {
+            if (sc.dtype == WarpType::DECIMAL64 || sc.dtype == WarpType::DECIMAL128) {
+                double p10 = 1.0;
+                for (int k = 0; k < sc.decimal_scale; ++k) p10 *= 10.0;
+                sc.default_i64 = static_cast<int64_t>(std::llround(dv.dv * p10));
+            } else {
+                sc.default_i64 = dv.iv;
+            }
+            sc.default_f64 = dv.dv;
+            sc.default_str = dv.sv;
+        }
+    }
+    return sc;
+}
+
+static void push_dml_val_to_col(ResultColumn& rc, const DmlLitVal& v, size_t row_idx) {
+    if (v.is_null) {
+        if (!rc.nullable) {
+            rc.nullable = true;
+            rc.valid.assign(row_idx, 1);
+        }
+        rc.valid.push_back(0);
+        size_t isz = warp_type_itemsize(rc.dtype);
+        rc.data.insert(rc.data.end(), isz, 0);
+        return;
+    }
+    if (rc.nullable) rc.valid.push_back(1);
+    auto append_pod = [&](const auto& x) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&x);
+        rc.data.insert(rc.data.end(), p, p + sizeof(x));
+    };
+    switch (rc.dtype) {
+        case WarpType::INT32: {
+            int32_t x = v.is_str ? static_cast<int32_t>(std::strtoll(v.sv.c_str(), nullptr, 10)) : static_cast<int32_t>(v.iv);
+            append_pod(x);
+            break;
+        }
+        case WarpType::INT64: {
+            int64_t x = v.is_str ? static_cast<int64_t>(std::strtoll(v.sv.c_str(), nullptr, 10)) : v.iv;
+            append_pod(x);
+            break;
+        }
+        case WarpType::DATE32: {
+            int32_t x = v.is_str ? parse_date_literal(v.sv) : static_cast<int32_t>(v.iv);
+            append_pod(x);
+            break;
+        }
+        case WarpType::TIMESTAMP:
+        case WarpType::TIMESTAMPTZ: {
+            int64_t x = v.is_str ? parse_timestamp_literal(v.sv) : v.iv;
+            append_pod(x);
+            break;
+        }
+        case WarpType::TIME: {
+            int64_t x = v.is_str ? parse_time_literal(v.sv) : v.iv;
+            append_pod(x);
+            break;
+        }
+        case WarpType::FLOAT32: {
+            float x = v.is_str ? std::strtof(v.sv.c_str(), nullptr) : static_cast<float>(v.dv);
+            append_pod(x);
+            break;
+        }
+        case WarpType::FLOAT64: {
+            double x = v.is_str ? std::strtod(v.sv.c_str(), nullptr) : v.dv;
+            append_pod(x);
+            break;
+        }
+        case WarpType::BOOL: {
+            uint8_t x = 0;
+            if (v.is_str) {
+                std::string lo = to_lower(v.sv);
+                x = (lo == "true" || lo == "1" || lo == "t") ? 1 : 0;
+            } else {
+                x = (v.iv != 0) ? 1 : 0;
+            }
+            rc.data.push_back(x);
+            break;
+        }
+        case WarpType::DECIMAL64: {
+            double d = v.is_str ? std::strtod(v.sv.c_str(), nullptr) : v.dv;
+            double p10 = 1.0;
+            for (int k = 0; k < rc.decimal_scale; ++k) p10 *= 10.0;
+            int64_t x = static_cast<int64_t>(std::llround(d * p10));
+            append_pod(x);
+            break;
+        }
+        case WarpType::DECIMAL128: {
+            double d = v.is_str ? std::strtod(v.sv.c_str(), nullptr) : v.dv;
+            double p10 = 1.0;
+            for (int k = 0; k < rc.decimal_scale; ++k) p10 *= 10.0;
+            __int128 x = static_cast<__int128>(std::llround(d * p10));
+            append_pod(x);
+            break;
+        }
+        case WarpType::GERMAN_STRING:
+        case WarpType::DICT_STRING: {
+            std::string s = v.is_str ? v.sv : (v.is_flt ? std::to_string(v.dv) : std::to_string(v.iv));
+            GermanString g = gs_encode(s, rc.blob);
+            append_pod(g);
+            break;
+        }
+    }
+}
+
 ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
+    clear_cancel();
     auto t_parse0 = std::chrono::steady_clock::now();
     ParsedStmt parsed = parse_sql(sql);
     double parse_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_parse0).count();
+
+    if (parsed.kind == ParsedStmt::Kind::SetVar) {
+        const std::string& k = parsed.set_stmt.key;
+        const std::string& v = parsed.set_stmt.value;
+        if (k == "memory_limit") {
+            memory_limit_bytes_ = parse_memory_limit_str(v);
+            close_workers();
+        } else if (k == "temp_directory") {
+            temp_directory_ = v;
+            if (!temp_directory_.empty()) ensure_dir(temp_directory_);
+        } else if (k == "threads") {
+            int32_t nt = static_cast<int32_t>(std::strtol(v.c_str(), nullptr, 10));
+            if (nt < 0) throw std::runtime_error("threads must be >= 0");
+            threads_ = nt;
+        } else if (k == "backend") {
+            backend_ = to_lower(v);
+        } else {
+            throw std::runtime_error("Unknown SET variable: " + k);
+        }
+        ExecResult er;
+        er.table = make_status_table("status", "set:" + k + "=" + v);
+        er.stats.backend = "fastpath";
+        er.stats.num_compiles = 0;
+        er.stats.rows_returned = 1;
+        return er;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::Pragma) {
+        const std::string& pn = parsed.pragma_stmt.name;
+        const std::string& arg = parsed.pragma_stmt.arg;
+        ExecResult er;
+        er.stats.backend = "fastpath";
+        er.stats.num_compiles = 0;
+        if (pn == "memory_limit") {
+            if (!arg.empty()) {
+                memory_limit_bytes_ = parse_memory_limit_str(arg);
+                close_workers();
+            }
+            ResultTable rt; rt.num_rows = 1;
+            ResultColumn rc; rc.name = "memory_limit_bytes"; rc.dtype = WarpType::INT64;
+            int64_t ml = static_cast<int64_t>(memory_limit_bytes_);
+            rc.data.assign(reinterpret_cast<const uint8_t*>(&ml), reinterpret_cast<const uint8_t*>(&ml) + 8);
+            rt.columns.push_back(std::move(rc));
+            er.table = std::move(rt);
+        } else if (pn == "threads") {
+            if (!arg.empty()) threads_ = static_cast<int32_t>(std::strtol(arg.c_str(), nullptr, 10));
+            ResultTable rt; rt.num_rows = 1;
+            ResultColumn rc; rc.name = "threads"; rc.dtype = WarpType::INT64;
+            int64_t nt = static_cast<int64_t>(threads_);
+            rc.data.assign(reinterpret_cast<const uint8_t*>(&nt), reinterpret_cast<const uint8_t*>(&nt) + 8);
+            rt.columns.push_back(std::move(rc));
+            er.table = std::move(rt);
+        } else if (pn == "temp_directory") {
+            if (!arg.empty()) { temp_directory_ = arg; ensure_dir(temp_directory_); }
+            er.table = make_status_table("temp_directory", temp_directory_);
+        } else if (pn == "version") {
+            er.table = make_status_table("version", "0.6.0");
+        } else if (pn == "table_info") {
+            std::string lname = to_lower(arg);
+            auto it = tables_.find(lname);
+            if (it == tables_.end()) throw std::runtime_error("Unknown table in PRAGMA table_info: " + arg);
+            if (it->second->format_version >= 4 && !it->second->v4_root_dir.empty()) {
+                it->second = open_v4_table_meta(it->second->v4_root_dir, it->second->name);
+            }
+            ResultTable rt;
+            ResultColumn cid; cid.name = "cid"; cid.dtype = WarpType::INT32;
+            ResultColumn nm; nm.name = "name"; nm.dtype = WarpType::GERMAN_STRING;
+            ResultColumn tp; tp.name = "type"; tp.dtype = WarpType::GERMAN_STRING;
+            ResultColumn nn; nn.name = "notnull"; nn.dtype = WarpType::BOOL;
+            for (size_t i = 0; i < it->second->columns.size(); ++i) {
+                const auto& cm = it->second->columns[i];
+                int32_t id = static_cast<int32_t>(i);
+                cid.data.insert(cid.data.end(), reinterpret_cast<const uint8_t*>(&id), reinterpret_cast<const uint8_t*>(&id) + 4);
+                GermanString g1 = gs_encode(cm.name, nm.blob);
+                nm.data.insert(nm.data.end(), reinterpret_cast<const uint8_t*>(&g1), reinterpret_cast<const uint8_t*>(&g1) + sizeof(GermanString));
+                GermanString g2 = gs_encode(warp_type_name(cm.dtype), tp.blob);
+                tp.data.insert(tp.data.end(), reinterpret_cast<const uint8_t*>(&g2), reinterpret_cast<const uint8_t*>(&g2) + sizeof(GermanString));
+                nn.data.push_back(cm.has_nulls ? 0 : 1);
+                ++rt.num_rows;
+            }
+            rt.columns = {std::move(cid), std::move(nm), std::move(tp), std::move(nn)};
+            er.table = std::move(rt);
+        } else {
+            throw std::runtime_error("Unknown PRAGMA: " + pn);
+        }
+        er.stats.rows_returned = er.table.num_rows;
+        return er;
+    }
 
     if (parsed.kind == ParsedStmt::Kind::CreateUdf) {
         std::vector<std::pair<std::string, WarpType>> args;
@@ -2632,15 +3061,43 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
         return er;
     }
 
+    if (parsed.kind == ParsedStmt::Kind::CreateTableDef) {
+        std::string lname = to_lower(parsed.target_name);
+        if (tables_.contains(lname)) {
+            if (parsed.if_exists_or_not_exists) {
+                ExecResult er; er.table = make_status_table("status", "exists:" + lname); er.stats.num_compiles = 0; er.stats.rows_returned = 1; return er;
+            }
+            if (!parsed.replace) throw std::runtime_error("Table already exists: " + parsed.target_name);
+            close_workers();
+            auto old = tables_[lname];
+            if (!old->v4_root_dir.empty()) { invalidate_v4_cache(old->v4_root_dir); remove_dir_quiet(old->v4_root_dir); }
+            else remove_dir_quiet(db_dir_ + "/" + lname);
+            tables_.erase(lname);
+        }
+        std::vector<V4ColSchema> schema;
+        schema.reserve(parsed.table_cols.size());
+        for (const auto& cd : parsed.table_cols) schema.push_back(col_def_to_v4(cd));
+        std::string tdir = db_dir_ + "/" + lname;
+        tables_[lname] = v4_create_table(tdir, lname, schema);
+        ExecResult er;
+        er.table = make_status_table("status", "created_table:" + lname + ":0");
+        er.stats.backend = "fastpath";
+        er.stats.num_compiles = 0;
+        er.stats.rows_returned = 1;
+        return er;
+    }
+
     if (parsed.kind == ParsedStmt::Kind::CreateTableAs) {
         std::string lname = to_lower(parsed.target_name);
         if (tables_.contains(lname)) {
             if (parsed.if_exists_or_not_exists) {
-                ExecResult er; er.table = make_status_table("status", "exists:" + lname); er.stats.rows_returned = 1; return er;
+                ExecResult er; er.table = make_status_table("status", "exists:" + lname); er.stats.num_compiles = 0; er.stats.rows_returned = 1; return er;
             }
             if (!parsed.replace) throw std::runtime_error("Table already exists: " + parsed.target_name);
             close_workers();
-            remove_dir_quiet(db_dir_ + "/" + lname);
+            auto old = tables_[lname];
+            if (!old->v4_root_dir.empty()) { invalidate_v4_cache(old->v4_root_dir); remove_dir_quiet(old->v4_root_dir); }
+            else remove_dir_quiet(db_dir_ + "/" + lname);
             tables_.erase(lname);
         }
         auto local_tables = tables_;
@@ -2648,10 +3105,332 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
         qopts.use_worker = 0;
         auto qr = execute_query_stmt(*parsed.query, qopts, local_tables);
         std::string tdir = db_dir_ + "/" + lname;
-        tables_[lname] = write_result_as_table(qr.table, tdir, lname);
+        tables_[lname] = v4_create_table_from_result(tdir, lname, qr.table);
         ExecResult er;
         er.table = make_status_table("status", "created_table:" + lname + ":" + std::to_string(qr.table.num_rows));
         er.stats = qr.stats;
+        er.stats.rows_returned = 1;
+        return er;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::Insert) {
+        std::string lname = to_lower(parsed.insert_stmt.table_name);
+        auto it = tables_.find(lname);
+        if (it == tables_.end()) throw std::runtime_error("Unknown table in INSERT: " + parsed.insert_stmt.table_name);
+        auto tm = it->second;
+        if (tm->is_inmem_shm) throw std::runtime_error("Cannot INSERT into read-only in-memory Arrow table: " + parsed.insert_stmt.table_name);
+        std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
+        v4_ensure_upgraded(root_dir);
+        tm = open_v4_table_meta(root_dir, tm->name);
+
+        ResultTable batch;
+        bool allow_wal = false;
+        if (parsed.insert_stmt.query) {
+            auto local_tables = tables_;
+            ExecOptions qopts = opts;
+            qopts.use_worker = 0;
+            auto qr = execute_query_stmt(*parsed.insert_stmt.query, qopts, local_tables);
+            batch = std::move(qr.table);
+            if (!parsed.insert_stmt.col_names.empty()) {
+                if (parsed.insert_stmt.col_names.size() != batch.columns.size()) {
+                    throw std::runtime_error("INSERT column list size mismatch with SELECT output");
+                }
+                for (size_t ci = 0; ci < batch.columns.size(); ++ci) {
+                    batch.columns[ci].name = parsed.insert_stmt.col_names[ci];
+                }
+            } else {
+                if (batch.columns.size() != tm->columns.size()) {
+                    throw std::runtime_error("INSERT SELECT column count mismatch with table '" + tm->name + "'");
+                }
+                for (size_t ci = 0; ci < batch.columns.size(); ++ci) {
+                    batch.columns[ci].name = tm->columns[ci].name;
+                }
+            }
+        } else {
+            allow_wal = true;
+            std::vector<int32_t> target_cols;
+            if (!parsed.insert_stmt.col_names.empty()) {
+                for (const auto& cn : parsed.insert_stmt.col_names) {
+                    int32_t ci = tm->find_col(cn);
+                    if (ci < 0) throw std::runtime_error("Unknown column '" + cn + "' in INSERT");
+                    target_cols.push_back(ci);
+                }
+            } else {
+                for (size_t ci = 0; ci < tm->columns.size(); ++ci) target_cols.push_back(static_cast<int32_t>(ci));
+            }
+            batch.columns.resize(target_cols.size());
+            for (size_t k = 0; k < target_cols.size(); ++k) {
+                const auto& cm = tm->columns[static_cast<size_t>(target_cols[k])];
+                batch.columns[k].name = cm.name;
+                batch.columns[k].dtype = (cm.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : cm.dtype;
+                batch.columns[k].decimal_precision = cm.decimal_precision;
+                batch.columns[k].decimal_scale = cm.decimal_scale;
+            }
+            for (size_t ri = 0; ri < parsed.insert_stmt.values_rows.size(); ++ri) {
+                const auto& row_exprs = parsed.insert_stmt.values_rows[ri];
+                if (row_exprs.size() != target_cols.size()) {
+                    throw std::runtime_error("INSERT VALUES row " + std::to_string(ri) + " column count mismatch");
+                }
+                for (size_t k = 0; k < target_cols.size(); ++k) {
+                    auto dv = eval_dml_const_expr(row_exprs[k]);
+                    push_dml_val_to_col(batch.columns[k], dv, ri);
+                }
+                ++batch.num_rows;
+            }
+        }
+
+        int64_t inserted = batch.num_rows;
+        close_workers();
+        invalidate_v4_cache(root_dir);
+        tables_[lname] = v4_append_rows(root_dir, batch, allow_wal);
+        ExecResult er;
+        er.table = make_status_table("inserted_rows", std::to_string(inserted));
+        er.stats.backend = "fastpath";
+        er.stats.num_compiles = 0;
+        er.stats.rows_returned = 1;
+        return er;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::Delete) {
+        std::string lname = to_lower(parsed.delete_stmt.table_name);
+        auto it = tables_.find(lname);
+        if (it == tables_.end()) throw std::runtime_error("Unknown table in DELETE: " + parsed.delete_stmt.table_name);
+        auto tm = it->second;
+        if (tm->is_inmem_shm) throw std::runtime_error("Cannot DELETE from read-only in-memory Arrow table");
+        std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
+        v4_ensure_upgraded(root_dir);
+        close_workers();
+        invalidate_v4_cache(root_dir);
+
+        int64_t deleted = 0;
+        if (!parsed.delete_stmt.where_expr) {
+            deleted = open_v4_table_meta(root_dir, tm->name)->live_rows();
+            tables_[lname] = v4_truncate(root_dir);
+        } else {
+            v4_checkpoint(root_dir);
+            ResultTable live = v4_read_live_table(root_dir, /*include_rowid=*/true);
+            if (live.num_rows > 0) {
+                auto src_shm = pack_result_to_shm("__dml_src", live);
+                std::unordered_map<std::string, std::shared_ptr<TableMeta>> dml_scope = tables_;
+                dml_scope[lname] = src_shm;
+                dml_scope["__dml_src"] = src_shm;
+                QueryStmt q;
+                auto sel = std::make_shared<SelectStmt>();
+                sel->has_from = true;
+                sel->from.table_name = lname;
+                sel->from.alias = lname;
+                auto rc_ast = std::make_shared<ExprAst>();
+                rc_ast->kind = ExprAst::Kind::Column;
+                rc_ast->sval = "__warp_rowid__";
+                sel->items.push_back({rc_ast, "__warp_rowid__"});
+                sel->where_expr = parsed.delete_stmt.where_expr;
+                q.branches.push_back(sel);
+                ExecOptions qopts = opts;
+                qopts.use_worker = 0;
+                ExecResult qr;
+                try {
+                    qr = execute_query_stmt(q, qopts, dml_scope);
+                } catch (...) {
+                    unlink_table_shm(*src_shm);
+                    throw;
+                }
+                unlink_table_shm(*src_shm);
+                std::vector<int64_t> rids(static_cast<size_t>(qr.table.num_rows));
+                if (qr.table.num_rows > 0) {
+                    std::memcpy(rids.data(), qr.table.columns[0].data.data(), static_cast<size_t>(qr.table.num_rows) * 8);
+                }
+                std::shared_ptr<TableMeta> fresh_tm;
+                deleted = v4_delete_rowids(root_dir, rids, &fresh_tm);
+                tables_[lname] = fresh_tm;
+            } else {
+                tables_[lname] = open_v4_table_meta(root_dir, tm->name);
+            }
+        }
+        ExecResult er;
+        er.table = make_status_table("deleted_rows", std::to_string(deleted));
+        er.stats.rows_returned = 1;
+        return er;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::Update) {
+        std::string lname = to_lower(parsed.update_stmt.table_name);
+        auto it = tables_.find(lname);
+        if (it == tables_.end()) throw std::runtime_error("Unknown table in UPDATE: " + parsed.update_stmt.table_name);
+        auto tm = it->second;
+        if (tm->is_inmem_shm) throw std::runtime_error("Cannot UPDATE read-only in-memory Arrow table");
+        std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
+        v4_ensure_upgraded(root_dir);
+        close_workers();
+        invalidate_v4_cache(root_dir);
+        v4_checkpoint(root_dir);
+        tm = open_v4_table_meta(root_dir, tm->name);
+
+        std::unordered_map<std::string, ExprAstPtr> assign_map;
+        for (const auto& kv : parsed.update_stmt.assignments) {
+            if (tm->find_col(kv.first) < 0) {
+                throw std::runtime_error("Unknown column '" + kv.first + "' in UPDATE SET");
+            }
+            assign_map[to_lower(kv.first)] = kv.second;
+        }
+
+        int64_t updated = 0;
+        ResultTable live = v4_read_live_table(root_dir, /*include_rowid=*/true);
+        if (live.num_rows > 0) {
+            auto src_shm = pack_result_to_shm("__dml_src", live);
+            std::unordered_map<std::string, std::shared_ptr<TableMeta>> dml_scope = tables_;
+            dml_scope[lname] = src_shm;
+            dml_scope["__dml_src"] = src_shm;
+            QueryStmt q;
+            auto sel = std::make_shared<SelectStmt>();
+            sel->has_from = true;
+            sel->from.table_name = lname;
+            sel->from.alias = lname;
+            auto rid_ast = std::make_shared<ExprAst>();
+            rid_ast->kind = ExprAst::Kind::Column;
+            rid_ast->sval = "__warp_rowid__";
+            sel->items.push_back({rid_ast, "__warp_rowid__"});
+            for (const auto& cm : tm->columns) {
+                auto ait = assign_map.find(to_lower(cm.name));
+                if (ait != assign_map.end()) {
+                    sel->items.push_back({ait->second, cm.name});
+                } else {
+                    auto ca = std::make_shared<ExprAst>();
+                    ca->kind = ExprAst::Kind::Column;
+                    ca->sval = cm.name;
+                    sel->items.push_back({ca, cm.name});
+                }
+            }
+            sel->where_expr = parsed.update_stmt.where_expr;
+            q.branches.push_back(sel);
+            ExecOptions qopts = opts;
+            qopts.use_worker = 0;
+            ExecResult qr;
+            try {
+                qr = execute_query_stmt(q, qopts, dml_scope);
+            } catch (...) {
+                unlink_table_shm(*src_shm);
+                throw;
+            }
+            unlink_table_shm(*src_shm);
+            if (qr.table.num_rows > 0) {
+                std::vector<int64_t> rids(static_cast<size_t>(qr.table.num_rows));
+                std::memcpy(rids.data(), qr.table.columns[0].data.data(), static_cast<size_t>(qr.table.num_rows) * 8);
+                ResultTable repl;
+                repl.num_rows = qr.table.num_rows;
+                for (size_t ci = 1; ci < qr.table.columns.size(); ++ci) {
+                    repl.columns.push_back(std::move(qr.table.columns[ci]));
+                }
+                std::shared_ptr<TableMeta> fresh_tm;
+                updated = v4_update_rowids(root_dir, rids, repl, &fresh_tm);
+                tables_[lname] = fresh_tm;
+            } else {
+                tables_[lname] = tm;
+            }
+        }
+        ExecResult er;
+        er.table = make_status_table("updated_rows", std::to_string(updated));
+        er.stats.rows_returned = 1;
+        return er;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::AlterTable) {
+        std::string lname = to_lower(parsed.alter_stmt.table_name);
+        auto it = tables_.find(lname);
+        if (it == tables_.end()) throw std::runtime_error("Unknown table in ALTER TABLE: " + parsed.alter_stmt.table_name);
+        auto tm = it->second;
+        if (tm->is_inmem_shm) throw std::runtime_error("Cannot ALTER read-only in-memory Arrow table");
+        std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
+        v4_ensure_upgraded(root_dir);
+        close_workers();
+        invalidate_v4_cache(root_dir);
+
+        if (parsed.alter_stmt.action == AlterTableStmt::Action::AddColumn) {
+            if (parsed.alter_stmt.if_exists_or_not_exists && tm->find_col(parsed.alter_stmt.col_def.name) >= 0) {
+                ExecResult er; er.table = make_status_table("status", "exists"); er.stats.num_compiles = 0; er.stats.rows_returned = 1; return er;
+            }
+            tables_[lname] = v4_alter_add_column(root_dir, col_def_to_v4(parsed.alter_stmt.col_def));
+        } else if (parsed.alter_stmt.action == AlterTableStmt::Action::DropColumn) {
+            if (parsed.alter_stmt.if_exists_or_not_exists && tm->find_col(parsed.alter_stmt.old_name) < 0) {
+                ExecResult er; er.table = make_status_table("status", "not_found"); er.stats.num_compiles = 0; er.stats.rows_returned = 1; return er;
+            }
+            tables_[lname] = v4_alter_drop_column(root_dir, parsed.alter_stmt.old_name);
+        } else if (parsed.alter_stmt.action == AlterTableStmt::Action::RenameColumn) {
+            tables_[lname] = v4_alter_rename_column(root_dir, parsed.alter_stmt.old_name, parsed.alter_stmt.new_name);
+        } else if (parsed.alter_stmt.action == AlterTableStmt::Action::RenameTable) {
+            std::string new_l = to_lower(parsed.alter_stmt.new_name);
+            if (tables_.contains(new_l)) throw std::runtime_error("Target table already exists: " + parsed.alter_stmt.new_name);
+            std::string new_dir = db_dir_ + "/" + new_l;
+            if (::rename(root_dir.c_str(), new_dir.c_str()) != 0) {
+                throw std::runtime_error("Failed to rename table directory");
+            }
+            tables_.erase(lname);
+            tables_[new_l] = open_v4_table_meta(new_dir, new_l);
+        }
+        ExecResult er;
+        er.table = make_status_table("status", "altered_table:" + lname);
+        er.stats.backend = "fastpath";
+        er.stats.num_compiles = 0;
+        er.stats.rows_returned = 1;
+        return er;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::TruncateTable) {
+        std::string lname = to_lower(parsed.target_name);
+        auto it = tables_.find(lname);
+        if (it == tables_.end()) throw std::runtime_error("Unknown table in TRUNCATE: " + parsed.target_name);
+        auto tm = it->second;
+        if (tm->is_inmem_shm) throw std::runtime_error("Cannot TRUNCATE read-only in-memory Arrow table");
+        std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
+        v4_ensure_upgraded(root_dir);
+        close_workers();
+        invalidate_v4_cache(root_dir);
+        tables_[lname] = v4_truncate(root_dir);
+        ExecResult er;
+        er.table = make_status_table("status", "truncated:" + lname);
+        er.stats.backend = "fastpath";
+        er.stats.num_compiles = 0;
+        er.stats.rows_returned = 1;
+        return er;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::Vacuum) {
+        close_workers();
+        if (!parsed.vacuum_stmt.table_name.empty()) {
+            std::string lname = to_lower(parsed.vacuum_stmt.table_name);
+            auto it = tables_.find(lname);
+            if (it == tables_.end()) throw std::runtime_error("Unknown table in VACUUM: " + parsed.vacuum_stmt.table_name);
+            auto tm = it->second;
+            std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
+            invalidate_v4_cache(root_dir);
+            tables_[lname] = v4_vacuum(root_dir, parsed.vacuum_stmt.order_by_col, parsed.vacuum_stmt.desc);
+        } else {
+            for (auto& kv : tables_) {
+                if (kv.second && kv.second->format_version >= 4 && !kv.second->v4_root_dir.empty()) {
+                    invalidate_v4_cache(kv.second->v4_root_dir);
+                    kv.second = v4_vacuum(kv.second->v4_root_dir);
+                }
+            }
+        }
+        ExecResult er;
+        er.table = make_status_table("status", "vacuum_ok");
+        er.stats.backend = "fastpath";
+        er.stats.num_compiles = 0;
+        er.stats.rows_returned = 1;
+        return er;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::Checkpoint) {
+        close_workers();
+        for (auto& kv : tables_) {
+            if (kv.second && kv.second->format_version >= 4 && !kv.second->v4_root_dir.empty()) {
+                invalidate_v4_cache(kv.second->v4_root_dir);
+                kv.second = v4_checkpoint(kv.second->v4_root_dir);
+            }
+        }
+        ExecResult er;
+        er.table = make_status_table("status", "checkpoint_ok");
+        er.stats.backend = "fastpath";
+        er.stats.num_compiles = 0;
         er.stats.rows_returned = 1;
         return er;
     }
@@ -2683,7 +3462,8 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
         }
         close_workers();
         auto old_tm = tables_[lname];
-        std::string p = old_tm->path;
+        std::string p = !old_tm->v4_root_dir.empty() ? old_tm->v4_root_dir : old_tm->path;
+        if (!old_tm->v4_root_dir.empty()) invalidate_v4_cache(old_tm->v4_root_dir);
         tables_.erase(lname);
         if (old_tm->is_inmem_shm) unlink_table_shm(*old_tm);
         else if (p.rfind(db_dir_ + "/", 0) == 0) remove_dir_quiet(p);
@@ -2722,7 +3502,7 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             cn.data.insert(cn.data.end(), reinterpret_cast<const uint8_t*>(&g1), reinterpret_cast<const uint8_t*>(&g1) + sizeof(GermanString));
             GermanString g2 = gs_encode("TABLE", ck.blob);
             ck.data.insert(ck.data.end(), reinterpret_cast<const uint8_t*>(&g2), reinterpret_cast<const uint8_t*>(&g2) + sizeof(GermanString));
-            int64_t nr = tables_[tn]->num_rows;
+            int64_t nr = tables_[tn]->live_rows();
             cr.data.insert(cr.data.end(), reinterpret_cast<const uint8_t*>(&nr), reinterpret_cast<const uint8_t*>(&nr) + 8);
             ++rt.num_rows;
         }
@@ -2845,7 +3625,12 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
                 << " | Parse+Plan+Codegen: " << er.stats.parse_plan_codegen_ms << " ms"
                 << " | Compile: " << er.stats.compile_ms << " ms (cache_hit=" << (er.stats.cache_hit ? "true" : "false") << ")"
                 << " | Exec: " << er.stats.exec_ms << " ms (wall=" << er.stats.wall_exec_ms << " ms)"
-                << " | Binary: " << (static_cast<double>(er.stats.binary_bytes) / 1024.0) << " KB\n";
+                << " | Binary: " << (static_cast<double>(er.stats.binary_bytes) / 1024.0) << " KB";
+            if (er.stats.spilled_bytes > 0) {
+                oss << " | Spill: " << (static_cast<double>(er.stats.spilled_bytes) / (1024.0 * 1024.0))
+                    << " MB (" << er.stats.spill_files << " files)";
+            }
+            oss << "\n";
             if (!er.stats.facts_json.empty()) {
                 try {
                     JsonValue fj = parse_json(er.stats.facts_json);

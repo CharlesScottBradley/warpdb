@@ -1,0 +1,110 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "warpdb/storage.hpp"
+
+namespace warpdb {
+
+struct V4ColSchema {
+    std::string name;
+    std::string source_name; // original column name in older segments (for RENAME COLUMN)
+    WarpType dtype = WarpType::INT64;
+    int32_t decimal_precision = 0;
+    int32_t decimal_scale = 0;
+    bool not_null = false;
+    // Optional default literal for ALTER TABLE ADD COLUMN on existing rows
+    bool has_default = false;
+    bool default_is_null = true;
+    int64_t default_i64 = 0;
+    double default_f64 = 0.0;
+    std::string default_str;
+};
+
+struct V4Manifest {
+    std::string name;
+    uint64_t epoch = 1;
+    int64_t row_group_size = kDefaultRowGroupSize;
+    std::vector<V4ColSchema> schema;
+    std::vector<SegmentRef> segments;
+    int32_t version = 4;
+    int32_t next_seg_id = 0;
+};
+
+// Check whether a table directory holds a .warpdb v4 manifest
+bool is_v4_table_dir(const std::string& dir_path);
+
+// Open a .warpdb v4 table snapshot (acquires shared flock while reading manifest + WAL)
+std::shared_ptr<TableMeta> open_v4_table_meta(const std::string& dir_path, const std::string& name_override = "");
+
+// Read all live (non-tombstoned) rows of a v4 table (all segments + valid WAL frames),
+// optionally attaching a synthetic __warp_rowid__ int64 column (seg_idx << 36 | local_row)
+// when include_rowid == true (used by DELETE / UPDATE).
+ResultTable v4_read_live_table(
+    const std::string& dir_path,
+    bool include_rowid = false,
+    uint64_t* out_epoch = nullptr);
+
+// Read a single .warpdb v1/v2/v3 segment directory into a ResultTable (skipping optional tombstone)
+ResultTable read_segment_as_result(
+    const TableMeta& seg_tm,
+    const std::string& tombstone_path = "",
+    int32_t rowid_seg_idx = -1);
+
+// Create a new empty .warpdb v4 table directory with atomic manifest commit
+std::shared_ptr<TableMeta> v4_create_table(
+    const std::string& dir_path,
+    const std::string& table_name,
+    const std::vector<V4ColSchema>& schema,
+    int64_t row_group_size = kDefaultRowGroupSize);
+
+// Create a .warpdb v4 table initialized with one compressed segment from a ResultTable
+std::shared_ptr<TableMeta> v4_create_table_from_result(
+    const std::string& dir_path,
+    const std::string& table_name,
+    const ResultTable& initial_rows,
+    int64_t row_group_size = kDefaultRowGroupSize);
+
+// Convert an existing v1/v2/v3 table directory in-place (under lock) to v4 if needed
+void v4_ensure_upgraded(const std::string& dir_path);
+
+// Append rows to a v4 table (uses CRC32-checksummed WAL for small micro-batches when allow_wal=true)
+std::shared_ptr<TableMeta> v4_append_rows(
+    const std::string& dir_path,
+    const ResultTable& batch,
+    bool allow_wal = true);
+
+// Flush any pending WAL frames into a compressed segment and truncate wal.bin
+std::shared_ptr<TableMeta> v4_checkpoint(const std::string& dir_path);
+
+// Apply tombstones for encoded rowids ((seg_idx << 36) | local_row) atomically; returns deleted count
+int64_t v4_delete_rowids(
+    const std::string& dir_path,
+    const std::vector<int64_t>& encoded_rowids,
+    std::shared_ptr<TableMeta>* out_tm = nullptr);
+
+// Atomically apply tombstones AND append updated rows in a single manifest epoch commit
+int64_t v4_update_rowids(
+    const std::string& dir_path,
+    const std::vector<int64_t>& encoded_rowids,
+    const ResultTable& replacement_rows,
+    std::shared_ptr<TableMeta>* out_tm = nullptr);
+
+// Schema evolution & maintenance (all atomic manifest epoch commits)
+std::shared_ptr<TableMeta> v4_alter_add_column(const std::string& dir_path, const V4ColSchema& col);
+std::shared_ptr<TableMeta> v4_alter_drop_column(const std::string& dir_path, const std::string& col_name);
+std::shared_ptr<TableMeta> v4_alter_rename_column(const std::string& dir_path, const std::string& old_name, const std::string& new_name);
+std::shared_ptr<TableMeta> v4_truncate(const std::string& dir_path);
+std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::string& order_by_col = "", bool desc = false);
+
+// Helper: compute IEEE-802.3 CRC32 for WAL frame integrity
+uint32_t warp_crc32(const void* data, size_t len);
+
+// Helper: fsync a file and its parent directory after atomic rename
+void atomic_write_text_durable(const std::string& path, const std::string& content, bool check_crash_hook = false);
+void atomic_write_bytes_durable(const std::string& path, const void* data, size_t len);
+
+}  // namespace warpdb

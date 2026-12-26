@@ -14,6 +14,7 @@
 
 #include "warpdb/json_mini.hpp"
 #include "warpdb/lz4_mini.hpp"
+#include "warpdb/v4_storage.hpp"
 
 namespace warpdb {
 
@@ -291,6 +292,9 @@ void read_str_lz4_to_offsets64(
 }
 
 std::shared_ptr<TableMeta> open_table_meta(const std::string& dir_path, const std::string& name_override) {
+    if (is_v4_table_dir(dir_path)) {
+        return open_v4_table_meta(dir_path, name_override);
+    }
     std::string meta_path = dir_path + "/table.meta.json";
     std::string txt = read_file_text(meta_path);
     JsonValue root = parse_json(txt);

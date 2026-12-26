@@ -1,0 +1,76 @@
+{
+  "milestone": "M7",
+  "version": "0.6.0",
+  "platform": {
+    "system": "Darwin",
+    "machine": "arm64",
+    "cpu_count": 18,
+    "ftlc_version": "ftlc 0.4.24 (a64-macos, experimental)",
+    "duckdb_version": "2.0.1"
+  },
+  "g7_1_stateful_dml_crash": {
+    "rows_bulk": 1000000,
+    "wal_100_batches_ms": 79.3,
+    "wal_ms_per_commit": 0.793,
+    "bulk_insert_1m_ms": 204.52,
+    "checkpoint_ms": 0.51,
+    "delete_5pct_ms": 161.26,
+    "update_5pct_ms": 166.06,
+    "vacuum_order_by_1m_ms": 155.26,
+    "vacuum_single_segment_zero_tombstones": true,
+    "vacuum_restored_is_sorted": true,
+    "crash_before_rename_recovered_exact": true,
+    "corrupt_wal_tail_recovered_exact": true,
+    "duckdb_parity_pass": true
+  },
+  "g7_2_out_of_core_spill": {
+    "radix_agg_2m": {
+      "memory_limit": "4MB",
+      "unconstrained_exec_ms": 4.71,
+      "spilling_exec_ms": 98.56,
+      "spilled_bytes": 59334656,
+      "spilled_mb": 56.59,
+      "spill_files": 64,
+      "leaked_spill_files": 0,
+      "duckdb_parity_pass": true
+    },
+    "grace_inner_join_1p5m": {
+      "memory_limit": "4MB",
+      "unconstrained_exec_ms": 0.59,
+      "spilling_exec_ms": 49.88,
+      "spilled_bytes": 24960000,
+      "spilled_mb": 23.8,
+      "spill_files": 128,
+      "leaked_spill_files": 0,
+      "duckdb_parity_pass": true
+    },
+    "grace_left_join_1p5m": {
+      "memory_limit": "4MB",
+      "unconstrained_exec_ms": 0.59,
+      "spilling_exec_ms": 51.73,
+      "spilled_bytes": 24960000,
+      "spilled_mb": 23.8,
+      "spill_files": 128,
+      "leaked_spill_files": 0,
+      "duckdb_parity_pass": true
+    },
+    "external_merge_sort_1p5m": {
+      "memory_limit": "8MB",
+      "unconstrained_exec_ms": 88.13,
+      "spilling_exec_ms": 109.64,
+      "spilled_bytes": 24000000,
+      "spilled_mb": 22.89,
+      "spill_files": 13,
+      "leaked_spill_files": 0,
+      "duckdb_parity_pass": true
+    }
+  },
+  "g7_3_cooperative_cancel": {
+    "rows": 12000000,
+    "trials": 5,
+    "cancel_latency_ms_median": 2.17,
+    "cancel_latency_ms_max": 2.62,
+    "kill_gate_under_50ms_pass": true,
+    "persistent_worker_healthy_after_cancel": true
+  }
+}

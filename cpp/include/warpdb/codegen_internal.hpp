@@ -247,7 +247,8 @@ public:
           uses_date_(plan_uses_date_funcs(plan)),
           uses_str_lz4_(plan_uses_str_lz4(plan)),
           uses_json_(plan_uses_json_funcs(plan)),
-          uses_regex_(plan_uses_regex_funcs(plan)) {
+          uses_regex_(plan_uses_regex_funcs(plan)),
+          uses_spill_(plan.memory_limit_bytes > 0) {
         for (size_t i = 0; i < p_.outputs.size(); ++i) {
             if (!p_.outputs[i].hidden_order_col) visible_out_indices_.push_back(i);
         }
@@ -255,7 +256,7 @@ public:
         init_scaled_i128_aggs();
     }
     std::string generate();
-    std::string generate_preamble_only(bool u_gs, bool u_date, bool u_lz4, bool u_json = false, bool u_regex = false);
+    std::string generate_preamble_only(bool u_gs, bool u_date, bool u_lz4, bool u_json = false, bool u_regex = false, bool u_spill = false);
     static void collect_stage_scalar_ids(const ExprIRPtr& e, std::set<int32_t>& ids) {
         if (!e) return;
         if (e->kind == ExprIR::Kind::StageScalarRef) { ids.insert(e->ref_index); return; }
@@ -377,6 +378,9 @@ public:
     void emit_agg_structs();
     static bool is_dense_asof(const JoinStep& js, int64_t& alo, int64_t& ahi);
     bool use_radix_rle() const;
+    bool use_grace_spill_join() const;
+    bool can_spill_radix() const;
+    bool can_spill_external_sort() const;
     bool is_inverted_semi() const;
     bool is_parallel_join_build(const JoinStep& js) const;
     bool join_handled_by_witness(size_t j) const;
@@ -434,6 +438,7 @@ private:
     std::map<size_t, std::pair<int32_t, int32_t>> lazy_out_col_;
     std::vector<int32_t> scaled_agg_scale_;
     std::vector<uint8_t> scaled_agg_wide_;
+    std::vector<uint8_t> scaled_agg_fits_i64_;
     int tmp_id_ = 0;
     bool bake_paths_;
     bool bake_static_rgs_;
@@ -442,6 +447,7 @@ private:
     bool uses_str_lz4_;
     bool uses_json_;
     bool uses_regex_;
+    bool uses_spill_;
     bool witness_collecting_ = false;
     bool late_collecting_ = false;
 };

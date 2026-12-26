@@ -117,6 +117,14 @@ Session::Session(
     ensure_dir(cache_dir_);
     backend_ = backend.empty() ? pick_default_backend() : to_lower(backend);
 
+    // Allocate 64-byte immediately-unlinked kernel SHM cancel flag inherited by workers/children
+    {
+        void* cptr = nullptr;
+        cancel_shm_fd_ = create_packed_shm_fd(64, &cptr);
+        cancel_flag_ptr_ = static_cast<volatile uint32_t*>(cptr);
+        *cancel_flag_ptr_ = 0U;
+    }
+
     // Auto-discover existing tables and views inside db_dir
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(db_dir_, ec)) {
@@ -124,7 +132,8 @@ Session::Session(
         std::string nm = entry.path().filename().string();
         if (nm.empty() || nm[0] == '_') continue;
         std::string mpath = entry.path().string() + "/table.meta.json";
-        if (std::filesystem::exists(mpath, ec)) {
+        std::string v4path = entry.path().string() + "/manifest.json";
+        if (std::filesystem::exists(v4path, ec) || std::filesystem::exists(mpath, ec)) {
             auto tm = open_table_meta(entry.path().string());
             tables_[to_lower(tm->name)] = tm;
         }
@@ -261,7 +270,81 @@ Session::~Session() {
     for (const auto& kv : tables_) {
         if (kv.second && kv.second->is_inmem_shm) unlink_table_shm(*kv.second);
     }
+    for (const auto& kv : v4_shm_cache_) {
+        if (kv.second.second && kv.second.second->is_inmem_shm) unlink_table_shm(*kv.second.second);
+    }
+    if (cancel_flag_ptr_) {
+        ::munmap(const_cast<uint32_t*>(cancel_flag_ptr_), 64);
+        cancel_flag_ptr_ = nullptr;
+    }
+    if (cancel_shm_fd_ >= 0) {
+        ::close(cancel_shm_fd_);
+        cancel_shm_fd_ = -1;
+    }
     if (owns_tmp_db_) remove_dir_quiet(db_dir_);
+}
+
+void Session::cancel() {
+    if (cancel_flag_ptr_) {
+        __atomic_store_n(cancel_flag_ptr_, 1U, __ATOMIC_RELEASE);
+    }
+}
+
+void Session::clear_cancel() {
+    if (cancel_flag_ptr_) {
+        __atomic_store_n(cancel_flag_ptr_, 0U, __ATOMIC_RELEASE);
+    }
+}
+
+bool Session::is_cancelled() const {
+    if (!cancel_flag_ptr_) return false;
+    return __atomic_load_n(cancel_flag_ptr_, __ATOMIC_ACQUIRE) != 0U;
+}
+
+void Session::invalidate_v4_cache(const std::string& v4_root_dir) {
+    auto it = v4_shm_cache_.find(v4_root_dir);
+    if (it != v4_shm_cache_.end()) {
+        if (it->second.second && it->second.second->is_inmem_shm) {
+            unlink_table_shm(*it->second.second);
+        }
+        v4_shm_cache_.erase(it);
+    }
+}
+
+void Session::prepare_v4_scope_tables(
+    std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
+    bool force_materialize_tombstones) {
+    for (auto& kv : scope_tables) {
+        auto& tm = kv.second;
+        if (!tm || tm->format_version < 4 || tm->v4_root_dir.empty()) continue;
+        // Refresh metadata from manifest.json in case another writer advanced the epoch
+        auto fresh = open_v4_table_meta(tm->v4_root_dir, tm->name);
+        tm = fresh;
+        auto tit = tables_.find(kv.first);
+        if (tit != tables_.end() && tit->second && tit->second->v4_root_dir == fresh->v4_root_dir) {
+            tit->second = fresh;
+        }
+        bool need_mat = fresh->needs_v4_materialize() || (force_materialize_tombstones && fresh->deleted_count > 0);
+        if (!need_mat) continue;
+
+        auto cit = v4_shm_cache_.find(fresh->v4_root_dir);
+        if (cit != v4_shm_cache_.end() && cit->second.first == fresh->epoch && cit->second.second &&
+            fresh->wal_rows == 0) {
+            tm = cit->second.second;
+            continue;
+        }
+        if (cit != v4_shm_cache_.end()) {
+            if (cit->second.second && cit->second.second->is_inmem_shm) unlink_table_shm(*cit->second.second);
+            v4_shm_cache_.erase(cit);
+        }
+        uint64_t snap_epoch = 0;
+        ResultTable live = v4_read_live_table(fresh->v4_root_dir, false, &snap_epoch);
+        auto shm_tm = pack_result_to_shm(fresh->name, live);
+        shm_tm->v4_root_dir = fresh->v4_root_dir;
+        shm_tm->epoch = snap_epoch;
+        v4_shm_cache_[fresh->v4_root_dir] = {snap_epoch, shm_tm};
+        tm = shm_tm;
+    }
 }
 
 void Session::unlink_table_shm(TableMeta& tm) {
@@ -324,14 +407,7 @@ void Session::register_table_dir(const std::string& name, const std::string& dir
     tables_[lname] = tm;
 }
 
-void Session::register_arrow_table(const std::string& name, const ResultTable& rt) {
-    std::string lname = to_lower(name);
-    auto old_it = tables_.find(lname);
-    if (old_it != tables_.end() && old_it->second) {
-        close_workers();
-        if (old_it->second->is_inmem_shm) unlink_table_shm(*old_it->second);
-    }
-
+std::shared_ptr<TableMeta> Session::pack_result_to_shm(const std::string& name, const ResultTable& rt) {
     size_t ncols = rt.columns.size();
     std::vector<uint8_t> col_has_null(ncols, 0);
     for (size_t ci = 0; ci < ncols; ++ci) {
@@ -477,7 +553,17 @@ void Session::register_arrow_table(const std::string& name, const ResultTable& r
         throw;
     }
 
-    tables_[lname] = std::move(tm);
+    return tm;
+}
+
+void Session::register_arrow_table(const std::string& name, const ResultTable& rt) {
+    std::string lname = to_lower(name);
+    auto old_it = tables_.find(lname);
+    if (old_it != tables_.end() && old_it->second) {
+        close_workers();
+        if (old_it->second->is_inmem_shm) unlink_table_shm(*old_it->second);
+    }
+    tables_[lname] = pack_result_to_shm(name, rt);
 }
 
 void Session::register_cpp_udf(

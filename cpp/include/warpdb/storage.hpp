@@ -96,6 +96,15 @@ struct ColumnMeta {
     size_t shm_blob_bytes = 0;
 };
 
+struct SegmentRef {
+    int32_t seg_id = 0;
+    std::string rel_dir;
+    std::string tombstone_file;
+    int64_t num_rows = 0;
+    int64_t deleted_count = 0;
+    std::vector<ZoneMap> col_bounds;
+};
+
 struct TableMeta {
     std::string name;
     std::string path;
@@ -108,6 +117,13 @@ struct TableMeta {
     int shm_fd = -1;
     bool is_virtual = false;
     bool is_inmem_shm = false;
+    // .warpdb v4 mutable multi-segment / WAL / tombstone metadata
+    uint64_t epoch = 0;
+    int64_t deleted_count = 0;
+    int64_t wal_rows = 0;
+    std::string tombstone_file; // relative to path; non-empty on single-segment v4 tables with deletions
+    std::string v4_root_dir;    // root directory containing manifest.json + wal.bin + seg_*
+    std::vector<SegmentRef> segments;
 
     int32_t find_col(const std::string& col_name) const {
         auto it = col_index_by_lower.find(to_lower(col_name));
@@ -117,6 +133,29 @@ struct TableMeta {
     int32_t num_row_groups() const {
         if (num_rows <= 0) return 0;
         return static_cast<int32_t>((num_rows + row_group_size - 1) / row_group_size);
+    }
+
+    int64_t live_rows() const {
+        if (format_version >= 4 && !v4_root_dir.empty()) {
+            if (segments.size() == 1 && wal_rows == 0 && path != v4_root_dir) {
+                return std::max<int64_t>(0, num_rows - deleted_count);
+            }
+            int64_t tot = wal_rows;
+            for (const auto& s : segments) {
+                tot += std::max<int64_t>(0, s.num_rows - s.deleted_count);
+            }
+            return tot;
+        }
+        return std::max<int64_t>(0, num_rows - deleted_count);
+    }
+
+    bool needs_v4_materialize() const {
+        if (format_version < 4 || v4_root_dir.empty()) return false;
+        if (segments.empty()) return true;
+        if (wal_rows > 0) return true;
+        if (segments.size() > 1) return true;
+        if (segments.size() == 1 && path == v4_root_dir) return true; // schema evolution mismatch vs seg_0
+        return false;
     }
 };
 

@@ -1,0 +1,1731 @@
+#include "warpdb/v4_storage.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <limits>
+#include <numeric>
+#include <sstream>
+#include <stdexcept>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
+
+#include "warpdb/json_mini.hpp"
+#include "warpdb/lz4_mini.hpp"
+
+namespace warpdb {
+
+namespace {
+
+constexpr uint32_t kWalMagic = 0x314C4157U; // "WAL1"
+constexpr uint32_t kWalVersion = 1U;
+constexpr int64_t kWalAutoFlushRows = 4096;
+
+class DirFileLock {
+public:
+    DirFileLock(const std::string& dir_path, bool shared) {
+        ensure_dir(dir_path);
+        std::string lpath = dir_path + "/.lock";
+        fd_ = ::open(lpath.c_str(), O_CREAT | O_RDWR, 0600);
+        if (fd_ >= 0) {
+            ::flock(fd_, shared ? LOCK_SH : LOCK_EX);
+        }
+    }
+    ~DirFileLock() {
+        if (fd_ >= 0) {
+            ::flock(fd_, LOCK_UN);
+            ::close(fd_);
+        }
+    }
+    DirFileLock(const DirFileLock&) = delete;
+    DirFileLock& operator=(const DirFileLock&) = delete;
+
+private:
+    int fd_ = -1;
+};
+
+void fsync_parent_dir(const std::string& file_path) {
+    std::filesystem::path p(file_path);
+    std::string pdir = p.has_parent_path() ? p.parent_path().string() : ".";
+    if (pdir.empty()) pdir = ".";
+    int dfd = ::open(pdir.c_str(), O_RDONLY);
+    if (dfd >= 0) {
+        ::fsync(dfd);
+        ::close(dfd);
+    }
+}
+
+void fsync_dir_files(const std::string& dir_path) {
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(dir_path, ec)) {
+        if (entry.is_regular_file(ec)) {
+            int fd = ::open(entry.path().c_str(), O_RDONLY);
+            if (fd >= 0) {
+                ::fsync(fd);
+                ::close(fd);
+            }
+        }
+    }
+    int dfd = ::open(dir_path.c_str(), O_RDONLY);
+    if (dfd >= 0) {
+        ::fsync(dfd);
+        ::close(dfd);
+    }
+}
+
+bool read_all_bytes(const std::string& path, std::vector<uint8_t>& out) {
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+        ::close(fd);
+        return false;
+    }
+    size_t sz = static_cast<size_t>(st.st_size);
+    out.resize(sz);
+    size_t off = 0;
+    while (off < sz) {
+        ssize_t n = ::read(fd, out.data() + off, sz - off);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        off += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    return true;
+}
+
+bool write_all_fd(int fd, const void* buf, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(buf);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = ::write(fd, p + off, len - off);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+double pow10_pos(int s) {
+    double r = 1.0;
+    for (int i = 0; i < s; ++i) r *= 10.0;
+    return r;
+}
+
+std::string serialize_zone_map_json(const ZoneMap& zm) {
+    std::ostringstream os;
+    os << "{\"has_bounds\":" << (zm.has_bounds ? "true" : "false")
+       << ",\"is_float\":" << (zm.is_float ? "true" : "false")
+       << ",\"min_i\":" << zm.min_i
+       << ",\"max_i\":" << zm.max_i
+       << ",\"min_d\":" << (std::isfinite(zm.min_d) ? zm.min_d : 0.0)
+       << ",\"max_d\":" << (std::isfinite(zm.max_d) ? zm.max_d : 0.0)
+       << ",\"min_prefix\":" << zm.min_prefix
+       << ",\"max_prefix\":" << zm.max_prefix
+       << ",\"null_count\":" << zm.null_count << "}";
+    return os.str();
+}
+
+ZoneMap parse_zone_map_json(const JsonValue& j) {
+    ZoneMap zm;
+    if (j.has("has_bounds")) zm.has_bounds = j.at("has_bounds").bval;
+    if (j.has("is_float")) zm.is_float = j.at("is_float").bval;
+    if (j.has("min_i") && !j.at("min_i").is_null()) zm.min_i = j.at("min_i").as_int();
+    if (j.has("max_i") && !j.at("max_i").is_null()) zm.max_i = j.at("max_i").as_int();
+    if (j.has("min_d") && !j.at("min_d").is_null()) zm.min_d = j.at("min_d").as_double();
+    if (j.has("max_d") && !j.at("max_d").is_null()) zm.max_d = j.at("max_d").as_double();
+    if (j.has("min_prefix") && !j.at("min_prefix").is_null()) zm.min_prefix = static_cast<uint32_t>(j.at("min_prefix").as_int());
+    if (j.has("max_prefix") && !j.at("max_prefix").is_null()) zm.max_prefix = static_cast<uint32_t>(j.at("max_prefix").as_int());
+    if (j.has("null_count") && !j.at("null_count").is_null()) zm.null_count = j.at("null_count").as_int();
+    return zm;
+}
+
+std::vector<ZoneMap> summarize_segment_bounds(const TableMeta& seg_tm) {
+    std::vector<ZoneMap> out;
+    out.reserve(seg_tm.columns.size());
+    for (const auto& cm : seg_tm.columns) {
+        ZoneMap agg;
+        agg.is_float = (cm.dtype == WarpType::FLOAT32 || cm.dtype == WarpType::FLOAT64);
+        for (const auto& zm : cm.zone_maps) {
+            agg.null_count += zm.null_count;
+            if (!zm.has_bounds) continue;
+            if (!agg.has_bounds) {
+                agg.has_bounds = true;
+                agg.is_float = zm.is_float;
+                agg.min_i = zm.min_i;
+                agg.max_i = zm.max_i;
+                agg.min_d = zm.min_d;
+                agg.max_d = zm.max_d;
+                agg.min_prefix = zm.min_prefix;
+                agg.max_prefix = zm.max_prefix;
+            } else {
+                if (zm.min_i < agg.min_i) agg.min_i = zm.min_i;
+                if (zm.max_i > agg.max_i) agg.max_i = zm.max_i;
+                if (zm.min_d < agg.min_d) agg.min_d = zm.min_d;
+                if (zm.max_d > agg.max_d) agg.max_d = zm.max_d;
+                if (zm.min_prefix < agg.min_prefix) agg.min_prefix = zm.min_prefix;
+                if (zm.max_prefix > agg.max_prefix) agg.max_prefix = zm.max_prefix;
+            }
+        }
+        out.push_back(agg);
+    }
+    return out;
+}
+
+std::string serialize_manifest_json(const V4Manifest& m) {
+    std::ostringstream os;
+    os << "{\n"
+       << "  \"version\": " << m.version << ",\n"
+       << "  \"name\": " << json_escape(m.name) << ",\n"
+       << "  \"epoch\": " << m.epoch << ",\n"
+       << "  \"next_seg_id\": " << m.next_seg_id << ",\n"
+       << "  \"row_group_size\": " << m.row_group_size << ",\n"
+       << "  \"schema\": [\n";
+    for (size_t i = 0; i < m.schema.size(); ++i) {
+        const auto& c = m.schema[i];
+        os << "    {\"name\": " << json_escape(c.name)
+           << ", \"source_name\": " << json_escape(c.source_name.empty() ? c.name : c.source_name)
+           << ", \"dtype\": \"" << warp_type_name(c.dtype) << "\""
+           << ", \"decimal_precision\": " << c.decimal_precision
+           << ", \"decimal_scale\": " << c.decimal_scale
+           << ", \"not_null\": " << (c.not_null ? "true" : "false")
+           << ", \"has_default\": " << (c.has_default ? "true" : "false")
+           << ", \"default_is_null\": " << (c.default_is_null ? "true" : "false")
+           << ", \"default_i64\": " << c.default_i64
+           << ", \"default_f64\": " << (std::isfinite(c.default_f64) ? c.default_f64 : 0.0)
+           << ", \"default_str\": " << json_escape(c.default_str) << "}";
+        if (i + 1 < m.schema.size()) os << ",";
+        os << "\n";
+    }
+    os << "  ],\n  \"segments\": [\n";
+    for (size_t i = 0; i < m.segments.size(); ++i) {
+        const auto& s = m.segments[i];
+        os << "    {\"seg_id\": " << s.seg_id
+           << ", \"rel_dir\": " << json_escape(s.rel_dir)
+           << ", \"tombstone_file\": " << json_escape(s.tombstone_file)
+           << ", \"num_rows\": " << s.num_rows
+           << ", \"deleted_count\": " << s.deleted_count
+           << ", \"col_bounds\": [";
+        for (size_t b = 0; b < s.col_bounds.size(); ++b) {
+            if (b > 0) os << ", ";
+            os << serialize_zone_map_json(s.col_bounds[b]);
+        }
+        os << "]}";
+        if (i + 1 < m.segments.size()) os << ",";
+        os << "\n";
+    }
+    os << "  ]\n}\n";
+    return os.str();
+}
+
+V4Manifest parse_manifest_file(const std::string& dir_path) {
+    std::string txt = read_file_text(dir_path + "/manifest.json");
+    JsonValue root = parse_json(txt);
+    V4Manifest m;
+    m.version = root.has("version") ? static_cast<int32_t>(root.at("version").as_int()) : 4;
+    m.name = root.at("name").sval;
+    m.epoch = static_cast<uint64_t>(root.at("epoch").as_int());
+    m.next_seg_id = root.has("next_seg_id") ? static_cast<int32_t>(root.at("next_seg_id").as_int()) : 0;
+    m.row_group_size = root.has("row_group_size") ? root.at("row_group_size").as_int() : kDefaultRowGroupSize;
+    if (root.has("schema") && root.at("schema").is_array()) {
+        for (const auto& cj : root.at("schema").arr) {
+            V4ColSchema c;
+            c.name = cj.at("name").sval;
+            c.source_name = (cj.has("source_name") && cj.at("source_name").is_string()) ? cj.at("source_name").sval : c.name;
+            c.dtype = parse_warp_type(cj.at("dtype").sval);
+            if (cj.has("decimal_precision")) c.decimal_precision = static_cast<int32_t>(cj.at("decimal_precision").as_int());
+            if (cj.has("decimal_scale")) c.decimal_scale = static_cast<int32_t>(cj.at("decimal_scale").as_int());
+            if (cj.has("not_null")) c.not_null = cj.at("not_null").bval;
+            if (cj.has("has_default")) c.has_default = cj.at("has_default").bval;
+            if (cj.has("default_is_null")) c.default_is_null = cj.at("default_is_null").bval;
+            if (cj.has("default_i64")) c.default_i64 = cj.at("default_i64").as_int();
+            if (cj.has("default_f64")) c.default_f64 = cj.at("default_f64").as_double();
+            if (cj.has("default_str") && cj.at("default_str").is_string()) c.default_str = cj.at("default_str").sval;
+            m.schema.push_back(std::move(c));
+        }
+    }
+    if (root.has("segments") && root.at("segments").is_array()) {
+        for (const auto& sj : root.at("segments").arr) {
+            SegmentRef s;
+            s.seg_id = static_cast<int32_t>(sj.at("seg_id").as_int());
+            s.rel_dir = sj.at("rel_dir").sval;
+            if (sj.has("tombstone_file") && sj.at("tombstone_file").is_string()) {
+                s.tombstone_file = sj.at("tombstone_file").sval;
+            }
+            s.num_rows = sj.at("num_rows").as_int();
+            s.deleted_count = sj.has("deleted_count") ? sj.at("deleted_count").as_int() : 0;
+            if (sj.has("col_bounds") && sj.at("col_bounds").is_array()) {
+                for (const auto& bj : sj.at("col_bounds").arr) {
+                    s.col_bounds.push_back(parse_zone_map_json(bj));
+                }
+            }
+            m.segments.push_back(std::move(s));
+        }
+    }
+    return m;
+}
+
+std::string format_seg_dir(int32_t seg_id) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "seg_%06d", seg_id);
+    return std::string(buf);
+}
+
+// Binary serialization helpers for WAL frames
+void put_u32(std::vector<uint8_t>& b, uint32_t v) {
+    size_t o = b.size();
+    b.resize(o + 4);
+    std::memcpy(b.data() + o, &v, 4);
+}
+void put_i32(std::vector<uint8_t>& b, int32_t v) {
+    size_t o = b.size();
+    b.resize(o + 4);
+    std::memcpy(b.data() + o, &v, 4);
+}
+void put_u64(std::vector<uint8_t>& b, uint64_t v) {
+    size_t o = b.size();
+    b.resize(o + 8);
+    std::memcpy(b.data() + o, &v, 8);
+}
+void put_i64(std::vector<uint8_t>& b, int64_t v) {
+    size_t o = b.size();
+    b.resize(o + 8);
+    std::memcpy(b.data() + o, &v, 8);
+}
+void put_str(std::vector<uint8_t>& b, const std::string& s) {
+    put_u32(b, static_cast<uint32_t>(s.size()));
+    if (!s.empty()) {
+        size_t o = b.size();
+        b.resize(o + s.size());
+        std::memcpy(b.data() + o, s.data(), s.size());
+    }
+}
+
+struct BinReader {
+    const uint8_t* p = nullptr;
+    size_t n = 0;
+    size_t off = 0;
+
+    bool read_bytes(void* dst, size_t len) {
+        if (off + len > n) return false;
+        if (len > 0) std::memcpy(dst, p + off, len);
+        off += len;
+        return true;
+    }
+    bool read_u32(uint32_t& v) { return read_bytes(&v, 4); }
+    bool read_i32(int32_t& v) { return read_bytes(&v, 4); }
+    bool read_u64(uint64_t& v) { return read_bytes(&v, 8); }
+    bool read_i64(int64_t& v) { return read_bytes(&v, 8); }
+    bool read_str(std::string& s) {
+        uint32_t len = 0;
+        if (!read_u32(len) || off + len > n) return false;
+        s.assign(reinterpret_cast<const char*>(p + off), len);
+        off += len;
+        return true;
+    }
+};
+
+std::vector<uint8_t> serialize_result_for_wal(const ResultTable& rt) {
+    std::vector<uint8_t> payload;
+    put_i64(payload, rt.num_rows);
+    put_u32(payload, static_cast<uint32_t>(rt.columns.size()));
+    for (const auto& c : rt.columns) {
+        put_str(payload, c.name);
+        put_u32(payload, static_cast<uint32_t>(c.dtype));
+        put_i32(payload, c.decimal_precision);
+        put_i32(payload, c.decimal_scale);
+        put_u32(payload, c.nullable ? 1U : 0U);
+        put_u64(payload, static_cast<uint64_t>(c.data.size()));
+        if (!c.data.empty()) {
+            size_t o = payload.size();
+            payload.resize(o + c.data.size());
+            std::memcpy(payload.data() + o, c.data.data(), c.data.size());
+        }
+        put_u64(payload, static_cast<uint64_t>(c.valid.size()));
+        if (!c.valid.empty()) {
+            size_t o = payload.size();
+            payload.resize(o + c.valid.size());
+            std::memcpy(payload.data() + o, c.valid.data(), c.valid.size());
+        }
+        put_u64(payload, static_cast<uint64_t>(c.blob.size()));
+        if (!c.blob.empty()) {
+            size_t o = payload.size();
+            payload.resize(o + c.blob.size());
+            std::memcpy(payload.data() + o, c.blob.data(), c.blob.size());
+        }
+        put_u32(payload, static_cast<uint32_t>(c.dict_values.size()));
+        for (const auto& dv : c.dict_values) put_str(payload, dv);
+    }
+    return payload;
+}
+
+bool deserialize_result_from_wal(const uint8_t* data, size_t len, ResultTable& out) {
+    BinReader br{data, len, 0};
+    if (!br.read_i64(out.num_rows)) return false;
+    if (out.num_rows < 0) return false;
+    uint32_t ncols = 0;
+    if (!br.read_u32(ncols)) return false;
+    out.columns.clear();
+    out.columns.reserve(ncols);
+    for (uint32_t ci = 0; ci < ncols; ++ci) {
+        ResultColumn c;
+        if (!br.read_str(c.name)) return false;
+        uint32_t dt = 0, nul = 0;
+        if (!br.read_u32(dt)) return false;
+        c.dtype = static_cast<WarpType>(dt);
+        if (!br.read_i32(c.decimal_precision)) return false;
+        if (!br.read_i32(c.decimal_scale)) return false;
+        if (!br.read_u32(nul)) return false;
+        c.nullable = (nul != 0);
+        uint64_t dsz = 0, vsz = 0, bsz = 0;
+        if (!br.read_u64(dsz) || br.off + dsz > br.n) return false;
+        c.data.resize(static_cast<size_t>(dsz));
+        if (!br.read_bytes(c.data.data(), static_cast<size_t>(dsz))) return false;
+        if (!br.read_u64(vsz) || br.off + vsz > br.n) return false;
+        c.valid.resize(static_cast<size_t>(vsz));
+        if (!br.read_bytes(c.valid.data(), static_cast<size_t>(vsz))) return false;
+        if (!br.read_u64(bsz) || br.off + bsz > br.n) return false;
+        c.blob.resize(static_cast<size_t>(bsz));
+        if (!br.read_bytes(c.blob.data(), static_cast<size_t>(bsz))) return false;
+        uint32_t dcnt = 0;
+        if (!br.read_u32(dcnt)) return false;
+        c.dict_values.resize(dcnt);
+        for (uint32_t di = 0; di < dcnt; ++di) {
+            if (!br.read_str(c.dict_values[di])) return false;
+        }
+        out.columns.push_back(std::move(c));
+    }
+    return br.off == br.n;
+}
+
+std::vector<ResultTable> read_wal_frames(const std::string& dir_path, uint64_t min_epoch) {
+    std::vector<ResultTable> frames;
+    std::vector<uint8_t> raw;
+    if (!read_all_bytes(dir_path + "/wal.bin", raw) || raw.empty()) return frames;
+    size_t pos = 0;
+    while (pos + 24 <= raw.size()) {
+        uint32_t magic = 0, ver = 0, psz = 0, crc = 0;
+        uint64_t fepoch = 0;
+        std::memcpy(&magic, raw.data() + pos, 4);
+        std::memcpy(&ver, raw.data() + pos + 4, 4);
+        std::memcpy(&fepoch, raw.data() + pos + 8, 8);
+        std::memcpy(&psz, raw.data() + pos + 16, 4);
+        std::memcpy(&crc, raw.data() + pos + 20, 4);
+        if (magic != kWalMagic || ver != kWalVersion) break; // stop on corrupt/trailing garbage
+        if (pos + 24 + static_cast<size_t>(psz) > raw.size()) break; // truncated frame after crash
+        uint32_t got_crc = warp_crc32(raw.data() + pos + 24, psz);
+        if (got_crc != crc) break; // corrupt frame after crash
+        if (fepoch >= min_epoch) {
+            ResultTable rt;
+            if (!deserialize_result_from_wal(raw.data() + pos + 24, psz, rt)) break;
+            frames.push_back(std::move(rt));
+        }
+        pos += 24 + static_cast<size_t>(psz);
+    }
+    return frames;
+}
+
+void append_wal_frame_durable(const std::string& dir_path, uint64_t epoch, const ResultTable& batch) {
+    std::vector<uint8_t> payload = serialize_result_for_wal(batch);
+    uint32_t crc = warp_crc32(payload.data(), payload.size());
+    std::vector<uint8_t> frame;
+    frame.reserve(24 + payload.size());
+    put_u32(frame, kWalMagic);
+    put_u32(frame, kWalVersion);
+    put_u64(frame, epoch);
+    put_u32(frame, static_cast<uint32_t>(payload.size()));
+    put_u32(frame, crc);
+    frame.insert(frame.end(), payload.begin(), payload.end());
+
+    std::string wpath = dir_path + "/wal.bin";
+    int fd = ::open(wpath.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0644);
+    if (fd < 0) throw std::runtime_error("Failed to open WAL for append: " + wpath);
+    if (!write_all_fd(fd, frame.data(), frame.size())) {
+        ::close(fd);
+        throw std::runtime_error("Failed to write WAL frame");
+    }
+    ::fsync(fd);
+    ::close(fd);
+}
+
+void truncate_wal_durable(const std::string& dir_path) {
+    std::string wpath = dir_path + "/wal.bin";
+    if (!std::filesystem::exists(wpath)) return;
+    int fd = ::open(wpath.c_str(), O_WRONLY | O_TRUNC);
+    if (fd >= 0) {
+        ::fsync(fd);
+        ::close(fd);
+    }
+}
+
+bool schema_matches_segment(const V4Manifest& m, const TableMeta& seg) {
+    if (m.schema.size() != seg.columns.size()) return false;
+    for (size_t i = 0; i < m.schema.size(); ++i) {
+        const auto& sc = m.schema[i];
+        const auto& tc = seg.columns[i];
+        if (to_lower(sc.name) != to_lower(tc.name)) return false;
+        WarpType st = (sc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : sc.dtype;
+        WarpType tt = (tc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : tc.dtype;
+        if (st != tt) return false;
+        if ((sc.dtype == WarpType::DECIMAL64 || sc.dtype == WarpType::DECIMAL128) &&
+            (sc.decimal_precision != tc.decimal_precision || sc.decimal_scale != tc.decimal_scale)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Convert/align a ResultTable to match V4Manifest schema (handling RENAME/ADD/DROP and DICT->GERMAN)
+ResultTable align_result_to_schema(const ResultTable& src, const std::vector<V4ColSchema>& schema, bool preserve_rowid) {
+    ResultTable out;
+    out.num_rows = src.num_rows;
+    std::unordered_map<std::string, size_t> src_by_lower;
+    for (size_t i = 0; i < src.columns.size(); ++i) {
+        src_by_lower[to_lower(src.columns[i].name)] = i;
+    }
+
+    size_t n = static_cast<size_t>(src.num_rows);
+    for (const auto& sc : schema) {
+        ResultColumn dst;
+        dst.name = sc.name;
+        dst.dtype = (sc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : sc.dtype;
+        dst.decimal_precision = sc.decimal_precision;
+        dst.decimal_scale = sc.decimal_scale;
+
+        auto it = src_by_lower.find(to_lower(sc.name));
+        if (it == src_by_lower.end() && !sc.source_name.empty()) {
+            it = src_by_lower.find(to_lower(sc.source_name));
+        }
+
+        if (it == src_by_lower.end()) {
+            // Added column missing from older segment -> fill with default or NULL
+            size_t item_sz = warp_type_itemsize(dst.dtype);
+            dst.nullable = sc.default_is_null;
+            if (dst.nullable) dst.valid.assign(n, 0);
+            dst.data.assign(n * item_sz, 0);
+            if (sc.has_default && !sc.default_is_null) {
+                for (size_t i = 0; i < n; ++i) {
+                    if (dst.dtype == WarpType::GERMAN_STRING) {
+                        GermanString g = gs_encode(sc.default_str, dst.blob);
+                        std::memcpy(dst.data.data() + i * sizeof(GermanString), &g, sizeof(GermanString));
+                    } else if (dst.dtype == WarpType::INT32 || dst.dtype == WarpType::DATE32) {
+                        int32_t v = static_cast<int32_t>(sc.default_i64);
+                        std::memcpy(dst.data.data() + i * 4, &v, 4);
+                    } else if (dst.dtype == WarpType::INT64 || dst.dtype == WarpType::TIMESTAMP ||
+                               dst.dtype == WarpType::TIMESTAMPTZ || dst.dtype == WarpType::TIME ||
+                               dst.dtype == WarpType::DECIMAL64) {
+                        int64_t v = sc.default_i64;
+                        std::memcpy(dst.data.data() + i * 8, &v, 8);
+                    } else if (dst.dtype == WarpType::DECIMAL128) {
+                        __int128 v = static_cast<__int128>(sc.default_i64);
+                        std::memcpy(dst.data.data() + i * 16, &v, 16);
+                    } else if (dst.dtype == WarpType::FLOAT32) {
+                        float v = static_cast<float>(sc.default_f64);
+                        std::memcpy(dst.data.data() + i * 4, &v, 4);
+                    } else if (dst.dtype == WarpType::FLOAT64) {
+                        double v = sc.default_f64;
+                        std::memcpy(dst.data.data() + i * 8, &v, 8);
+                    } else if (dst.dtype == WarpType::BOOL) {
+                        dst.data[i] = sc.default_i64 ? 1 : 0;
+                    }
+                }
+            }
+            out.columns.push_back(std::move(dst));
+            continue;
+        }
+
+        const auto& s = src.columns[it->second];
+        dst.nullable = s.nullable;
+        dst.valid = s.valid;
+
+        if (s.dtype == dst.dtype && s.decimal_scale == dst.decimal_scale) {
+            dst.data = s.data;
+            dst.blob = s.blob;
+            dst.dict_values = s.dict_values;
+        } else if (s.dtype == WarpType::DICT_STRING && dst.dtype == WarpType::GERMAN_STRING) {
+            dst.data.resize(n * sizeof(GermanString));
+            const auto* codes = reinterpret_cast<const int32_t*>(s.data.data());
+            for (size_t i = 0; i < n; ++i) {
+                if (s.nullable && i < s.valid.size() && s.valid[i] == 0) {
+                    GermanString z{};
+                    std::memcpy(dst.data.data() + i * sizeof(GermanString), &z, sizeof(GermanString));
+                    continue;
+                }
+                int32_t code = codes[i];
+                std::string_view sv = (code >= 0 && static_cast<size_t>(code) < s.dict_values.size())
+                    ? std::string_view(s.dict_values[static_cast<size_t>(code)])
+                    : std::string_view{};
+                GermanString g = gs_encode(sv, dst.blob);
+                std::memcpy(dst.data.data() + i * sizeof(GermanString), &g, sizeof(GermanString));
+            }
+        } else {
+            // Numeric widening/coercion between compatible types (e.g. INT32->INT64, INT64->FLOAT64, INT64->DECIMAL)
+            size_t item_sz = warp_type_itemsize(dst.dtype);
+            dst.data.assign(n * item_sz, 0);
+            auto read_as_d = [&](size_t i) -> double {
+                switch (s.dtype) {
+                    case WarpType::INT32: { int32_t v; std::memcpy(&v, s.data.data() + i * 4, 4); return static_cast<double>(v); }
+                    case WarpType::INT64: { int64_t v; std::memcpy(&v, s.data.data() + i * 8, 8); return static_cast<double>(v); }
+                    case WarpType::FLOAT32: { float v; std::memcpy(&v, s.data.data() + i * 4, 4); return static_cast<double>(v); }
+                    case WarpType::FLOAT64: { double v; std::memcpy(&v, s.data.data() + i * 8, 8); return v; }
+                    case WarpType::BOOL: return s.data[i] ? 1.0 : 0.0;
+                    case WarpType::DECIMAL64: { int64_t v; std::memcpy(&v, s.data.data() + i * 8, 8); return static_cast<double>(v) / pow10_pos(s.decimal_scale); }
+                    case WarpType::DECIMAL128: { __int128 v; std::memcpy(&v, s.data.data() + i * 16, 16); return static_cast<double>(v) / pow10_pos(s.decimal_scale); }
+                    default: return 0.0;
+                }
+            };
+            auto read_as_i64 = [&](size_t i) -> int64_t {
+                switch (s.dtype) {
+                    case WarpType::INT32:
+                    case WarpType::DATE32: { int32_t v; std::memcpy(&v, s.data.data() + i * 4, 4); return static_cast<int64_t>(v); }
+                    case WarpType::INT64:
+                    case WarpType::TIMESTAMP:
+                    case WarpType::TIMESTAMPTZ:
+                    case WarpType::TIME: { int64_t v; std::memcpy(&v, s.data.data() + i * 8, 8); return v; }
+                    case WarpType::BOOL: return s.data[i] ? 1 : 0;
+                    default: return static_cast<int64_t>(std::llround(read_as_d(i)));
+                }
+            };
+            for (size_t i = 0; i < n; ++i) {
+                if (s.nullable && i < s.valid.size() && s.valid[i] == 0) continue;
+                switch (dst.dtype) {
+                    case WarpType::INT32:
+                    case WarpType::DATE32: { int32_t v = static_cast<int32_t>(read_as_i64(i)); std::memcpy(dst.data.data() + i * 4, &v, 4); break; }
+                    case WarpType::INT64:
+                    case WarpType::TIMESTAMP:
+                    case WarpType::TIMESTAMPTZ:
+                    case WarpType::TIME: { int64_t v = read_as_i64(i); std::memcpy(dst.data.data() + i * 8, &v, 8); break; }
+                    case WarpType::FLOAT32: { float v = static_cast<float>(read_as_d(i)); std::memcpy(dst.data.data() + i * 4, &v, 4); break; }
+                    case WarpType::FLOAT64: { double v = read_as_d(i); std::memcpy(dst.data.data() + i * 8, &v, 8); break; }
+                    case WarpType::BOOL: dst.data[i] = (read_as_i64(i) != 0) ? 1 : 0; break;
+                    case WarpType::DECIMAL64: {
+                        int64_t v = static_cast<int64_t>(std::llround(read_as_d(i) * pow10_pos(dst.decimal_scale)));
+                        std::memcpy(dst.data.data() + i * 8, &v, 8);
+                        break;
+                    }
+                    case WarpType::DECIMAL128: {
+                        __int128 v = static_cast<__int128>(std::llround(read_as_d(i) * pow10_pos(dst.decimal_scale)));
+                        std::memcpy(dst.data.data() + i * 16, &v, 16);
+                        break;
+                    }
+                    default: break;
+                }
+            }
+        }
+        out.columns.push_back(std::move(dst));
+    }
+
+    if (preserve_rowid) {
+        auto it = src_by_lower.find("__warp_rowid__");
+        if (it != src_by_lower.end()) {
+            out.columns.push_back(src.columns[it->second]);
+        }
+    }
+    return out;
+}
+
+void append_result_into(ResultTable& dst, const ResultTable& src) {
+    if (src.num_rows == 0) return;
+    if (dst.columns.empty()) {
+        dst = src;
+        return;
+    }
+    size_t old_n = static_cast<size_t>(dst.num_rows);
+    size_t add_n = static_cast<size_t>(src.num_rows);
+    for (size_t ci = 0; ci < dst.columns.size(); ++ci) {
+        auto& dc = dst.columns[ci];
+        const auto& sc = src.columns[ci];
+        if (dc.nullable || sc.nullable) {
+            if (!dc.nullable) {
+                dc.nullable = true;
+                dc.valid.assign(old_n, 1);
+            }
+            if (sc.nullable) {
+                dc.valid.insert(dc.valid.end(), sc.valid.begin(), sc.valid.end());
+            } else {
+                dc.valid.insert(dc.valid.end(), add_n, 1);
+            }
+        }
+        if (dc.dtype == WarpType::GERMAN_STRING) {
+            uint64_t base_off = static_cast<uint64_t>(dc.blob.size());
+            dc.blob.insert(dc.blob.end(), sc.blob.begin(), sc.blob.end());
+            size_t old_sz = dc.data.size();
+            dc.data.resize(old_sz + sc.data.size());
+            const auto* sgs = reinterpret_cast<const GermanString*>(sc.data.data());
+            auto* dgs = reinterpret_cast<GermanString*>(dc.data.data() + old_sz);
+            for (size_t i = 0; i < add_n; ++i) {
+                dgs[i] = sgs[i];
+                if (dgs[i].len > 12) dgs[i].offset += base_off;
+            }
+        } else {
+            dc.data.insert(dc.data.end(), sc.data.begin(), sc.data.end());
+        }
+    }
+    dst.num_rows += src.num_rows;
+}
+
+void flush_wal_unlocked(const std::string& dir_path, V4Manifest& m) {
+    auto frames = read_wal_frames(dir_path, m.epoch);
+    if (frames.empty()) return;
+    ResultTable merged;
+    for (const auto& fr : frames) {
+        auto aligned = align_result_to_schema(fr, m.schema, false);
+        append_result_into(merged, aligned);
+    }
+    if (merged.num_rows > 0) {
+        int32_t sid = m.next_seg_id++;
+        std::string rdir = format_seg_dir(sid);
+        std::string full_seg = dir_path + "/" + rdir;
+        auto seg_tm = write_result_as_table(merged, full_seg, m.name, m.row_group_size, true);
+        fsync_dir_files(full_seg);
+        SegmentRef sref;
+        sref.seg_id = sid;
+        sref.rel_dir = rdir;
+        sref.num_rows = seg_tm->num_rows;
+        sref.deleted_count = 0;
+        sref.col_bounds = summarize_segment_bounds(*seg_tm);
+        m.segments.push_back(std::move(sref));
+    }
+    ++m.epoch;
+    atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
+    truncate_wal_durable(dir_path);
+}
+
+std::string_view gs_sv(const GermanString& g, const std::vector<char>& blob, char tmp[12]) {
+    if (g.len == 0) return {};
+    if (g.len <= 12) {
+        tmp[0] = static_cast<char>((g.prefix >> 24) & 0xFFU);
+        tmp[1] = static_cast<char>((g.prefix >> 16) & 0xFFU);
+        tmp[2] = static_cast<char>((g.prefix >> 8) & 0xFFU);
+        tmp[3] = static_cast<char>(g.prefix & 0xFFU);
+        if (g.len > 4) std::memcpy(tmp + 4, g.inline_tail, g.len - 4);
+        return std::string_view(tmp, g.len);
+    }
+    if (g.offset + g.len <= blob.size()) {
+        return std::string_view(blob.data() + g.offset, g.len);
+    }
+    return {};
+}
+
+}  // namespace
+
+uint32_t warp_crc32(const void* data, size_t len) {
+    static uint32_t tbl[256];
+    static bool init = false;
+    if (!init) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
+            }
+            tbl[i] = c;
+        }
+        init = true;
+    }
+    uint32_t c = 0xFFFFFFFFU;
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+        c = tbl[(c ^ p[i]) & 0xFFU] ^ (c >> 8);
+    }
+    return c ^ 0xFFFFFFFFU;
+}
+
+void atomic_write_bytes_durable(const std::string& path, const void* data, size_t len) {
+    std::string tmp = path + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+    int fd = ::open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0) throw std::runtime_error("Failed to open temp file for atomic write: " + tmp);
+    if (len > 0 && !write_all_fd(fd, data, len)) {
+        ::close(fd);
+        ::unlink(tmp.c_str());
+        throw std::runtime_error("Write failed during atomic write: " + tmp);
+    }
+    ::fsync(fd);
+    ::close(fd);
+    if (::rename(tmp.c_str(), path.c_str()) != 0) {
+        int e = errno;
+        ::unlink(tmp.c_str());
+        throw std::runtime_error("Atomic rename failed for " + path + ": " + std::strerror(e));
+    }
+    fsync_parent_dir(path);
+}
+
+void atomic_write_text_durable(const std::string& path, const std::string& content, bool check_crash_hook) {
+    std::string tmp = path + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+    int fd = ::open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0) throw std::runtime_error("Failed to open temp file for atomic write: " + tmp);
+    if (!content.empty() && !write_all_fd(fd, content.data(), content.size())) {
+        ::close(fd);
+        ::unlink(tmp.c_str());
+        throw std::runtime_error("Write failed during atomic write: " + tmp);
+    }
+    ::fsync(fd);
+    ::close(fd);
+    if (check_crash_hook) {
+        const char* hook = std::getenv("WARPDB_TEST_CRASH_BEFORE_MANIFEST_RENAME");
+        if (hook && std::strcmp(hook, "1") == 0) {
+            // Intentionally leave .tmp unrenamed to simulate mid-commit power loss
+            throw std::runtime_error("Simulated crash before manifest rename");
+        }
+    }
+    if (::rename(tmp.c_str(), path.c_str()) != 0) {
+        int e = errno;
+        ::unlink(tmp.c_str());
+        throw std::runtime_error("Atomic rename failed for " + path + ": " + std::strerror(e));
+    }
+    fsync_parent_dir(path);
+}
+
+bool is_v4_table_dir(const std::string& dir_path) {
+    return std::filesystem::exists(dir_path + "/manifest.json");
+}
+
+ResultTable read_segment_as_result(
+    const TableMeta& seg_tm,
+    const std::string& tombstone_path,
+    int32_t rowid_seg_idx) {
+    ResultTable out;
+    int64_t n = seg_tm.num_rows;
+    if (n <= 0) {
+        out.num_rows = 0;
+        for (const auto& cm : seg_tm.columns) {
+            ResultColumn rc;
+            rc.name = cm.name;
+            rc.dtype = (cm.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : cm.dtype;
+            rc.decimal_precision = cm.decimal_precision;
+            rc.decimal_scale = cm.decimal_scale;
+            rc.nullable = cm.has_nulls;
+            out.columns.push_back(std::move(rc));
+        }
+        if (rowid_seg_idx >= 0) {
+            ResultColumn rid;
+            rid.name = "__warp_rowid__";
+            rid.dtype = WarpType::INT64;
+            out.columns.push_back(std::move(rid));
+        }
+        return out;
+    }
+
+    std::vector<uint64_t> tomb_words;
+    bool has_tomb = false;
+    if (!tombstone_path.empty()) {
+        std::vector<uint8_t> tb;
+        if (read_all_bytes(tombstone_path, tb) && !tb.empty()) {
+            size_t nwords = static_cast<size_t>((n + 63) / 64);
+            tomb_words.assign(nwords, 0);
+            std::memcpy(tomb_words.data(), tb.data(), std::min(tb.size(), nwords * 8));
+            has_tomb = true;
+        }
+    }
+
+    std::vector<int64_t> live_idx;
+    if (has_tomb) {
+        live_idx.reserve(static_cast<size_t>(n));
+        for (int64_t i = 0; i < n; ++i) {
+            if (((tomb_words[static_cast<size_t>(i >> 6)] >> (i & 63)) & 1ULL) == 0ULL) {
+                live_idx.push_back(i);
+            }
+        }
+    }
+    int64_t out_n = has_tomb ? static_cast<int64_t>(live_idx.size()) : n;
+    out.num_rows = out_n;
+    out.columns.reserve(seg_tm.columns.size() + (rowid_seg_idx >= 0 ? 1 : 0));
+
+    for (const auto& cm : seg_tm.columns) {
+        ResultColumn rc;
+        rc.name = cm.name;
+        rc.dtype = (cm.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : cm.dtype;
+        rc.decimal_precision = cm.decimal_precision;
+        rc.decimal_scale = cm.decimal_scale;
+        rc.nullable = cm.has_nulls;
+
+        std::vector<uint8_t> raw_valid;
+        if (cm.has_nulls && !cm.valid_file.empty()) {
+            read_all_bytes(seg_tm.path + "/" + cm.valid_file, raw_valid);
+        }
+        if (cm.has_nulls) {
+            rc.valid.resize(static_cast<size_t>(out_n), 1);
+            if (!raw_valid.empty()) {
+                for (int64_t oi = 0; oi < out_n; ++oi) {
+                    int64_t si = has_tomb ? live_idx[static_cast<size_t>(oi)] : oi;
+                    rc.valid[static_cast<size_t>(oi)] = (static_cast<size_t>(si) < raw_valid.size()) ? raw_valid[static_cast<size_t>(si)] : 1;
+                }
+            }
+        }
+
+        size_t item_sz = warp_type_itemsize(rc.dtype);
+        rc.data.assign(static_cast<size_t>(out_n) * item_sz, 0);
+
+        if (cm.phys_encoding == PhysEncoding::CONSTANT) {
+            for (int64_t oi = 0; oi < out_n; ++oi) {
+                if (rc.nullable && rc.valid[static_cast<size_t>(oi)] == 0) continue;
+                uint8_t* dst = rc.data.data() + static_cast<size_t>(oi) * item_sz;
+                if (cm.dtype == WarpType::DICT_STRING) {
+                    int64_t code = cm.phys_base;
+                    std::string_view sv = (code >= 0 && static_cast<size_t>(code) < cm.dict_values.size())
+                        ? std::string_view(cm.dict_values[static_cast<size_t>(code)])
+                        : std::string_view{};
+                    GermanString g = gs_encode(sv, rc.blob);
+                    std::memcpy(dst, &g, sizeof(GermanString));
+                } else if (rc.dtype == WarpType::INT32 || rc.dtype == WarpType::DATE32) {
+                    int32_t v = static_cast<int32_t>(cm.phys_base);
+                    std::memcpy(dst, &v, 4);
+                } else if (rc.dtype == WarpType::INT64 || rc.dtype == WarpType::TIMESTAMP ||
+                           rc.dtype == WarpType::TIMESTAMPTZ || rc.dtype == WarpType::TIME ||
+                           rc.dtype == WarpType::DECIMAL64) {
+                    int64_t v = cm.phys_base;
+                    std::memcpy(dst, &v, 8);
+                } else if (rc.dtype == WarpType::DECIMAL128) {
+                    __int128 v = static_cast<__int128>(cm.phys_base);
+                    std::memcpy(dst, &v, 16);
+                } else if (rc.dtype == WarpType::FLOAT32) {
+                    float v = static_cast<float>(cm.phys_base_d);
+                    std::memcpy(dst, &v, 4);
+                } else if (rc.dtype == WarpType::FLOAT64) {
+                    double v = cm.phys_base_d;
+                    std::memcpy(dst, &v, 8);
+                } else if (rc.dtype == WarpType::BOOL) {
+                    dst[0] = cm.phys_base ? 1 : 0;
+                }
+            }
+            out.columns.push_back(std::move(rc));
+            continue;
+        }
+
+        if (cm.phys_encoding == PhysEncoding::STR_LZ4) {
+            std::vector<int64_t> offs;
+            std::vector<char> chars;
+            read_str_lz4_to_offsets64(seg_tm.path + "/" + cm.data_file, n, seg_tm.row_group_size, offs, chars);
+            for (int64_t oi = 0; oi < out_n; ++oi) {
+                if (rc.nullable && rc.valid[static_cast<size_t>(oi)] == 0) continue;
+                int64_t si = has_tomb ? live_idx[static_cast<size_t>(oi)] : oi;
+                int64_t o0 = offs[static_cast<size_t>(si)];
+                int64_t o1 = offs[static_cast<size_t>(si) + 1];
+                GermanString g = gs_encode(std::string_view(chars.data() + o0, static_cast<size_t>(o1 - o0)), rc.blob);
+                std::memcpy(rc.data.data() + static_cast<size_t>(oi) * sizeof(GermanString), &g, sizeof(GermanString));
+            }
+            out.columns.push_back(std::move(rc));
+            continue;
+        }
+
+        std::vector<uint8_t> raw_data;
+        read_all_bytes(seg_tm.path + "/" + cm.data_file, raw_data);
+
+        if (cm.phys_encoding == PhysEncoding::RAW) {
+            if (cm.dtype == WarpType::GERMAN_STRING) {
+                std::vector<uint8_t> raw_blob;
+                if (!cm.blob_file.empty()) read_all_bytes(seg_tm.path + "/" + cm.blob_file, raw_blob);
+                const auto* src_gs = reinterpret_cast<const GermanString*>(raw_data.data());
+                for (int64_t oi = 0; oi < out_n; ++oi) {
+                    if (rc.nullable && rc.valid[static_cast<size_t>(oi)] == 0) continue;
+                    int64_t si = has_tomb ? live_idx[static_cast<size_t>(oi)] : oi;
+                    const auto& g = src_gs[static_cast<size_t>(si)];
+                    if (g.len <= 12) {
+                        std::memcpy(rc.data.data() + static_cast<size_t>(oi) * sizeof(GermanString), &g, sizeof(GermanString));
+                    } else {
+                        std::string_view sv(reinterpret_cast<const char*>(raw_blob.data() + g.offset), g.len);
+                        GermanString ng = gs_encode(sv, rc.blob);
+                        std::memcpy(rc.data.data() + static_cast<size_t>(oi) * sizeof(GermanString), &ng, sizeof(GermanString));
+                    }
+                }
+            } else if (cm.dtype == WarpType::DICT_STRING) {
+                const auto* codes = reinterpret_cast<const int32_t*>(raw_data.data());
+                for (int64_t oi = 0; oi < out_n; ++oi) {
+                    if (rc.nullable && rc.valid[static_cast<size_t>(oi)] == 0) continue;
+                    int64_t si = has_tomb ? live_idx[static_cast<size_t>(oi)] : oi;
+                    int32_t code = codes[static_cast<size_t>(si)];
+                    std::string_view sv = (code >= 0 && static_cast<size_t>(code) < cm.dict_values.size())
+                        ? std::string_view(cm.dict_values[static_cast<size_t>(code)])
+                        : std::string_view{};
+                    GermanString g = gs_encode(sv, rc.blob);
+                    std::memcpy(rc.data.data() + static_cast<size_t>(oi) * sizeof(GermanString), &g, sizeof(GermanString));
+                }
+            } else if (!has_tomb) {
+                std::memcpy(rc.data.data(), raw_data.data(), static_cast<size_t>(out_n) * item_sz);
+            } else {
+                for (int64_t oi = 0; oi < out_n; ++oi) {
+                    int64_t si = live_idx[static_cast<size_t>(oi)];
+                    std::memcpy(rc.data.data() + static_cast<size_t>(oi) * item_sz,
+                                raw_data.data() + static_cast<size_t>(si) * item_sz, item_sz);
+                }
+            }
+        } else if (cm.phys_encoding == PhysEncoding::DICT_U8 || cm.phys_encoding == PhysEncoding::DICT_U16) {
+            bool u8 = (cm.phys_encoding == PhysEncoding::DICT_U8);
+            for (int64_t oi = 0; oi < out_n; ++oi) {
+                if (rc.nullable && rc.valid[static_cast<size_t>(oi)] == 0) continue;
+                int64_t si = has_tomb ? live_idx[static_cast<size_t>(oi)] : oi;
+                uint32_t code = 0;
+                if (u8) code = raw_data[static_cast<size_t>(si)];
+                else {
+                    uint16_t u = 0;
+                    std::memcpy(&u, raw_data.data() + static_cast<size_t>(si) * 2, 2);
+                    code = u;
+                }
+                std::string_view sv = (code < cm.dict_values.size())
+                    ? std::string_view(cm.dict_values[code])
+                    : std::string_view{};
+                GermanString g = gs_encode(sv, rc.blob);
+                std::memcpy(rc.data.data() + static_cast<size_t>(oi) * sizeof(GermanString), &g, sizeof(GermanString));
+            }
+        } else if (cm.phys_encoding == PhysEncoding::FOR_U8 || cm.phys_encoding == PhysEncoding::FOR_U16 ||
+                   cm.phys_encoding == PhysEncoding::FOR_U32) {
+            size_t w = (cm.phys_encoding == PhysEncoding::FOR_U8) ? 1 : (cm.phys_encoding == PhysEncoding::FOR_U16 ? 2 : 4);
+            for (int64_t oi = 0; oi < out_n; ++oi) {
+                if (rc.nullable && rc.valid[static_cast<size_t>(oi)] == 0) continue;
+                int64_t si = has_tomb ? live_idx[static_cast<size_t>(oi)] : oi;
+                uint64_t u = 0;
+                if (w == 1) u = raw_data[static_cast<size_t>(si)];
+                else if (w == 2) { uint16_t t; std::memcpy(&t, raw_data.data() + static_cast<size_t>(si) * 2, 2); u = t; }
+                else { uint32_t t; std::memcpy(&t, raw_data.data() + static_cast<size_t>(si) * 4, 4); u = t; }
+                int64_t v = cm.phys_base + static_cast<int64_t>(u);
+                if (item_sz == 4) {
+                    int32_t v32 = static_cast<int32_t>(v);
+                    std::memcpy(rc.data.data() + static_cast<size_t>(oi) * 4, &v32, 4);
+                } else {
+                    std::memcpy(rc.data.data() + static_cast<size_t>(oi) * 8, &v, 8);
+                }
+            }
+        } else if (cm.phys_encoding == PhysEncoding::SCALED_U8 || cm.phys_encoding == PhysEncoding::SCALED_I16 ||
+                   cm.phys_encoding == PhysEncoding::SCALED_I32) {
+            double inv = pow10_pos(cm.phys_scale);
+            for (int64_t oi = 0; oi < out_n; ++oi) {
+                if (rc.nullable && rc.valid[static_cast<size_t>(oi)] == 0) continue;
+                int64_t si = has_tomb ? live_idx[static_cast<size_t>(oi)] : oi;
+                double d = 0.0;
+                if (cm.phys_encoding == PhysEncoding::SCALED_U8) {
+                    d = static_cast<double>(raw_data[static_cast<size_t>(si)]) / inv;
+                } else if (cm.phys_encoding == PhysEncoding::SCALED_I16) {
+                    int16_t t; std::memcpy(&t, raw_data.data() + static_cast<size_t>(si) * 2, 2);
+                    d = static_cast<double>(t) / inv;
+                } else {
+                    int32_t t; std::memcpy(&t, raw_data.data() + static_cast<size_t>(si) * 4, 4);
+                    d = static_cast<double>(t) / inv;
+                }
+                if (rc.dtype == WarpType::FLOAT32) {
+                    float f = static_cast<float>(d);
+                    std::memcpy(rc.data.data() + static_cast<size_t>(oi) * 4, &f, 4);
+                } else {
+                    std::memcpy(rc.data.data() + static_cast<size_t>(oi) * 8, &d, 8);
+                }
+            }
+        }
+        out.columns.push_back(std::move(rc));
+    }
+
+    if (rowid_seg_idx >= 0) {
+        ResultColumn rid;
+        rid.name = "__warp_rowid__";
+        rid.dtype = WarpType::INT64;
+        rid.data.resize(static_cast<size_t>(out_n) * 8);
+        auto* dst = reinterpret_cast<int64_t*>(rid.data.data());
+        int64_t hi_bits = static_cast<int64_t>(rowid_seg_idx) << 36;
+        for (int64_t oi = 0; oi < out_n; ++oi) {
+            int64_t si = has_tomb ? live_idx[static_cast<size_t>(oi)] : oi;
+            dst[static_cast<size_t>(oi)] = hi_bits | si;
+        }
+        out.columns.push_back(std::move(rid));
+    }
+    return out;
+}
+
+std::shared_ptr<TableMeta> open_v4_table_meta(const std::string& dir_path, const std::string& name_override) {
+    DirFileLock lk(dir_path, /*shared=*/true);
+    V4Manifest m = parse_manifest_file(dir_path);
+    auto wal_frames = read_wal_frames(dir_path, m.epoch);
+    int64_t wal_rows = 0;
+    for (const auto& f : wal_frames) wal_rows += f.num_rows;
+
+    // Fast path: single active segment with 0 WAL rows and identical schema -> direct zero-copy mmap
+    if (m.segments.size() == 1 && wal_rows == 0) {
+        std::string seg_dir = dir_path + "/" + m.segments[0].rel_dir;
+        auto seg_tm = open_table_meta(seg_dir, name_override.empty() ? m.name : name_override);
+        if (schema_matches_segment(m, *seg_tm)) {
+            seg_tm->format_version = 4;
+            seg_tm->v4_root_dir = dir_path;
+            seg_tm->epoch = m.epoch;
+            seg_tm->segments = m.segments;
+            seg_tm->wal_rows = 0;
+            seg_tm->deleted_count = m.segments[0].deleted_count;
+            seg_tm->tombstone_file = m.segments[0].tombstone_file;
+            if (seg_tm->deleted_count > 0) {
+                for (auto& cm : seg_tm->columns) {
+                    cm.is_sorted = false;
+                    cm.is_unique = false;
+                }
+            }
+            return seg_tm;
+        }
+    }
+
+    // Empty table or multi-segment / WAL-backed table -> logical v4 TableMeta
+    auto tm = std::make_shared<TableMeta>();
+    tm->name = name_override.empty() ? m.name : name_override;
+    tm->path = dir_path;
+    tm->v4_root_dir = dir_path;
+    tm->format_version = 4;
+    tm->epoch = m.epoch;
+    tm->row_group_size = m.row_group_size;
+    tm->segments = m.segments;
+    tm->wal_rows = wal_rows;
+
+    int64_t live = wal_rows;
+    int64_t del = 0;
+    for (const auto& s : m.segments) {
+        live += std::max<int64_t>(0, s.num_rows - s.deleted_count);
+        del += s.deleted_count;
+    }
+    tm->num_rows = live;
+    tm->deleted_count = del;
+
+    for (size_t i = 0; i < m.schema.size(); ++i) {
+        const auto& sc = m.schema[i];
+        ColumnMeta cm;
+        cm.index = static_cast<int32_t>(i);
+        cm.name = sc.name;
+        cm.dtype = (sc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : sc.dtype;
+        cm.decimal_precision = sc.decimal_precision;
+        cm.decimal_scale = sc.decimal_scale;
+        cm.has_nulls = !sc.not_null;
+        cm.phys_encoding = PhysEncoding::RAW;
+        tm->col_index_by_lower[to_lower(cm.name)] = cm.index;
+        tm->columns.push_back(std::move(cm));
+    }
+    return tm;
+}
+
+ResultTable v4_read_live_table(
+    const std::string& dir_path,
+    bool include_rowid,
+    uint64_t* out_epoch) {
+    DirFileLock lk(dir_path, /*shared=*/true);
+    V4Manifest m = parse_manifest_file(dir_path);
+    if (out_epoch) *out_epoch = m.epoch;
+
+    ResultTable merged;
+    // Initialize empty columns matching manifest schema (plus __warp_rowid__ if requested)
+    auto init_empty = [&]() {
+        merged.num_rows = 0;
+        merged.columns.clear();
+        for (const auto& sc : m.schema) {
+            ResultColumn rc;
+            rc.name = sc.name;
+            rc.dtype = (sc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : sc.dtype;
+            rc.decimal_precision = sc.decimal_precision;
+            rc.decimal_scale = sc.decimal_scale;
+            rc.nullable = false;
+            merged.columns.push_back(std::move(rc));
+        }
+        if (include_rowid) {
+            ResultColumn rid;
+            rid.name = "__warp_rowid__";
+            rid.dtype = WarpType::INT64;
+            merged.columns.push_back(std::move(rid));
+        }
+    };
+    init_empty();
+
+    for (size_t si = 0; si < m.segments.size(); ++si) {
+        const auto& sref = m.segments[si];
+        if (sref.num_rows <= sref.deleted_count) continue;
+        std::string seg_dir = dir_path + "/" + sref.rel_dir;
+        auto seg_tm = open_table_meta(seg_dir, m.name);
+        std::string tpath = sref.tombstone_file.empty() ? "" : (seg_dir + "/" + sref.tombstone_file);
+        auto raw_seg = read_segment_as_result(*seg_tm, tpath, include_rowid ? static_cast<int32_t>(si) : -1);
+        auto aligned = align_result_to_schema(raw_seg, m.schema, include_rowid);
+        append_result_into(merged, aligned);
+    }
+
+    auto wal_frames = read_wal_frames(dir_path, m.epoch);
+    for (size_t fi = 0; fi < wal_frames.size(); ++fi) {
+        ResultTable fr = wal_frames[fi];
+        if (include_rowid) {
+            ResultColumn rid;
+            rid.name = "__warp_rowid__";
+            rid.dtype = WarpType::INT64;
+            rid.data.resize(static_cast<size_t>(fr.num_rows) * 8);
+            auto* dst = reinterpret_cast<int64_t*>(rid.data.data());
+            int64_t hi = static_cast<int64_t>(m.segments.size() + fi) << 36;
+            for (int64_t r = 0; r < fr.num_rows; ++r) dst[static_cast<size_t>(r)] = hi | r;
+            fr.columns.push_back(std::move(rid));
+        }
+        auto aligned = align_result_to_schema(fr, m.schema, include_rowid);
+        append_result_into(merged, aligned);
+    }
+    return merged;
+}
+
+std::shared_ptr<TableMeta> v4_create_table(
+    const std::string& dir_path,
+    const std::string& table_name,
+    const std::vector<V4ColSchema>& schema,
+    int64_t row_group_size) {
+    ensure_dir(dir_path);
+    {
+        DirFileLock lk(dir_path, /*shared=*/false);
+        V4Manifest m;
+        m.version = 4;
+        m.name = table_name;
+        m.epoch = 1;
+        m.next_seg_id = 0;
+        m.row_group_size = row_group_size;
+        m.schema = schema;
+        for (auto& c : m.schema) {
+            if (c.source_name.empty()) c.source_name = c.name;
+        }
+        atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
+        truncate_wal_durable(dir_path);
+    }
+    return open_v4_table_meta(dir_path, table_name);
+}
+
+std::shared_ptr<TableMeta> v4_create_table_from_result(
+    const std::string& dir_path,
+    const std::string& table_name,
+    const ResultTable& initial_rows,
+    int64_t row_group_size) {
+    ensure_dir(dir_path);
+    {
+        DirFileLock lk(dir_path, /*shared=*/false);
+        V4Manifest m;
+        m.version = 4;
+        m.name = table_name;
+        m.epoch = 1;
+        m.next_seg_id = 0;
+        m.row_group_size = row_group_size;
+        for (const auto& c : initial_rows.columns) {
+            V4ColSchema sc;
+            sc.name = c.name;
+            sc.source_name = c.name;
+            sc.dtype = (c.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : c.dtype;
+            sc.decimal_precision = c.decimal_precision;
+            sc.decimal_scale = c.decimal_scale;
+            sc.not_null = false;
+            m.schema.push_back(std::move(sc));
+        }
+        if (initial_rows.num_rows > 0) {
+            int32_t sid = m.next_seg_id++;
+            std::string rdir = format_seg_dir(sid);
+            std::string full_seg = dir_path + "/" + rdir;
+            auto seg_tm = write_result_as_table(initial_rows, full_seg, table_name, row_group_size, true);
+            fsync_dir_files(full_seg);
+            SegmentRef sref;
+            sref.seg_id = sid;
+            sref.rel_dir = rdir;
+            sref.num_rows = seg_tm->num_rows;
+            sref.deleted_count = 0;
+            sref.col_bounds = summarize_segment_bounds(*seg_tm);
+            m.segments.push_back(std::move(sref));
+        }
+        atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
+        truncate_wal_durable(dir_path);
+    }
+    return open_v4_table_meta(dir_path, table_name);
+}
+
+void v4_ensure_upgraded(const std::string& dir_path) {
+    if (is_v4_table_dir(dir_path)) return;
+    DirFileLock lk(dir_path, /*shared=*/false);
+    if (is_v4_table_dir(dir_path)) return;
+    auto old_tm = open_table_meta(dir_path);
+    auto rt = read_segment_as_result(*old_tm);
+    V4Manifest m;
+    m.version = 4;
+    m.name = old_tm->name;
+    m.epoch = 1;
+    m.next_seg_id = 0;
+    m.row_group_size = old_tm->row_group_size;
+    for (const auto& cm : old_tm->columns) {
+        V4ColSchema sc;
+        sc.name = cm.name;
+        sc.source_name = cm.name;
+        sc.dtype = (cm.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : cm.dtype;
+        sc.decimal_precision = cm.decimal_precision;
+        sc.decimal_scale = cm.decimal_scale;
+        m.schema.push_back(std::move(sc));
+    }
+    if (rt.num_rows > 0) {
+        int32_t sid = m.next_seg_id++;
+        std::string rdir = format_seg_dir(sid);
+        std::string full_seg = dir_path + "/" + rdir;
+        auto seg_tm = write_result_as_table(rt, full_seg, m.name, m.row_group_size, true);
+        fsync_dir_files(full_seg);
+        SegmentRef sref;
+        sref.seg_id = sid;
+        sref.rel_dir = rdir;
+        sref.num_rows = seg_tm->num_rows;
+        sref.deleted_count = 0;
+        sref.col_bounds = summarize_segment_bounds(*seg_tm);
+        m.segments.push_back(std::move(sref));
+    }
+    atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
+}
+
+std::shared_ptr<TableMeta> v4_append_rows(
+    const std::string& dir_path,
+    const ResultTable& batch,
+    bool allow_wal) {
+    v4_ensure_upgraded(dir_path);
+    {
+        DirFileLock lk(dir_path, /*shared=*/false);
+        V4Manifest m = parse_manifest_file(dir_path);
+        if (batch.num_rows <= 0) return open_v4_table_meta(dir_path);
+
+        // Enforce NOT NULL constraints from manifest schema
+        auto aligned = align_result_to_schema(batch, m.schema, false);
+        for (size_t ci = 0; ci < m.schema.size(); ++ci) {
+            if (m.schema[ci].not_null && aligned.columns[ci].nullable) {
+                for (uint8_t v : aligned.columns[ci].valid) {
+                    if (v == 0) {
+                        throw std::runtime_error("NOT NULL constraint failed on column '" + m.schema[ci].name + "'");
+                    }
+                }
+            }
+        }
+
+        auto existing_wal = read_wal_frames(dir_path, m.epoch);
+        int64_t existing_wal_rows = 0;
+        for (const auto& f : existing_wal) existing_wal_rows += f.num_rows;
+
+        if (allow_wal && batch.num_rows < kWalAutoFlushRows && existing_wal_rows + batch.num_rows < kWalAutoFlushRows) {
+            append_wal_frame_durable(dir_path, m.epoch, aligned);
+        } else {
+            ResultTable to_write;
+            for (const auto& f : existing_wal) {
+                append_result_into(to_write, align_result_to_schema(f, m.schema, false));
+            }
+            append_result_into(to_write, aligned);
+            int32_t sid = m.next_seg_id++;
+            std::string rdir = format_seg_dir(sid);
+            std::string full_seg = dir_path + "/" + rdir;
+            auto seg_tm = write_result_as_table(to_write, full_seg, m.name, m.row_group_size, true);
+            fsync_dir_files(full_seg);
+            SegmentRef sref;
+            sref.seg_id = sid;
+            sref.rel_dir = rdir;
+            sref.num_rows = seg_tm->num_rows;
+            sref.deleted_count = 0;
+            sref.col_bounds = summarize_segment_bounds(*seg_tm);
+            m.segments.push_back(std::move(sref));
+            ++m.epoch;
+            atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
+            truncate_wal_durable(dir_path);
+        }
+    }
+    return open_v4_table_meta(dir_path);
+}
+
+std::shared_ptr<TableMeta> v4_checkpoint(const std::string& dir_path) {
+    v4_ensure_upgraded(dir_path);
+    {
+        DirFileLock lk(dir_path, /*shared=*/false);
+        V4Manifest m = parse_manifest_file(dir_path);
+        flush_wal_unlocked(dir_path, m);
+    }
+    return open_v4_table_meta(dir_path);
+}
+
+int64_t v4_delete_rowids(
+    const std::string& dir_path,
+    const std::vector<int64_t>& encoded_rowids,
+    std::shared_ptr<TableMeta>* out_tm) {
+    v4_ensure_upgraded(dir_path);
+    int64_t newly_deleted = 0;
+    {
+        DirFileLock lk(dir_path, /*shared=*/false);
+        V4Manifest m = parse_manifest_file(dir_path);
+        if (!encoded_rowids.empty()) {
+            // Group rowids by segment index
+            std::unordered_map<int32_t, std::vector<int64_t>> by_seg;
+            for (int64_t rid : encoded_rowids) {
+                int32_t si = static_cast<int32_t>(static_cast<uint64_t>(rid) >> 36);
+                int64_t lr = rid & ((1LL << 36) - 1);
+                by_seg[si].push_back(lr);
+            }
+            uint64_t new_epoch = m.epoch + 1;
+            for (const auto& kv : by_seg) {
+                int32_t si = kv.first;
+                if (si < 0 || static_cast<size_t>(si) >= m.segments.size()) continue;
+                auto& sref = m.segments[static_cast<size_t>(si)];
+                std::string seg_dir = dir_path + "/" + sref.rel_dir;
+                size_t nwords = static_cast<size_t>((sref.num_rows + 63) / 64);
+                std::vector<uint64_t> words(nwords, 0);
+                if (!sref.tombstone_file.empty()) {
+                    std::vector<uint8_t> old_b;
+                    if (read_all_bytes(seg_dir + "/" + sref.tombstone_file, old_b)) {
+                        std::memcpy(words.data(), old_b.data(), std::min(old_b.size(), nwords * 8));
+                    }
+                }
+                int64_t added = 0;
+                for (int64_t lr : kv.second) {
+                    if (lr < 0 || lr >= sref.num_rows) continue;
+                    size_t w = static_cast<size_t>(lr >> 6);
+                    uint64_t mask = 1ULL << (lr & 63);
+                    if ((words[w] & mask) == 0ULL) {
+                        words[w] |= mask;
+                        ++added;
+                    }
+                }
+                if (added > 0) {
+                    std::string new_tf = "tomb_e" + std::to_string(new_epoch) + ".bin";
+                    atomic_write_bytes_durable(seg_dir + "/" + new_tf, words.data(), words.size() * 8);
+                    sref.tombstone_file = new_tf;
+                    sref.deleted_count += added;
+                    newly_deleted += added;
+                }
+            }
+            if (newly_deleted > 0) {
+                m.epoch = new_epoch;
+                atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
+            }
+        }
+    }
+    if (out_tm) *out_tm = open_v4_table_meta(dir_path);
+    return newly_deleted;
+}
+
+int64_t v4_update_rowids(
+    const std::string& dir_path,
+    const std::vector<int64_t>& encoded_rowids,
+    const ResultTable& replacement_rows,
+    std::shared_ptr<TableMeta>* out_tm) {
+    v4_ensure_upgraded(dir_path);
+    int64_t updated = 0;
+    {
+        DirFileLock lk(dir_path, /*shared=*/false);
+        V4Manifest m = parse_manifest_file(dir_path);
+        if (!encoded_rowids.empty()) {
+            uint64_t new_epoch = m.epoch + 1;
+            std::unordered_map<int32_t, std::vector<int64_t>> by_seg;
+            for (int64_t rid : encoded_rowids) {
+                int32_t si = static_cast<int32_t>(static_cast<uint64_t>(rid) >> 36);
+                int64_t lr = rid & ((1LL << 36) - 1);
+                by_seg[si].push_back(lr);
+            }
+            for (const auto& kv : by_seg) {
+                int32_t si = kv.first;
+                if (si < 0 || static_cast<size_t>(si) >= m.segments.size()) continue;
+                auto& sref = m.segments[static_cast<size_t>(si)];
+                std::string seg_dir = dir_path + "/" + sref.rel_dir;
+                size_t nwords = static_cast<size_t>((sref.num_rows + 63) / 64);
+                std::vector<uint64_t> words(nwords, 0);
+                if (!sref.tombstone_file.empty()) {
+                    std::vector<uint8_t> old_b;
+                    if (read_all_bytes(seg_dir + "/" + sref.tombstone_file, old_b)) {
+                        std::memcpy(words.data(), old_b.data(), std::min(old_b.size(), nwords * 8));
+                    }
+                }
+                int64_t added = 0;
+                for (int64_t lr : kv.second) {
+                    if (lr < 0 || lr >= sref.num_rows) continue;
+                    size_t w = static_cast<size_t>(lr >> 6);
+                    uint64_t mask = 1ULL << (lr & 63);
+                    if ((words[w] & mask) == 0ULL) {
+                        words[w] |= mask;
+                        ++added;
+                    }
+                }
+                if (added > 0) {
+                    std::string new_tf = "tomb_e" + std::to_string(new_epoch) + ".bin";
+                    atomic_write_bytes_durable(seg_dir + "/" + new_tf, words.data(), words.size() * 8);
+                    sref.tombstone_file = new_tf;
+                    sref.deleted_count += added;
+                    updated += added;
+                }
+            }
+            if (replacement_rows.num_rows > 0) {
+                auto aligned = align_result_to_schema(replacement_rows, m.schema, false);
+                for (size_t ci = 0; ci < m.schema.size(); ++ci) {
+                    if (m.schema[ci].not_null && aligned.columns[ci].nullable) {
+                        for (uint8_t v : aligned.columns[ci].valid) {
+                            if (v == 0) {
+                                throw std::runtime_error("NOT NULL constraint failed on column '" + m.schema[ci].name + "'");
+                            }
+                        }
+                    }
+                }
+                int32_t sid = m.next_seg_id++;
+                std::string rdir = format_seg_dir(sid);
+                std::string full_seg = dir_path + "/" + rdir;
+                auto seg_tm = write_result_as_table(aligned, full_seg, m.name, m.row_group_size, true);
+                fsync_dir_files(full_seg);
+                SegmentRef sref;
+                sref.seg_id = sid;
+                sref.rel_dir = rdir;
+                sref.num_rows = seg_tm->num_rows;
+                sref.deleted_count = 0;
+                sref.col_bounds = summarize_segment_bounds(*seg_tm);
+                m.segments.push_back(std::move(sref));
+            }
+            m.epoch = new_epoch;
+            atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
+        }
+    }
+    if (out_tm) *out_tm = open_v4_table_meta(dir_path);
+    return updated;
+}
+
+std::shared_ptr<TableMeta> v4_alter_add_column(const std::string& dir_path, const V4ColSchema& col) {
+    v4_ensure_upgraded(dir_path);
+    {
+        DirFileLock lk(dir_path, /*shared=*/false);
+        V4Manifest m = parse_manifest_file(dir_path);
+        flush_wal_unlocked(dir_path, m);
+        for (const auto& c : m.schema) {
+            if (to_lower(c.name) == to_lower(col.name)) {
+                throw std::runtime_error("Column '" + col.name + "' already exists");
+            }
+        }
+        V4ColSchema nc = col;
+        if (nc.source_name.empty()) nc.source_name = nc.name;
+        m.schema.push_back(std::move(nc));
+        ++m.epoch;
+        atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
+    }
+    return open_v4_table_meta(dir_path);
+}
+
+std::shared_ptr<TableMeta> v4_alter_drop_column(const std::string& dir_path, const std::string& col_name) {
+    v4_ensure_upgraded(dir_path);
+    {
+        DirFileLock lk(dir_path, /*shared=*/false);
+        V4Manifest m = parse_manifest_file(dir_path);
+        flush_wal_unlocked(dir_path, m);
+        std::string lo = to_lower(col_name);
+        auto it = std::find_if(m.schema.begin(), m.schema.end(), [&](const V4ColSchema& c) { return to_lower(c.name) == lo; });
+        if (it == m.schema.end()) throw std::runtime_error("Column '" + col_name + "' not found");
+        if (m.schema.size() <= 1) throw std::runtime_error("Cannot drop the last column of table '" + m.name + "'");
+        m.schema.erase(it);
+        ++m.epoch;
+        atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
+    }
+    return open_v4_table_meta(dir_path);
+}
+
+std::shared_ptr<TableMeta> v4_alter_rename_column(const std::string& dir_path, const std::string& old_name, const std::string& new_name) {
+    v4_ensure_upgraded(dir_path);
+    {
+        DirFileLock lk(dir_path, /*shared=*/false);
+        V4Manifest m = parse_manifest_file(dir_path);
+        flush_wal_unlocked(dir_path, m);
+        std::string lo_old = to_lower(old_name);
+        std::string lo_new = to_lower(new_name);
+        V4ColSchema* target = nullptr;
+        for (auto& c : m.schema) {
+            if (to_lower(c.name) == lo_new && to_lower(c.name) != lo_old) {
+                throw std::runtime_error("Column '" + new_name + "' already exists");
+            }
+            if (to_lower(c.name) == lo_old) target = &c;
+        }
+        if (!target) throw std::runtime_error("Column '" + old_name + "' not found");
+        if (target->source_name.empty()) target->source_name = target->name;
+        target->name = new_name;
+        ++m.epoch;
+        atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
+    }
+    return open_v4_table_meta(dir_path);
+}
+
+std::shared_ptr<TableMeta> v4_truncate(const std::string& dir_path) {
+    v4_ensure_upgraded(dir_path);
+    {
+        DirFileLock lk(dir_path, /*shared=*/false);
+        V4Manifest m = parse_manifest_file(dir_path);
+        auto old_segs = m.segments;
+        m.segments.clear();
+        ++m.epoch;
+        atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
+        truncate_wal_durable(dir_path);
+        std::error_code ec;
+        for (const auto& s : old_segs) {
+            std::filesystem::remove_all(dir_path + "/" + s.rel_dir, ec);
+        }
+    }
+    return open_v4_table_meta(dir_path);
+}
+
+std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::string& order_by_col, bool desc) {
+    v4_ensure_upgraded(dir_path);
+    {
+        DirFileLock lk(dir_path, /*shared=*/false);
+        V4Manifest m = parse_manifest_file(dir_path);
+        auto old_segs = m.segments;
+
+        ResultTable live;
+        for (const auto& sc : m.schema) {
+            ResultColumn rc;
+            rc.name = sc.name;
+            rc.dtype = (sc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : sc.dtype;
+            rc.decimal_precision = sc.decimal_precision;
+            rc.decimal_scale = sc.decimal_scale;
+            live.columns.push_back(std::move(rc));
+        }
+        for (const auto& sref : m.segments) {
+            if (sref.num_rows <= sref.deleted_count) continue;
+            std::string seg_dir = dir_path + "/" + sref.rel_dir;
+            auto seg_tm = open_table_meta(seg_dir, m.name);
+            std::string tpath = sref.tombstone_file.empty() ? "" : (seg_dir + "/" + sref.tombstone_file);
+            auto raw_seg = read_segment_as_result(*seg_tm, tpath, -1);
+            append_result_into(live, align_result_to_schema(raw_seg, m.schema, false));
+        }
+        for (const auto& fr : read_wal_frames(dir_path, m.epoch)) {
+            append_result_into(live, align_result_to_schema(fr, m.schema, false));
+        }
+
+        // Optional ORDER BY clustering to restore is_sorted & is_unique metadata
+        if (!order_by_col.empty() && live.num_rows > 1) {
+            std::string lo = to_lower(order_by_col);
+            int key_ci = -1;
+            for (size_t i = 0; i < live.columns.size(); ++i) {
+                if (to_lower(live.columns[i].name) == lo) { key_ci = static_cast<int>(i); break; }
+            }
+            if (key_ci < 0) throw std::runtime_error("VACUUM ORDER BY column '" + order_by_col + "' not found");
+            const auto& kc = live.columns[static_cast<size_t>(key_ci)];
+            size_t n = static_cast<size_t>(live.num_rows);
+            std::vector<size_t> perm(n);
+            std::iota(perm.begin(), perm.end(), 0);
+            std::stable_sort(perm.begin(), perm.end(), [&](size_t a, size_t b) {
+                bool an = kc.nullable && a < kc.valid.size() && kc.valid[a] == 0;
+                bool bn = kc.nullable && b < kc.valid.size() && kc.valid[b] == 0;
+                if (an != bn) return !an; // NULLS LAST
+                if (an && bn) return false;
+                int cmp = 0;
+                switch (kc.dtype) {
+                    case WarpType::INT32:
+                    case WarpType::DATE32: {
+                        int32_t va, vb;
+                        std::memcpy(&va, kc.data.data() + a * 4, 4);
+                        std::memcpy(&vb, kc.data.data() + b * 4, 4);
+                        cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+                        break;
+                    }
+                    case WarpType::INT64:
+                    case WarpType::TIMESTAMP:
+                    case WarpType::TIMESTAMPTZ:
+                    case WarpType::TIME:
+                    case WarpType::DECIMAL64: {
+                        int64_t va, vb;
+                        std::memcpy(&va, kc.data.data() + a * 8, 8);
+                        std::memcpy(&vb, kc.data.data() + b * 8, 8);
+                        cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+                        break;
+                    }
+                    case WarpType::DECIMAL128: {
+                        __int128 va, vb;
+                        std::memcpy(&va, kc.data.data() + a * 16, 16);
+                        std::memcpy(&vb, kc.data.data() + b * 16, 16);
+                        cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+                        break;
+                    }
+                    case WarpType::FLOAT32: {
+                        float va, vb;
+                        std::memcpy(&va, kc.data.data() + a * 4, 4);
+                        std::memcpy(&vb, kc.data.data() + b * 4, 4);
+                        cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+                        break;
+                    }
+                    case WarpType::FLOAT64: {
+                        double va, vb;
+                        std::memcpy(&va, kc.data.data() + a * 8, 8);
+                        std::memcpy(&vb, kc.data.data() + b * 8, 8);
+                        cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+                        break;
+                    }
+                    case WarpType::BOOL: {
+                        cmp = (kc.data[a] < kc.data[b]) ? -1 : (kc.data[a] > kc.data[b] ? 1 : 0);
+                        break;
+                    }
+                    case WarpType::GERMAN_STRING: {
+                        GermanString ga, gb;
+                        std::memcpy(&ga, kc.data.data() + a * sizeof(GermanString), sizeof(GermanString));
+                        std::memcpy(&gb, kc.data.data() + b * sizeof(GermanString), sizeof(GermanString));
+                        char ta[12], tb[12];
+                        auto sa = gs_sv(ga, kc.blob, ta);
+                        auto sb = gs_sv(gb, kc.blob, tb);
+                        cmp = sa.compare(sb);
+                        break;
+                    }
+                    default: break;
+                }
+                return desc ? (cmp > 0) : (cmp < 0);
+            });
+
+            ResultTable sorted;
+            sorted.num_rows = live.num_rows;
+            sorted.columns.reserve(live.columns.size());
+            for (const auto& sc : live.columns) {
+                ResultColumn dc;
+                dc.name = sc.name;
+                dc.dtype = sc.dtype;
+                dc.decimal_precision = sc.decimal_precision;
+                dc.decimal_scale = sc.decimal_scale;
+                dc.nullable = sc.nullable;
+                if (sc.nullable) {
+                    dc.valid.resize(n);
+                    for (size_t i = 0; i < n; ++i) dc.valid[i] = sc.valid[perm[i]];
+                }
+                size_t item_sz = warp_type_itemsize(sc.dtype);
+                dc.data.resize(n * item_sz);
+                if (sc.dtype == WarpType::GERMAN_STRING) {
+                    const auto* sgs = reinterpret_cast<const GermanString*>(sc.data.data());
+                    auto* dgs = reinterpret_cast<GermanString*>(dc.data.data());
+                    char tmp[12];
+                    for (size_t i = 0; i < n; ++i) {
+                        if (dc.nullable && dc.valid[i] == 0) {
+                            dgs[i] = GermanString{};
+                        } else {
+                            dgs[i] = gs_encode(gs_sv(sgs[perm[i]], sc.blob, tmp), dc.blob);
+                        }
+                    }
+                } else {
+                    for (size_t i = 0; i < n; ++i) {
+                        std::memcpy(dc.data.data() + i * item_sz, sc.data.data() + perm[i] * item_sz, item_sz);
+                    }
+                }
+                sorted.columns.push_back(std::move(dc));
+            }
+            live = std::move(sorted);
+        }
+
+        // Normalize source_name = name since new segment uses current schema names
+        for (auto& sc : m.schema) sc.source_name = sc.name;
+        m.segments.clear();
+        if (live.num_rows > 0) {
+            int32_t sid = m.next_seg_id++;
+            std::string rdir = format_seg_dir(sid);
+            std::string full_seg = dir_path + "/" + rdir;
+            auto seg_tm = write_result_as_table(live, full_seg, m.name, m.row_group_size, true);
+            fsync_dir_files(full_seg);
+            SegmentRef sref;
+            sref.seg_id = sid;
+            sref.rel_dir = rdir;
+            sref.num_rows = seg_tm->num_rows;
+            sref.deleted_count = 0;
+            sref.col_bounds = summarize_segment_bounds(*seg_tm);
+            m.segments.push_back(std::move(sref));
+        }
+        ++m.epoch;
+        atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
+        truncate_wal_durable(dir_path);
+
+        // Clean up unreferenced old segments
+        std::error_code ec;
+        for (const auto& s : old_segs) {
+            std::filesystem::remove_all(dir_path + "/" + s.rel_dir, ec);
+        }
+    }
+    return open_v4_table_meta(dir_path);
+}
+
+}  // namespace warpdb

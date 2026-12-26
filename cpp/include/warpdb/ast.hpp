@@ -177,14 +177,77 @@ struct CopyToStmt {
     std::string format; // "parquet" or "csv"
 };
 
+struct ColumnDefAst {
+    std::string name;
+    std::string type_name;
+    ExprAstPtr default_expr;
+    int32_t decimal_precision = 0;
+    int32_t decimal_scale = 0;
+    bool not_null = false;
+};
+
+struct InsertStmt {
+    std::string table_name;
+    std::vector<std::string> col_names;
+    std::vector<std::vector<ExprAstPtr>> values_rows;
+    QueryStmtPtr query;
+};
+
+struct DeleteStmt {
+    std::string table_name;
+    ExprAstPtr where_expr;
+};
+
+struct UpdateStmt {
+    std::string table_name;
+    std::vector<std::pair<std::string, ExprAstPtr>> assignments;
+    ExprAstPtr where_expr;
+};
+
+struct AlterTableStmt {
+    enum class Action { AddColumn, DropColumn, RenameColumn, RenameTable };
+    std::string table_name;
+    ColumnDefAst col_def;
+    std::string old_name;
+    std::string new_name;
+    Action action = Action::AddColumn;
+    bool if_exists_or_not_exists = false;
+};
+
+struct VacuumStmt {
+    std::string table_name;
+    std::string order_by_col;
+    bool desc = false;
+};
+
+struct SetStmt {
+    std::string key;
+    std::string value;
+};
+
+struct PragmaStmt {
+    std::string name;
+    std::string arg;
+};
+
 struct ParsedStmt {
     enum class Kind {
         Query,
         CreateUdf,
         CreateTableAs,
+        CreateTableDef,
         CreateView,
         DropTable,
         DropView,
+        Insert,
+        Delete,
+        Update,
+        AlterTable,
+        TruncateTable,
+        Vacuum,
+        Checkpoint,
+        SetVar,
+        Pragma,
         CopyTo,
         ShowTables,
         DescribeTable,
@@ -194,6 +257,14 @@ struct ParsedStmt {
     QueryStmtPtr query;
     CreateUdfStmt udf;
     CopyToStmt copy_to;
+    std::vector<ColumnDefAst> table_cols;
+    InsertStmt insert_stmt;
+    DeleteStmt delete_stmt;
+    UpdateStmt update_stmt;
+    AlterTableStmt alter_stmt;
+    VacuumStmt vacuum_stmt;
+    SetStmt set_stmt;
+    PragmaStmt pragma_stmt;
     std::string target_name;
     std::string view_sql;
     Kind kind = Kind::Query;
