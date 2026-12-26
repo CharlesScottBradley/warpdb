@@ -25,16 +25,67 @@ struct ZoneMap {
     int64_t null_count = 0;
 };
 
+enum class PhysEncoding : uint8_t {
+    RAW = 0,
+    CONSTANT,
+    DICT_U8,
+    DICT_U16,
+    FOR_U8,
+    FOR_U16,
+    FOR_U32,
+    SCALED_U8,
+    SCALED_I16,
+    SCALED_I32,
+    STR_LZ4,
+};
+
+inline const char* phys_encoding_name(PhysEncoding e) {
+    switch (e) {
+        case PhysEncoding::RAW: return "RAW";
+        case PhysEncoding::CONSTANT: return "CONSTANT";
+        case PhysEncoding::DICT_U8: return "DICT_U8";
+        case PhysEncoding::DICT_U16: return "DICT_U16";
+        case PhysEncoding::FOR_U8: return "FOR_U8";
+        case PhysEncoding::FOR_U16: return "FOR_U16";
+        case PhysEncoding::FOR_U32: return "FOR_U32";
+        case PhysEncoding::SCALED_U8: return "SCALED_U8";
+        case PhysEncoding::SCALED_I16: return "SCALED_I16";
+        case PhysEncoding::SCALED_I32: return "SCALED_I32";
+        case PhysEncoding::STR_LZ4: return "STR_LZ4";
+    }
+    return "RAW";
+}
+
+inline PhysEncoding parse_phys_encoding(std::string_view s) {
+    if (s == "CONSTANT") return PhysEncoding::CONSTANT;
+    if (s == "DICT_U8") return PhysEncoding::DICT_U8;
+    if (s == "DICT_U16") return PhysEncoding::DICT_U16;
+    if (s == "FOR_U8") return PhysEncoding::FOR_U8;
+    if (s == "FOR_U16") return PhysEncoding::FOR_U16;
+    if (s == "FOR_U32") return PhysEncoding::FOR_U32;
+    if (s == "SCALED_U8") return PhysEncoding::SCALED_U8;
+    if (s == "SCALED_I16") return PhysEncoding::SCALED_I16;
+    if (s == "SCALED_I32") return PhysEncoding::SCALED_I32;
+    if (s == "STR_LZ4") return PhysEncoding::STR_LZ4;
+    return PhysEncoding::RAW;
+}
+
 struct ColumnMeta {
-    int32_t index = 0;
     std::string name;
-    WarpType dtype = WarpType::INT64;
-    bool has_nulls = false;
+    int64_t phys_base = 0;
+    double phys_base_d = 0.0;
     std::string data_file;
     std::string valid_file;
     std::string blob_file;
     std::vector<std::string> dict_values;
     std::vector<ZoneMap> zone_maps;
+    int32_t index = 0;
+    WarpType dtype = WarpType::INT64;
+    int32_t phys_scale = 0;
+    bool has_nulls = false;
+    PhysEncoding phys_encoding = PhysEncoding::RAW;
+    bool is_sorted = false;
+    bool is_unique = false;
 };
 
 struct TableMeta {
@@ -44,6 +95,9 @@ struct TableMeta {
     int64_t row_group_size = kDefaultRowGroupSize;
     std::vector<ColumnMeta> columns;
     std::unordered_map<std::string, int32_t> col_index_by_lower;
+    int32_t format_version = 2;
+    int32_t producer_stage = -1;
+    bool is_virtual = false;
 
     int32_t find_col(const std::string& col_name) const {
         auto it = col_index_by_lower.find(to_lower(col_name));
@@ -78,7 +132,32 @@ std::shared_ptr<TableMeta> write_result_as_table(
     const ResultTable& res,
     const std::string& dest_dir,
     const std::string& table_name,
-    int64_t row_group_size = kDefaultRowGroupSize);
+    int64_t row_group_size = kDefaultRowGroupSize,
+    bool compress = true);
+
+// Parallel pure-C++23 LZ4 block string column writer/reader for .warpdb v3 STR_LZ4
+std::vector<ZoneMap> write_str_lz4_from_offsets32(
+    int64_t n_rows,
+    const int32_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const std::string& data_path,
+    int64_t row_group_size);
+
+std::vector<ZoneMap> write_str_lz4_from_offsets64(
+    int64_t n_rows,
+    const int64_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const std::string& data_path,
+    int64_t row_group_size);
+
+void read_str_lz4_to_offsets64(
+    const std::string& data_path,
+    int64_t n_rows,
+    int64_t row_group_size,
+    std::vector<int64_t>& out_offsets,
+    std::vector<char>& out_bytes);
 
 std::string read_file_text(const std::string& path);
 void write_file_bytes_aligned(const std::string& path, const void* data, size_t nbytes);

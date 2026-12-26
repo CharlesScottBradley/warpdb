@@ -1,18 +1,19 @@
-"""Zero-copy mmap-backed `.warpdb` v2 columnar table storage with zone maps and Umbra 16-byte German strings."""
+"""Zero-copy mmap-backed `.warpdb` v3 columnar table storage with direct-on-compressed encodings, zone maps, and Umbra 16-byte German strings."""
 
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.csv as pa_csv
 import pyarrow.parquet as pa_parquet
 
-from .native import write_german_col_native
+from .native import read_str_lz4_col_native, write_german_col_native, write_str_lz4_col_native
 from .types import ColumnMeta, WarpType, arrow_type_to_warp, warp_to_arrow
 
 ROW_GROUP_SIZE = 65_536
@@ -29,6 +30,7 @@ class TableHandle:
     row_group_size: int
     columns: List[ColumnMeta]
     _col_by_name: Dict[str, ColumnMeta]
+    format_version: int = 2
 
     def col(self, name: str) -> ColumnMeta:
         key = name.lower()
@@ -61,11 +63,17 @@ class TableHandle:
             if self.num_rows == 0:
                 arrays.append(pa.array([], type=warp_to_arrow(c.dtype)))
                 continue
+            valid: Optional[np.ndarray] = None
             mask: Optional[np.ndarray] = None
             if c.has_nulls and c.valid_file is not None:
                 valid = np.fromfile(self.path / c.valid_file, dtype=np.uint8, count=self.num_rows)
                 mask = valid == 0
+
+            enc = c.phys_encoding
             if c.dtype is WarpType.GERMAN_STRING:
+                if enc == "STR_LZ4":
+                    arrays.append(read_str_lz4_col_native(self.data_path(c), self.num_rows, self.row_group_size, valid))
+                    continue
                 raw_gs = np.fromfile(self.data_path(c), dtype=c.dtype.np_dtype, count=self.num_rows)
                 blob = (self.path / c.blob_file).read_bytes() if c.blob_file else b""
                 vals: List[Optional[str]] = []
@@ -85,7 +93,31 @@ class TableHandle:
                         vals.append(blob[off : off + ln].decode("utf-8", errors="replace"))
                 arrays.append(pa.array(vals, type=pa.string()))
                 continue
-            raw = np.fromfile(self.data_path(c), dtype=c.dtype.np_dtype, count=self.num_rows)
+
+            if enc == "CONSTANT":
+                if c.dtype.is_float:
+                    raw = np.full(self.num_rows, c.phys_base_d, dtype=c.dtype.np_dtype)
+                else:
+                    raw = np.full(self.num_rows, c.phys_base, dtype=c.dtype.np_dtype)
+            elif enc == "DICT_U8":
+                raw = np.fromfile(self.data_path(c), dtype=np.uint8, count=self.num_rows).astype(np.int32)
+            elif enc == "DICT_U16":
+                raw = np.fromfile(self.data_path(c), dtype=np.uint16, count=self.num_rows).astype(np.int32)
+            elif enc == "FOR_U8":
+                raw = (np.fromfile(self.data_path(c), dtype=np.uint8, count=self.num_rows).astype(np.int64) + c.phys_base).astype(c.dtype.np_dtype)
+            elif enc == "FOR_U16":
+                raw = (np.fromfile(self.data_path(c), dtype=np.uint16, count=self.num_rows).astype(np.int64) + c.phys_base).astype(c.dtype.np_dtype)
+            elif enc == "FOR_U32":
+                raw = (np.fromfile(self.data_path(c), dtype=np.uint32, count=self.num_rows).astype(np.int64) + c.phys_base).astype(c.dtype.np_dtype)
+            elif enc == "SCALED_U8":
+                raw = np.fromfile(self.data_path(c), dtype=np.uint8, count=self.num_rows).astype(np.float64) / (10.0 ** c.phys_scale)
+            elif enc == "SCALED_I16":
+                raw = np.fromfile(self.data_path(c), dtype=np.int16, count=self.num_rows).astype(np.float64) / (10.0 ** c.phys_scale)
+            elif enc == "SCALED_I32":
+                raw = np.fromfile(self.data_path(c), dtype=np.int32, count=self.num_rows).astype(np.float64) / (10.0 ** c.phys_scale)
+            else:
+                raw = np.fromfile(self.data_path(c), dtype=c.dtype.np_dtype, count=self.num_rows)
+
             if c.dtype is WarpType.DICT_STRING:
                 dict_arr = pa.array(list(c.dict_values), type=pa.string())
                 idx_arr = pa.array(raw, mask=mask, type=pa.int32())
@@ -137,6 +169,20 @@ def _compute_zone_maps(
     return zones
 
 
+def _check_is_sorted_unique(data: np.ndarray, has_nulls: bool, is_float: bool) -> Tuple[bool, bool]:
+    n = int(data.shape[0])
+    if n == 0 or has_nulls:
+        return False, False
+    if n == 1:
+        ok = not (is_float and bool(np.isnan(data[0])))
+        return ok, (ok and not is_float)
+    if is_float and bool(np.isnan(data).any()):
+        return False, False
+    is_sorted = bool(np.all(data[:-1] <= data[1:]))
+    is_unique = bool(is_sorted and (not is_float) and np.all(data[:-1] < data[1:]))
+    return is_sorted, is_unique
+
+
 def _write_aligned_array(path: Path, arr: np.ndarray) -> None:
     arr_c = np.ascontiguousarray(arr)
     with open(path, "wb") as f:
@@ -149,6 +195,191 @@ def _write_aligned_array(path: Path, arr: np.ndarray) -> None:
             f.write(b"\x00" * 64)
 
 
+def _write_compressed_numeric(
+    data_np: np.ndarray,
+    valid_np: Optional[np.ndarray],
+    wt: WarpType,
+    dict_values: Sequence[str],
+    zones: List[List[Any]],
+    has_nulls: bool,
+    path: Path,
+    compress: bool,
+) -> Tuple[str, int, float, int]:
+    """Encode numeric/date/bool/dict_string column with lossless .warpdb v3 physical encoding."""
+    n = int(data_np.shape[0])
+    if not compress or n == 0:
+        _write_aligned_array(path, data_np)
+        return "RAW", 0, 0.0, 0
+
+    bounds = [(z[0], z[1]) for z in zones if z[0] is not None and z[1] is not None]
+    if not bounds:
+        _write_aligned_array(path, data_np)
+        return "RAW", 0, 0.0, 0
+    # Verify no non-null NaN RG invalidated bounds
+    if wt.is_float:
+        if any(z[0] is None and z[2] < ROW_GROUP_SIZE for z in zones[:-1]) or (
+            zones and zones[-1][0] is None and zones[-1][2] < (n - (len(zones) - 1) * ROW_GROUP_SIZE)
+        ):
+            _write_aligned_array(path, data_np)
+            return "RAW", 0, 0.0, 0
+
+    if wt is WarpType.DICT_STRING:
+        gmin = int(min(b[0] for b in bounds))
+        gmax = int(max(b[1] for b in bounds))
+        if not has_nulls and gmin == gmax:
+            _write_aligned_array(path, np.empty(0, dtype=np.uint8))
+            return "CONSTANT", gmin, 0.0, 0
+        if len(dict_values) <= 255:
+            _write_aligned_array(path, data_np.astype(np.uint8))
+            return "DICT_U8", 0, 0.0, 0
+        if len(dict_values) <= 65_535:
+            _write_aligned_array(path, data_np.astype(np.uint16))
+            return "DICT_U16", 0, 0.0, 0
+        _write_aligned_array(path, data_np)
+        return "RAW", 0, 0.0, 0
+
+    if wt is WarpType.BOOL:
+        gmin = int(min(b[0] for b in bounds))
+        gmax = int(max(b[1] for b in bounds))
+        if not has_nulls and gmin == gmax:
+            _write_aligned_array(path, np.empty(0, dtype=np.uint8))
+            return "CONSTANT", gmin, 0.0, 0
+        _write_aligned_array(path, data_np)
+        return "RAW", 0, 0.0, 0
+
+    if wt in (WarpType.INT32, WarpType.INT64, WarpType.DATE32):
+        gmin = int(min(b[0] for b in bounds))
+        gmax = int(max(b[1] for b in bounds))
+        if not has_nulls and gmin == gmax:
+            _write_aligned_array(path, np.empty(0, dtype=np.uint8))
+            return "CONSTANT", gmin, 0.0, 0
+        span = gmax - gmin
+        orig_w = wt.itemsize
+        if span <= 255 and orig_w > 1:
+            shifted = (data_np.astype(np.int64) - gmin)
+            if valid_np is not None:
+                shifted = np.where(valid_np != 0, shifted, 0)
+            _write_aligned_array(path, shifted.astype(np.uint8))
+            return "FOR_U8", gmin, 0.0, 0
+        if span <= 65_535 and orig_w > 2:
+            shifted = (data_np.astype(np.int64) - gmin)
+            if valid_np is not None:
+                shifted = np.where(valid_np != 0, shifted, 0)
+            _write_aligned_array(path, shifted.astype(np.uint16))
+            return "FOR_U16", gmin, 0.0, 0
+        if span <= 4_294_967_295 and orig_w > 4:
+            shifted = (data_np.astype(np.int64) - gmin)
+            if valid_np is not None:
+                shifted = np.where(valid_np != 0, shifted, 0)
+            _write_aligned_array(path, shifted.astype(np.uint32))
+            return "FOR_U32", gmin, 0.0, 0
+        _write_aligned_array(path, data_np)
+        return "RAW", 0, 0.0, 0
+
+    if wt is WarpType.FLOAT32:
+        gmin_d = float(min(b[0] for b in bounds))
+        gmax_d = float(max(b[1] for b in bounds))
+        if not has_nulls and math.isfinite(gmin_d) and gmin_d == gmax_d:
+            _write_aligned_array(path, np.empty(0, dtype=np.uint8))
+            return "CONSTANT", 0, gmin_d, 0
+        _write_aligned_array(path, data_np)
+        return "RAW", 0, 0.0, 0
+
+    if wt is WarpType.FLOAT64:
+        gmin_d = float(min(b[0] for b in bounds))
+        gmax_d = float(max(b[1] for b in bounds))
+        if not math.isfinite(gmin_d) or not math.isfinite(gmax_d):
+            _write_aligned_array(path, data_np)
+            return "RAW", 0, 0.0, 0
+        if not has_nulls and gmin_d == gmax_d:
+            _write_aligned_array(path, np.empty(0, dtype=np.uint8))
+            return "CONSTANT", 0, gmin_d, 0
+        # Test exact fixed-point scaling for scale in 0..4 (chunked to keep peak RAM tiny on 60M rows)
+        stride = max(1, n // 4096)
+        samp = data_np[::stride]
+        if valid_np is not None:
+            samp = samp[valid_np[::stride] != 0]
+        for scale in (0, 1, 2, 3, 4):
+            p10 = float(10 ** scale)
+            if gmin_d * p10 < -2_147_483_647.0 or gmax_d * p10 > 2_147_483_646.0:
+                continue
+            if samp.size > 0:
+                if not bool(np.all(np.isfinite(samp))):
+                    break
+                sr = np.rint(samp * p10)
+                if not bool(np.all(np.abs(sr / p10 - samp) <= 1e-12 * np.maximum(1.0, np.abs(samp)))):
+                    continue
+            # Full exact verification in 1M-row chunks
+            ok = True
+            rmin = 2_147_483_647
+            rmax = -2_147_483_648
+            chunk_sz = 1_048_576
+            for lo in range(0, n, chunk_sz):
+                hi = min(n, lo + chunk_sz)
+                ch = data_np[lo:hi]
+                if valid_np is not None:
+                    v = valid_np[lo:hi]
+                    ch = ch[v != 0]
+                    if ch.size == 0:
+                        continue
+                if not bool(np.all(np.isfinite(ch))):
+                    ok = False
+                    break
+                sr = np.rint(ch * p10)
+                if not bool(np.all(np.abs(sr / p10 - ch) <= 1e-12 * np.maximum(1.0, np.abs(ch)))):
+                    ok = False
+                    break
+                cmn = int(np.min(sr))
+                cmx = int(np.max(sr))
+                if cmn < -2_147_483_648 or cmx > 2_147_483_647:
+                    ok = False
+                    break
+                if cmn < rmin:
+                    rmin = cmn
+                if cmx > rmax:
+                    rmax = cmx
+            if not ok:
+                continue
+            if rmin >= 0 and rmax <= 255:
+                out_dtype = np.uint8
+                enc_name = "SCALED_U8"
+            elif rmin >= -32_768 and rmax <= 32_767:
+                out_dtype = np.int16
+                enc_name = "SCALED_I16"
+            else:
+                out_dtype = np.int32
+                enc_name = "SCALED_I32"
+            with open(path, "wb") as f:
+                written = 0
+                for lo in range(0, n, chunk_sz):
+                    hi = min(n, lo + chunk_sz)
+                    ch = data_np[lo:hi]
+                    sr = np.rint(ch * p10)
+                    if valid_np is not None:
+                        sr = np.where(valid_np[lo:hi] != 0, sr, 0.0)
+                    arr_c = np.ascontiguousarray(sr.astype(out_dtype))
+                    f.write(memoryview(arr_c).cast("B"))
+                    written += arr_c.nbytes
+                rem = written & 63
+                if rem:
+                    f.write(b"\x00" * (64 - rem))
+            return enc_name, 0, 0.0, scale
+
+    _write_aligned_array(path, data_np)
+    return "RAW", 0, 0.0, 0
+
+
+def _arrow_str_avg_len(arr: pa.Array) -> float:
+    n = len(arr)
+    if n == 0:
+        return 0.0
+    if pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type):
+        bufs = arr.buffers()
+        if len(bufs) >= 3 and bufs[2] is not None:
+            return float(bufs[2].size) / float(n)
+    return 0.0
+
+
 def write_arrow_table(
     table: pa.Table,
     dest_dir: Path,
@@ -156,8 +387,9 @@ def write_arrow_table(
     *,
     row_group_size: int = ROW_GROUP_SIZE,
     string_mode: str = "auto",
+    compress: bool = True,
 ) -> TableHandle:
-    """Serialize a PyArrow Table into a zero-copy `.warpdb` v2 mmap columnar directory."""
+    """Serialize a PyArrow Table into a zero-copy `.warpdb` v3 mmap columnar directory."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     num_rows = int(table.num_rows)
     cols_meta_json: List[Dict[str, Any]] = []
@@ -179,13 +411,19 @@ def write_arrow_table(
         dict_values: List[str] = []
         blob_file: Optional[str] = None
         data_file = f"col_{idx}.data.bin"
+        phys_encoding = "RAW"
+        phys_base = 0
+        phys_base_d = 0.0
+        phys_scale = 0
+        is_sorted = False
+        is_unique = False
 
         if wt is WarpType.DICT_STRING:
             use_german = False
-            if string_mode == "german":
+            force_lz4 = (string_mode == "lz4")
+            if string_mode in ("german", "lz4"):
                 use_german = True
             elif string_mode == "auto" and not pa.types.is_dictionary(arr.type):
-                # Check sample / cardinality: high-cardinality strings use Umbra 16-byte German strings
                 if num_rows > DICT_CARDINALITY_LIMIT:
                     sample_n = min(num_rows, 50_000)
                     uniq_sample = len(arr.slice(0, sample_n).unique())
@@ -193,14 +431,24 @@ def write_arrow_table(
                         use_german = True
             if use_german:
                 wt = WarpType.GERMAN_STRING
-                blob_file = f"col_{idx}.blob.bin"
-                zones = write_german_col_native(arr, valid_np, dest_dir / data_file, dest_dir / blob_file, row_group_size)
+                avg_len = _arrow_str_avg_len(arr)
+                if force_lz4 or (compress and string_mode != "german" and num_rows >= ROW_GROUP_SIZE and avg_len >= 14.5):
+                    phys_encoding = "STR_LZ4"
+                    zones = write_str_lz4_col_native(arr, valid_np, dest_dir / data_file, row_group_size)
+                else:
+                    blob_file = f"col_{idx}.blob.bin"
+                    zones = write_german_col_native(arr, valid_np, dest_dir / data_file, dest_dir / blob_file, row_group_size)
             else:
                 dict_arr = arr if pa.types.is_dictionary(arr.type) else arr.dictionary_encode()
                 if string_mode == "auto" and len(dict_arr.dictionary) > DICT_CARDINALITY_LIMIT:
                     wt = WarpType.GERMAN_STRING
-                    blob_file = f"col_{idx}.blob.bin"
-                    zones = write_german_col_native(arr, valid_np, dest_dir / data_file, dest_dir / blob_file, row_group_size)
+                    avg_len = _arrow_str_avg_len(arr)
+                    if compress and num_rows >= ROW_GROUP_SIZE and avg_len >= 14.5:
+                        phys_encoding = "STR_LZ4"
+                        zones = write_str_lz4_col_native(arr, valid_np, dest_dir / data_file, row_group_size)
+                    else:
+                        blob_file = f"col_{idx}.blob.bin"
+                        zones = write_german_col_native(arr, valid_np, dest_dir / data_file, dest_dir / blob_file, row_group_size)
                 else:
                     dict_py = dict_arr.dictionary.to_pylist()
                     dict_values = ["" if v is None else str(v) for v in dict_py]
@@ -208,8 +456,11 @@ def write_arrow_table(
                     if has_nulls:
                         indices = indices.fill_null(0)
                     data_np = indices.to_numpy(zero_copy_only=False).astype(wt.np_dtype, copy=False)
-                    _write_aligned_array(dest_dir / data_file, data_np)
                     zones = _compute_zone_maps(data_np, valid_np, row_group_size, is_float=False)
+                    is_sorted, is_unique = _check_is_sorted_unique(data_np, has_nulls, is_float=False)
+                    phys_encoding, phys_base, phys_base_d, phys_scale = _write_compressed_numeric(
+                        data_np, valid_np, wt, dict_values, zones, has_nulls, dest_dir / data_file, compress
+                    )
         elif wt is WarpType.DATE32:
             if pa.types.is_date64(arr.type):
                 arr = arr.cast(pa.date32())
@@ -217,13 +468,19 @@ def write_arrow_table(
             if has_nulls:
                 raw_i32 = raw_i32.fill_null(0)
             data_np = raw_i32.to_numpy(zero_copy_only=False).astype(wt.np_dtype, copy=False)
-            _write_aligned_array(dest_dir / data_file, data_np)
             zones = _compute_zone_maps(data_np, valid_np, row_group_size, is_float=False)
+            is_sorted, is_unique = _check_is_sorted_unique(data_np, has_nulls, is_float=False)
+            phys_encoding, phys_base, phys_base_d, phys_scale = _write_compressed_numeric(
+                data_np, valid_np, wt, dict_values, zones, has_nulls, dest_dir / data_file, compress
+            )
         elif wt is WarpType.BOOL:
             a_fill = arr.fill_null(False) if has_nulls else arr
             data_np = a_fill.to_numpy(zero_copy_only=False).astype(np.uint8, copy=False)
-            _write_aligned_array(dest_dir / data_file, data_np)
             zones = _compute_zone_maps(data_np, valid_np, row_group_size, is_float=False)
+            is_sorted, is_unique = _check_is_sorted_unique(data_np, has_nulls, is_float=False)
+            phys_encoding, phys_base, phys_base_d, phys_scale = _write_compressed_numeric(
+                data_np, valid_np, wt, dict_values, zones, has_nulls, dest_dir / data_file, compress
+            )
         else:
             if pa.types.is_decimal(arr.type):
                 arr = arr.cast(pa.float64())
@@ -231,8 +488,11 @@ def write_arrow_table(
                 fill_val = 0.0 if wt.is_float else 0
                 arr = arr.fill_null(fill_val)
             data_np = arr.to_numpy(zero_copy_only=False).astype(wt.np_dtype, copy=False)
-            _write_aligned_array(dest_dir / data_file, data_np)
             zones = _compute_zone_maps(data_np, valid_np, row_group_size, is_float=wt.is_float)
+            is_sorted, is_unique = _check_is_sorted_unique(data_np, has_nulls, is_float=wt.is_float)
+            phys_encoding, phys_base, phys_base_d, phys_scale = _write_compressed_numeric(
+                data_np, valid_np, wt, dict_values, zones, has_nulls, dest_dir / data_file, compress
+            )
 
         cols_meta_json.append(
             {
@@ -240,6 +500,12 @@ def write_arrow_table(
                 "name": col_name,
                 "dtype": wt.value,
                 "has_nulls": has_nulls,
+                "phys_encoding": phys_encoding,
+                "phys_base": phys_base,
+                "phys_base_d": phys_base_d,
+                "phys_scale": phys_scale,
+                "is_sorted": is_sorted,
+                "is_unique": is_unique,
                 "data_file": data_file,
                 "valid_file": valid_file,
                 "blob_file": blob_file,
@@ -258,11 +524,18 @@ def write_arrow_table(
                 blob_file=blob_file,
                 dict_values=tuple(dict_values),
                 zone_maps=tuple((z[0], z[1], int(z[2])) for z in zones),
+                phys_encoding=phys_encoding,
+                phys_base=phys_base,
+                phys_base_d=phys_base_d,
+                phys_scale=phys_scale,
+                is_sorted=is_sorted,
+                is_unique=is_unique,
             )
         )
 
+    fmt_ver = 3 if compress else 2
     meta_payload = {
-        "version": 2,
+        "version": fmt_ver,
         "name": name,
         "num_rows": num_rows,
         "row_group_size": int(row_group_size),
@@ -276,6 +549,7 @@ def write_arrow_table(
         row_group_size=int(row_group_size),
         columns=cols_meta,
         _col_by_name={c.name.lower(): c for c in cols_meta},
+        format_version=fmt_ver,
     )
 
 
@@ -288,8 +562,9 @@ def write_numpy_columns(
     dict_tables: Optional[Mapping[str, Sequence[str]]] = None,
     date_columns: Sequence[str] = (),
     row_group_size: int = ROW_GROUP_SIZE,
+    compress: bool = True,
 ) -> TableHandle:
-    """Fast direct NumPy-dict -> `.warpdb` writer (bypasses Arrow copies for 50M-row generators)."""
+    """Fast direct NumPy-dict -> `.warpdb` v3 writer (bypasses Arrow copies for 50M-row generators)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     col_items = list(columns.items())
     if not col_items:
@@ -350,8 +625,11 @@ def write_numpy_columns(
                 _write_aligned_array(dest_dir / valid_file, valid_np)
 
         data_file = f"col_{idx}.data.bin"
-        _write_aligned_array(dest_dir / data_file, data_np)
         zones = _compute_zone_maps(data_np, valid_np, row_group_size, is_float=wt.is_float)
+        is_sorted, is_unique = _check_is_sorted_unique(data_np, has_nulls, is_float=wt.is_float)
+        phys_encoding, phys_base, phys_base_d, phys_scale = _write_compressed_numeric(
+            data_np, valid_np, wt, dict_values, zones, has_nulls, dest_dir / data_file, compress
+        )
 
         cols_meta_json.append(
             {
@@ -359,6 +637,12 @@ def write_numpy_columns(
                 "name": col_name,
                 "dtype": wt.value,
                 "has_nulls": has_nulls,
+                "phys_encoding": phys_encoding,
+                "phys_base": phys_base,
+                "phys_base_d": phys_base_d,
+                "phys_scale": phys_scale,
+                "is_sorted": is_sorted,
+                "is_unique": is_unique,
                 "data_file": data_file,
                 "valid_file": valid_file,
                 "blob_file": None,
@@ -377,11 +661,18 @@ def write_numpy_columns(
                 blob_file=None,
                 dict_values=tuple(dict_values),
                 zone_maps=tuple((z[0], z[1], int(z[2])) for z in zones),
+                phys_encoding=phys_encoding,
+                phys_base=phys_base,
+                phys_base_d=phys_base_d,
+                phys_scale=phys_scale,
+                is_sorted=is_sorted,
+                is_unique=is_unique,
             )
         )
 
+    fmt_ver = 3 if compress else 2
     meta_payload = {
-        "version": 2,
+        "version": fmt_ver,
         "name": name,
         "num_rows": num_rows,
         "row_group_size": int(row_group_size),
@@ -395,6 +686,7 @@ def write_numpy_columns(
         row_group_size=int(row_group_size),
         columns=cols_meta,
         _col_by_name={c.name.lower(): c for c in cols_meta},
+        format_version=fmt_ver,
     )
 
 
@@ -414,6 +706,12 @@ def open_table(table_dir: Union[str, Path], name: Optional[str] = None) -> Table
                 blob_file=c.get("blob_file"),
                 dict_values=tuple(c.get("dict_values", ())),
                 zone_maps=tuple((z[0], z[1], int(z[2])) for z in c.get("zone_maps", ())),
+                phys_encoding=str(c.get("phys_encoding", "RAW")),
+                phys_base=int(c.get("phys_base", 0) or 0),
+                phys_base_d=float(c.get("phys_base_d", 0.0) or 0.0),
+                phys_scale=int(c.get("phys_scale", 0) or 0),
+                is_sorted=bool(c.get("is_sorted", False)),
+                is_unique=bool(c.get("is_unique", False)),
             )
         )
     tname = name if name is not None else str(meta["name"])
@@ -424,10 +722,11 @@ def open_table(table_dir: Union[str, Path], name: Optional[str] = None) -> Table
         row_group_size=int(meta.get("row_group_size", ROW_GROUP_SIZE)),
         columns=cols_meta,
         _col_by_name={c.name.lower(): c for c in cols_meta},
+        format_version=int(meta.get("version", 2)),
     )
 
 
-def ingest_object(obj: Any, dest_dir: Path, name: str, *, string_mode: str = "auto") -> TableHandle:
+def ingest_object(obj: Any, dest_dir: Path, name: str, *, string_mode: str = "auto", compress: bool = True) -> TableHandle:
     """Ingest Parquet path, CSV path, PyArrow Table, Polars DF, Pandas DF, or NumPy dict."""
     if isinstance(obj, TableHandle):
         return obj
@@ -437,18 +736,23 @@ def ingest_object(obj: Any, dest_dir: Path, name: str, *, string_mode: str = "au
             return open_table(p, name=name)
         suf = p.suffix.lower()
         if suf in (".parquet", ".pq"):
-            return write_arrow_table(pa_parquet.read_table(p), dest_dir, name, string_mode=string_mode)
+            return write_arrow_table(pa_parquet.read_table(p), dest_dir, name, string_mode=string_mode, compress=compress)
         if suf in (".csv", ".tsv"):
-            return write_arrow_table(pa_csv.read_csv(p), dest_dir, name, string_mode=string_mode)
+            return write_arrow_table(pa_csv.read_csv(p), dest_dir, name, string_mode=string_mode, compress=compress)
         raise ValueError(f"Unsupported file format for WarpDB ingestion: {p}")
     if isinstance(obj, pa.Table):
-        return write_arrow_table(obj, dest_dir, name, string_mode=string_mode)
+        return write_arrow_table(obj, dest_dir, name, string_mode=string_mode, compress=compress)
     if isinstance(obj, Mapping):
         if all(isinstance(v, np.ndarray) for v in obj.values()):
-            return write_numpy_columns(obj, dest_dir, name)
-        return write_arrow_table(pa.table(dict(obj)), dest_dir, name, string_mode=string_mode)
+            return write_numpy_columns(obj, dest_dir, name, compress=compress)
+        return write_arrow_table(pa.table(dict(obj)), dest_dir, name, string_mode=string_mode, compress=compress)
     if hasattr(obj, "to_arrow"):
-        return write_arrow_table(obj.to_arrow(), dest_dir, name, string_mode=string_mode)
-    if type(obj).__name__ == "DataFrame" and hasattr(obj, "columns"):
-        return write_arrow_table(pa.Table.from_pandas(obj, preserve_index=False), dest_dir, name, string_mode=string_mode)
-    raise TypeError(f"Unsupported object type for WarpDB register(): {type(obj).__name__}")
+        return write_arrow_table(obj.to_arrow(), dest_dir, name, string_mode=string_mode, compress=compress)
+    try:
+        import pandas as pd  # type: ignore
+
+        if isinstance(obj, pd.DataFrame):
+            return write_arrow_table(pa.Table.from_pandas(obj, preserve_index=False), dest_dir, name, string_mode=string_mode, compress=compress)
+    except ImportError:
+        pass
+    raise TypeError(f"Unsupported object type for WarpDB registration: {type(obj)!r}")

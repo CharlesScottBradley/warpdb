@@ -31,6 +31,9 @@ struct ExecStats {
     int32_t row_groups_total = 0;
     int32_t row_groups_scanned = 0;
     int32_t row_groups_pruned = 0;
+    int32_t num_stages = 1;
+    int32_t num_compiles = 1;
+    int32_t temp_dirs_used = 0;
     bool cache_hit = false;
     bool use_radix_agg = false;
 };
@@ -142,6 +145,20 @@ private:
         const std::string& explicit_out_path = "");
 
     PersistentWorker* get_or_start_worker(const QueryPlan& plan, const CompileArtifact& art);
+    PersistentWorker* get_or_start_worker_tables(const std::vector<DiskTableRef>& disk_tables, const CompileArtifact& art);
+
+    bool try_build_multistage_plan(
+        const QueryStmt& qstmt,
+        const ExecOptions& opts,
+        std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
+        MultiStagePlan& out_msp,
+        std::vector<std::string>& temp_dirs);
+
+    ExecResult execute_multistage_plan(
+        const MultiStagePlan& msp,
+        const ExecOptions& opts,
+        double ppc_ms,
+        std::vector<std::string>& temp_dirs);
 
     ExecResult execute_query_stmt(
         const QueryStmt& qstmt,

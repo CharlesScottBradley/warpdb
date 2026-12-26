@@ -1,0 +1,77 @@
+{
+  "version": "0.4.0",
+  "platform": "Linux",
+  "machine": "aarch64",
+  "cpu_count": 20,
+  "duckdb_version": "2.0.1",
+  "polars_version": "2.2.0",
+  "fallback_backend": "gcc",
+  "benchmarks": {
+    "Q5_german_string_20m": {
+      "rows": 20000000,
+      "warpdb_ftlc": {
+        "parse_plan_codegen_ms": 0.106,
+        "compile_ms": 24.73,
+        "cold_exec_ms": 37.8,
+        "cold_wall_exec_ms": 66.0,
+        "cold_total_ms": 90.72,
+        "cold_total_inproc_ms": 62.53,
+        "warm_oneshot_exec_ms": 38.34,
+        "warm_oneshot_wall_ms": 69.03,
+        "warm_exec_ms": 32.64,
+        "warm_wall_exec_ms": 32.8,
+        "binary_kb": 95.1,
+        "max_rel_diff": 0.0
+      },
+      "warpdb_gcc": {
+        "parse_plan_codegen_ms": 0.077,
+        "compile_ms": 725.3,
+        "cold_exec_ms": 63.48,
+        "cold_wall_exec_ms": 84.56,
+        "cold_total_ms": 809.87,
+        "cold_total_inproc_ms": 788.78,
+        "warm_oneshot_exec_ms": 63.67,
+        "warm_oneshot_wall_ms": 83.78,
+        "warm_exec_ms": 29.82,
+        "warm_wall_exec_ms": 50.7,
+        "binary_kb": 73.0,
+        "max_rel_diff": 0.0
+      },
+      "duckdb_ms": 22.89,
+      "polars_ms": 44.61
+    },
+    "Q7_window_10m": {
+      "rows": 10000000,
+      "warpdb_ftlc": {
+        "parse_plan_codegen_ms": 0.101,
+        "compile_ms": 25.43,
+        "cold_exec_ms": 125.57,
+        "cold_wall_exec_ms": 131.57,
+        "cold_total_ms": 157.0,
+        "cold_total_inproc_ms": 151.0,
+        "warm_oneshot_exec_ms": 123.61,
+        "warm_oneshot_wall_ms": 129.74,
+        "warm_exec_ms": 113.58,
+        "warm_wall_exec_ms": 113.77,
+        "binary_kb": 97.7,
+        "max_rel_diff": 0.0
+      },
+      "warpdb_gcc": {
+        "parse_plan_codegen_ms": 0.105,
+        "compile_ms": 703.71,
+        "cold_exec_ms": 139.01,
+        "cold_wall_exec_ms": 152.44,
+        "cold_total_ms": 856.14,
+        "cold_total_inproc_ms": 842.72,
+        "warm_oneshot_exec_ms": 133.39,
+        "warm_oneshot_wall_ms": 148.0,
+        "warm_exec_ms": 115.33,
+        "warm_wall_exec_ms": 115.65,
+        "binary_kb": 72.5,
+        "max_rel_diff": 0.0
+      },
+      "duckdb_ms": 179.64,
+      "polars_ms": 149.36
+    }
+  }
+}

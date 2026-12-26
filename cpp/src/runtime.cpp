@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <set>
 #include <signal.h>
 #include <spawn.h>
@@ -194,6 +195,125 @@ ResultTable read_result_dir(const std::string& out_dir, const QueryPlan& plan, d
         ++vis_i;
     }
     return rt;
+}
+
+std::string format_param_str_msp(const ParamValue& pv, WarpType expected_t, const MultiStagePlan& msp) {
+    if (expected_t == WarpType::DATE32 && !pv.sval.empty()) {
+        return std::to_string(parse_date_literal(pv.sval));
+    }
+    if (expected_t == WarpType::DICT_STRING && !pv.sval.empty()) {
+        int32_t code = -1;
+        for (const auto& st : msp.stages) {
+            for (const auto& sc : st.plan.cols_used_per_slot) {
+                for (const auto& cm : sc) {
+                    if (cm.dtype == WarpType::DICT_STRING) {
+                        for (size_t di = 0; di < cm.dict_values.size(); ++di) {
+                            if (cm.dict_values[di] == pv.sval) { code = static_cast<int32_t>(di); break; }
+                        }
+                    }
+                    if (code >= 0) break;
+                }
+                if (code >= 0) break;
+            }
+            if (code >= 0) break;
+        }
+        return std::to_string(code);
+    }
+    if (expected_t == WarpType::GERMAN_STRING) return pv.sval;
+    if (is_float(expected_t)) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.17g", is_float(pv.dtype) ? pv.dval : static_cast<double>(pv.ival));
+        return std::string(buf);
+    }
+    return std::to_string(pv.ival);
+}
+
+std::shared_ptr<TableMeta> make_virtual_stage_meta(
+    int32_t stage_id,
+    const std::string& name,
+    const QueryPlan& plan,
+    const std::vector<std::string>& col_aliases,
+    bool single_in_key_col) {
+    auto tm = std::make_shared<TableMeta>();
+    tm->name = name;
+    tm->path = "";
+    tm->row_group_size = 65536;
+    tm->format_version = 3;
+    tm->producer_stage = stage_id;
+    tm->is_virtual = true;
+
+    int64_t est = plan.probe_table ? plan.probe_table->num_rows : 1;
+    if (plan.is_aggregate && plan.group_keys.empty()) {
+        est = 1;
+    } else if (plan.is_aggregate && !plan.group_keys.empty()) {
+        est = std::min(est, std::max<int64_t>(16, plan.est_groups));
+        if (plan.having) est = std::max<int64_t>(64, est / 100);
+        if (!plan.joins.empty()) est = std::max<int64_t>(64, est / 5);
+    } else {
+        if (plan.probe_filter) est = std::max<int64_t>(64, est / 10);
+        if (plan.limit.has_value()) est = std::min(est, *plan.limit);
+    }
+    tm->num_rows = std::max<int64_t>(1, est);
+
+    size_t vi = 0;
+    for (const auto& oc : plan.outputs) {
+        if (oc.hidden_order_col) continue;
+        ColumnMeta cm;
+        cm.index = static_cast<int32_t>(vi);
+        if (single_in_key_col) {
+            cm.name = "_k";
+        } else if (!col_aliases.empty() && vi < col_aliases.size() && !col_aliases[vi].empty()) {
+            cm.name = col_aliases[vi];
+        } else {
+            cm.name = oc.name;
+        }
+        cm.dtype = oc.expr->dtype;
+        cm.phys_encoding = PhysEncoding::RAW;
+        cm.has_nulls = oc.expr->nullable;
+        cm.dict_values = oc.dict_values;
+        cm.is_sorted = false;
+        tm->col_index_by_lower[to_lower(cm.name)] = cm.index;
+        tm->columns.push_back(std::move(cm));
+        ++vi;
+        if (single_in_key_col) break;
+    }
+    return tm;
+}
+
+bool expr_col_might_be_null(
+    const ExprAstPtr& e,
+    const SelectStmt& enclosing,
+    const std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables) {
+    if (!e || e->kind != ExprAst::Kind::Column) return true;
+    std::string cn_l = to_lower(e->sval);
+    std::string tn_l = to_lower(e->table_name);
+    auto check_meta = [&](const std::shared_ptr<TableMeta>& tm, bool& found) -> bool {
+        if (!tm) return false;
+        for (const auto& cm : tm->columns) {
+            if (to_lower(cm.name) == cn_l) {
+                if (cm.has_nulls) return true;
+                found = true;
+            }
+        }
+        return false;
+    };
+    bool found = false;
+    auto check_src = [&](const TableSourceAst& ts) -> bool {
+        if (ts.table_name.empty()) return false;
+        std::string tname_l = to_lower(ts.table_name);
+        std::string alias_l = to_lower(ts.alias.empty() ? ts.table_name : ts.alias);
+        if (!tn_l.empty() && tn_l != alias_l && tn_l != tname_l) return false;
+        auto it = scope_tables.find(tname_l);
+        if (it == scope_tables.end()) return false;
+        return check_meta(it->second, found);
+    };
+    if (enclosing.has_from) {
+        if (check_src(enclosing.from)) return true;
+        for (const auto& j : enclosing.joins) {
+            if (check_src(j.right)) return true;
+        }
+    }
+    return !found;
 }
 
 std::string format_param_str(const ParamValue& pv, WarpType expected_t, const QueryPlan& plan) {
@@ -622,10 +742,14 @@ Session::CompileArtifact Session::compile_cpp(
     return art;
 }
 
-PersistentWorker* Session::get_or_start_worker(const QueryPlan& plan, const CompileArtifact& art) {
+PersistentWorker* Session::get_or_start_worker_tables(
+    const std::vector<DiskTableRef>& disk_tables,
+    const CompileArtifact& art) {
     std::ostringstream kos;
-    kos << art.binary_path << "|" << plan.probe_table->path << "|" << plan.probe_table->num_rows;
-    for (const auto& j : plan.joins) kos << "|" << j.build_table->path << "|" << j.build_table->num_rows;
+    kos << art.binary_path;
+    for (const auto& dt : disk_tables) {
+        kos << "|" << dt.meta->path << "|" << dt.meta->num_rows;
+    }
     std::string key = kos.str();
 
     for (auto it = workers_.begin(); it != workers_.end(); ++it) {
@@ -638,21 +762,26 @@ PersistentWorker* Session::get_or_start_worker(const QueryPlan& plan, const Comp
         workers_.pop_front();
     }
 
-    std::vector<std::string> cmd = {
-        art.binary_path,
-        "--serve",
-        "--t0", plan.probe_table->path,
-        "--t0-rows", std::to_string(plan.probe_table->num_rows),
-    };
-    for (size_t j = 0; j < plan.joins.size(); ++j) {
-        std::string s = std::to_string(j + 1);
+    std::vector<std::string> cmd = {art.binary_path, "--serve"};
+    for (size_t d = 0; d < disk_tables.size(); ++d) {
+        std::string s = std::to_string(d);
         cmd.push_back("--t" + s);
-        cmd.push_back(plan.joins[j].build_table->path);
+        cmd.push_back(disk_tables[d].meta->path);
         cmd.push_back("--t" + s + "-rows");
-        cmd.push_back(std::to_string(plan.joins[j].build_table->num_rows));
+        cmd.push_back(std::to_string(disk_tables[d].meta->num_rows));
     }
     workers_.push_back({key, std::make_unique<PersistentWorker>(cmd)});
     return workers_.back().worker.get();
+}
+
+PersistentWorker* Session::get_or_start_worker(const QueryPlan& plan, const CompileArtifact& art) {
+    std::vector<DiskTableRef> dts;
+    dts.reserve(1 + plan.joins.size());
+    dts.push_back({plan.probe_table, 0});
+    for (size_t j = 0; j < plan.joins.size(); ++j) {
+        dts.push_back({plan.joins[j].build_table, static_cast<int32_t>(j + 1)});
+    }
+    return get_or_start_worker_tables(dts, art);
 }
 
 namespace {
@@ -1343,7 +1472,7 @@ ExecResult Session::execute_select_stmt(
     ensure_dir(out_dir);
 
     std::string rg_path;
-    if (plan.zone_maps.pruned_row_groups > 0) {
+    if (plan.zone_maps.pruned_row_groups > 0 && !plan.params.empty()) {
         rg_path = run_tmp + "/active_rgs.bin";
         FILE* rf = std::fopen(rg_path.c_str(), "wb");
         if (rf) {
@@ -1424,7 +1553,640 @@ ExecResult Session::execute_select_stmt(
     er.stats.row_groups_total = plan.zone_maps.total_row_groups;
     er.stats.row_groups_scanned = plan.zone_maps.active_row_groups;
     er.stats.row_groups_pruned = plan.zone_maps.pruned_row_groups;
+    er.stats.num_stages = 1;
+    er.stats.num_compiles = 1 + static_cast<int32_t>(temp_dirs.size());
+    er.stats.temp_dirs_used = static_cast<int32_t>(temp_dirs.size());
     er.stats.use_radix_agg = plan.use_radix_agg;
+    er.stats.facts_json = art.facts_json;
+    return er;
+}
+
+bool Session::try_build_multistage_plan(
+    const QueryStmt& qstmt,
+    const ExecOptions& opts,
+    std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
+    MultiStagePlan& out_msp,
+    std::vector<std::string>& temp_dirs) {
+    out_msp = MultiStagePlan{};
+    std::unordered_map<std::string, int32_t> disk_idx_by_path;
+
+    auto add_disk_table = [&](const std::shared_ptr<TableMeta>& tm) -> int32_t {
+        auto it = disk_idx_by_path.find(tm->path);
+        if (it != disk_idx_by_path.end()) return it->second;
+        int32_t idx = static_cast<int32_t>(out_msp.disk_tables.size());
+        out_msp.disk_tables.push_back({tm, idx});
+        disk_idx_by_path[tm->path] = idx;
+        return idx;
+    };
+
+    auto add_stage = [&](QueryPlan&& plan,
+                         bool is_scalar,
+                         bool is_exists,
+                         bool scalar_negated,
+                         const std::string& vname,
+                         const std::vector<std::string>& col_aliases,
+                         bool single_in_key_col,
+                         std::shared_ptr<TableMeta>* out_vmeta) -> int32_t {
+        StageSpec st;
+        st.stage_id = static_cast<int32_t>(out_msp.stages.size());
+        st.is_scalar = is_scalar;
+        st.is_exists = is_exists;
+        st.scalar_negated = scalar_negated;
+
+        if (is_scalar) {
+            bool found_vis = false;
+            for (const auto& oc : plan.outputs) {
+                if (oc.hidden_order_col) continue;
+                st.scalar_type = oc.expr->dtype;
+                found_vis = true;
+                break;
+            }
+            if (!found_vis || st.scalar_type == WarpType::DICT_STRING) return -1;
+        } else if (is_exists) {
+            st.scalar_type = WarpType::BOOL;
+        }
+
+        size_t n_slots = 1 + plan.joins.size();
+        st.slot_inputs.reserve(n_slots);
+        for (size_t s = 0; s < n_slots; ++s) {
+            const auto& tbl = (s == 0) ? plan.probe_table : plan.joins[s - 1].build_table;
+            if (!tbl) return -1;
+            if (tbl->is_virtual) {
+                st.slot_inputs.push_back({tbl->producer_stage, true});
+            } else {
+                st.slot_inputs.push_back({add_disk_table(tbl), false});
+            }
+        }
+        for (const auto& kv : plan.params) {
+            out_msp.params[kv.first] = kv.second;
+        }
+        if (out_vmeta) {
+            auto vm = make_virtual_stage_meta(st.stage_id, vname, plan, col_aliases, single_in_key_col);
+            st.virtual_meta = vm;
+            *out_vmeta = vm;
+        }
+        st.plan = std::move(plan);
+        out_msp.stages.push_back(std::move(st));
+        return static_cast<int32_t>(out_msp.stages.size()) - 1;
+    };
+
+    std::function<bool(const QueryStmt&,
+                       const std::unordered_map<std::string, std::shared_ptr<TableMeta>>&,
+                       bool, bool, bool,
+                       const std::string&,
+                       const std::vector<std::string>&,
+                       bool,
+                       int32_t&,
+                       std::shared_ptr<TableMeta>&)> lower_query;
+
+    std::function<bool(const SelectStmt&,
+                       std::unordered_map<std::string, std::shared_ptr<TableMeta>>,
+                       bool, bool, bool,
+                       const std::string&,
+                       const std::vector<std::string>&,
+                       bool,
+                       int32_t&,
+                       std::shared_ptr<TableMeta>&)> lower_select;
+
+    std::function<bool(const ExprAstPtr&,
+                       std::unordered_map<std::string, std::shared_ptr<TableMeta>>&,
+                       SelectStmt*,
+                       bool,
+                       ExprAstPtr&)> lower_expr;
+
+    lower_expr = [&](const ExprAstPtr& expr,
+                     std::unordered_map<std::string, std::shared_ptr<TableMeta>>& local_tables,
+                     SelectStmt* enclosing_stmt,
+                     bool in_conjunction,
+                     ExprAstPtr& out_expr) -> bool {
+        if (!expr) { out_expr = nullptr; return true; }
+
+        if (expr->kind == ExprAst::Kind::ScalarSubquery) {
+            if (!expr->subquery || expr->subquery->branches.size() != 1) return false;
+            if (enclosing_stmt && expr->subquery->ctes.empty()) {
+                const auto& sub_s = *expr->subquery->branches[0];
+                if (sub_s.has_from && sub_s.group_by.empty() && sub_s.items.size() == 1 && ast_has_agg_fn(sub_s.items[0].expr)) {
+                    ScopeNames outer_sc = collect_select_scope(*enclosing_stmt, local_tables);
+                    ScopeNames inner_sc = collect_select_scope(sub_s, local_tables);
+                    if (expr_has_outer_ref(sub_s.where_expr, inner_sc, outer_sc)) {
+                        if (!in_conjunction) return false;
+                        std::vector<ExprAstPtr> wcs, pure_inner;
+                        std::vector<std::pair<ExprAstPtr, ExprAstPtr>> corr_eqs;
+                        split_and_ast(sub_s.where_expr, wcs);
+                        bool can_unnest = true;
+                        for (const auto& c : wcs) {
+                            bool has_out = expr_has_outer_ref(c, inner_sc, outer_sc);
+                            if (!has_out) {
+                                pure_inner.push_back(c);
+                            } else if (c->kind == ExprAst::Kind::Binary && c->sval == "=") {
+                                bool lo = expr_has_outer_ref(c->left, inner_sc, outer_sc);
+                                bool li = expr_has_inner_ref(c->left, inner_sc, outer_sc);
+                                bool ro = expr_has_outer_ref(c->right, inner_sc, outer_sc);
+                                bool ri = expr_has_inner_ref(c->right, inner_sc, outer_sc);
+                                if (lo && !li && ri && !ro) corr_eqs.emplace_back(c->left, c->right);
+                                else if (ro && !ri && li && !lo) corr_eqs.emplace_back(c->right, c->left);
+                                else can_unnest = false;
+                            } else {
+                                can_unnest = false;
+                            }
+                        }
+                        if (!can_unnest || corr_eqs.empty()) return false;
+
+                        SelectStmt grouped = sub_s;
+                        grouped.where_expr = join_and_ast(pure_inner);
+                        grouped.items.clear();
+                        grouped.group_by.clear();
+                        for (size_t k = 0; k < corr_eqs.size(); ++k) {
+                            grouped.items.push_back({corr_eqs[k].second, "_ck" + std::to_string(k)});
+                            grouped.group_by.push_back(corr_eqs[k].second);
+                        }
+                        grouped.items.push_back({sub_s.items[0].expr, "_agg_val"});
+
+                        // Magic-Set Semi-Join Pushdown (SIP) into correlated grouped stage (TPC-H Q02, Q17, Q20)
+                        bool added_magic = false;
+                        auto inner_from_it = local_tables.find(to_lower(grouped.from.table_name));
+                        int64_t inner_rows = (inner_from_it != local_tables.end()) ? inner_from_it->second->num_rows : 0;
+                        for (size_t k = 0; k < corr_eqs.size() && !added_magic; ++k) {
+                            const auto& oe = corr_eqs[k].first;
+                            const auto& ie = corr_eqs[k].second;
+                            if (!oe || oe->kind != ExprAst::Kind::Column) continue;
+                            std::string ocol_l = to_lower(oe->sval);
+                            for (const auto& ej : enclosing_stmt->joins) {
+                                if (ej.join_type != "SEMI" || ej.right.table_name.empty() || !ej.on_expr) continue;
+                                if (ej.on_expr->kind == ExprAst::Kind::Binary && ej.on_expr->sval == "=") {
+                                    ExprAstPtr a = ej.on_expr->left, b = ej.on_expr->right;
+                                    std::string ej_al = to_lower(ej.right.alias.empty() ? ej.right.table_name : ej.right.alias);
+                                    ExprAstPtr semi_col;
+                                    if (a && b && a->kind == ExprAst::Kind::Column && b->kind == ExprAst::Kind::Column) {
+                                        if (to_lower(a->sval) == ocol_l && to_lower(b->table_name) == ej_al) semi_col = b;
+                                        else if (to_lower(b->sval) == ocol_l && to_lower(a->table_name) == ej_al) semi_col = a;
+                                    }
+                                    if (semi_col) {
+                                        std::string msa = "_ms_" + std::to_string(++tmp_seq_);
+                                        JoinAst mja;
+                                        mja.join_type = "SEMI";
+                                        mja.right = ej.right;
+                                        mja.right.alias = msa;
+                                        auto meq = std::make_shared<ExprAst>();
+                                        meq->kind = ExprAst::Kind::Binary;
+                                        meq->sval = "=";
+                                        meq->left = ie;
+                                        auto rc = std::make_shared<ExprAst>();
+                                        rc->kind = ExprAst::Kind::Column;
+                                        rc->table_name = msa;
+                                        rc->sval = semi_col->sval;
+                                        meq->right = rc;
+                                        mja.on_expr = meq;
+                                        grouped.joins.push_back(std::move(mja));
+                                        added_magic = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (added_magic) break;
+                            std::vector<TableSourceAst> cand_ts;
+                            if (enclosing_stmt->has_from && !enclosing_stmt->from.table_name.empty()) cand_ts.push_back(enclosing_stmt->from);
+                            for (const auto& ej : enclosing_stmt->joins) {
+                                if ((ej.join_type == "INNER" || ej.join_type == "COMMA") && !ej.right.table_name.empty()) {
+                                    cand_ts.push_back(ej.right);
+                                }
+                            }
+                            for (const auto& ts : cand_ts) {
+                                std::string tn_l = to_lower(ts.table_name);
+                                std::string ta_l = to_lower(ts.alias.empty() ? ts.table_name : ts.alias);
+                                auto tit = local_tables.find(tn_l);
+                                if (tit == local_tables.end()) continue;
+                                const auto& tm = tit->second;
+                                if (inner_rows <= 0 || tm->num_rows * 2 >= inner_rows) continue;
+                                if (!oe->table_name.empty() && to_lower(oe->table_name) != ta_l && to_lower(oe->table_name) != tn_l) continue;
+                                bool has_col = false;
+                                for (const auto& c : tm->columns) if (to_lower(c.name) == ocol_l) { has_col = true; break; }
+                                if (!has_col) continue;
+                                std::vector<ExprAstPtr> ow_cs, ts_filts;
+                                split_and_ast(enclosing_stmt->where_expr, ow_cs);
+                                for (const auto& wc : ow_cs) {
+                                    if (ast_has_subquery_node(wc)) continue;
+                                    int ccnt = 0;
+                                    if (ast_only_refs_single_table(wc, ta_l, tn_l, tm, ccnt) && ccnt > 0) {
+                                        ts_filts.push_back(wc);
+                                    }
+                                }
+                                if (!ts_filts.empty()) {
+                                    std::string msa = "_ms_" + std::to_string(++tmp_seq_);
+                                    JoinAst mja;
+                                    mja.join_type = "SEMI";
+                                    mja.right = ts;
+                                    mja.right.alias = msa;
+                                    std::vector<ExprAstPtr> mon;
+                                    auto meq = std::make_shared<ExprAst>();
+                                    meq->kind = ExprAst::Kind::Binary;
+                                    meq->sval = "=";
+                                    meq->left = ie;
+                                    auto rc = std::make_shared<ExprAst>();
+                                    rc->kind = ExprAst::Kind::Column;
+                                    rc->table_name = msa;
+                                    rc->sval = oe->sval;
+                                    meq->right = rc;
+                                    mon.push_back(meq);
+                                    for (const auto& f : ts_filts) mon.push_back(requalify_all_cols(f, msa));
+                                    mja.on_expr = join_and_ast(mon);
+                                    grouped.joins.push_back(std::move(mja));
+                                    added_magic = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        std::string tname = "_corr_agg_" + std::to_string(++tmp_seq_);
+                        int32_t g_sid = -1;
+                        std::shared_ptr<TableMeta> g_vmeta;
+                        if (!lower_select(grouped, local_tables, false, false, false, tname, {}, false, g_sid, g_vmeta)) return false;
+                        local_tables[tname] = g_vmeta;
+
+                        JoinAst ja;
+                        ja.join_type = "INNER";
+                        ja.right.table_name = tname;
+                        ja.right.alias = tname;
+                        std::vector<ExprAstPtr> on_cs;
+                        for (size_t k = 0; k < corr_eqs.size(); ++k) {
+                            auto eq = std::make_shared<ExprAst>();
+                            eq->kind = ExprAst::Kind::Binary;
+                            eq->sval = "=";
+                            eq->left = corr_eqs[k].first;
+                            auto rc = std::make_shared<ExprAst>();
+                            rc->kind = ExprAst::Kind::Column;
+                            rc->table_name = tname;
+                            rc->sval = "_ck" + std::to_string(k);
+                            eq->right = rc;
+                            on_cs.push_back(eq);
+                        }
+                        ja.on_expr = join_and_ast(on_cs);
+                        enclosing_stmt->joins.push_back(std::move(ja));
+
+                        auto col = std::make_shared<ExprAst>();
+                        col->kind = ExprAst::Kind::Column;
+                        col->table_name = tname;
+                        col->sval = "_agg_val";
+                        out_expr = col;
+                        return true;
+                    }
+                }
+            }
+            // Non-correlated scalar subquery -> fused StageScalar
+            if (enclosing_stmt) {
+                const auto& sub_s = *expr->subquery->branches[0];
+                ScopeNames outer_sc = collect_select_scope(*enclosing_stmt, local_tables);
+                ScopeNames inner_sc = collect_select_scope(sub_s, local_tables);
+                if (expr_has_outer_ref(sub_s.where_expr, inner_sc, outer_sc)) return false;
+            }
+            int32_t s_sid = -1;
+            std::shared_ptr<TableMeta> s_vmeta;
+            if (!lower_query(*expr->subquery, local_tables, true, false, false, "_sc_" + std::to_string(++tmp_seq_), {}, false, s_sid, s_vmeta)) return false;
+            auto sc = std::make_shared<ExprAst>();
+            sc->kind = ExprAst::Kind::StageScalar;
+            sc->ival = s_sid;
+            sc->sval = warp_type_name(out_msp.stages[static_cast<size_t>(s_sid)].scalar_type);
+            sc->bval = true; // scalar subquery may return 0 rows or NULL
+            out_expr = sc;
+            return true;
+        }
+
+        if (expr->kind == ExprAst::Kind::ExistsSubquery) {
+            if (!expr->subquery || expr->subquery->branches.size() != 1) return false;
+            if (enclosing_stmt && expr->subquery->ctes.empty()) {
+                const auto& sub_s = *expr->subquery->branches[0];
+                if (sub_s.has_from && sub_s.joins.empty() && sub_s.group_by.empty() && !sub_s.from.subquery) {
+                    ScopeNames outer_sc = collect_select_scope(*enclosing_stmt, local_tables);
+                    ScopeNames inner_sc = collect_select_scope(sub_s, local_tables);
+                    if (expr_has_outer_ref(sub_s.where_expr, inner_sc, outer_sc)) {
+                        if (!in_conjunction) return false;
+                        std::string jalias = "_ex_" + std::to_string(++tmp_seq_);
+                        JoinAst ja;
+                        ja.join_type = expr->negated ? "ANTI" : "SEMI";
+                        ja.right = sub_s.from;
+                        if (!ja.right.file_path.empty()) {
+                            materialize_file_source(ja.right, local_tables, temp_dirs);
+                        } else if (!ja.right.table_name.empty()) {
+                            std::string ln = to_lower(ja.right.table_name);
+                            if (!local_tables.contains(ln)) {
+                                auto vit = views_.find(ln);
+                                if (vit != views_.end()) {
+                                    ParsedStmt vp = parse_sql(vit->second);
+                                    int32_t vsid = -1;
+                                    std::shared_ptr<TableMeta> vvmeta;
+                                    std::string vtname = "_vw_" + std::to_string(++tmp_seq_);
+                                    if (!lower_query(*vp.query, local_tables, false, false, false, vtname, {}, false, vsid, vvmeta)) return false;
+                                    local_tables[vtname] = vvmeta;
+                                    ja.right.table_name = vtname;
+                                }
+                            }
+                        }
+                        ja.right.alias = jalias;
+                        ja.on_expr = qualify_inner_cols(sub_s.where_expr, inner_sc, outer_sc, jalias);
+                        enclosing_stmt->joins.push_back(std::move(ja));
+                        auto t = std::make_shared<ExprAst>();
+                        t->kind = ExprAst::Kind::LitBool;
+                        t->bval = true;
+                        out_expr = t;
+                        return true;
+                    }
+                }
+            }
+            if (enclosing_stmt) {
+                const auto& sub_s = *expr->subquery->branches[0];
+                ScopeNames outer_sc = collect_select_scope(*enclosing_stmt, local_tables);
+                ScopeNames inner_sc = collect_select_scope(sub_s, local_tables);
+                if (expr_has_outer_ref(sub_s.where_expr, inner_sc, outer_sc)) return false;
+            }
+            int32_t e_sid = -1;
+            std::shared_ptr<TableMeta> e_vmeta;
+            if (!lower_query(*expr->subquery, local_tables, false, true, expr->negated, "_exsc_" + std::to_string(++tmp_seq_), {}, false, e_sid, e_vmeta)) return false;
+            auto sc = std::make_shared<ExprAst>();
+            sc->kind = ExprAst::Kind::StageScalar;
+            sc->ival = e_sid;
+            sc->sval = "bool";
+            sc->bval = false;
+            out_expr = sc;
+            return true;
+        }
+
+        if (expr->kind == ExprAst::Kind::InSubquery) {
+            if (!enclosing_stmt || !in_conjunction || !expr->subquery) return false;
+            ExprAstPtr lhs;
+            if (!lower_expr(expr->left, local_tables, enclosing_stmt, false, lhs)) return false;
+            std::string tname = "_in_sub_" + std::to_string(++tmp_seq_);
+            int32_t in_sid = -1;
+            std::shared_ptr<TableMeta> in_vmeta;
+            if (!lower_query(*expr->subquery, local_tables, false, false, false, tname, {}, true, in_sid, in_vmeta)) return false;
+            if (!in_vmeta || in_vmeta->columns.empty()) return false;
+            if (in_vmeta->columns[0].dtype == WarpType::DICT_STRING) return false;
+            if (expr->negated && (in_vmeta->columns[0].has_nulls || expr_col_might_be_null(lhs, *enclosing_stmt, local_tables))) {
+                return false;
+            }
+            local_tables[tname] = in_vmeta;
+
+            JoinAst ja;
+            ja.join_type = expr->negated ? "ANTI" : "SEMI";
+            ja.right.table_name = tname;
+            ja.right.alias = tname;
+            auto eq = std::make_shared<ExprAst>();
+            eq->kind = ExprAst::Kind::Binary;
+            eq->sval = "=";
+            eq->left = lhs;
+            auto rc = std::make_shared<ExprAst>();
+            rc->kind = ExprAst::Kind::Column;
+            rc->table_name = tname;
+            rc->sval = "_k";
+            eq->right = rc;
+            ja.on_expr = eq;
+            enclosing_stmt->joins.push_back(std::move(ja));
+
+            auto t = std::make_shared<ExprAst>();
+            t->kind = ExprAst::Kind::LitBool;
+            t->bval = true;
+            out_expr = t;
+            return true;
+        }
+
+        auto copy = std::make_shared<ExprAst>(*expr);
+        bool child_conj = in_conjunction && (expr->kind == ExprAst::Kind::Binary && expr->sval == "AND");
+        bool cmp_conj = in_conjunction && (expr->kind == ExprAst::Kind::Binary &&
+            (expr->sval == "=" || expr->sval == "!=" || expr->sval == "<" || expr->sval == "<=" || expr->sval == ">" || expr->sval == ">="));
+        // Correlated scalar aggregate comparisons like `l_quantity < (SELECT ...)` sit directly under a comparison on the AND spine
+        bool sub_conj = child_conj || cmp_conj;
+        if (!lower_expr(expr->left, local_tables, enclosing_stmt, sub_conj, copy->left)) return false;
+        if (!lower_expr(expr->right, local_tables, enclosing_stmt, sub_conj, copy->right)) return false;
+        if (!lower_expr(expr->third, local_tables, enclosing_stmt, false, copy->third)) return false;
+        for (size_t i = 0; i < copy->args.size(); ++i) {
+            if (!lower_expr(expr->args[i], local_tables, enclosing_stmt, false, copy->args[i])) return false;
+        }
+        for (size_t i = 0; i < copy->whens.size(); ++i) {
+            if (!lower_expr(expr->whens[i].first, local_tables, enclosing_stmt, false, copy->whens[i].first)) return false;
+            if (!lower_expr(expr->whens[i].second, local_tables, enclosing_stmt, false, copy->whens[i].second)) return false;
+        }
+        out_expr = copy;
+        return true;
+    };
+
+    lower_select = [&](const SelectStmt& stmt,
+                       std::unordered_map<std::string, std::shared_ptr<TableMeta>> local_tables,
+                       bool is_scalar,
+                       bool is_exists,
+                       bool scalar_negated,
+                       const std::string& vname,
+                       const std::vector<std::string>& col_aliases,
+                       bool single_in_key_col,
+                       int32_t& out_stage_id,
+                       std::shared_ptr<TableMeta>& out_vmeta) -> bool {
+        if (!stmt.has_from) return false;
+        SelectStmt resolved = stmt;
+
+        auto expand_view = [&](TableSourceAst& ts) {
+            if (!ts.subquery && !ts.table_name.empty()) {
+                std::string ln = to_lower(ts.table_name);
+                if (!local_tables.contains(ln)) {
+                    auto vit = views_.find(ln);
+                    if (vit != views_.end()) {
+                        ParsedStmt vp = parse_sql(vit->second);
+                        ts.subquery = vp.query;
+                        if (ts.alias.empty()) ts.alias = ts.table_name;
+                        ts.table_name.clear();
+                    }
+                }
+            }
+        };
+
+        expand_view(resolved.from);
+        while (try_merge_simple_derived_table(resolved)) {
+            expand_view(resolved.from);
+        }
+
+        auto lower_source = [&](TableSourceAst& ts) -> bool {
+            if (!ts.file_path.empty()) {
+                materialize_file_source(ts, local_tables, temp_dirs);
+                return true;
+            }
+            expand_view(ts);
+            if (!ts.subquery) return true;
+            std::string tname = "_sub_" + std::to_string(++tmp_seq_);
+            int32_t sub_sid = -1;
+            std::shared_ptr<TableMeta> sub_vmeta;
+            if (!lower_query(*ts.subquery, local_tables, false, false, false, tname, ts.col_aliases, false, sub_sid, sub_vmeta)) return false;
+            local_tables[tname] = sub_vmeta;
+            ts.table_name = tname;
+            ts.subquery.reset();
+            return true;
+        };
+
+        if (!lower_source(resolved.from)) return false;
+        for (auto& j : resolved.joins) {
+            if (!lower_source(j.right)) return false;
+        }
+
+        if (!lower_expr(resolved.where_expr, local_tables, &resolved, true, resolved.where_expr)) return false;
+        if (!lower_expr(resolved.having_expr, local_tables, nullptr, false, resolved.having_expr)) return false;
+        for (auto& it : resolved.items) {
+            if (!lower_expr(it.expr, local_tables, nullptr, false, it.expr)) return false;
+        }
+
+        SQLPlanner planner(local_tables, udfs_);
+        QueryPlan plan = planner.plan_select(resolved, opts.params);
+        bool need_vmeta = !vname.empty() && !is_scalar && !is_exists;
+        out_stage_id = add_stage(
+            std::move(plan), is_scalar, is_exists, scalar_negated,
+            vname, col_aliases, single_in_key_col,
+            need_vmeta ? &out_vmeta : nullptr);
+        return out_stage_id >= 0;
+    };
+
+    lower_query = [&](const QueryStmt& qs,
+                      const std::unordered_map<std::string, std::shared_ptr<TableMeta>>& parent_tables,
+                      bool is_scalar,
+                      bool is_exists,
+                      bool scalar_negated,
+                      const std::string& vname,
+                      const std::vector<std::string>& col_aliases,
+                      bool single_in_key_col,
+                      int32_t& out_stage_id,
+                      std::shared_ptr<TableMeta>& out_vmeta) -> bool {
+        if (qs.branches.size() != 1) return false;
+        if (!qs.outer_order_by.empty() || qs.outer_limit.has_value() || qs.outer_offset > 0) return false;
+        auto local_tables = parent_tables;
+        for (const auto& cte : qs.ctes) {
+            int32_t c_sid = -1;
+            std::shared_ptr<TableMeta> c_vmeta;
+            std::string cname = to_lower(cte.name);
+            if (!lower_query(*cte.query, local_tables, false, false, false, cte.name, cte.col_aliases, false, c_sid, c_vmeta)) return false;
+            local_tables[cname] = c_vmeta;
+        }
+        return lower_select(*qs.branches[0], std::move(local_tables), is_scalar, is_exists, scalar_negated, vname, col_aliases, single_in_key_col, out_stage_id, out_vmeta);
+    };
+
+    int32_t root_sid = -1;
+    std::shared_ptr<TableMeta> root_vmeta;
+    if (!lower_query(qstmt, scope_tables, false, false, false, "", {}, false, root_sid, root_vmeta)) {
+        out_msp = MultiStagePlan{};
+        return false;
+    }
+    if (out_msp.stages.empty()) return false;
+    out_msp.root_zone_maps = out_msp.stages.back().plan.zone_maps;
+    return true;
+}
+
+ExecResult Session::execute_multistage_plan(
+    const MultiStagePlan& msp,
+    const ExecOptions& opts,
+    double ppc_ms,
+    std::vector<std::string>& temp_dirs) {
+    auto t_cg0 = std::chrono::steady_clock::now();
+    std::string cpp_src = generate_multistage_cpp(msp, false, true);
+    ppc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cg0).count();
+
+    std::string b = opts.backend.empty() ? backend_ : opts.backend;
+    CompileArtifact art = compile_cpp(cpp_src, b, opts.use_cache, opts.emit_facts);
+
+    const auto& final_st = msp.stages.back();
+    const auto& final_plan = final_st.plan;
+    bool single_direct = (msp.stages.size() == 1 && !final_st.is_scalar && !final_st.is_exists);
+    std::vector<DiskTableRef> cli_tables;
+    if (single_direct) {
+        cli_tables.reserve(1 + final_plan.joins.size());
+        cli_tables.push_back({final_plan.probe_table, 0});
+        for (size_t j = 0; j < final_plan.joins.size(); ++j) {
+            cli_tables.push_back({final_plan.joins[j].build_table, static_cast<int32_t>(j + 1)});
+        }
+    } else {
+        cli_tables = msp.disk_tables;
+    }
+
+    int32_t th = (opts.threads > 0) ? opts.threads : threads_;
+    bool use_w = (opts.use_worker >= 0 ? (opts.use_worker != 0) : persistent_workers_) && opts.use_cache && temp_dirs.empty();
+
+    std::string run_tmp = make_temp_dir("warpdb_run_");
+    std::string out_dir = run_tmp + "/out";
+    ensure_dir(out_dir);
+
+    std::string rg_path;
+    if (!msp.params.empty() && !final_st.slot_inputs[0].is_stage && msp.root_zone_maps.pruned_row_groups > 0) {
+        rg_path = run_tmp + "/active_rgs.bin";
+        FILE* rf = std::fopen(rg_path.c_str(), "wb");
+        if (rf) {
+            if (!msp.root_zone_maps.active_rg_indices.empty()) {
+                std::fwrite(msp.root_zone_maps.active_rg_indices.data(), sizeof(int32_t), msp.root_zone_maps.active_rg_indices.size(), rf);
+            }
+            std::fclose(rf);
+        }
+    }
+
+    std::vector<std::pair<int32_t, std::string>> param_cli;
+    for (const auto& kv : msp.params) {
+        auto pit = opts.params.find(kv.first);
+        if (pit == opts.params.end()) {
+            remove_dir_quiet(run_tmp);
+            for (const auto& td : temp_dirs) remove_dir_quiet(td);
+            throw std::runtime_error("Missing parameter binding for $" + std::to_string(kv.first));
+        }
+        param_cli.emplace_back(kv.first, format_param_str_msp(pit->second, kv.second, msp));
+    }
+
+    double wall_ms = 0.0;
+    try {
+        if (use_w) {
+            std::ostringstream req;
+            req << out_dir << "\t" << (rg_path.empty() ? "-" : rg_path) << "\t" << th;
+            for (const auto& pv : param_cli) req << "\t" << pv.second;
+            auto t0 = std::chrono::steady_clock::now();
+            PersistentWorker* w = get_or_start_worker_tables(cli_tables, art);
+            w->request(req.str());
+            wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        } else {
+            std::vector<std::string> cmd = {art.binary_path, "--out-dir", out_dir};
+            for (size_t d = 0; d < cli_tables.size(); ++d) {
+                std::string s = std::to_string(d);
+                cmd.push_back("--t" + s);
+                cmd.push_back(cli_tables[d].meta->path);
+                cmd.push_back("--t" + s + "-rows");
+                cmd.push_back(std::to_string(cli_tables[d].meta->num_rows));
+            }
+            if (th > 0) { cmd.push_back("--threads"); cmd.push_back(std::to_string(th)); }
+            if (!rg_path.empty()) { cmd.push_back("--rg-file"); cmd.push_back(rg_path); }
+            for (const auto& pv : param_cli) { cmd.push_back("--p" + std::to_string(pv.first)); cmd.push_back(pv.second); }
+
+            auto t0 = std::chrono::steady_clock::now();
+            SpawnResult sr = posix_spawn_capture(cmd, false);
+            wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (sr.exit_code != 0) {
+                throw std::runtime_error("WarpDB binary failed (exit " + std::to_string(sr.exit_code) + "): " + sr.stderr_str);
+            }
+        }
+    } catch (...) {
+        remove_dir_quiet(run_tmp);
+        for (const auto& td : temp_dirs) remove_dir_quiet(td);
+        throw;
+    }
+
+    double exec_ms = 0.0;
+    ResultTable rt = read_result_dir(out_dir, final_plan, exec_ms);
+    remove_dir_quiet(run_tmp);
+    for (const auto& td : temp_dirs) remove_dir_quiet(td);
+
+    ExecResult er;
+    er.table = std::move(rt);
+    er.stats.backend = art.backend;
+    er.stats.parse_plan_codegen_ms = ppc_ms;
+    er.stats.compile_ms = art.compile_ms;
+    er.stats.exec_ms = exec_ms;
+    er.stats.wall_exec_ms = wall_ms;
+    er.stats.cache_hit = art.cache_hit;
+    er.stats.binary_bytes = art.binary_bytes;
+    er.stats.rows_returned = er.table.num_rows;
+    er.stats.row_groups_total = msp.root_zone_maps.total_row_groups;
+    er.stats.row_groups_scanned = msp.root_zone_maps.active_row_groups;
+    er.stats.row_groups_pruned = msp.root_zone_maps.pruned_row_groups;
+    er.stats.num_stages = static_cast<int32_t>(msp.stages.size());
+    er.stats.num_compiles = 1;
+    er.stats.temp_dirs_used = static_cast<int32_t>(temp_dirs.size());
+    er.stats.use_radix_agg = final_plan.use_radix_agg;
     er.stats.facts_json = art.facts_json;
     return er;
 }
@@ -1609,10 +2371,30 @@ ExecResult Session::execute_query_stmt(
     const QueryStmt& qstmt,
     const ExecOptions& opts,
     std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables) {
+    // Fast-path: Single-Binary Multi-Stage In-RAM Fusion (zero temp disk, 1 compile, persistent --serve worker)
+    {
+        std::vector<std::string> msp_temps;
+        MultiStagePlan msp;
+        auto t_p0 = std::chrono::steady_clock::now();
+        bool fused = false;
+        try {
+            fused = try_build_multistage_plan(qstmt, opts, scope_tables, msp, msp_temps);
+        } catch (...) {
+            for (const auto& d : msp_temps) remove_dir_quiet(d);
+            throw;
+        }
+        if (fused) {
+            double ppc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p0).count();
+            return execute_multistage_plan(msp, opts, ppc_ms, msp_temps);
+        }
+        for (const auto& d : msp_temps) remove_dir_quiet(d);
+    }
+
     std::vector<std::string> cte_dirs;
     double cte_compile_ms = 0.0;
     double cte_exec_ms = 0.0;
     double cte_wall_ms = 0.0;
+    int32_t cte_compiles = 0;
     auto local_tables = scope_tables;
 
     try {
@@ -1623,6 +2405,7 @@ ExecResult Session::execute_query_stmt(
             cte_compile_ms += cr.stats.compile_ms;
             cte_exec_ms += cr.stats.exec_ms;
             cte_wall_ms += cr.stats.wall_exec_ms;
+            cte_compiles += cr.stats.num_compiles;
             if (!cte.col_aliases.empty()) {
                 for (size_t ci = 0; ci < cte.col_aliases.size() && ci < cr.table.columns.size(); ++ci) {
                     cr.table.columns[ci].name = cte.col_aliases[ci];
@@ -1638,6 +2421,8 @@ ExecResult Session::execute_query_stmt(
             er.stats.compile_ms += cte_compile_ms;
             er.stats.exec_ms += cte_exec_ms;
             er.stats.wall_exec_ms += cte_wall_ms;
+            er.stats.num_compiles += cte_compiles;
+            er.stats.temp_dirs_used += static_cast<int32_t>(cte_dirs.size());
             for (const auto& d : cte_dirs) remove_dir_quiet(d);
             return er;
         }
@@ -1879,22 +2664,44 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
     }
 
     if (parsed.kind == ParsedStmt::Kind::Explain || parsed.kind == ParsedStmt::Kind::ExplainAnalyze) {
+        auto format_msp_explain = [](const MultiStagePlan& msp) -> std::string {
+            if (msp.stages.size() == 1) return format_explain_plan(msp.stages[0].plan);
+            std::ostringstream oss;
+            oss << "WarpDB Fused Multi-Stage Physical Plan (stages=" << msp.stages.size()
+                << ", disk_tables=" << msp.disk_tables.size() << ", compiles=1, temp_dirs=0)\n";
+            for (const auto& st : msp.stages) {
+                oss << "-- Stage " << st.stage_id;
+                if (st.is_scalar) oss << " [SCALAR]";
+                else if (st.is_exists) oss << " [EXISTS]";
+                else if (st.stage_id + 1 == static_cast<int32_t>(msp.stages.size())) oss << " [FINAL]";
+                else oss << " [IN-RAM TABLE]";
+                oss << " --\n" << format_explain_plan(st.plan);
+            }
+            return oss.str();
+        };
         auto local_tables = tables_;
         if (parsed.kind == ParsedStmt::Kind::ExplainAnalyze) {
             ExecOptions aopts = opts;
             aopts.emit_facts = true;
             auto er = execute_query_stmt(*parsed.query, aopts, local_tables);
-            SQLPlanner planner(tables_, udfs_);
             std::string txt;
-            if (parsed.query->branches.size() == 1 && parsed.query->ctes.empty() && parsed.query->branches[0]->has_from && !parsed.query->branches[0]->from.subquery) {
-                QueryPlan plan = planner.plan_select(*parsed.query->branches[0], opts.params);
-                txt = format_explain_plan(plan);
-            } else {
-                txt = "WarpDB Physical Execution Plan\n  Zone Maps: multi-stage query\n";
+            {
+                auto lt2 = tables_;
+                MultiStagePlan msp;
+                std::vector<std::string> mtd;
+                if (try_build_multistage_plan(*parsed.query, opts, lt2, msp, mtd)) {
+                    txt = format_msp_explain(msp);
+                } else {
+                    txt = "WarpDB Physical Execution Plan\n  Zone Maps: multi-stage query\n";
+                }
+                for (const auto& d : mtd) remove_dir_quiet(d);
             }
             std::ostringstream oss;
             oss << txt << "Execution Telemetry (EXPLAIN ANALYZE)\n"
                 << "  Backend: " << er.stats.backend
+                << " | Stages: " << er.stats.num_stages
+                << " | Compiles: " << er.stats.num_compiles
+                << " | TempDirs: " << er.stats.temp_dirs_used
                 << " | Parse+Plan+Codegen: " << er.stats.parse_plan_codegen_ms << " ms"
                 << " | Compile: " << er.stats.compile_ms << " ms (cache_hit=" << (er.stats.cache_hit ? "true" : "false") << ")"
                 << " | Exec: " << er.stats.exec_ms << " ms (wall=" << er.stats.wall_exec_ms << " ms)"
@@ -1927,14 +2734,27 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             out_er.table.columns.push_back(std::move(rc));
             return out_er;
         } else {
-            SQLPlanner planner(tables_, udfs_);
-            QueryPlan plan = planner.plan_select(*parsed.query->branches[0], opts.params);
-            std::string txt = format_explain_plan(plan);
+            MultiStagePlan msp;
+            std::vector<std::string> mtd;
+            std::string txt;
             ExecResult out_er;
             out_er.stats.backend = opts.backend.empty() ? backend_ : opts.backend;
-            out_er.stats.row_groups_total = plan.zone_maps.total_row_groups;
-            out_er.stats.row_groups_scanned = plan.zone_maps.active_row_groups;
-            out_er.stats.row_groups_pruned = plan.zone_maps.pruned_row_groups;
+            if (try_build_multistage_plan(*parsed.query, opts, local_tables, msp, mtd)) {
+                txt = format_msp_explain(msp);
+                out_er.stats.row_groups_total = msp.root_zone_maps.total_row_groups;
+                out_er.stats.row_groups_scanned = msp.root_zone_maps.active_row_groups;
+                out_er.stats.row_groups_pruned = msp.root_zone_maps.pruned_row_groups;
+                out_er.stats.num_stages = static_cast<int32_t>(msp.stages.size());
+                out_er.stats.num_compiles = 1;
+            } else {
+                SQLPlanner planner(tables_, udfs_);
+                QueryPlan plan = planner.plan_select(*parsed.query->branches[0], opts.params);
+                txt = format_explain_plan(plan);
+                out_er.stats.row_groups_total = plan.zone_maps.total_row_groups;
+                out_er.stats.row_groups_scanned = plan.zone_maps.active_row_groups;
+                out_er.stats.row_groups_pruned = plan.zone_maps.pruned_row_groups;
+            }
+            for (const auto& d : mtd) remove_dir_quiet(d);
             out_er.stats.rows_returned = 1;
             out_er.table.num_rows = 1;
             ResultColumn rc; rc.name = "explain_plan"; rc.dtype = WarpType::GERMAN_STRING;
@@ -1960,9 +2780,25 @@ std::string Session::generate_cpp_for_sql(
     if (parsed.kind != ParsedStmt::Kind::Query || parsed.query->branches.empty()) {
         throw std::runtime_error("generate_cpp_for_sql expects a SELECT query");
     }
+    ExecOptions opts;
+    opts.params = params;
+    auto local_tables = tables_;
+    MultiStagePlan msp;
+    std::vector<std::string> mtd;
+    bool fused = false;
+    try {
+        fused = try_build_multistage_plan(*parsed.query, opts, local_tables, msp, mtd);
+    } catch (...) {
+        for (const auto& d : mtd) remove_dir_quiet(d);
+        throw;
+    }
+    for (const auto& d : mtd) remove_dir_quiet(d);
+    if (fused) {
+        return generate_multistage_cpp(msp, bake_table_paths, bake_table_paths);
+    }
     SQLPlanner planner(tables_, udfs_);
     QueryPlan plan = planner.plan_select(*parsed.query->branches[0], params);
-    return generate_query_cpp(plan, bake_table_paths);
+    return generate_query_cpp(plan, bake_table_paths, bake_table_paths);
 }
 
 int64_t Session::compile_standalone(

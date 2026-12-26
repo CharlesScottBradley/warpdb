@@ -171,3 +171,9 @@ class ColumnMeta:
     blob_file: str | None = None
     dict_values: tuple[str, ...] = ()
     zone_maps: tuple[tuple[int | float | None, int | float | None, int], ...] = ()
+    phys_encoding: str = "RAW"
+    phys_base: int = 0
+    phys_base_d: float = 0.0
+    phys_scale: int = 0
+    is_sorted: bool = False
+    is_unique: bool = False

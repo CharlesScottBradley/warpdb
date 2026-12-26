@@ -151,6 +151,41 @@ def get_lib() -> ctypes.CDLL:
     ]
     lib.warpdb_write_german_col64.restype = ctypes.c_int32
 
+    lib.warpdb_write_str_lz4_col.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.warpdb_write_str_lz4_col.restype = ctypes.c_int32
+
+    lib.warpdb_write_str_lz4_col64.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.warpdb_write_str_lz4_col64.restype = ctypes.c_int32
+
+    lib.warpdb_read_str_lz4_col.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    lib.warpdb_read_str_lz4_col.restype = ctypes.c_int32
+
+    lib.warpdb_free_buf.argtypes = [ctypes.c_void_p]
+    lib.warpdb_free_buf.restype = None
+
     lib.warpdb_last_error.argtypes = []
     lib.warpdb_last_error.restype = ctypes.c_char_p
 
@@ -228,3 +263,95 @@ def write_german_col_native(
     finally:
         if zones_ptr.value:
             lib.warpdb_free_string(zones_ptr)
+
+
+def write_str_lz4_col_native(
+    arr: pa.Array,
+    valid_np: Optional[np.ndarray],
+    data_path: Path,
+    row_group_size: int,
+) -> List[List[Any]]:
+    """Encode an Arrow string/large_string array into parallel per-RG LZ4 blocks via native C++23."""
+    lib = get_lib()
+    if pa.types.is_string_view(arr.type) or pa.types.is_dictionary(arr.type):
+        arr = arr.cast(pa.string())
+    if arr.offset != 0:
+        arr = pa.array(arr.to_pylist(), type=arr.type)
+    n = len(arr)
+    is_large = pa.types.is_large_string(arr.type)
+    bufs = arr.buffers()
+    off_buf = bufs[1]
+    data_buf = bufs[2]
+    off_ptr = off_buf.address if off_buf is not None else 0
+    bytes_ptr = data_buf.address if data_buf is not None else 0
+    valid_c = valid_np.ctypes.data if valid_np is not None else 0
+
+    zones_ptr = ctypes.c_void_p()
+    fn = lib.warpdb_write_str_lz4_col64 if is_large else lib.warpdb_write_str_lz4_col
+    rc = fn(
+        n,
+        off_ptr,
+        bytes_ptr,
+        valid_c,
+        str(data_path).encode("utf-8"),
+        row_group_size,
+        ctypes.byref(zones_ptr),
+    )
+    if rc != 0:
+        msg, _ = last_error(lib)
+        raise RuntimeError(f"Native STR_LZ4 write failed: {msg}")
+    try:
+        z_str = ctypes.cast(zones_ptr, ctypes.c_char_p).value.decode("utf-8") if zones_ptr.value else "[]"
+        return json.loads(z_str)
+    finally:
+        if zones_ptr.value:
+            lib.warpdb_free_string(zones_ptr)
+
+
+def read_str_lz4_col_native(
+    data_path: Path,
+    n_rows: int,
+    row_group_size: int,
+    valid_np: Optional[np.ndarray] = None,
+) -> pa.Array:
+    """Decode a `.warpdb` v3 STR_LZ4 column into a PyArrow string array via native C++23."""
+    if n_rows == 0:
+        return pa.array([], type=pa.string())
+    lib = get_lib()
+    offs_ptr = ctypes.c_void_p()
+    bytes_ptr = ctypes.c_void_p()
+    nbytes = ctypes.c_int64(0)
+    rc = lib.warpdb_read_str_lz4_col(
+        str(data_path).encode("utf-8"),
+        n_rows,
+        row_group_size,
+        ctypes.byref(offs_ptr),
+        ctypes.byref(bytes_ptr),
+        ctypes.byref(nbytes),
+    )
+    if rc != 0:
+        msg, _ = last_error(lib)
+        raise RuntimeError(f"Native STR_LZ4 read failed: {msg}")
+    try:
+        nb = int(nbytes.value)
+        off_bytes = ctypes.string_at(offs_ptr.value, (n_rows + 1) * 8)
+        chr_bytes = ctypes.string_at(bytes_ptr.value, nb) if nb > 0 else b""
+        null_buf = None
+        null_count = 0
+        if valid_np is not None:
+            null_count = int(n_rows - int(np.count_nonzero(valid_np)))
+            if null_count > 0:
+                packed = np.packbits(valid_np.astype(np.uint8), bitorder="little")
+                null_buf = pa.py_buffer(packed.tobytes())
+        larr = pa.Array.from_buffers(
+            pa.large_string(),
+            n_rows,
+            [null_buf, pa.py_buffer(off_bytes), pa.py_buffer(chr_bytes)],
+            null_count=null_count,
+        )
+        return larr.cast(pa.string()) if nb < (1 << 30) else larr
+    finally:
+        if offs_ptr.value:
+            lib.warpdb_free_buf(offs_ptr)
+        if bytes_ptr.value:
+            lib.warpdb_free_buf(bytes_ptr)

@@ -160,7 +160,7 @@ std::string trim_ws(std::string_view s) {
 
 void print_help() {
     std::puts(
-        "WarpDB Native C++23 Analytical SQL Engine (v0.3.1)\n"
+        "WarpDB Native C++23 Analytical SQL Engine (v0.4.0)\n"
         "Usage:\n"
         "  warpdb --version\n"
         "  warpdb [db_dir]                                                # Interactive SQL REPL\n"
@@ -204,7 +204,7 @@ void print_schema(const warpdb::Session& sess, const std::string& filter_tbl) {
 
 int main(int argc, char** argv) {
     if (argc >= 2 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-V") == 0)) {
-        std::puts("warpdb 0.3.1 (native C++23)");
+        std::puts("warpdb 0.4.0 (native C++23)");
         return 0;
     }
     if (argc >= 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
@@ -344,7 +344,7 @@ int main(int argc, char** argv) {
         if (!format_explicit) format = "box";
         bool timer_on = false;
         if (!quiet) {
-            std::printf("WarpDB 0.3.1 interactive SQL shell (backend=%s, type .help or .quit)\n", sess.default_backend().c_str());
+            std::printf("WarpDB 0.4.0 interactive SQL shell (backend=%s, type .help or .quit)\n", sess.default_backend().c_str());
         }
         std::string buf;
         std::string line;

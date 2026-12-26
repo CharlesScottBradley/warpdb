@@ -42,6 +42,9 @@ class ExecutionStats:
     row_groups_pruned: int
     facts: Optional[Dict[str, Any]] = None
     parse_plan_codegen_ms: float = 0.0
+    num_stages: int = 1
+    num_compiles: int = 1
+    temp_dirs_used: int = 0
 
 
 class QueryResult:
@@ -178,9 +181,9 @@ class Connection:
     def __exit__(self, *_: Any) -> None:
         self.close()
 
-    def register(self, name: str, obj: Any, *, string_mode: str = "auto") -> TableHandle:
+    def register(self, name: str, obj: Any, *, string_mode: str = "auto", compress: bool = True) -> TableHandle:
         dest = self.db_dir / name.lower()
-        handle = ingest_object(obj, dest, name, string_mode=string_mode)
+        handle = ingest_object(obj, dest, name, string_mode=string_mode, compress=compress)
         self.tables[name.lower()] = handle
         return handle
 
@@ -272,6 +275,9 @@ class Connection:
             row_groups_pruned=int(st_d.get("row_groups_pruned", 0)),
             facts=st_d.get("facts"),
             parse_plan_codegen_ms=float(st_d.get("parse_plan_codegen_ms", 0.0)),
+            num_stages=int(st_d.get("num_stages", 1)),
+            num_compiles=int(st_d.get("num_compiles", 1)),
+            temp_dirs_used=int(st_d.get("temp_dirs_used", 0)),
         )
         plan = PlanSummary(use_radix_agg=bool(st_d.get("use_radix_agg", False)), sql=query, _con=self)
         return QueryResult(tbl, stats, plan)

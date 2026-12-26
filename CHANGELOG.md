@@ -2,6 +2,27 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [0.4.0] - 2026-12-26
+
+### Added & Optimized (Milestone 4 + Milestone 5: Track A Complete)
+- **Single-Binary Multi-Stage In-RAM Query Fusion (`cpp/include/warpdb/ir.hpp`, `cpp/src/{planner,codegen,runtime}.cpp`):**
+  - Added `MultiStagePlan` compiling CTEs (`WITH`), non-merged derived tables, scalar subqueries (`WHERE` and `HAVING`), correlated scalar aggregate stages, and `IN`/`NOT IN` subqueries into a single C++23 binary (`num_compiles == 1`, `temp_dirs_used == 0` across all `22/22` TPC-H queries).
+  - Stages execute inside `static __attribute__((noinline))` functions returning contiguous in-RAM `StageTable`s, enabling common-subexpression CTE reuse (`Q11`, `Q15`), keeping persistent `--serve` workers active on multi-stage queries (`Q11` SF1 macOS wall `124.61 ms` -> `1.17 ms`; `Q15` SF10 Linux wall `119.31 ms` -> `21.65 ms`), and supporting multi-stage standalone binary export via `warpdb compile`.
+- **Algebraic Optimizer & Join Execution Upgrades (`cpp/src/{planner,codegen,storage}.cpp`):**
+  - **OR-Disjunction Single-Table Projection Pushdown:** Extracts implied per-table disjunctions across `OR`-of-`AND` predicates (`Q07` SF10 Linux `191.37 ms` -> `20.54 ms`).
+  - **Equivalence-Class Transitive Closure, Cyclic PK Split, & Cascading Yannakakis Semi-Join Reduction:** Union-find equality closure and bottom-up `build_semi_checks` cascade through small dimension tables (`region -> nation -> supplier & customer -> orders`), cutting SF10 Linux `Q05` from `103.51 ms` to `22.35 ms` and `Q08` from `48.41 ms` to `18.14 ms`.
+  - **Certified Sorted Streaming `GROUP BY` & Functional-Dependency Key Pruning:** Persists lossless `is_sorted` and `is_unique` column metadata, emitting zero-hash-table streaming aggregation with inline `HAVING` and pruning functionally dependent `GROUP BY` keys (`Q18` SF10 Linux `313.58 ms` -> `25.06 ms`, `Q10` `157.70 ms` -> `26.22 ms`).
+  - **Pigeonhole Identity-Indexed Joins & Zero-Atomic Bitset Builds:** Dense sorted integer primary keys (`key[r] == min + r`) execute with `0 ms` build unfiltered (`Q14` SF10 macOS `20.01 ms` -> `4.19 ms`) or 64-bit word-aligned zero-atomic bitsets without `row_id[]` arrays when filtered, plus L2-resident thread-local bitset merges for `BitsetOnlyPJ` (`Q22`).
+  - **Probe-First Fused Witness `SEMI`/`ANTI` Join:** Executes selective inner joins into a compact candidate set, then scans grouped `SEMI`/`ANTI` tables once with sorted run-length deduplication, `count_inner == 0` early-skip, and register-accumulated exact `(min, max)` witnesses (`Q21` SF10 Linux `669.55 ms` -> `81.69 ms`, macOS `385.30 ms` -> `68.08 ms`).
+- **FTLC-Native `PRFM` Prefetch Pipelining & 32-Bit Payloads (`cpp/src/codegen.cpp`):**
+  - Added portable `WARP_PREFETCH(ptr)` (`__builtin_ftl_vprefetch((ptr), 3)` under FTLC), generalized 16-row 3-stage Bloom + bucket prefetch batch probing across leading unique `PerfectJoinTable` joins, `prev_k` run-length dedup on inverted `SEMI` (`Q04`), and compact `int32_t` row-ID payloads.
+- **`.warpdb` v3 Direct-on-Compressed Storage & Late Materialization (`cpp/include/warpdb/{lz4_mini,storage}.hpp`, `cpp/src/{storage,codegen}.cpp`, `src/warpdb/storage.py`):**
+  - Added lossless per-column encodings (`CONSTANT`, `DICT_U8`/`U16`, `FOR_U8`/`U16`/`U32`, exact `SCALED_U8`/`I16`/`I32`, and parallel pure-C++23 `STR_LZ4` with compact `uint8_t` lengths), compressing TPC-H SF10 from `11,426.98 MB` to `3,758.67 MB` (`3.04x`, `1.394x` DuckDB) with `0` precision loss and `100%` v1/v2 `RAW` backward compatibility.
+  - Emits constant-folded direct-on-compressed comparisons, streaming RG-local `STR_LZ4` decode for filter-only strings, and sorted-index lazy Top-K `STR_LZ4` output decode.
+- **Cross-Platform Verification (`tests/test_m4_m5_track_a.py`, `results/m4_m5_*.json`, `M4_M5_VERDICT.md`):**
+  - Added `46` Track A unit, parity, negative-certification, compression, fusion, and `ftlc --diff-opt` tests (`291/291` PASS on both Apple Silicon macOS and ARM64 Linux, `0` warnings, `0` spill slots across all 22 TPC-H queries).
+  - Locked TPC-H shootouts vs. warm in-memory `DuckDB 2.0.1`: ARM64 Linux FTLC **`2.907x`** SF1 (`20/22` wins) and **`2.407x`** SF10 (**`22/22` clean sweep**, `699.66 ms` vs `1,386.94 ms`, beating GCC `744.41 ms`); Apple Silicon macOS FTLC **`1.938x`** SF1 (`21/22` wins; Clang **`2.377x`**) and **`1.582x`** SF10 (`17/22` wins, `570.54 ms` vs `772.93 ms`; Clang **`1.939x`**, `20/22`).
+
 ## [0.3.1] - 2026-12-25
 
 ### Changed & Optimized (FTLC-Native Compiler Alignment)

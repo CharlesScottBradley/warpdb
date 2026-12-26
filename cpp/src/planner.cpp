@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <functional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -91,6 +92,7 @@ std::string expr_key_str(const ExprIRPtr& e) {
         case ExprIR::Kind::GroupKeyRef:
         case ExprIR::Kind::AggRef:
         case ExprIR::Kind::WinRef:
+        case ExprIR::Kind::StageScalarRef:
             oss << e->ref_index;
             break;
         default:
@@ -311,6 +313,14 @@ struct Binder {
                 } else {
                     e->dtype = param_types[e->param_index];
                 }
+                return e;
+            }
+            case ExprAst::Kind::StageScalar: {
+                auto e = std::make_shared<ExprIR>();
+                e->kind = ExprIR::Kind::StageScalarRef;
+                e->ref_index = static_cast<int32_t>(a->ival);
+                e->dtype = parse_warp_type(a->sval);
+                e->nullable = a->bval;
                 return e;
             }
             case ExprAst::Kind::Column: {
@@ -1082,10 +1092,84 @@ ExprAstPtr factor_or_common_conjuncts(const ExprAstPtr& where_ast) {
     return combine_ast_and(result);
 }
 
+void split_ir_or(const ExprIRPtr& e, std::vector<ExprIRPtr>& out) {
+    if (!e) return;
+    if (e->kind == ExprIR::Kind::Binary && e->op == "OR") {
+        split_ir_or(e->left, out);
+        split_ir_or(e->right, out);
+        return;
+    }
+    out.push_back(e);
+}
+
+ExprIRPtr combine_ir_or(const std::vector<ExprIRPtr>& items) {
+    if (items.empty()) return nullptr;
+    ExprIRPtr cur = items[0];
+    for (size_t i = 1; i < items.size(); ++i) {
+        auto n = std::make_shared<ExprIR>();
+        n->kind = ExprIR::Kind::Binary;
+        n->op = "OR";
+        n->dtype = WarpType::BOOL;
+        n->nullable = cur->nullable || items[i]->nullable;
+        n->left = cur;
+        n->right = items[i];
+        cur = n;
+    }
+    return cur;
+}
+
+// General OR-disjunction single-table projection pushdown:
+//   (A1 AND B1) OR (A2 AND B2) ... => (A1 OR A2 ...) AND (B1 OR B2 ...)
+// For every slot `s` constrained in ALL OR branches, returns an implied single-slot filter.
+std::map<int32_t, ExprIRPtr> extract_or_slot_projections(const ExprIRPtr& or_expr) {
+    std::map<int32_t, ExprIRPtr> out;
+    if (!or_expr || or_expr->kind != ExprIR::Kind::Binary || or_expr->op != "OR") return out;
+    std::vector<ExprIRPtr> branches;
+    split_ir_or(or_expr, branches);
+    if (branches.size() < 2) return out;
+
+    std::vector<std::map<int32_t, std::vector<ExprIRPtr>>> br_slot_conjs(branches.size());
+    std::set<int32_t> cand_slots;
+    for (size_t b = 0; b < branches.size(); ++b) {
+        std::vector<ExprIRPtr> bcs;
+        split_conjuncts(branches[b], bcs);
+        for (const auto& bc : bcs) {
+            std::set<int32_t> refs;
+            collect_slots(bc, refs);
+            if (refs.size() == 1) {
+                int32_t s = *refs.begin();
+                br_slot_conjs[b][s].push_back(bc);
+                if (b == 0) cand_slots.insert(s);
+            }
+        }
+    }
+    for (int32_t s : cand_slots) {
+        bool in_all = true;
+        std::vector<ExprIRPtr> disj;
+        std::set<std::string> seen_k;
+        for (size_t b = 0; b < branches.size(); ++b) {
+            auto it = br_slot_conjs[b].find(s);
+            if (it == br_slot_conjs[b].end() || it->second.empty()) { in_all = false; break; }
+            ExprIRPtr sub = combine_conjuncts(it->second);
+            std::string sk = expr_key_str(sub);
+            if (seen_k.insert(sk).second) disj.push_back(sub);
+        }
+        if (in_all && !disj.empty()) {
+            out[s] = combine_ir_or(disj);
+        }
+    }
+    return out;
+}
+
 double estimate_filter_selectivity(const std::vector<ExprIRPtr>& conjs) {
     double sel = 1.0;
     for (const auto& c : conjs) {
         if (c->kind == ExprIR::Kind::Binary && c->op == "=") sel *= 0.05;
+        else if (c->kind == ExprIR::Kind::Binary && c->op == "OR") {
+            std::vector<ExprIRPtr> brs;
+            split_ir_or(c, brs);
+            sel *= std::min(0.6, 0.06 * static_cast<double>(std::max<size_t>(1, brs.size())));
+        }
         else if (c->kind == ExprIR::Kind::Like) sel *= 0.10;
         else if (c->kind == ExprIR::Kind::InList) sel *= std::min(0.5, 0.05 * static_cast<double>(std::max<size_t>(1, c->args.size())));
         else if (c->kind == ExprIR::Kind::Binary && (c->op == "<" || c->op == "<=" || c->op == ">" || c->op == ">=")) sel *= 0.35;
@@ -1194,6 +1278,12 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
                 collect_slots(c, refs);
                 if (refs.size() == 1 && static_cast<size_t>(*refs.begin()) < M) {
                     single_f[static_cast<size_t>(*refs.begin())].push_back(c);
+                } else if (c->kind == ExprIR::Kind::Binary && c->op == "OR") {
+                    for (const auto& kv : extract_or_slot_projections(c)) {
+                        if (kv.first >= 0 && static_cast<size_t>(kv.first) < M) {
+                            single_f[static_cast<size_t>(kv.first)].push_back(kv.second);
+                        }
+                    }
                 } else if (c->kind == ExprIR::Kind::Binary && c->op == "=") {
                     std::set<int32_t> rl, rr;
                     collect_slots(c->left, rl);
@@ -1333,6 +1423,23 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
                     post_conjs.push_back(c);
                 }
             } else {
+                // Extract implied single-table OR-disjunction projections before pushing full OR to join/post filter
+                if (c->kind == ExprIR::Kind::Binary && c->op == "OR") {
+                    for (const auto& kv : extract_or_slot_projections(c)) {
+                        int32_t s = kv.first;
+                        if (s == 0) {
+                            if (!probe_nullable_outer) probe_conjs.push_back(kv.second);
+                        } else {
+                            int32_t ji = s - 1;
+                            if (ji >= 0 && static_cast<size_t>(ji) < raw_joins.size() &&
+                                (raw_joins[static_cast<size_t>(ji)].join_type == "INNER" ||
+                                 raw_joins[static_cast<size_t>(ji)].join_type == "SEMI" ||
+                                 raw_joins[static_cast<size_t>(ji)].join_type == "ASOF")) {
+                                build_conjs[static_cast<size_t>(ji)].push_back(kv.second);
+                            }
+                        }
+                    }
+                }
                 // Check if this conjunct belongs to a clique INNER join step (highest slot <= clique_joins)
                 int32_t max_s = *refs.rbegin();
                 if (max_s >= 1 && static_cast<size_t>(max_s) <= clique_joins) {
@@ -1444,6 +1551,42 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
             throw std::runtime_error(js.join_type + " JOIN requires at least one equality key in ON");
         }
 
+        // Cyclic PK split: if an INNER join has > 1 equi-keys and one build key is a certified unique integer,
+        // keep ONLY that unique key for the hash/perfect-hash index and move secondary cyclic equalities to post_filter!
+        // This unlocks 1-key PerfectHashJoin + bidirectional Yannakakis build_semi_checks (e.g. TPC-H Q05 customer -> orders).
+        if (js.join_type == "INNER" && js.build_keys.size() > 1) {
+            int32_t uk = -1;
+            for (size_t ki = 0; ki < js.build_keys.size(); ++ki) {
+                if (js.build_keys[ki]->kind == ExprIR::Kind::ColRef && is_integer(js.key_types[ki])) {
+                    int32_t ci = js.build_keys[ki]->col_index;
+                    if (ci >= 0 && static_cast<size_t>(ci) < rj.table->columns.size() &&
+                        rj.table->columns[static_cast<size_t>(ci)].is_unique) {
+                        uk = static_cast<int32_t>(ki);
+                        break;
+                    }
+                }
+            }
+            if (uk >= 0) {
+                ExprIRPtr kept_p = js.probe_keys[static_cast<size_t>(uk)];
+                ExprIRPtr kept_b = js.build_keys[static_cast<size_t>(uk)];
+                WarpType kept_t = js.key_types[static_cast<size_t>(uk)];
+                for (size_t ki = 0; ki < js.build_keys.size(); ++ki) {
+                    if (static_cast<int32_t>(ki) == uk) continue;
+                    auto eq = std::make_shared<ExprIR>();
+                    eq->kind = ExprIR::Kind::Binary;
+                    eq->op = "=";
+                    eq->left = js.probe_keys[ki];
+                    eq->right = js.build_keys[ki];
+                    eq->dtype = WarpType::BOOL;
+                    eq->nullable = eq->left->nullable || eq->right->nullable;
+                    step_post.push_back(eq);
+                }
+                js.probe_keys = {kept_p};
+                js.build_keys = {kept_b};
+                js.key_types = {kept_t};
+            }
+        }
+
         // Perfect Hash Join eligibility (bounded single integer build key <= 2M span, non-ASOF)
         if (js.join_type != "CROSS" && js.join_type != "ASOF" && js.join_type != "LEFT_ASOF" && js.join_type != "FULL" &&
             js.build_keys.size() == 1 &&
@@ -1468,21 +1611,120 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         plan.joins.push_back(std::move(js));
     }
 
-    // Yannakakis build-side semi-join reduction: joins are built in reverse order (K-1 down to 0),
-    // so any INNER/SEMI join j_small whose probe_keys reference ONLY a single earlier INNER/SEMI join j_big
-    // (j_big < j_small) can filter j_big during j_big's build phase.
-    for (size_t j_small = 0; j_small < plan.joins.size(); ++j_small) {
-        const auto& js_s = plan.joins[j_small];
-        if ((js_s.join_type != "INNER" && js_s.join_type != "SEMI") || js_s.probe_keys.empty()) continue;
-        std::set<int32_t> refs;
-        for (const auto& pk : js_s.probe_keys) collect_slots(pk, refs);
-        if (refs.size() == 1 && *refs.begin() > 0) {
-            int32_t j_big = *refs.begin() - 1;
-            if (j_big >= 0 && static_cast<size_t>(j_big) < j_small) {
-                auto& js_b = plan.joins[static_cast<size_t>(j_big)];
-                if ((js_b.join_type == "INNER" || js_b.join_type == "SEMI") &&
-                    js_b.build_table && js_b.build_table->num_rows >= 65536) {
-                    js_b.build_semi_checks.push_back({static_cast<int32_t>(j_small), js_s.probe_keys});
+    // Equivalence-Class Transitive Closure + Topological Build Order + Bidirectional Yannakakis Semi-Join Reduction
+    {
+        size_t nj = plan.joins.size();
+        std::vector<double> est_b(nj, 0.0);
+        for (size_t j = 0; j < nj; ++j) {
+            const auto& js = plan.joins[j];
+            double raw = js.build_table ? static_cast<double>(js.build_table->num_rows) : 1e9;
+            std::vector<ExprIRPtr> bcs;
+            split_conjuncts(js.build_filter, bcs);
+            est_b[j] = std::max(1.0, raw * estimate_filter_selectivity(bcs));
+            // Virtual/subquery SEMI tables (e.g. IN (SELECT ... HAVING ...)) should build first to prune outer tables
+            if (js.build_table && js.build_table->is_virtual) est_b[j] *= 0.01;
+        }
+        plan.join_build_order.resize(nj);
+        for (size_t j = 0; j < nj; ++j) plan.join_build_order[j] = static_cast<int32_t>(j);
+        std::stable_sort(plan.join_build_order.begin(), plan.join_build_order.end(), [&](int32_t a, int32_t b) {
+            return est_b[static_cast<size_t>(a)] < est_b[static_cast<size_t>(b)];
+        });
+        std::vector<size_t> build_pos(nj, 0);
+        for (size_t p = 0; p < nj; ++p) build_pos[static_cast<size_t>(plan.join_build_order[p])] = p;
+
+        // Union-find over (slot, col_index) equality equivalence classes across INNER / SEMI joins
+        using SlotCol = std::pair<int32_t, int32_t>;
+        std::map<SlotCol, SlotCol> uf_parent;
+        auto uf_find = [&](auto&& self, SlotCol x) -> SlotCol {
+            auto it = uf_parent.find(x);
+            if (it == uf_parent.end()) { uf_parent[x] = x; return x; }
+            if (it->second == x) return x;
+            it->second = self(self, it->second);
+            return it->second;
+        };
+        auto uf_union = [&](SlotCol a, SlotCol b) {
+            SlotCol ra = uf_find(uf_find, a);
+            SlotCol rb = uf_find(uf_find, b);
+            if (ra != rb) uf_parent[ra] = rb;
+        };
+        auto record_eq_expr = [&](const ExprIRPtr& e) {
+            if (!e) return;
+            std::vector<ExprIRPtr> cs;
+            split_conjuncts(e, cs);
+            for (const auto& c : cs) {
+                if (c->kind == ExprIR::Kind::Binary && c->op == "=" &&
+                    c->left && c->right && c->left->kind == ExprIR::Kind::ColRef && c->right->kind == ExprIR::Kind::ColRef) {
+                    uf_union({c->left->table_slot, c->left->col_index}, {c->right->table_slot, c->right->col_index});
+                }
+            }
+        };
+        for (size_t j = 0; j < nj; ++j) {
+            const auto& js = plan.joins[j];
+            if (js.join_type != "INNER" && js.join_type != "SEMI") continue;
+            for (size_t ki = 0; ki < js.probe_keys.size() && ki < js.build_keys.size(); ++ki) {
+                if (js.probe_keys[ki]->kind == ExprIR::Kind::ColRef && js.build_keys[ki]->kind == ExprIR::Kind::ColRef) {
+                    uf_union({js.probe_keys[ki]->table_slot, js.probe_keys[ki]->col_index},
+                             {js.build_keys[ki]->table_slot, js.build_keys[ki]->col_index});
+                }
+            }
+            if (js.join_type == "INNER") record_eq_expr(js.post_filter);
+        }
+        record_eq_expr(combine_conjuncts(post_conjs));
+
+        // Attach build_semi_checks from any earlier INNER/SEMI join j_small to any later INNER/SEMI join j_big
+        // (including small dimension tables like nation -> region so Yannakakis reduction cascades to supplier/customer/orders)
+        for (size_t p_big = 0; p_big < nj; ++p_big) {
+            int32_t j_big = plan.join_build_order[p_big];
+            auto& js_b = plan.joins[static_cast<size_t>(j_big)];
+            if ((js_b.join_type != "INNER" && js_b.join_type != "SEMI") ||
+                !js_b.build_table) continue;
+            std::set<int32_t> added_targets;
+            int32_t b_slot = j_big + 1;
+
+            for (size_t p_sm = 0; p_sm < p_big; ++p_sm) {
+                int32_t j_small = plan.join_build_order[p_sm];
+                const auto& js_s = plan.joins[static_cast<size_t>(j_small)];
+                if ((js_s.join_type != "INNER" && js_s.join_type != "SEMI") ||
+                    js_s.probe_keys.empty() || js_s.build_keys.empty()) continue;
+                // Only semi-filter from tables that are actually selective (filtered, Yannakakis-reduced, or virtual subquery)
+                if (!js_s.build_filter && js_s.build_semi_checks.empty() &&
+                    !(js_s.build_table && js_s.build_table->is_virtual)) continue;
+
+                // Direct check: js_s.probe_keys references ONLY b_slot
+                std::set<int32_t> refs;
+                for (const auto& pk : js_s.probe_keys) collect_slots(pk, refs);
+                if (refs.size() == 1 && *refs.begin() == b_slot) {
+                    if (added_targets.insert(j_small).second) {
+                        js_b.build_semi_checks.push_back({j_small, js_s.probe_keys});
+                    }
+                    continue;
+                }
+                // Equivalence-class single-key match (captures cyclic joins like Q05 c_nationkey = n_nationkey and Q18 o_orderkey = _in_sub._k!)
+                if (js_s.build_keys.size() == 1 && js_s.build_keys[0]->kind == ExprIR::Kind::ColRef) {
+                    SlotCol s_sc{js_s.build_keys[0]->table_slot, js_s.build_keys[0]->col_index};
+                    if (uf_parent.contains(s_sc)) {
+                        SlotCol s_root = uf_find(uf_find, s_sc);
+                        for (const auto& kv : uf_parent) {
+                            if (kv.first.first == b_slot && uf_find(uf_find, kv.first) == s_root) {
+                                int32_t b_ci = kv.first.second;
+                                if (b_ci >= 0 && static_cast<size_t>(b_ci) < js_b.build_table->columns.size() &&
+                                    added_targets.insert(j_small).second) {
+                                    const auto& bcm = js_b.build_table->columns[static_cast<size_t>(b_ci)];
+                                    auto cr = std::make_shared<ExprIR>();
+                                    cr->kind = ExprIR::Kind::ColRef;
+                                    cr->table_slot = b_slot;
+                                    cr->col_index = b_ci;
+                                    cr->col_name = bcm.name;
+                                    cr->dtype = bcm.dtype;
+                                    cr->nullable = bcm.has_nulls;
+                                    cr->col_has_nulls = bcm.has_nulls;
+                                    cr->dict_values = bcm.dict_values;
+                                    js_b.build_semi_checks.push_back({j_small, {cr}});
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1613,6 +1855,141 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     plan.limit = stmt.limit;
     plan.offset = stmt.offset;
 
+    // Functional Dependency Group-Key Pruning:
+    // If a GROUP BY contains a certified is_unique integer key (directly or via INNER equi-join onto an is_unique build key),
+    // all other group keys determined solely by that key's table (and unique-joined parents) collapse out of GroupKey
+    // into compact 4-byte fd_tracked_slots row indices in AggState (e.g. TPC-H Q03, Q10, Q18).
+    {
+        bool any_full = false;
+        for (const auto& js : plan.joins) if (js.join_type == "FULL") any_full = true;
+        if (plan.is_aggregate && plan.group_keys.size() > 1 && !plan.has_windows && !probe_nullable_outer && !any_full) {
+            auto is_col_unique = [&](int32_t slot, int32_t ci) -> bool {
+                if (slot < 0 || static_cast<size_t>(slot) >= binder.slots.size()) return false;
+                const auto& bs = binder.slots[static_cast<size_t>(slot)];
+                if (bs.nullable_from_outer || bs.semi_or_anti || !bs.table) return false;
+                if (ci < 0 || static_cast<size_t>(ci) >= bs.table->columns.size()) return false;
+                return bs.table->columns[static_cast<size_t>(ci)].is_unique;
+            };
+
+            size_t best_pk = plan.group_keys.size();
+            std::set<int32_t> best_det;
+            size_t best_pruned = 0;
+
+            for (size_t gi = 0; gi < plan.group_keys.size(); ++gi) {
+                const auto& g_ir = std::get<1>(plan.group_keys[gi]);
+                if (!g_ir || g_ir->nullable || g_ir->kind != ExprIR::Kind::ColRef) continue;
+                int32_t s0 = g_ir->table_slot;
+                int32_t c0 = g_ir->col_index;
+                std::set<int32_t> det;
+                if (is_col_unique(s0, c0)) {
+                    det.insert(s0);
+                }
+                for (size_t j = 0; j < plan.joins.size(); ++j) {
+                    const auto& js = plan.joins[j];
+                    if (js.join_type != "INNER" || js.build_keys.size() != 1 || js.probe_keys.size() != 1) continue;
+                    if (js.probe_keys[0]->kind == ExprIR::Kind::ColRef &&
+                        js.probe_keys[0]->table_slot == s0 && js.probe_keys[0]->col_index == c0 &&
+                        js.build_keys[0]->kind == ExprIR::Kind::ColRef &&
+                        is_col_unique(static_cast<int32_t>(j + 1), js.build_keys[0]->col_index)) {
+                        det.insert(static_cast<int32_t>(j + 1));
+                    }
+                }
+                if (det.empty()) continue;
+
+                // Propagate functional dependencies across unique INNER joins (e.g. customer -> nation, orders -> customer)
+                bool progress = true;
+                while (progress) {
+                    progress = false;
+                    for (size_t j = 0; j < plan.joins.size(); ++j) {
+                        int32_t bslot = static_cast<int32_t>(j + 1);
+                        if (det.contains(bslot)) continue;
+                        const auto& js = plan.joins[j];
+                        if (js.join_type != "INNER" || js.build_keys.size() != 1 || js.probe_keys.size() != 1) continue;
+                        if (js.build_keys[0]->kind != ExprIR::Kind::ColRef || !is_col_unique(bslot, js.build_keys[0]->col_index)) continue;
+                        std::set<int32_t> preqs;
+                        collect_slots(js.probe_keys[0], preqs);
+                        if (preqs.empty()) continue;
+                        bool all_det = true;
+                        for (int32_t rs : preqs) if (!det.contains(rs)) { all_det = false; break; }
+                        if (all_det) {
+                            det.insert(bslot);
+                            progress = true;
+                        }
+                    }
+                }
+
+                size_t pruned_cnt = 0;
+                for (size_t k = 0; k < plan.group_keys.size(); ++k) {
+                    if (k == gi) continue;
+                    std::set<int32_t> grefs;
+                    collect_slots(std::get<1>(plan.group_keys[k]), grefs);
+                    if (grefs.empty()) continue;
+                    bool all_in = true;
+                    for (int32_t rs : grefs) if (!det.contains(rs)) { all_in = false; break; }
+                    if (all_in) ++pruned_cnt;
+                }
+                if (pruned_cnt > best_pruned) {
+                    best_pruned = pruned_cnt;
+                    best_pk = gi;
+                    best_det = std::move(det);
+                }
+            }
+
+            if (best_pruned > 0 && best_pk < plan.group_keys.size()) {
+                std::vector<std::tuple<std::string, ExprIRPtr, std::vector<std::string>>> new_gks;
+                std::unordered_map<int32_t, int32_t> remap;
+                std::unordered_map<int32_t, ExprIRPtr> fd_exprs;
+                std::set<int32_t> needed_slots;
+
+                for (size_t k = 0; k < plan.group_keys.size(); ++k) {
+                    bool prune = false;
+                    if (k != best_pk) {
+                        std::set<int32_t> grefs;
+                        collect_slots(std::get<1>(plan.group_keys[k]), grefs);
+                        if (!grefs.empty()) {
+                            prune = true;
+                            for (int32_t rs : grefs) if (!best_det.contains(rs)) { prune = false; break; }
+                            if (prune) {
+                                for (int32_t rs : grefs) needed_slots.insert(rs);
+                            }
+                        }
+                    }
+                    if (prune) {
+                        fd_exprs[static_cast<int32_t>(k)] = std::get<1>(plan.group_keys[k]);
+                    } else {
+                        remap[static_cast<int32_t>(k)] = static_cast<int32_t>(new_gks.size());
+                        new_gks.push_back(plan.group_keys[k]);
+                    }
+                }
+
+                std::function<ExprIRPtr(const ExprIRPtr&)> rewrite_gk = [&](const ExprIRPtr& e) -> ExprIRPtr {
+                    if (!e) return nullptr;
+                    if (e->kind == ExprIR::Kind::GroupKeyRef) {
+                        auto fit = fd_exprs.find(e->ref_index);
+                        if (fit != fd_exprs.end()) return fit->second;
+                        auto c = std::make_shared<ExprIR>(*e);
+                        c->ref_index = remap[e->ref_index];
+                        return c;
+                    }
+                    auto c = std::make_shared<ExprIR>(*e);
+                    c->left = rewrite_gk(e->left);
+                    c->right = rewrite_gk(e->right);
+                    for (auto& a : c->args) a = rewrite_gk(a);
+                    for (auto& w : c->whens) {
+                        w.first = rewrite_gk(w.first);
+                        w.second = rewrite_gk(w.second);
+                    }
+                    return c;
+                };
+
+                plan.having = rewrite_gk(plan.having);
+                for (auto& oc : plan.outputs) oc.expr = rewrite_gk(oc.expr);
+                plan.group_keys = std::move(new_gks);
+                plan.fd_tracked_slots.assign(needed_slots.begin(), needed_slots.end());
+            }
+        }
+    }
+
     // Group-by strategy: Dense direct-indexed array vs 2-pass Radix vs Thread-Local Hash
     if (plan.is_aggregate && !plan.group_keys.empty()) {
         bool has_cd = false;
@@ -1676,7 +2053,28 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
             est = std::min<int64_t>(plan.probe_table->num_rows, 4096);
         }
         plan.est_groups = std::max<int64_t>(16, est);
-        if (!plan.dense_agg_range.has_value() && !has_cd && plan.est_groups > 4096 && plan.probe_table->num_rows >= 50000) {
+        // Certified Sorted/Clustered Streaming GROUP BY (zero hash table, zero radix buffer, inline HAVING!)
+        // Sound whenever probe slot 0 is sorted on the sole non-null integer group key and no join reorders probe rows!
+        bool small_dense = plan.dense_agg_range.has_value() &&
+            (plan.dense_agg_range->second - plan.dense_agg_range->first + 1) <= 4096;
+        bool has_full_join = false;
+        for (const auto& js : plan.joins) if (js.join_type == "FULL") has_full_join = true;
+        bool inv_semi_cand = (plan.joins.size() == 1 && plan.joins[0].join_type == "SEMI" &&
+                              !plan.joins[0].post_filter && !plan.joins[0].perfect_join_range.has_value() &&
+                              plan.probe_filter != nullptr && plan.probe_table && plan.probe_table->num_rows >= 65536 &&
+                              plan.joins[0].build_table && plan.joins[0].build_table->num_rows > plan.probe_table->num_rows * 2);
+        if (!small_dense && !has_cd && plan.group_keys.size() == 1 &&
+            !has_full_join && !inv_semi_cand && !plan.has_windows && plan.probe_table && plan.probe_table->num_rows >= 1024) {
+            const auto& g0 = std::get<1>(plan.group_keys[0]);
+            if (g0->kind == ExprIR::Kind::ColRef && g0->table_slot == 0 && !g0->nullable && is_integer(g0->dtype) &&
+                g0->col_index >= 0 && static_cast<size_t>(g0->col_index) < plan.probe_table->columns.size() &&
+                plan.probe_table->columns[static_cast<size_t>(g0->col_index)].is_sorted) {
+                plan.use_sorted_streaming_agg = true;
+                plan.dense_agg_range.reset();
+                plan.dense_agg_key_ranges.clear();
+            }
+        }
+        if (!plan.dense_agg_range.has_value() && !plan.use_sorted_streaming_agg && !has_cd && plan.est_groups > 4096 && plan.probe_table->num_rows >= 50000) {
             plan.use_radix_agg = true;
         }
     }
@@ -1691,6 +2089,9 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     for (const auto& js : plan.joins) {
         for (const auto& pk : js.probe_keys) collect_cols_and_udfs(pk, cols_per_slot, udfs_map);
         for (const auto& bk : js.build_keys) collect_cols_and_udfs(bk, cols_per_slot, udfs_map);
+        for (const auto& bsc : js.build_semi_checks) {
+            for (const auto& k : bsc.keys) collect_cols_and_udfs(k, cols_per_slot, udfs_map);
+        }
         collect_cols_and_udfs(js.build_filter, cols_per_slot, udfs_map);
         collect_cols_and_udfs(js.post_filter, cols_per_slot, udfs_map);
         collect_cols_and_udfs(js.asof_probe_expr, cols_per_slot, udfs_map);
@@ -1706,6 +2107,107 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         for (const auto& oe : ws.order_by) collect_cols_and_udfs(oe.expr, cols_per_slot, udfs_map);
     }
     for (const auto& oc : plan.outputs) collect_cols_and_udfs(oc.expr, cols_per_slot, udfs_map);
+
+    // Fused Probe-First Witness SEMI/ANTI Join detection (general pass for large SEMI/ANTI joins with `build.v != probe.v` residual)
+    if (!plan.has_windows && !plan.joins.empty()) {
+        int32_t first_w = -1;
+        for (size_t j = 0; j < plan.joins.size(); ++j) {
+            if (plan.joins[j].join_type == "SEMI" || plan.joins[j].join_type == "ANTI") {
+                first_w = static_cast<int32_t>(j);
+                break;
+            }
+        }
+        if (first_w >= 0) {
+            bool all_ok = true;
+            for (size_t j = 0; j < static_cast<size_t>(first_w); ++j) {
+                if (plan.joins[j].join_type != "INNER") { all_ok = false; break; }
+            }
+            ExprIRPtr shared_key;
+            std::vector<WitnessCheckSpec> wspecs;
+            for (size_t j = static_cast<size_t>(first_w); all_ok && j < plan.joins.size(); ++j) {
+                const auto& js = plan.joins[j];
+                if ((js.join_type != "SEMI" && js.join_type != "ANTI") ||
+                    !js.build_table || js.build_table->num_rows < 100000 ||
+                    js.probe_keys.size() != 1 || js.build_keys.size() != 1 ||
+                    !is_integer(js.key_types[0]) || js.probe_keys[0]->nullable || js.build_keys[0]->nullable ||
+                    !js.post_filter || js.post_filter->kind != ExprIR::Kind::Binary || js.post_filter->op != "!=") {
+                    all_ok = false;
+                    break;
+                }
+                if (!shared_key) {
+                    shared_key = js.probe_keys[0];
+                } else if (expr_key_str(shared_key) != expr_key_str(js.probe_keys[0])) {
+                    all_ok = false;
+                    break;
+                }
+                int32_t b_slot = static_cast<int32_t>(j + 1);
+                std::set<int32_t> rl, rr;
+                collect_slots(js.post_filter->left, rl);
+                collect_slots(js.post_filter->right, rr);
+                ExprIRPtr bval, pval;
+                if (rl.size() == 1 && *rl.begin() == b_slot && !rr.empty() && *rr.rbegin() < first_w + 1) {
+                    bval = js.post_filter->left;
+                    pval = js.post_filter->right;
+                } else if (rr.size() == 1 && *rr.begin() == b_slot && !rl.empty() && *rl.rbegin() < first_w + 1) {
+                    bval = js.post_filter->right;
+                    pval = js.post_filter->left;
+                } else {
+                    all_ok = false;
+                    break;
+                }
+                if (bval->nullable || pval->nullable || !is_integer(bval->dtype) || !is_integer(pval->dtype)) {
+                    all_ok = false;
+                    break;
+                }
+                WitnessCheckSpec ws;
+                ws.join_idx = static_cast<int32_t>(j);
+                ws.is_anti = (js.join_type == "ANTI");
+                ws.probe_val = pval;
+                ws.build_val = bval;
+                wspecs.push_back(std::move(ws));
+            }
+            if (all_ok && !wspecs.empty() && shared_key) {
+                // Check which large INNER joins (< first_w) have 0 payload columns referenced outside themselves
+                // and share the exact same equi-key -> evaluate as CandMap count-pass instead of full hash build!
+                std::set<int32_t> payload_slots;
+                collect_slots(plan.post_join_filter, payload_slots);
+                collect_slots(shared_key, payload_slots);
+                for (const auto& ws : wspecs) collect_slots(ws.probe_val, payload_slots);
+                for (const auto& gk : plan.group_keys) collect_slots(std::get<1>(gk), payload_slots);
+                for (const auto& ag : plan.aggregates) collect_slots(ag.arg, payload_slots);
+                for (const auto& oc : plan.outputs) collect_slots(oc.expr, payload_slots);
+                for (int32_t fds : plan.fd_tracked_slots) payload_slots.insert(fds);
+                for (size_t j = 0; j < static_cast<size_t>(first_w); ++j) {
+                    for (const auto& pk : plan.joins[j].probe_keys) collect_slots(pk, payload_slots);
+                    collect_slots(plan.joins[j].post_filter, payload_slots);
+                    for (const auto& bsc : plan.joins[j].build_semi_checks) {
+                        payload_slots.insert(bsc.target_join_idx + 1);
+                    }
+                }
+                std::vector<int32_t> count_inners;
+                for (size_t j = 0; j < static_cast<size_t>(first_w); ++j) {
+                    const auto& js = plan.joins[j];
+                    int32_t b_slot = static_cast<int32_t>(j + 1);
+                    if (!payload_slots.contains(b_slot) && !js.post_filter && js.build_semi_checks.empty() &&
+                        js.build_table && js.build_table->num_rows >= 500000 &&
+                        js.probe_keys.size() == 1 && js.build_keys.size() == 1 &&
+                        !js.build_keys[0]->nullable && expr_key_str(js.probe_keys[0]) == expr_key_str(shared_key)) {
+                        count_inners.push_back(static_cast<int32_t>(j));
+                    }
+                }
+                plan.witness.enabled = true;
+                plan.witness.first_witness_join = first_w;
+                plan.witness.cand_key_expr = shared_key;
+                plan.witness.checks = std::move(wspecs);
+                plan.witness.count_inner_joins = std::move(count_inners);
+                plan.use_sorted_streaming_agg = false;
+                if (plan.use_radix_agg && plan.est_groups > 4096) {
+                    plan.est_groups = 4096;
+                    plan.use_radix_agg = false;
+                }
+            }
+        }
+    }
 
     plan.cols_used_per_slot.resize(n_slots);
     for (size_t s = 0; s < n_slots; ++s) {
@@ -1750,6 +2252,8 @@ std::string format_explain_plan(const QueryPlan& plan) {
         oss << "  Aggregation: ";
         if (plan.dense_agg_range.has_value()) {
             oss << "Direct-Indexed Dense Array (span=" << (plan.dense_agg_range->second - plan.dense_agg_range->first + 1) << ")";
+        } else if (plan.use_sorted_streaming_agg) {
+            oss << "Certified Sorted Streaming Agg (zero hash table)";
         } else if (plan.use_radix_agg) {
             oss << "Radix-Partitioned Parallel HashAgg (64 parts)";
         } else if (!plan.group_keys.empty()) {
@@ -1758,6 +2262,10 @@ std::string format_explain_plan(const QueryPlan& plan) {
             oss << "Global Parallel Agg";
         }
         oss << " (keys=" << plan.group_keys.size() << ", aggs=" << plan.aggregates.size() << ", est_groups=" << plan.est_groups << ")\n";
+    }
+    if (plan.witness.enabled) {
+        oss << "  Witness SEMI/ANTI: fused probe-first (" << plan.witness.checks.size() << " checks, "
+            << plan.witness.count_inner_joins.size() << " count-inners)\n";
     }
     if (plan.has_windows) {
         oss << "  Windows: " << plan.windows.size() << " partitioned/ordered window expressions\n";

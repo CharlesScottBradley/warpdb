@@ -58,6 +58,7 @@ struct ExprIR {
         UdfCall,
         StringFunc,
         DateFunc,
+        StageScalarRef,
     };
 
     int64_t ival = 0;
@@ -166,13 +167,31 @@ struct ParamValue {
     std::string sval;
 };
 
+struct WitnessCheckSpec {
+    ExprIRPtr probe_val;
+    ExprIRPtr build_val;
+    int32_t join_idx = -1;
+    bool is_anti = false;
+};
+
+struct WitnessPlan {
+    ExprIRPtr cand_key_expr;
+    std::vector<int32_t> count_inner_joins;
+    std::vector<WitnessCheckSpec> checks;
+    int32_t first_witness_join = -1;
+    bool enabled = false;
+};
+
 struct QueryPlan {
     std::shared_ptr<TableMeta> probe_table;
     std::string probe_alias;
     std::vector<JoinStep> joins;
+    std::vector<int32_t> join_build_order;
+    WitnessPlan witness;
     ExprIRPtr probe_filter;
     ExprIRPtr post_join_filter;
     std::vector<std::tuple<std::string, ExprIRPtr, std::vector<std::string>>> group_keys;
+    std::vector<int32_t> fd_tracked_slots;
     std::vector<AggSpec> aggregates;
     ExprIRPtr having;
     std::vector<WindowSpec> windows;
@@ -191,6 +210,35 @@ struct QueryPlan {
     bool has_windows = false;
     bool distinct = false;
     bool use_radix_agg = false;
+    bool use_sorted_streaming_agg = false;
+};
+
+struct DiskTableRef {
+    std::shared_ptr<TableMeta> meta;
+    int32_t arg_index = 0;
+};
+
+struct StageInputRef {
+    int32_t index = 0;
+    bool is_stage = false;
+};
+
+struct StageSpec {
+    QueryPlan plan;
+    std::vector<StageInputRef> slot_inputs;
+    std::shared_ptr<TableMeta> virtual_meta;
+    int32_t stage_id = 0;
+    WarpType scalar_type = WarpType::FLOAT64;
+    bool is_scalar = false;
+    bool is_exists = false;
+    bool scalar_negated = false;
+};
+
+struct MultiStagePlan {
+    std::vector<DiskTableRef> disk_tables;
+    std::vector<StageSpec> stages;
+    std::map<int32_t, WarpType> params;
+    ZoneMapStats root_zone_maps;
 };
 
 }  // namespace warpdb

@@ -1,4 +1,4 @@
-"""Official TPC-H 22-Query SF1 & SF10 Cross-Platform Shootout: WarpDB (FTLC / Clang / GCC) vs. DuckDB 2.0.1."""
+"""Official TPC-H 22-Query SF1 & SF10 Cross-Platform Shootout: WarpDB (FTLC / Clang / GCC) vs. DuckDB."""
 
 from __future__ import annotations
 
@@ -61,33 +61,71 @@ def _max_rel_diff(expected: List[Tuple[Any, ...]], actual: List[Tuple[Any, ...]]
     return max_rel
 
 
-def ensure_tpch_dataset(sf: int, base_dir: Path) -> Tuple[Path, Path]:
-    """Generate official TPC-H SF dataset via local DuckDB dbgen -> persistent DuckDB file + .warpdb dirs."""
+def _dir_size_bytes(p: Path) -> int:
+    if not p.exists():
+        return 0
+    if p.is_file():
+        return p.stat().st_size
+    total = 0
+    for f in p.rglob("*"):
+        if f.is_file():
+            total += f.stat().st_size
+    return total
+
+
+def ensure_tpch_dataset(sf: int, base_dir: Path) -> Tuple[Path, Path, Dict[str, Any]]:
+    """Generate official TPC-H SF dataset via local DuckDB dbgen -> persistent DuckDB file + .warpdb v3 dirs."""
     sf_dir = base_dir / f"tpch_sf{sf}"
     duck_path = sf_dir / f"tpch_sf{sf}.duckdb"
-    warp_dir = sf_dir / "warpdb"
-    ready_flag = warp_dir / "_READY"
-    if duck_path.exists() and ready_flag.exists():
-        return duck_path, warp_dir
+    warp_v2_dir = sf_dir / "warpdb"
+    warp_v3_dir = sf_dir / "warpdb_v3"
+    ready_flag = warp_v3_dir / "_READY_V3"
 
     sf_dir.mkdir(parents=True, exist_ok=True)
-    warp_dir.mkdir(parents=True, exist_ok=True)
-    print(f"Generating official TPC-H SF{sf} via local DuckDB dbgen...", flush=True)
-    if duck_path.exists():
-        duck_path.unlink()
-    dcon = duckdb.connect(str(duck_path))
-    dcon.execute(f"LOAD tpch; CALL dbgen(sf={sf});")
+    if not duck_path.exists():
+        print(f"Generating official TPC-H SF{sf} via local DuckDB dbgen...", flush=True)
+        dcon = duckdb.connect(str(duck_path))
+        dcon.execute(f"LOAD tpch; CALL dbgen(sf={sf});")
+        dcon.close()
+
+    if not ready_flag.exists():
+        warp_v3_dir.mkdir(parents=True, exist_ok=True)
+        dcon = duckdb.connect(str(duck_path), read_only=True)
+        for t in TPCH_TABLES:
+            tdir = warp_v3_dir / t
+            if not (tdir / "table.meta.json").exists():
+                print(f"  Exporting SF{sf} table '{t}' to .warpdb v3 (compressed)...", flush=True)
+                tbl = dcon.sql(f"SELECT * FROM {t}").to_arrow_table()
+                write_arrow_table(tbl, tdir, name=t, compress=True)
+                del tbl
+                gc.collect()
+        dcon.close()
+        ready_flag.write_text("ok\n")
+
+    duck_bytes = _dir_size_bytes(duck_path)
+    v3_bytes = _dir_size_bytes(warp_v3_dir)
+    v2_bytes = _dir_size_bytes(warp_v2_dir)
+    enc_counts: Dict[str, int] = {}
+    per_table_mb: Dict[str, float] = {}
     for t in TPCH_TABLES:
-        tdir = warp_dir / t
-        if not (tdir / "table.meta.json").exists():
-            print(f"  Exporting SF{sf} table '{t}' to .warpdb...", flush=True)
-            tbl = dcon.sql(f"SELECT * FROM {t}").to_arrow_table()
-            write_arrow_table(tbl, tdir, name=t)
-            del tbl
-            gc.collect()
-    dcon.close()
-    ready_flag.write_text("ok\n")
-    return duck_path, warp_dir
+        tdir = warp_v3_dir / t
+        per_table_mb[t] = round(_dir_size_bytes(tdir) / (1024.0 * 1024.0), 2)
+        meta = json.loads((tdir / "table.meta.json").read_text())
+        for c in meta.get("columns", []):
+            pe = str(c.get("phys_encoding", "RAW"))
+            enc_counts[pe] = enc_counts.get(pe, 0) + 1
+
+    storage_stats: Dict[str, Any] = {
+        "duckdb_mb": round(duck_bytes / (1024.0 * 1024.0), 2),
+        "warpdb_v3_mb": round(v3_bytes / (1024.0 * 1024.0), 2),
+        "warpdb_v3_vs_duckdb_ratio": round(v3_bytes / max(1, duck_bytes), 3),
+        "per_table_v3_mb": per_table_mb,
+        "encoding_counts": enc_counts,
+    }
+    if v2_bytes > 0:
+        storage_stats["warpdb_v2_mb"] = round(v2_bytes / (1024.0 * 1024.0), 2)
+        storage_stats["v2_to_v3_compression_ratio"] = round(v2_bytes / max(1, v3_bytes), 3)
+    return duck_path, warp_v3_dir, storage_stats
 
 
 def _bench_warp_query(
@@ -122,14 +160,18 @@ def _bench_warp_query(
         "warm_py_total_ms": round(float(statistics.median(warm_py_totals)), 2),
         "binary_kb": round(r_cold.stats.binary_bytes / 1024.0, 1),
         "rows": r_cold.stats.rows_returned,
+        "num_stages": r_cold.stats.num_stages,
+        "num_compiles": r_cold.stats.num_compiles,
+        "temp_dirs_used": r_cold.stats.temp_dirs_used,
         "max_rel_diff": float(f"{diff:.3e}"),
     }
 
 
 def run_scale_factor(sf: int, data_dir: Path, fallback: str, run_fallback: bool) -> Dict[str, Any]:
-    duck_path, warp_dir = ensure_tpch_dataset(sf, data_dir)
+    duck_path, warp_dir, storage_stats = ensure_tpch_dataset(sf, data_dir)
+    print(f"\n=== TPC-H SF{sf}: Storage {json.dumps(storage_stats)} ===", flush=True)
     # Load DuckDB into pure RAM for fair warm in-memory comparison!
-    print(f"\n=== TPC-H SF{sf}: Loading DuckDB in-memory & opening WarpDB mmap tables ===", flush=True)
+    print(f"=== TPC-H SF{sf}: Loading DuckDB in-memory & opening WarpDB v3 mmap tables ===", flush=True)
     dcon = duckdb.connect(":memory:")
     dcon.execute("LOAD tpch;")
     dcon.execute(f"ATTACH '{duck_path}' AS diskdb (READ_ONLY);")
@@ -155,7 +197,7 @@ def run_scale_factor(sf: int, data_dir: Path, fallback: str, run_fallback: bool)
     total_duck_ms = 0.0
     total_ftlc_warm_ms = 0.0
     total_fb_warm_ms = 0.0
-    repeats = 3 if sf == 1 else 2
+    repeats = 3
 
     for qnr in range(1, 23):
         sql = queries[qnr]
@@ -183,21 +225,27 @@ def run_scale_factor(sf: int, data_dir: Path, fallback: str, run_fallback: bool)
         per_query[f"Q{qnr:02d}"] = entry
         fb_str = f" | {fallback}={entry[f'warpdb_{fallback}']['warm_exec_ms']:.2f}ms ({entry[f'speedup_{fallback}_vs_duckdb']:.2f}x)" if run_fallback else ""
         print(
-            f"SF{sf} Q{qnr:02d}: FTLC={ftlc_res['warm_exec_ms']:.2f}ms (compile={ftlc_res['compile_ms']:.1f}ms) "
+            f"SF{sf} Q{qnr:02d}: FTLC={ftlc_res['warm_exec_ms']:.2f}ms (wall={ftlc_res['warm_wall_ms']:.2f}ms, "
+            f"compile={ftlc_res['compile_ms']:.1f}ms, stg={ftlc_res['num_stages']}, cmp={ftlc_res['num_compiles']}, tmp={ftlc_res['temp_dirs_used']}) "
             f"vs DuckDB={d_ms:.2f}ms -> {sp_ftlc:.2f}x{fb_str} [diff={ftlc_res['max_rel_diff']:.1e}]",
             flush=True,
         )
 
     geomean_ftlc = math.exp(sum(math.log(s) for s in speedups_ftlc) / len(speedups_ftlc))
     wins_ftlc = sum(1 for s in speedups_ftlc if s >= 1.0)
+    all_single_compile = all(q["warpdb_ftlc"]["num_compiles"] == 1 and q["warpdb_ftlc"]["temp_dirs_used"] == 0 for q in per_query.values())
+    total_ftlc_wall_ms = sum(q["warpdb_ftlc"]["warm_wall_ms"] for q in per_query.values())
     summary: Dict[str, Any] = {
         "scale_factor": sf,
         "queries_passed": len(per_query),
+        "all_single_binary_fused": all_single_compile,
         "duckdb_total_ms": round(total_duck_ms, 2),
         "warpdb_ftlc_total_warm_ms": round(total_ftlc_warm_ms, 2),
+        "warpdb_ftlc_total_wall_ms": round(total_ftlc_wall_ms, 2),
         "warpdb_ftlc_geomean_speedup": round(geomean_ftlc, 3),
         "warpdb_ftlc_wins_count": wins_ftlc,
         "warpdb_ftlc_median_compile_ms": round(float(statistics.median(ftlc_compiles)), 2),
+        "storage": storage_stats,
     }
     if run_fallback:
         geomean_fb = math.exp(sum(math.log(s) for s in speedups_fb) / len(speedups_fb))
@@ -231,7 +279,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Run Official 22-Query TPC-H SF1 & SF10 Shootout.")
     ap.add_argument("--out", type=str, required=True)
     ap.add_argument("--data-dir", type=str, default="data")
-    ap.add_argument("--scales", type=str, default="1,10")
+    ap.add_argument("--scales", nargs="+", default=["1,10"])
     ap.add_argument("--skip-fallback-sf10", action="store_true")
     args = ap.parse_args()
 
@@ -240,7 +288,11 @@ def main() -> None:
     cli_info = measure_cli()
     print("CLI metrics:", json.dumps(cli_info), flush=True)
 
-    scales = [int(x.strip()) for x in args.scales.split(",") if x.strip()]
+    scales: List[int] = []
+    for tok in args.scales:
+        for x in tok.split(","):
+            if x.strip():
+                scales.append(int(x.strip()))
     results: Dict[str, Any] = {}
     for sf in scales:
         run_fb = not (sf >= 10 and args.skip_fallback_sf10)
@@ -248,7 +300,7 @@ def main() -> None:
         print(f"SF{sf} SUMMARY:", json.dumps(results[f"sf{sf}"]["summary"]), flush=True)
 
     payload = {
-        "version": "0.3.0",
+        "version": "0.4.0",
         "platform": platform.system(),
         "machine": platform.machine(),
         "cpu_count": os.cpu_count(),

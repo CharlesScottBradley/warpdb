@@ -1211,7 +1211,7 @@ void write_result_to_parquet(const ResultTable& rt, const std::string& parquet_p
         fm.write_i64_field(rgl, 3, rt.num_rows);
         fm.write_stop();
     }
-    fm.write_string_field(flast, 6, "WarpDB 0.3.1");
+    fm.write_string_field(flast, 6, "WarpDB 0.4.0");
     fm.write_stop();
 
     std::fwrite(fm.buf.data(), 1, fm.buf.size(), f);

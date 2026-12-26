@@ -122,7 +122,7 @@ def main() -> None:
     dcon7.close()
 
     payload = {
-        "version": "0.3.0",
+        "version": "0.4.0",
         "platform": platform.system(),
         "machine": platform.machine(),
         "cpu_count": os.cpu_count(),

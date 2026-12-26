@@ -117,6 +117,35 @@ int32_t warpdb_write_german_col64(
     int64_t row_group_size,
     char** out_zones_json);
 
+// Parallel pure-C++23 LZ4 block string encoders/decoder for .warpdb v3 STR_LZ4
+int32_t warpdb_write_str_lz4_col(
+    int64_t n_rows,
+    const int32_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    int64_t row_group_size,
+    char** out_zones_json);
+
+int32_t warpdb_write_str_lz4_col64(
+    int64_t n_rows,
+    const int64_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    int64_t row_group_size,
+    char** out_zones_json);
+
+int32_t warpdb_read_str_lz4_col(
+    const char* data_path,
+    int64_t n_rows,
+    int64_t row_group_size,
+    int64_t** out_offsets,
+    char** out_bytes,
+    int64_t* out_nbytes);
+
+void warpdb_free_buf(void* p);
+
 const char* warpdb_last_error(void);
 const char* warpdb_last_diagnostics_json(void);
 void warpdb_free_string(char* s);

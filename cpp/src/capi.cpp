@@ -63,6 +63,9 @@ std::string build_stats_json(const warpdb::ExecStats& st) {
         << ",\"row_groups_total\":" << st.row_groups_total
         << ",\"row_groups_scanned\":" << st.row_groups_scanned
         << ",\"row_groups_pruned\":" << st.row_groups_pruned
+        << ",\"num_stages\":" << st.num_stages
+        << ",\"num_compiles\":" << st.num_compiles
+        << ",\"temp_dirs_used\":" << st.temp_dirs_used
         << ",\"use_radix_agg\":" << (st.use_radix_agg ? "true" : "false")
         << ",\"facts\":" << (st.facts_json.empty() ? "null" : st.facts_json)
         << "}";
@@ -589,6 +592,92 @@ int32_t warpdb_write_german_col64(
     int64_t row_group_size,
     char** out_zones_json) {
     return encode_german_col_impl<int64_t>(n_rows, offsets, bytes, valid, data_path, blob_path, row_group_size, out_zones_json);
+}
+
+static std::string serialize_gs_zones_json(const std::vector<warpdb::ZoneMap>& zones) {
+    std::ostringstream zos;
+    zos << "[";
+    for (size_t g = 0; g < zones.size(); ++g) {
+        if (g) zos << ",";
+        const auto& zm = zones[g];
+        if (!zm.has_bounds) zos << "[null,null," << zm.null_count << "]";
+        else zos << "[" << zm.min_prefix << "," << zm.max_prefix << "," << zm.null_count << "]";
+    }
+    zos << "]";
+    return zos.str();
+}
+
+int32_t warpdb_write_str_lz4_col(
+    int64_t n_rows,
+    const int32_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    int64_t row_group_size,
+    char** out_zones_json) {
+    try {
+        clear_error();
+        auto zones = warpdb::write_str_lz4_from_offsets32(n_rows, offsets, bytes, valid, data_path ? data_path : "", row_group_size);
+        if (out_zones_json) *out_zones_json = dup_cstr(serialize_gs_zones_json(zones));
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_write_str_lz4_col64(
+    int64_t n_rows,
+    const int64_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    int64_t row_group_size,
+    char** out_zones_json) {
+    try {
+        clear_error();
+        auto zones = warpdb::write_str_lz4_from_offsets64(n_rows, offsets, bytes, valid, data_path ? data_path : "", row_group_size);
+        if (out_zones_json) *out_zones_json = dup_cstr(serialize_gs_zones_json(zones));
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_read_str_lz4_col(
+    const char* data_path,
+    int64_t n_rows,
+    int64_t row_group_size,
+    int64_t** out_offsets,
+    char** out_bytes,
+    int64_t* out_nbytes) {
+    try {
+        clear_error();
+        std::vector<int64_t> offs;
+        std::vector<char> chars;
+        warpdb::read_str_lz4_to_offsets64(data_path ? data_path : "", n_rows, row_group_size, offs, chars);
+        int64_t* ob = static_cast<int64_t*>(std::malloc(offs.size() * sizeof(int64_t)));
+        char* cb = static_cast<char*>(std::malloc(std::max<size_t>(1, chars.size())));
+        if (!ob || !cb) {
+            std::free(ob);
+            std::free(cb);
+            throw std::bad_alloc();
+        }
+        if (!offs.empty()) std::memcpy(ob, offs.data(), offs.size() * sizeof(int64_t));
+        if (!chars.empty()) std::memcpy(cb, chars.data(), chars.size());
+        *out_offsets = ob;
+        *out_bytes = cb;
+        *out_nbytes = static_cast<int64_t>(chars.size());
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+void warpdb_free_buf(void* p) {
+    std::free(p);
 }
 
 const char* warpdb_last_error(void) {

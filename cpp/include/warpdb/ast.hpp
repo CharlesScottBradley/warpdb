@@ -62,6 +62,7 @@ struct ExprAst {
         Case,
         Extract,
         FuncCall,
+        StageScalar,
     };
 
     int64_t ival = 0;

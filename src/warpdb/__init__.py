@@ -6,7 +6,7 @@ from .runtime import Connection, ExecutionStats, PlanSummary, QueryResult, conne
 from .storage import ROW_GROUP_SIZE, TableHandle, ingest_object, open_table, write_arrow_table, write_numpy_columns
 from .types import ColumnMeta, WarpType
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 __all__ = [
     "ROW_GROUP_SIZE",
