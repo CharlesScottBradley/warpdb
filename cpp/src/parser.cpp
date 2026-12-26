@@ -38,6 +38,8 @@ enum class TokKind {
     Ge,
     Concat,     // ||
     DoubleColon,// ::
+    Arrow,      // ->
+    DoubleArrow,// ->>
 };
 
 struct Token {
@@ -67,7 +69,13 @@ public:
             if (c == ';') { adv(); toks.push_back({TokKind::Semicolon, ";", ";", ln, cl}); continue; }
             if (c == '*') { adv(); toks.push_back({TokKind::Star, "*", "*", ln, cl}); continue; }
             if (c == '+') { adv(); toks.push_back({TokKind::Plus, "+", "+", ln, cl}); continue; }
-            if (c == '-') { adv(); toks.push_back({TokKind::Minus, "-", "-", ln, cl}); continue; }
+            if (c == '-') {
+                if (peek(1) == '>') {
+                    if (peek(2) == '>') { adv(); adv(); adv(); toks.push_back({TokKind::DoubleArrow, "->>", "->>", ln, cl}); continue; }
+                    adv(); adv(); toks.push_back({TokKind::Arrow, "->", "->", ln, cl}); continue;
+                }
+                adv(); toks.push_back({TokKind::Minus, "-", "-", ln, cl}); continue;
+            }
             if (c == '/') { adv(); toks.push_back({TokKind::Slash, "/", "/", ln, cl}); continue; }
             if (c == '%') { adv(); toks.push_back({TokKind::Percent, "%", "%", ln, cl}); continue; }
             if (c == '=') { adv(); toks.push_back({TokKind::Eq, "=", "=", ln, cl}); continue; }
@@ -338,14 +346,14 @@ private:
     }
 
     static bool is_clause_keyword(const std::string& u) {
-        return u == "FROM" || u == "WHERE" || u == "GROUP" || u == "HAVING" || u == "ORDER" ||
-               u == "LIMIT" || u == "OFFSET" || u == "JOIN" || u == "INNER" || u == "LEFT" ||
-               u == "RIGHT" || u == "FULL" || u == "SEMI" || u == "ANTI" || u == "CROSS" ||
-               u == "ASOF" || u == "ON" || u == "UNION" || u == "INTERSECT" || u == "EXCEPT" ||
-               u == "SET" || u == "VALUES" || u == "INTO" || u == "WHEN" || u == "THEN" ||
-               u == "ELSE" || u == "END" || u == "OVER" || u == "PARTITION" || u == "ROWS" ||
-               u == "RANGE" || u == "BETWEEN" || u == "AND" || u == "OR" || u == "ASC" || u == "DESC" ||
-               u == "NULLS";
+        return u == "FROM" || u == "WHERE" || u == "GROUP" || u == "HAVING" || u == "QUALIFY" ||
+               u == "ORDER" || u == "LIMIT" || u == "OFFSET" || u == "JOIN" || u == "INNER" ||
+               u == "LEFT" || u == "RIGHT" || u == "FULL" || u == "SEMI" || u == "ANTI" ||
+               u == "CROSS" || u == "ASOF" || u == "ON" || u == "USING" || u == "UNION" ||
+               u == "INTERSECT" || u == "EXCEPT" || u == "SET" || u == "VALUES" || u == "INTO" ||
+               u == "WHEN" || u == "THEN" || u == "ELSE" || u == "END" || u == "OVER" ||
+               u == "PARTITION" || u == "ROWS" || u == "RANGE" || u == "BETWEEN" || u == "AND" ||
+               u == "OR" || u == "ASC" || u == "DESC" || u == "NULLS" || u == "EXCLUDE" || u == "WITHIN";
     }
 
     std::string parse_ident_name() {
@@ -439,6 +447,9 @@ private:
         std::string lp = to_lower(c.path);
         if (lp.size() >= 8 && lp.substr(lp.size() - 8) == ".parquet") c.format = "parquet";
         else if (lp.size() >= 4 && lp.substr(lp.size() - 4) == ".csv") c.format = "csv";
+        else if ((lp.size() >= 6 && lp.substr(lp.size() - 6) == ".jsonl") ||
+                 (lp.size() >= 7 && lp.substr(lp.size() - 7) == ".ndjson") ||
+                 (lp.size() >= 5 && lp.substr(lp.size() - 5) == ".json")) c.format = "json";
         else c.format = "csv";
         if (match(TokKind::LParen)) {
             while (!check(TokKind::RParen) && !check(TokKind::Eof)) {
@@ -476,6 +487,74 @@ private:
                 if (!match(TokKind::Comma)) break;
             }
         }
+        if (check_kw("PIVOT")) {
+            next();
+            PivotAst pv;
+            pv.source = parse_table_source();
+            expect_kw("ON");
+            pv.on_expr = parse_additive();
+            if (match_kw("IN")) {
+                expect(TokKind::LParen, "'('");
+                for (;;) {
+                    pv.in_values.push_back(parse_expr());
+                    if (!match(TokKind::Comma)) break;
+                }
+                expect(TokKind::RParen, "')'");
+            }
+            expect_kw("USING");
+            for (;;) {
+                SelectItemAst it;
+                it.expr = parse_expr();
+                it.alias = parse_optional_alias();
+                pv.using_aggs.push_back(std::move(it));
+                if (!match(TokKind::Comma)) break;
+            }
+            if (match_kw("GROUP")) {
+                expect_kw("BY");
+                for (;;) {
+                    pv.group_by.push_back(parse_expr());
+                    if (!match(TokKind::Comma)) break;
+                }
+            }
+            if (match_kw("ORDER")) {
+                expect_kw("BY");
+                q->outer_order_by = parse_order_list();
+            }
+            if (match_kw("LIMIT")) {
+                if (!check(TokKind::IntLit)) err("Expected integer after LIMIT");
+                q->outer_limit = std::strtoll(next().text.c_str(), nullptr, 10);
+            }
+            q->pivot = std::move(pv);
+            return q;
+        }
+        if (check_kw("UNPIVOT")) {
+            next();
+            UnpivotAst up;
+            up.source = parse_table_source();
+            expect_kw("ON");
+            for (;;) {
+                up.on_cols.push_back(parse_ident_name());
+                if (!match(TokKind::Comma)) break;
+            }
+            expect_kw("INTO");
+            expect_kw("NAME");
+            up.name_col = parse_ident_name();
+            if (match_kw("VALUE") || match_kw("VALUES")) {
+                up.value_col = parse_ident_name();
+            } else {
+                err("Expected VALUE after UNPIVOT ... INTO NAME <col>");
+            }
+            if (match_kw("ORDER")) {
+                expect_kw("BY");
+                q->outer_order_by = parse_order_list();
+            }
+            if (match_kw("LIMIT")) {
+                if (!check(TokKind::IntLit)) err("Expected integer after LIMIT");
+                q->outer_limit = std::strtoll(next().text.c_str(), nullptr, 10);
+            }
+            q->unpivot = std::move(up);
+            return q;
+        }
         q->branches.push_back(parse_select());
         for (;;) {
             if (match_kw("UNION")) {
@@ -510,7 +589,10 @@ private:
     static std::string infer_file_format(const std::string& p) {
         std::string lp = to_lower(p);
         if (lp.size() >= 8 && lp.substr(lp.size() - 8) == ".parquet") return "parquet";
-        if (lp.size() >= 4 && lp.substr(lp.size() - 4) == ".pq") return "parquet";
+        if (lp.size() >= 3 && lp.substr(lp.size() - 3) == ".pq") return "parquet";
+        if ((lp.size() >= 6 && lp.substr(lp.size() - 6) == ".jsonl") ||
+            (lp.size() >= 7 && lp.substr(lp.size() - 7) == ".ndjson") ||
+            (lp.size() >= 5 && lp.substr(lp.size() - 5) == ".json")) return "json";
         return "csv";
     }
 
@@ -547,12 +629,16 @@ private:
             if (ts.alias.empty()) ts.alias = file_stem_alias(ts.file_path);
             return ts;
         }
-        if ((check_kw("READ_PARQUET") || check_kw("READ_CSV") || check_kw("READ_CSV_AUTO")) && cur(1).kind == TokKind::LParen) {
+        if ((check_kw("READ_PARQUET") || check_kw("READ_CSV") || check_kw("READ_CSV_AUTO") ||
+             check_kw("READ_JSON") || check_kw("READ_NDJSON") || check_kw("READ_JSON_AUTO") || check_kw("READ_NDJSON_AUTO")) &&
+            cur(1).kind == TokKind::LParen) {
             std::string fn = next().upper;
             expect(TokKind::LParen, "'('");
             if (!check(TokKind::StrLit)) err("Expected file path string inside " + fn + "(...)");
             ts.file_path = next().text;
-            ts.file_format = (fn == "READ_PARQUET") ? "parquet" : "csv";
+            if (fn == "READ_PARQUET") ts.file_format = "parquet";
+            else if (fn == "READ_JSON" || fn == "READ_NDJSON" || fn == "READ_JSON_AUTO" || fn == "READ_NDJSON_AUTO") ts.file_format = "json";
+            else ts.file_format = "csv";
             while (!check(TokKind::RParen) && !check(TokKind::Eof)) next();
             expect(TokKind::RParen, "')'");
             ts.alias = parse_optional_alias();
@@ -641,8 +727,15 @@ private:
                 j.right = parse_table_source();
                 if (match_kw("ON")) {
                     j.on_expr = parse_expr();
+                } else if (match_kw("USING")) {
+                    expect(TokKind::LParen, "'('");
+                    for (;;) {
+                        j.using_cols.push_back(parse_ident_name());
+                        if (!match(TokKind::Comma)) break;
+                    }
+                    expect(TokKind::RParen, "')'");
                 } else if (jtype != "CROSS" && jtype != "COMMA") {
-                    err("Expected ON clause for " + jtype + " JOIN");
+                    err("Expected ON or USING clause for " + jtype + " JOIN");
                 }
                 s->joins.push_back(std::move(j));
             }
@@ -653,17 +746,105 @@ private:
         }
         if (match_kw("GROUP")) {
             expect_kw("BY");
-            for (;;) {
-                s->group_by.push_back(parse_expr());
-                if (!match(TokKind::Comma)) break;
+            if (match_kw("ALL")) {
+                s->group_by_all = true;
+            } else {
+                std::vector<std::vector<ExprAstPtr>> gsets = {{}};
+                bool used_sets = false;
+                for (;;) {
+                    if (match_kw("ROLLUP")) {
+                        used_sets = true;
+                        expect(TokKind::LParen, "'('");
+                        std::vector<ExprAstPtr> cols;
+                        if (!check(TokKind::RParen)) {
+                            for (;;) { cols.push_back(parse_expr()); if (!match(TokKind::Comma)) break; }
+                        }
+                        expect(TokKind::RParen, "')'");
+                        std::vector<std::vector<ExprAstPtr>> next_gs;
+                        for (const auto& base : gsets) {
+                            for (size_t k = cols.size() + 1; k-- > 0;) {
+                                auto cur_s = base;
+                                for (size_t j = 0; j < k; ++j) cur_s.push_back(cols[j]);
+                                next_gs.push_back(std::move(cur_s));
+                            }
+                        }
+                        gsets = std::move(next_gs);
+                    } else if (match_kw("CUBE")) {
+                        used_sets = true;
+                        expect(TokKind::LParen, "'('");
+                        std::vector<ExprAstPtr> cols;
+                        if (!check(TokKind::RParen)) {
+                            for (;;) { cols.push_back(parse_expr()); if (!match(TokKind::Comma)) break; }
+                        }
+                        expect(TokKind::RParen, "')'");
+                        size_t n_masks = 1ULL << std::min<size_t>(cols.size(), 10);
+                        std::vector<std::vector<ExprAstPtr>> next_gs;
+                        for (const auto& base : gsets) {
+                            for (size_t mask = n_masks; mask-- > 0;) {
+                                auto cur_s = base;
+                                for (size_t j = 0; j < cols.size(); ++j) {
+                                    if (mask & (1ULL << j)) cur_s.push_back(cols[j]);
+                                }
+                                next_gs.push_back(std::move(cur_s));
+                            }
+                        }
+                        gsets = std::move(next_gs);
+                    } else if (check_kw("GROUPING") && check_kw("SETS", 1)) {
+                        used_sets = true;
+                        next(); next();
+                        expect(TokKind::LParen, "'('");
+                        std::vector<std::vector<ExprAstPtr>> local_sets;
+                        for (;;) {
+                            std::vector<ExprAstPtr> ls;
+                            if (match(TokKind::LParen)) {
+                                if (!check(TokKind::RParen)) {
+                                    for (;;) { ls.push_back(parse_expr()); if (!match(TokKind::Comma)) break; }
+                                }
+                                expect(TokKind::RParen, "')'");
+                            } else {
+                                ls.push_back(parse_expr());
+                            }
+                            local_sets.push_back(std::move(ls));
+                            if (!match(TokKind::Comma)) break;
+                        }
+                        expect(TokKind::RParen, "')'");
+                        std::vector<std::vector<ExprAstPtr>> next_gs;
+                        for (const auto& base : gsets) {
+                            for (const auto& ls : local_sets) {
+                                auto cur_s = base;
+                                cur_s.insert(cur_s.end(), ls.begin(), ls.end());
+                                next_gs.push_back(std::move(cur_s));
+                            }
+                        }
+                        gsets = std::move(next_gs);
+                    } else {
+                        auto ge = parse_expr();
+                        for (auto& gs : gsets) gs.push_back(ge);
+                    }
+                    if (!match(TokKind::Comma)) break;
+                }
+                if (used_sets) {
+                    s->grouping_sets = std::move(gsets);
+                } else if (!gsets.empty()) {
+                    s->group_by = std::move(gsets[0]);
+                }
             }
         }
         if (match_kw("HAVING")) {
             s->having_expr = parse_expr();
         }
+        if (match_kw("QUALIFY")) {
+            s->qualify_expr = parse_expr();
+        }
         if (match_kw("ORDER")) {
             expect_kw("BY");
-            s->order_by = parse_order_list();
+            if (match_kw("ALL")) {
+                s->order_by_all = true;
+                if (match_kw("DESC")) s->order_by_all_desc = true;
+                else match_kw("ASC");
+            } else {
+                s->order_by = parse_order_list();
+            }
         }
         if (match_kw("LIMIT")) {
             if (!check(TokKind::IntLit)) err("Expected integer after LIMIT");
@@ -902,12 +1083,24 @@ private:
 
     ExprAstPtr parse_postfix() {
         auto e = parse_primary();
-        while (match(TokKind::DoubleColon)) {
-            auto c = std::make_shared<ExprAst>();
-            c->kind = ExprAst::Kind::Cast;
-            c->left = e;
-            c->sval = parse_type_name(&c->cast_precision, &c->cast_scale);
-            e = c;
+        for (;;) {
+            if (match(TokKind::DoubleColon)) {
+                auto c = std::make_shared<ExprAst>();
+                c->kind = ExprAst::Kind::Cast;
+                c->left = e;
+                c->sval = parse_type_name(&c->cast_precision, &c->cast_scale);
+                e = c;
+            } else if (match(TokKind::Arrow) || match(TokKind::DoubleArrow)) {
+                bool is_str = (toks_[i_ - 1].kind == TokKind::DoubleArrow);
+                auto rhs = parse_primary();
+                auto fn = std::make_shared<ExprAst>();
+                fn->kind = ExprAst::Kind::FuncCall;
+                fn->sval = is_str ? "JSON_EXTRACT_STRING" : "JSON_EXTRACT";
+                fn->args = {e, rhs};
+                e = fn;
+            } else {
+                break;
+            }
         }
         return e;
     }
@@ -961,10 +1154,36 @@ private:
         err("Invalid window frame bound");
     }
 
+    void parse_star_modifiers(const ExprAstPtr& st) {
+        for (;;) {
+            if (match_kw("EXCLUDE")) {
+                expect(TokKind::LParen, "'('");
+                for (;;) {
+                    st->star_exclude.push_back(parse_ident_name());
+                    if (!match(TokKind::Comma)) break;
+                }
+                expect(TokKind::RParen, "')'");
+            } else if (match_kw("REPLACE")) {
+                expect(TokKind::LParen, "'('");
+                for (;;) {
+                    auto re = parse_expr();
+                    expect_kw("AS");
+                    std::string cn = parse_ident_name();
+                    st->star_replace.emplace_back(std::move(re), std::move(cn));
+                    if (!match(TokKind::Comma)) break;
+                }
+                expect(TokKind::RParen, "')'");
+            } else {
+                break;
+            }
+        }
+    }
+
     ExprAstPtr parse_primary() {
         if (match(TokKind::Star)) {
             auto n = std::make_shared<ExprAst>();
             n->kind = ExprAst::Kind::Star;
+            parse_star_modifiers(n);
             return n;
         }
         if (check(TokKind::IntLit)) {
@@ -1069,7 +1288,9 @@ private:
             n->sval = unit; // MICROSECOND, MILLISECOND, SECOND, MINUTE, HOUR, DAY, WEEK, MONTH, YEAR
             return n;
         }
-        if (match_kw("CAST")) {
+        if (match_kw("CAST") || check_kw("TRY_CAST")) {
+            bool is_try = false;
+            if (toks_[i_ - 1].upper != "CAST") { is_try = true; next(); }
             expect(TokKind::LParen, "'('");
             auto arg = parse_expr();
             expect_kw("AS");
@@ -1082,6 +1303,7 @@ private:
             n->sval = tname;
             n->cast_precision = prec;
             n->cast_scale = scale;
+            n->bval = is_try;
             return n;
         }
         if (match_kw("EXTRACT")) {
@@ -1160,6 +1382,25 @@ private:
                     }
                 }
                 expect(TokKind::RParen, "')'");
+                // Ordered-set aggregate: PERCENTILE_CONT(p) WITHIN GROUP (ORDER BY x)
+                if (check_kw("WITHIN") && check_kw("GROUP", 1)) {
+                    next(); next();
+                    expect(TokKind::LParen, "'('");
+                    expect_kw("ORDER");
+                    expect_kw("BY");
+                    auto oe = parse_expr();
+                    match_kw("ASC") || match_kw("DESC");
+                    expect(TokKind::RParen, "')'");
+                    fn->args.push_back(oe);
+                }
+                // Aggregate FILTER (WHERE pred)
+                if (check_kw("FILTER") && cur(1).kind == TokKind::LParen) {
+                    next();
+                    expect(TokKind::LParen, "'('");
+                    expect_kw("WHERE");
+                    fn->filter_expr = parse_expr();
+                    expect(TokKind::RParen, "')'");
+                }
                 if (check_kw("OVER")) {
                     fn->window = parse_window_spec();
                 }
@@ -1170,6 +1411,7 @@ private:
                     auto st = std::make_shared<ExprAst>();
                     st->kind = ExprAst::Kind::Star;
                     st->table_name = name;
+                    parse_star_modifiers(st);
                     return st;
                 }
                 auto col = std::make_shared<ExprAst>();
@@ -1177,6 +1419,13 @@ private:
                 col->table_name = name;
                 col->sval = parse_ident_name();
                 return col;
+            }
+            std::string un = to_upper(name);
+            if (un == "CURRENT_DATE" || un == "CURRENT_TIMESTAMP") {
+                auto fn = std::make_shared<ExprAst>();
+                fn->kind = ExprAst::Kind::FuncCall;
+                fn->sval = un;
+                return fn;
             }
             auto col = std::make_shared<ExprAst>();
             col->kind = ExprAst::Kind::Column;

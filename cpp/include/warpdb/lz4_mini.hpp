@@ -164,4 +164,50 @@ inline bool lz4_decompress_block(const uint8_t* src, size_t src_len, uint8_t* ds
     return op == dst_len;
 }
 
+inline bool lz4_decompress_prefix(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_cap, size_t stop_bytes) {
+    size_t ip = 0;
+    size_t op = 0;
+    while (ip < src_len && op < stop_bytes) {
+        uint8_t tok = src[ip++];
+        size_t lit_len = static_cast<size_t>(tok >> 4);
+        if (lit_len == 15) {
+            uint8_t s = 0;
+            do {
+                if (ip >= src_len) return false;
+                s = src[ip++];
+                lit_len += s;
+            } while (s == 255);
+        }
+        if (ip + lit_len > src_len) return false;
+        size_t take_lit = (op + lit_len <= dst_cap) ? lit_len : (dst_cap > op ? dst_cap - op : 0);
+        if (take_lit > 0) std::memcpy(dst + op, src + ip, take_lit);
+        ip += lit_len;
+        op += take_lit;
+        if (op >= stop_bytes || ip >= src_len) break;
+        if (ip + 2 > src_len) return false;
+        uint16_t off = static_cast<uint16_t>(src[ip]) | (static_cast<uint16_t>(src[ip + 1]) << 8);
+        ip += 2;
+        if (off == 0 || off > op) return false;
+        size_t match_len = static_cast<size_t>(tok & 0x0FU) + 4;
+        if ((tok & 0x0FU) == 15) {
+            uint8_t s = 0;
+            do {
+                if (ip >= src_len) return false;
+                s = src[ip++];
+                match_len += s;
+            } while (s == 255);
+        }
+        size_t take_m = (op + match_len <= dst_cap) ? match_len : (dst_cap > op ? dst_cap - op : 0);
+        size_t mpos = op - off;
+        if (off >= take_m) {
+            if (take_m > 0) std::memcpy(dst + op, dst + mpos, take_m);
+            op += take_m;
+        } else {
+            for (size_t k = 0; k < take_m; ++k) dst[op + k] = dst[mpos + k];
+            op += take_m;
+        }
+    }
+    return op >= stop_bytes;
+}
+
 }  // namespace warpdb

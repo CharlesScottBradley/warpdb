@@ -14,10 +14,12 @@ std::string Codegen::generate() {
     return out_.str();
 }
 
-std::string Codegen::generate_preamble_only(bool u_gs, bool u_date, bool u_lz4) {
+std::string Codegen::generate_preamble_only(bool u_gs, bool u_date, bool u_lz4, bool u_json, bool u_regex) {
     uses_gs_ = u_gs;
     uses_date_ = u_date;
     uses_str_lz4_ = u_lz4;
+    uses_json_ = u_json;
+    uses_regex_ = u_regex;
     emit_headers_and_runtime();
     return out_.str();
 }
@@ -30,7 +32,9 @@ void Codegen::init_streaming_lz4_cols() {
             if (cm.phys_encoding != PhysEncoding::STR_LZ4) continue;
             bool escapes = false;
             for (const auto& gk : p_.group_keys) if (expr_refs_col(std::get<1>(gk), 0, cm.index)) escapes = true;
-            for (const auto& ag : p_.aggregates) if (expr_refs_col(ag.arg, 0, cm.index)) escapes = true;
+            for (const auto& ag : p_.aggregates) {
+                if (expr_refs_col(ag.arg, 0, cm.index) || expr_refs_col(ag.arg2, 0, cm.index) || expr_refs_col(ag.filter, 0, cm.index)) escapes = true;
+            }
             for (const auto& oc : p_.outputs) if (expr_refs_col(oc.expr, 0, cm.index)) escapes = true;
             if (expr_refs_col(p_.having, 0, cm.index)) escapes = true;
             for (const auto& js : p_.joins) {
@@ -57,7 +61,9 @@ void Codegen::init_streaming_lz4_cols() {
                 bool escapes = false;
                 if (expr_refs_col(p_.probe_filter, slot, cm.index) || expr_refs_col(p_.post_join_filter, slot, cm.index) || expr_refs_col(p_.having, slot, cm.index)) escapes = true;
                 for (const auto& gk : p_.group_keys) if (expr_refs_col(std::get<1>(gk), slot, cm.index)) escapes = true;
-                for (const auto& ag : p_.aggregates) if (expr_refs_col(ag.arg, slot, cm.index)) escapes = true;
+                for (const auto& ag : p_.aggregates) {
+                    if (expr_refs_col(ag.arg, slot, cm.index) || expr_refs_col(ag.arg2, slot, cm.index) || expr_refs_col(ag.filter, slot, cm.index)) escapes = true;
+                }
                 for (const auto& oc : p_.outputs) if (expr_refs_col(oc.expr, slot, cm.index)) escapes = true;
                 for (const auto& ws : p_.windows) {
                     if (expr_refs_col(ws.arg, slot, cm.index) || expr_refs_col(ws.default_expr, slot, cm.index)) escapes = true;
@@ -90,7 +96,9 @@ void Codegen::init_streaming_lz4_cols() {
                 bool used_elsewhere = false;
                 if (expr_refs_col(p_.probe_filter, slot, cm.index) || expr_refs_col(p_.post_join_filter, slot, cm.index) || expr_refs_col(p_.having, slot, cm.index)) used_elsewhere = true;
                 for (const auto& gk : p_.group_keys) if (expr_refs_col(std::get<1>(gk), slot, cm.index)) used_elsewhere = true;
-                for (const auto& ag : p_.aggregates) if (expr_refs_col(ag.arg, slot, cm.index)) used_elsewhere = true;
+                for (const auto& ag : p_.aggregates) {
+                    if (expr_refs_col(ag.arg, slot, cm.index) || expr_refs_col(ag.arg2, slot, cm.index) || expr_refs_col(ag.filter, slot, cm.index)) used_elsewhere = true;
+                }
                 for (const auto& oj : p_.joins) {
                     for (const auto& pk : oj.probe_keys) if (expr_refs_col(pk, slot, cm.index)) used_elsewhere = true;
                     for (const auto& bk : oj.build_keys) if (expr_refs_col(bk, slot, cm.index)) used_elsewhere = true;
@@ -346,6 +354,14 @@ static inline int64_t warp_floor_div(int64_t a, int64_t b) {
     int64_t q = a / b;
     if (a < 0 && (a % b) != 0) --q;
     return q;
+}
+static inline int64_t warp_now_us() {
+    struct timespec ts{};
+    ::clock_gettime(CLOCK_REALTIME, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000LL + static_cast<int64_t>(ts.tv_nsec / 1000);
+}
+static inline int32_t warp_current_date() {
+    return warp_ts_days(warp_now_us());
 }
 )";
     }
@@ -622,6 +638,439 @@ for (uint32_t i = 0; i < g.len; ++i) {
     if ((static_cast<uint8_t>(s[i]) & 0xC0U) != 0x80U) ++cnt;
 }
 return cnt;
+}
+static inline int32_t gs_strpos(const GSView& h, const GSView& n) {
+    if (n.len == 0) return 1;
+    if (h.len < n.len) return 0;
+    char th[12], tn[12];
+    const char* hp = gs_bytes(h, th);
+    const char* np = gs_bytes(n, tn);
+    const char* p = warp_memmem(hp, h.len, np, n.len);
+    return p ? static_cast<int32_t>(p - hp + 1) : 0;
+}
+static inline GSView gs_replace(const GSView& s, const GSView& from, const GSView& to) {
+    if (from.len == 0 || s.len < from.len) return s;
+    char ts[12], tf[12], tt[12];
+    const char* sp = gs_bytes(s, ts);
+    const char* fp = gs_bytes(from, tf);
+    const char* tp = gs_bytes(to, tt);
+    std::vector<char> out;
+    out.reserve(s.len);
+    size_t pos = 0;
+    while (pos < s.len) {
+        const char* hit = warp_memmem(sp + pos, s.len - pos, fp, from.len);
+        if (!hit) { out.insert(out.end(), sp + pos, sp + s.len); break; }
+        out.insert(out.end(), sp + pos, hit);
+        out.insert(out.end(), tp, tp + to.len);
+        pos = static_cast<size_t>((hit - sp) + from.len);
+    }
+    return gs_make_owned(out.data(), static_cast<uint32_t>(out.size()));
+}
+static inline GSView gs_split_part(const GSView& s, const GSView& delim, int32_t idx1) {
+    if (idx1 <= 0) return GSView{};
+    char ts[12], td[12];
+    const char* sp = gs_bytes(s, ts);
+    const char* dp = gs_bytes(delim, td);
+    if (delim.len == 0) return (idx1 == 1) ? s : GSView{};
+    size_t pos = 0;
+    int32_t cur = 1;
+    for (;;) {
+        const char* hit = (pos <= s.len) ? warp_memmem(sp + pos, s.len - pos, dp, delim.len) : nullptr;
+        size_t seg_end = hit ? static_cast<size_t>(hit - sp) : s.len;
+        if (cur == idx1) return gs_make_owned(sp + pos, static_cast<uint32_t>(seg_end - pos));
+        if (!hit) return GSView{};
+        pos = seg_end + delim.len;
+        ++cur;
+    }
+}
+static inline GSView gs_left(const GSView& s, int32_t n) {
+    int64_t take = (n < 0) ? (static_cast<int64_t>(s.len) + n) : static_cast<int64_t>(n);
+    if (take <= 0) return GSView{};
+    if (take >= static_cast<int64_t>(s.len)) return s;
+    char ts[12]; const char* sp = gs_bytes(s, ts);
+    return gs_make_owned(sp, static_cast<uint32_t>(take));
+}
+static inline GSView gs_right(const GSView& s, int32_t n) {
+    int64_t take = (n < 0) ? (static_cast<int64_t>(s.len) + n) : static_cast<int64_t>(n);
+    if (take <= 0) return GSView{};
+    if (take >= static_cast<int64_t>(s.len)) return s;
+    char ts[12]; const char* sp = gs_bytes(s, ts);
+    return gs_make_owned(sp + (s.len - static_cast<uint32_t>(take)), static_cast<uint32_t>(take));
+}
+static inline GSView gs_lpad(const GSView& s, int32_t target, const GSView& pad) {
+    if (target <= 0) return GSView{};
+    uint32_t tlen = static_cast<uint32_t>(target);
+    char ts[12], tp[12];
+    const char* sp = gs_bytes(s, ts);
+    if (s.len >= tlen) return gs_make_owned(sp, tlen);
+    if (pad.len == 0) return s;
+    const char* pp = gs_bytes(pad, tp);
+    uint32_t need = tlen - s.len;
+    char* out = (tlen <= 12) ? nullptr : g_str_arena.alloc(tlen);
+    char loc[12]; char* dst = out ? out : loc;
+    for (uint32_t i = 0; i < need; ++i) dst[i] = pp[i % pad.len];
+    std::memcpy(dst + need, sp, s.len);
+    return gs_lit(dst, tlen);
+}
+static inline GSView gs_rpad(const GSView& s, int32_t target, const GSView& pad) {
+    if (target <= 0) return GSView{};
+    uint32_t tlen = static_cast<uint32_t>(target);
+    char ts[12], tp[12];
+    const char* sp = gs_bytes(s, ts);
+    if (s.len >= tlen) return gs_make_owned(sp, tlen);
+    if (pad.len == 0) return s;
+    const char* pp = gs_bytes(pad, tp);
+    char* out = (tlen <= 12) ? nullptr : g_str_arena.alloc(tlen);
+    char loc[12]; char* dst = out ? out : loc;
+    std::memcpy(dst, sp, s.len);
+    for (uint32_t i = 0; i < tlen - s.len; ++i) dst[s.len + i] = pp[i % pad.len];
+    return gs_lit(dst, tlen);
+}
+static inline int64_t warp_try_parse_i64(const GSView& g, bool& ok) {
+    if (g.len == 0) { ok = false; return 0; }
+    char tb[12]; const char* p = gs_bytes(g, tb);
+    char buf[128]; size_t n = (g.len < 127) ? g.len : 127;
+    std::memcpy(buf, p, n); buf[n] = '\0';
+    char* ep = nullptr;
+    long long v = std::strtoll(buf, &ep, 10);
+    while (ep && (*ep == ' ' || *ep == '\t')) ++ep;
+    if (ep != buf && ep && *ep == '\0') {
+        ok = true;
+        return static_cast<int64_t>(v);
+    }
+    ep = nullptr;
+    double dv = std::strtod(buf, &ep);
+    while (ep && (*ep == ' ' || *ep == '\t')) ++ep;
+    if (ep == buf || (ep && *ep != '\0') || !std::isfinite(dv) ||
+        dv < -9223372036854775808.0 || dv >= 9223372036854775808.0) {
+        ok = false;
+        return 0;
+    }
+    ok = true;
+    return static_cast<int64_t>(std::llround(dv));
+}
+static inline double warp_try_parse_f64(const GSView& g, bool& ok) {
+    if (g.len == 0) { ok = false; return 0.0; }
+    char tb[12]; const char* p = gs_bytes(g, tb);
+    char buf[128]; size_t n = (g.len < 127) ? g.len : 127;
+    std::memcpy(buf, p, n); buf[n] = '\0';
+    char* ep = nullptr;
+    double v = std::strtod(buf, &ep);
+    while (ep && (*ep == ' ' || *ep == '\t')) ++ep;
+    if (ep == buf || (ep && *ep != '\0') || !std::isfinite(v)) { ok = false; return 0.0; }
+    ok = true;
+    return v;
+}
+static inline uint8_t warp_try_parse_bool(const GSView& g, bool& ok) {
+    char tb[12]; const char* p = gs_bytes(g, tb);
+    size_t lo = 0, hi = g.len;
+    while (lo < hi && std::isspace(static_cast<unsigned char>(p[lo]))) ++lo;
+    while (hi > lo && std::isspace(static_cast<unsigned char>(p[hi - 1]))) --hi;
+    size_t n = hi - lo;
+    auto eqi = [&](const char* lit) {
+        if (std::strlen(lit) != n) return false;
+        for (size_t i = 0; i < n; ++i) if (std::tolower(static_cast<unsigned char>(p[lo + i])) != lit[i]) return false;
+        return true;
+    };
+    if (eqi("true") || eqi("1") || eqi("t") || eqi("yes")) { ok = true; return 1; }
+    if (eqi("false") || eqi("0") || eqi("f") || eqi("no")) { ok = true; return 0; }
+    ok = false; return 0;
+}
+static inline __int128 warp_try_parse_dec128(const GSView& g, int32_t scale, bool& ok) {
+    char tb[12]; const char* p = gs_bytes(g, tb);
+    size_t lo = 0, hi = g.len;
+    while (lo < hi && std::isspace(static_cast<unsigned char>(p[lo]))) ++lo;
+    while (hi > lo && std::isspace(static_cast<unsigned char>(p[hi - 1]))) --hi;
+    if (lo >= hi) { ok = false; return 0; }
+    bool neg = false;
+    if (p[lo] == '-' || p[lo] == '+') { neg = (p[lo] == '-'); ++lo; }
+    unsigned __int128 acc = 0; bool seen_dot = false; int32_t frac = 0; bool round_up = false; bool saw_d = false;
+    for (size_t i = lo; i < hi; ++i) {
+        char ch = p[i];
+        if (ch == '.') { if (seen_dot) { ok = false; return 0; } seen_dot = true; continue; }
+        if (ch < '0' || ch > '9') { ok = false; return 0; }
+        saw_d = true;
+        int d = ch - '0';
+        if (!seen_dot) acc = acc * 10 + static_cast<unsigned __int128>(d);
+        else if (frac < scale) { acc = acc * 10 + static_cast<unsigned __int128>(d); ++frac; }
+        else if (frac == scale) { if (d >= 5) round_up = true; ++frac; }
+    }
+    if (!saw_d) { ok = false; return 0; }
+    while (frac < scale) { acc *= 10; ++frac; }
+    if (round_up) acc += 1;
+    ok = true;
+    return neg ? -static_cast<__int128>(acc) : static_cast<__int128>(acc);
+}
+)";
+    }
+    if (uses_gs_ && uses_date_) {
+        out_ << R"(
+static inline int32_t warp_try_parse_date(const GSView& g, bool& ok) {
+    char tb[12]; const char* p = gs_bytes(g, tb);
+    char buf[64]; size_t n = (g.len < 63) ? g.len : 63;
+    std::memcpy(buf, p, n); buf[n] = '\0';
+    int y = 0, m = 0, d = 0; char extra = 0;
+    if (std::sscanf(buf, " %d-%d-%d %c", &y, &m, &d, &extra) != 3 || m < 1 || m > 12 || d < 1 || d > 31) { ok = false; return 0; }
+    ok = true;
+    return warp_days_from_civil(y, static_cast<uint32_t>(m), static_cast<uint32_t>(d));
+}
+static inline int64_t warp_try_parse_ts(const GSView& g, bool& ok) {
+    char tb[12]; const char* p = gs_bytes(g, tb);
+    char buf[96]; size_t n = (g.len < 95) ? g.len : 95;
+    std::memcpy(buf, p, n); buf[n] = '\0';
+    int y = 0, mo = 0, d = 0, hh = 0, mi = 0, ss = 0;
+    int cnt = std::sscanf(buf, " %d-%d-%d %d:%d:%d", &y, &mo, &d, &hh, &mi, &ss);
+    if (cnt < 3) cnt = std::sscanf(buf, " %d-%d-%dT%d:%d:%d", &y, &mo, &d, &hh, &mi, &ss);
+    if (cnt < 3 || mo < 1 || mo > 12 || d < 1 || d > 31) { ok = false; return 0; }
+    int32_t days = warp_days_from_civil(y, static_cast<uint32_t>(mo), static_cast<uint32_t>(d));
+    ok = true;
+    return static_cast<int64_t>(days) * 86400000000LL + (static_cast<int64_t>(hh) * 3600LL + static_cast<int64_t>(mi) * 60LL + static_cast<int64_t>(ss)) * 1000000LL;
+}
+static inline GSView warp_strftime(int64_t val, bool is_ts, const GSView& fmt) {
+    int32_t days = is_ts ? warp_ts_days(val) : static_cast<int32_t>(val);
+    int64_t tod = is_ts ? warp_ts_tod_us(val) : 0LL;
+    int32_t y = 0; uint32_t m = 0, d = 0;
+    warp_civil_from_days(days, y, m, d);
+    int32_t hh = static_cast<int32_t>(tod / 3600000000LL);
+    int32_t mi = static_cast<int32_t>((tod % 3600000000LL) / 60000000LL);
+    int32_t ss = static_cast<int32_t>((tod % 60000000LL) / 1000000LL);
+    int32_t us = static_cast<int32_t>(tod % 1000000LL);
+    int32_t dow = warp_date_dow(days);
+    static const char* kMon[12] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    static const char* kDay[7] = {"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
+    char tf[12]; const char* fp = gs_bytes(fmt, tf);
+    std::vector<char> out; out.reserve(fmt.len + 16);
+    auto app = [&](const char* s) { while (*s) out.push_back(*s++); };
+    char nb[32];
+    for (uint32_t i = 0; i < fmt.len; ++i) {
+        if (fp[i] == '%' && i + 1 < fmt.len) {
+            char sp = fp[++i];
+            if (sp == 'Y') { std::snprintf(nb, sizeof(nb), "%04d", y); app(nb); }
+            else if (sp == 'y') { std::snprintf(nb, sizeof(nb), "%02d", ((y % 100) + 100) % 100); app(nb); }
+            else if (sp == 'm') { std::snprintf(nb, sizeof(nb), "%02u", m); app(nb); }
+            else if (sp == 'd') { std::snprintf(nb, sizeof(nb), "%02u", d); app(nb); }
+            else if (sp == 'H') { std::snprintf(nb, sizeof(nb), "%02d", hh); app(nb); }
+            else if (sp == 'M') { std::snprintf(nb, sizeof(nb), "%02d", mi); app(nb); }
+            else if (sp == 'S') { std::snprintf(nb, sizeof(nb), "%02d", ss); app(nb); }
+            else if (sp == 'f') { std::snprintf(nb, sizeof(nb), "%06d", us); app(nb); }
+            else if (sp == 'w') { std::snprintf(nb, sizeof(nb), "%d", dow); app(nb); }
+            else if (sp == 'b') { app(kMon[(m >= 1 && m <= 12) ? (m - 1) : 0]); }
+            else if (sp == 'a') { app(kDay[(dow >= 0 && dow <= 6) ? dow : 0]); }
+            else if (sp == '%') { out.push_back('%'); }
+            else { out.push_back('%'); out.push_back(sp); }
+        } else {
+            out.push_back(fp[i]);
+        }
+    }
+    return gs_make_owned(out.data(), static_cast<uint32_t>(out.size()));
+}
+static inline int64_t warp_strptime(const GSView& s, const GSView& fmt) {
+    char ts[12], tf[12];
+    const char* sp = gs_bytes(s, ts);
+    const char* fp = gs_bytes(fmt, tf);
+    int32_t y = 1970, mo = 1, d = 1, hh = 0, mi = 0, ss = 0, us = 0;
+    size_t si = 0;
+    auto read_n = [&](int max_d) -> int32_t {
+        int32_t v = 0, cnt = 0;
+        while (si < s.len && cnt < max_d && sp[si] >= '0' && sp[si] <= '9') { v = v * 10 + (sp[si++] - '0'); ++cnt; }
+        return v;
+    };
+    for (uint32_t fi = 0; fi < fmt.len && si < s.len; ++fi) {
+        if (fp[fi] == '%' && fi + 1 < fmt.len) {
+            char c = fp[++fi];
+            if (c == 'Y') y = read_n(4);
+            else if (c == 'y') { int32_t yy = read_n(2); y = (yy >= 70) ? (1900 + yy) : (2000 + yy); }
+            else if (c == 'm') mo = read_n(2);
+            else if (c == 'd') d = read_n(2);
+            else if (c == 'H') hh = read_n(2);
+            else if (c == 'M') mi = read_n(2);
+            else if (c == 'S') ss = read_n(2);
+            else if (c == 'f') {
+                int32_t mul = 100000;
+                while (si < s.len && sp[si] >= '0' && sp[si] <= '9') { if (mul > 0) { us += (sp[si] - '0') * mul; mul /= 10; } ++si; }
+            } else if (c == '%') { if (si < s.len && sp[si] == '%') ++si; }
+        } else {
+            if (si < s.len && sp[si] == fp[fi]) ++si;
+        }
+    }
+    int32_t days = warp_days_from_civil(y, static_cast<uint32_t>(mo), static_cast<uint32_t>(d));
+    return static_cast<int64_t>(days) * 86400000000LL + (static_cast<int64_t>(hh) * 3600LL + static_cast<int64_t>(mi) * 60LL + static_cast<int64_t>(ss)) * 1000000LL + static_cast<int64_t>(us);
+}
+)";
+    }
+    if (uses_regex_) {
+        out_ << R"(#include <regex>
+#include <string>
+static inline uint8_t warp_regex_matches(const GSView& s, const GSView& pat) {
+    char ts[12], tp[12];
+    const char* sp = gs_bytes(s, ts);
+    const char* pp = gs_bytes(pat, tp);
+    std::string ss(sp, s.len);
+    std::regex re(pp, pat.len);
+    return std::regex_search(ss, re) ? uint8_t(1) : uint8_t(0);
+}
+static inline GSView warp_regex_replace(const GSView& s, const GSView& pat, const GSView& repl, bool global_flag) {
+    char ts[12], tp[12], tr[12];
+    const char* sp = gs_bytes(s, ts);
+    const char* pp = gs_bytes(pat, tp);
+    const char* rp = gs_bytes(repl, tr);
+    std::string ss(sp, s.len);
+    std::regex re(pp, pat.len);
+    std::string rep(rp, repl.len);
+    auto flags = global_flag ? std::regex_constants::match_default : std::regex_constants::format_first_only;
+    std::string out = std::regex_replace(ss, re, rep, flags);
+    return gs_make_owned(out.data(), static_cast<uint32_t>(out.size()));
+}
+)";
+    }
+    if (uses_json_) {
+        out_ << R"(
+static inline void warp_jws(const char* p, size_t n, size_t& i) {
+    while (i < n && (p[i] == ' ' || p[i] == '\t' || p[i] == '\r' || p[i] == '\n')) ++i;
+}
+static inline bool warp_jskip(const char* p, size_t n, size_t& i, size_t& vs, size_t& ve) {
+    warp_jws(p, n, i);
+    if (i >= n) return false;
+    vs = i;
+    char c = p[i];
+    if (c == '"') {
+        ++i;
+        while (i < n) {
+            if (p[i] == '\\') { i += 2; continue; }
+            if (p[i] == '"') { ++i; ve = i; return true; }
+            ++i;
+        }
+        return false;
+    }
+    if (c == '{' || c == '[') {
+        int d = 0; bool ins = false;
+        while (i < n) {
+            char ch = p[i++];
+            if (ins) { if (ch == '\\' && i < n) { ++i; continue; } if (ch == '"') ins = false; }
+            else { if (ch == '"') ins = true; else if (ch == '{' || ch == '[') ++d; else if (ch == '}' || ch == ']') { if (--d == 0) { ve = i; return true; } } }
+        }
+        return false;
+    }
+    while (i < n && p[i] != ',' && p[i] != '}' && p[i] != ']' && p[i] != ' ' && p[i] != '\t' && p[i] != '\r' && p[i] != '\n') ++i;
+    ve = i;
+    return ve > vs;
+}
+static inline bool warp_json_walk(const char* doc, size_t dlen, const char* path, size_t plen, size_t& out_s, size_t& out_e) {
+    size_t cs = 0, ce = dlen;
+    warp_jws(doc, dlen, cs);
+    if (!warp_jskip(doc, dlen, cs, out_s, out_e)) return false;
+    cs = out_s; ce = out_e;
+    size_t pp = 0;
+    if (pp < plen && path[pp] == '$') ++pp;
+    while (pp < plen) {
+        if (path[pp] == '.') { ++pp; continue; }
+        if (path[pp] == '[') {
+            ++pp;
+            int64_t idx = 0;
+            while (pp < plen && path[pp] >= '0' && path[pp] <= '9') { idx = idx * 10 + (path[pp] - '0'); ++pp; }
+            if (pp < plen && path[pp] == ']') ++pp;
+            size_t i = cs;
+            if (i >= ce || doc[i] != '[') return false;
+            ++i;
+            int64_t cur = 0;
+            bool found = false;
+            for (;;) {
+                warp_jws(doc, ce, i);
+                if (i >= ce || doc[i] == ']') break;
+                if (doc[i] == ',') { ++i; continue; }
+                size_t vs = 0, ve = 0;
+                if (!warp_jskip(doc, ce, i, vs, ve)) return false;
+                if (cur == idx) { cs = vs; ce = ve; found = true; break; }
+                ++cur;
+            }
+            if (!found) return false;
+        } else {
+            size_t ks = pp;
+            while (pp < plen && path[pp] != '.' && path[pp] != '[') ++pp;
+            size_t kl = pp - ks;
+            if (kl == 0) continue;
+            size_t i = cs;
+            if (i >= ce || doc[i] != '{') return false;
+            ++i;
+            bool found = false;
+            for (;;) {
+                warp_jws(doc, ce, i);
+                if (i >= ce || doc[i] == '}') break;
+                if (doc[i] == ',') { ++i; continue; }
+                if (doc[i] != '"') return false;
+                size_t k0 = ++i;
+                while (i < ce && doc[i] != '"') { if (doc[i] == '\\') ++i; ++i; }
+                if (i >= ce) return false;
+                size_t klen = i - k0;
+                ++i;
+                warp_jws(doc, ce, i);
+                if (i >= ce || doc[i] != ':') return false;
+                ++i;
+                size_t vs = 0, ve = 0;
+                if (!warp_jskip(doc, ce, i, vs, ve)) return false;
+                if (klen == kl && std::memcmp(doc + k0, path + ks, kl) == 0) {
+                    cs = vs; ce = ve; found = true; break;
+                }
+            }
+            if (!found) return false;
+        }
+    }
+    out_s = cs; out_e = ce;
+    return true;
+}
+static inline GSView warp_json_extract(const GSView& doc, const GSView& path, bool unquote, bool& ok) {
+    char td[12], tp[12];
+    const char* d = gs_bytes(doc, td);
+    const char* p = gs_bytes(path, tp);
+    size_t vs = 0, ve = 0;
+    if (!warp_json_walk(d, doc.len, p, path.len, vs, ve)) { ok = false; return GSView{}; }
+    size_t vlen = ve - vs;
+    if (vlen == 4 && std::memcmp(d + vs, "null", 4) == 0) { ok = false; return GSView{}; }
+    ok = true;
+    if (unquote && vlen >= 2 && d[vs] == '"' && d[ve - 1] == '"') {
+        size_t inner_len = vlen - 2;
+        const char* ip = d + vs + 1;
+        bool has_esc = false;
+        for (size_t k = 0; k < inner_len; ++k) if (ip[k] == '\\') { has_esc = true; break; }
+        if (!has_esc) return gs_make_owned(ip, static_cast<uint32_t>(inner_len));
+        char* out = g_str_arena.alloc(inner_len);
+        uint32_t ol = 0;
+        for (size_t k = 0; k < inner_len; ++k) {
+            if (ip[k] == '\\' && k + 1 < inner_len) {
+                char e = ip[++k];
+                if (e == 'n') out[ol++] = '\n';
+                else if (e == 'r') out[ol++] = '\r';
+                else if (e == 't') out[ol++] = '\t';
+                else out[ol++] = e;
+            } else {
+                out[ol++] = ip[k];
+            }
+        }
+        return gs_lit(out, ol);
+    }
+    return gs_make_owned(d + vs, static_cast<uint32_t>(vlen));
+}
+static inline double warp_json_extract_dbl(const GSView& doc, const GSView& path, bool& ok) {
+    GSView s = warp_json_extract(doc, path, true, ok);
+    if (!ok || s.len == 0) { ok = false; return 0.0; }
+    char tb[12]; const char* p = gs_bytes(s, tb);
+    char buf[128]; size_t n = (s.len < 127) ? s.len : 127;
+    std::memcpy(buf, p, n); buf[n] = '\0';
+    char* ep = nullptr;
+    double v = std::strtod(buf, &ep);
+    if (ep == buf || (*ep != '\0' && *ep != ' ')) { ok = false; return 0.0; }
+    return v;
+}
+static inline int64_t warp_json_extract_i64(const GSView& doc, const GSView& path, bool& ok) {
+    GSView s = warp_json_extract(doc, path, true, ok);
+    if (!ok || s.len == 0) { ok = false; return 0; }
+    char tb[12]; const char* p = gs_bytes(s, tb);
+    char buf[128]; size_t n = (s.len < 127) ? s.len : 127;
+    std::memcpy(buf, p, n); buf[n] = '\0';
+    char* ep = nullptr;
+    long long v = std::strtoll(buf, &ep, 10);
+    if (ep == buf || (*ep != '\0' && *ep != ' ')) { ok = false; return 0; }
+    return static_cast<int64_t>(v);
 }
 )";
     }

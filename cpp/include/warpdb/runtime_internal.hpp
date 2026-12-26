@@ -23,6 +23,7 @@
 
 #include "warpdb/codegen.hpp"
 #include "warpdb/csv_io.hpp"
+#include "warpdb/json_io.hpp"
 #include "warpdb/json_mini.hpp"
 #include "warpdb/parquet_io.hpp"
 #include "warpdb/parser.hpp"
@@ -110,6 +111,15 @@ std::string find_in_path(const std::string& exe);
 std::string hash_hex_128(std::string_view s);
 std::string make_temp_dir(const char* prefix);
 void remove_dir_quiet(const std::string& p);
+void extract_pq_filter_preds(
+    const ExprAstPtr& expr,
+    const std::map<int32_t, ParamValue>* params,
+    std::vector<PqFilterPred>& out,
+    bool& all_exact);
+void collect_projected_cols_ast(
+    const SelectStmt& stmt,
+    std::set<std::string>& out_cols_lower,
+    bool& has_star);
 
 }  // namespace runtime_detail
 

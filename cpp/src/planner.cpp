@@ -105,12 +105,21 @@ std::string expr_key_str(const ExprIRPtr& e) {
     return oss.str();
 }
 
+bool is_agg_name_planner(const std::string& fn) {
+    return fn == "COUNT" || fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX" ||
+           fn == "STRING_AGG" || fn == "GROUP_CONCAT" ||
+           fn == "STDDEV" || fn == "STDDEV_SAMP" || fn == "STDDEV_POP" ||
+           fn == "VAR_SAMP" || fn == "VAR_POP" || fn == "VARIANCE" ||
+           fn == "MEDIAN" || fn == "QUANTILE" || fn == "QUANTILE_CONT" || fn == "PERCENTILE_CONT" ||
+           fn == "ARG_MAX" || fn == "ARG_MIN" || fn == "MAX_BY" || fn == "MIN_BY" ||
+           fn == "FIRST" || fn == "LAST" || fn == "ANY_VALUE";
+}
+
 bool ast_contains_agg(const ExprAstPtr& e) {
     if (!e) return false;
     if (e->kind == ExprAst::Kind::FuncCall) {
         if (e->window.has_value()) return false; // window fn is NOT a group aggregate
-        const auto& fn = e->sval;
-        if (fn == "COUNT" || fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX") return true;
+        if (is_agg_name_planner(e->sval)) return true;
     }
     if (ast_contains_agg(e->left) || ast_contains_agg(e->right) || ast_contains_agg(e->third)) return true;
     for (const auto& a : e->args) if (ast_contains_agg(a)) return true;
@@ -144,6 +153,7 @@ struct Binder {
     std::vector<std::tuple<std::string, ExprIRPtr, std::vector<std::string>>>* group_keys = nullptr;
     std::unordered_map<std::string, int32_t> group_key_index;
     std::vector<WindowSpec>* windows = nullptr;
+    std::set<std::string> using_cols_lower;
 
     void rebuild_alias_map() {
         alias_to_slot.clear();
@@ -185,19 +195,56 @@ struct Binder {
                 throw std::runtime_error("Column '" + cname + "' not found in table '" + tname + "'");
             }
         } else {
+            std::vector<std::pair<int32_t, int32_t>> matches;
             for (const auto& s : slots) {
                 if (s.semi_or_anti) continue;
                 int32_t ci = s.table->find_col(cname);
-                if (ci >= 0) {
-                    if (found_slot >= 0) {
-                        throw std::runtime_error("Ambiguous column name: " + cname);
-                    }
-                    found_slot = s.slot;
-                    found_ci = ci;
-                }
+                if (ci >= 0) matches.emplace_back(s.slot, ci);
             }
-            if (found_slot < 0) {
+            if (matches.empty()) {
                 throw std::runtime_error("Column not found: " + cname);
+            }
+            if (matches.size() > 1) {
+                if (using_cols_lower.contains(to_lower(cname))) {
+                    // Coalesce USING column: pick non-outer-nullable match or wrap in COALESCE
+                    bool any_outer = false;
+                    for (const auto& m : matches) {
+                        if (slots[static_cast<size_t>(m.first)].nullable_from_outer) any_outer = true;
+                    }
+                    if (!any_outer || !slots[static_cast<size_t>(matches[0].first)].nullable_from_outer) {
+                        found_slot = matches[0].first;
+                        found_ci = matches[0].second;
+                    } else {
+                        auto ce = std::make_shared<ExprIR>();
+                        ce->kind = ExprIR::Kind::Coalesce;
+                        WarpType rt = slots[static_cast<size_t>(matches[0].first)].table->columns[static_cast<size_t>(matches[0].second)].dtype;
+                        for (const auto& m : matches) {
+                            const auto& s = slots[static_cast<size_t>(m.first)];
+                            const auto& cm = s.table->columns[static_cast<size_t>(m.second)];
+                            auto cr = std::make_shared<ExprIR>();
+                            cr->kind = ExprIR::Kind::ColRef;
+                            cr->table_slot = m.first;
+                            cr->col_index = m.second;
+                            cr->col_name = cm.name;
+                            cr->dtype = cm.dtype;
+                            cr->decimal_precision = cm.decimal_precision;
+                            cr->decimal_scale = cm.decimal_scale;
+                            cr->nullable = cm.has_nulls || s.nullable_from_outer;
+                            cr->col_has_nulls = cm.has_nulls;
+                            cr->dict_values = cm.dict_values;
+                            rt = promote_numeric(rt, cm.dtype);
+                            ce->args.push_back(cr);
+                        }
+                        ce->dtype = rt;
+                        ce->nullable = true;
+                        return ce;
+                    }
+                } else {
+                    throw std::runtime_error("Ambiguous column name: " + cname);
+                }
+            } else {
+                found_slot = matches[0].first;
+                found_ci = matches[0].second;
             }
         }
         const auto& si = slots[static_cast<size_t>(found_slot)];
@@ -393,29 +440,55 @@ struct Binder {
                     if (scale > prec) scale = prec;
                     target = (prec <= 18) ? WarpType::DECIMAL64 : WarpType::DECIMAL128;
                 }
-                if (target == WarpType::DATE32 && a->left->kind == ExprAst::Kind::LitString) {
+                auto make_null_of = [&]() {
                     auto e = std::make_shared<ExprIR>();
                     e->kind = ExprIR::Kind::Lit;
-                    e->dtype = WarpType::DATE32;
-                    e->ival = parse_date_literal(a->left->sval);
-                    e->sval = a->left->sval;
+                    e->is_null = true;
+                    e->nullable = true;
+                    e->dtype = target;
+                    e->decimal_precision = prec;
+                    e->decimal_scale = scale;
                     return e;
+                };
+                bool is_try = a->bval;
+                if (target == WarpType::DATE32 && a->left->kind == ExprAst::Kind::LitString) {
+                    try {
+                        auto e = std::make_shared<ExprIR>();
+                        e->kind = ExprIR::Kind::Lit;
+                        e->dtype = WarpType::DATE32;
+                        e->ival = parse_date_literal(a->left->sval);
+                        e->sval = a->left->sval;
+                        return e;
+                    } catch (...) {
+                        if (is_try) return make_null_of();
+                        throw;
+                    }
                 }
                 if ((target == WarpType::TIMESTAMP || target == WarpType::TIMESTAMPTZ) && a->left->kind == ExprAst::Kind::LitString) {
-                    auto e = std::make_shared<ExprIR>();
-                    e->kind = ExprIR::Kind::Lit;
-                    e->dtype = target;
-                    e->ival = parse_timestamp_literal(a->left->sval);
-                    e->sval = a->left->sval;
-                    return e;
+                    try {
+                        auto e = std::make_shared<ExprIR>();
+                        e->kind = ExprIR::Kind::Lit;
+                        e->dtype = target;
+                        e->ival = parse_timestamp_literal(a->left->sval);
+                        e->sval = a->left->sval;
+                        return e;
+                    } catch (...) {
+                        if (is_try) return make_null_of();
+                        throw;
+                    }
                 }
                 if (target == WarpType::TIME && a->left->kind == ExprAst::Kind::LitString) {
-                    auto e = std::make_shared<ExprIR>();
-                    e->kind = ExprIR::Kind::Lit;
-                    e->dtype = WarpType::TIME;
-                    e->ival = parse_time_literal(a->left->sval);
-                    e->sval = a->left->sval;
-                    return e;
+                    try {
+                        auto e = std::make_shared<ExprIR>();
+                        e->kind = ExprIR::Kind::Lit;
+                        e->dtype = WarpType::TIME;
+                        e->ival = parse_time_literal(a->left->sval);
+                        e->sval = a->left->sval;
+                        return e;
+                    } catch (...) {
+                        if (is_try) return make_null_of();
+                        throw;
+                    }
                 }
                 if (is_decimal(target) && (a->left->kind == ExprAst::Kind::LitString || a->left->kind == ExprAst::Kind::LitInt || a->left->kind == ExprAst::Kind::LitFloat)) {
                     std::string raw_s;
@@ -423,15 +496,20 @@ struct Binder {
                     else if (a->left->kind == ExprAst::Kind::LitInt) raw_s = std::to_string(a->left->ival);
                     else raw_s = !a->left->sval.empty() ? a->left->sval : std::to_string(a->left->dval);
                     if (!raw_s.contains('e') && !raw_s.contains('E')) {
-                        __int128 v128 = parse_decimal_i128(raw_s, scale);
-                        auto e = std::make_shared<ExprIR>();
-                        e->kind = ExprIR::Kind::Lit;
-                        e->dtype = target;
-                        e->decimal_precision = prec;
-                        e->decimal_scale = scale;
-                        e->i128val = v128;
-                        e->ival = static_cast<int64_t>(v128);
-                        return e;
+                        try {
+                            __int128 v128 = parse_decimal_i128(raw_s, scale);
+                            auto e = std::make_shared<ExprIR>();
+                            e->kind = ExprIR::Kind::Lit;
+                            e->dtype = target;
+                            e->decimal_precision = prec;
+                            e->decimal_scale = scale;
+                            e->i128val = v128;
+                            e->ival = static_cast<int64_t>(v128);
+                            return e;
+                        } catch (...) {
+                            if (is_try) return make_null_of();
+                            throw;
+                        }
                     }
                 }
                 auto sub = bind(a->left, allow_agg, allow_win);
@@ -447,7 +525,8 @@ struct Binder {
                 e->dtype = target;
                 e->decimal_precision = prec;
                 e->decimal_scale = scale;
-                e->nullable = sub->nullable;
+                e->bval = is_try;
+                e->nullable = sub->nullable || is_try || (is_string(sub->dtype) && target != WarpType::GERMAN_STRING);
                 return e;
             }
             case ExprAst::Kind::Extract: {
@@ -732,7 +811,7 @@ struct Binder {
                     auto rhs = bind(a->right, allow_agg, allow_win);
                     auto e = std::make_shared<ExprIR>();
                     e->kind = ExprIR::Kind::StringFunc;
-                    e->op = "CONCAT";
+                    e->op = "CONCAT_STRICT";
                     e->args = {lhs, rhs};
                     e->dtype = WarpType::GERMAN_STRING;
                     e->nullable = lhs->nullable || rhs->nullable;
@@ -945,12 +1024,15 @@ struct Binder {
                     return ref;
                 }
 
-                // Aggregate functions
-                if (fn == "COUNT" || fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX") {
+                // Aggregate functions (with optional FILTER (WHERE ...))
+                if (is_agg_name_planner(fn)) {
                     if (!allow_agg || !aggs) {
                         throw std::runtime_error("Aggregate function '" + fn + "' not allowed here");
                     }
                     AggSpec spec;
+                    if (a->filter_expr) {
+                        spec.filter = bind(a->filter_expr, false, false);
+                    }
                     if (fn == "COUNT" && (a->args.empty() || a->args[0]->kind == ExprAst::Kind::Star)) {
                         spec.func = "COUNT_STAR";
                         spec.dtype = WarpType::INT64;
@@ -960,7 +1042,7 @@ struct Binder {
                         spec.arg = bind(a->args[0], false, false);
                         spec.dtype = WarpType::INT64;
                         spec.nullable = false;
-                    } else {
+                    } else if (fn == "COUNT" || fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX") {
                         spec.func = fn;
                         spec.arg = bind(a->args[0], false, false);
                         if (fn == "COUNT") { spec.dtype = WarpType::INT64; spec.nullable = false; }
@@ -980,12 +1062,68 @@ struct Binder {
                             spec.decimal_scale = spec.arg->decimal_scale;
                             spec.nullable = true;
                         }
+                    } else if (fn == "STRING_AGG" || fn == "GROUP_CONCAT") {
+                        if (a->args.empty()) throw std::runtime_error(fn + " requires at least 1 argument");
+                        spec.func = "STRING_AGG";
+                        spec.arg = bind(a->args[0], false, false);
+                        if (a->args.size() >= 2) spec.arg2 = bind(a->args[1], false, false);
+                        else spec.arg2 = make_lit_str(",");
+                        spec.dtype = WarpType::GERMAN_STRING;
+                        spec.nullable = true;
+                    } else if (fn == "STDDEV" || fn == "STDDEV_SAMP" || fn == "STDDEV_POP" ||
+                               fn == "VAR_SAMP" || fn == "VAR_POP" || fn == "VARIANCE") {
+                        if (a->args.size() != 1) throw std::runtime_error(fn + " requires 1 argument");
+                        if (fn == "STDDEV") spec.func = "STDDEV_SAMP";
+                        else if (fn == "VARIANCE") spec.func = "VAR_SAMP";
+                        else spec.func = fn;
+                        spec.arg = bind(a->args[0], false, false);
+                        spec.dtype = WarpType::FLOAT64;
+                        spec.nullable = true;
+                    } else if (fn == "MEDIAN" || fn == "QUANTILE" || fn == "QUANTILE_CONT" || fn == "PERCENTILE_CONT") {
+                        spec.func = "QUANTILE";
+                        if (fn == "MEDIAN") {
+                            if (a->args.size() != 1) throw std::runtime_error("MEDIAN requires 1 argument");
+                            spec.arg = bind(a->args[0], false, false);
+                            spec.quantile_p = 0.5;
+                        } else if (fn == "PERCENTILE_CONT") {
+                            if (a->args.size() != 2) throw std::runtime_error("PERCENTILE_CONT(p) WITHIN GROUP (ORDER BY x) expected");
+                            auto p_ir = bind(a->args[0], false, false);
+                            spec.quantile_p = (p_ir->kind == ExprIR::Kind::Lit) ? (is_float(p_ir->dtype) ? p_ir->dval : static_cast<double>(p_ir->ival)) : 0.5;
+                            spec.arg = bind(a->args[1], false, false);
+                        } else {
+                            if (a->args.size() != 2) throw std::runtime_error(fn + " requires 2 arguments (x, p)");
+                            spec.arg = bind(a->args[0], false, false);
+                            auto p_ir = bind(a->args[1], false, false);
+                            spec.quantile_p = (p_ir->kind == ExprIR::Kind::Lit) ? (is_float(p_ir->dtype) ? p_ir->dval : static_cast<double>(p_ir->ival)) : 0.5;
+                        }
+                        spec.dtype = WarpType::FLOAT64;
+                        spec.nullable = true;
+                    } else if (fn == "ARG_MAX" || fn == "MAX_BY" || fn == "ARG_MIN" || fn == "MIN_BY") {
+                        if (a->args.size() != 2) throw std::runtime_error(fn + " requires 2 arguments");
+                        spec.func = (fn == "ARG_MAX" || fn == "MAX_BY") ? "ARG_MAX" : "ARG_MIN";
+                        spec.arg = bind(a->args[0], false, false);
+                        spec.arg2 = bind(a->args[1], false, false);
+                        spec.dtype = spec.arg->dtype;
+                        spec.decimal_precision = spec.arg->decimal_precision;
+                        spec.decimal_scale = spec.arg->decimal_scale;
+                        spec.nullable = true;
+                    } else if (fn == "FIRST" || fn == "ANY_VALUE" || fn == "LAST") {
+                        if (a->args.size() != 1) throw std::runtime_error(fn + " requires 1 argument");
+                        spec.func = (fn == "LAST") ? "LAST" : "FIRST";
+                        spec.arg = bind(a->args[0], false, false);
+                        spec.dtype = spec.arg->dtype;
+                        spec.decimal_precision = spec.arg->decimal_precision;
+                        spec.decimal_scale = spec.arg->decimal_scale;
+                        spec.nullable = true;
                     }
                     // Deduplicate identical aggregate specs
                     int32_t aidx = -1;
-                    std::string ak = spec.func + ":" + expr_key_str(spec.arg);
+                    auto agg_key_of = [](const AggSpec& sp) {
+                        return sp.func + ":" + expr_key_str(sp.arg) + ":" + expr_key_str(sp.arg2) + ":" + expr_key_str(sp.filter) + ":" + std::to_string(sp.quantile_p);
+                    };
+                    std::string ak = agg_key_of(spec);
                     for (size_t k = 0; k < aggs->size(); ++k) {
-                        if (((*aggs)[k].func + ":" + expr_key_str((*aggs)[k].arg)) == ak) {
+                        if (agg_key_of((*aggs)[k]) == ak) {
                             aidx = static_cast<int32_t>(k);
                             break;
                         }
@@ -1005,6 +1143,44 @@ struct Binder {
                         ref->dict_values = (*aggs)[static_cast<size_t>(aidx)].arg->dict_values;
                     }
                     return ref;
+                }
+
+                if (fn == "NULLIF" && a->args.size() == 2) {
+                    auto eq = std::make_shared<ExprAst>();
+                    eq->kind = ExprAst::Kind::Binary; eq->sval = "="; eq->left = a->args[0]; eq->right = a->args[1];
+                    auto ln = std::make_shared<ExprAst>(); ln->kind = ExprAst::Kind::LitNull;
+                    auto cs = std::make_shared<ExprAst>();
+                    cs->kind = ExprAst::Kind::Case;
+                    cs->whens.emplace_back(eq, ln);
+                    cs->left = a->args[0];
+                    return bind(cs, allow_agg, allow_win);
+                }
+                if (fn == "IF" && a->args.size() == 3) {
+                    auto cs = std::make_shared<ExprAst>();
+                    cs->kind = ExprAst::Kind::Case;
+                    cs->whens.emplace_back(a->args[0], a->args[1]);
+                    cs->left = a->args[2];
+                    return bind(cs, allow_agg, allow_win);
+                }
+                if ((fn == "GREATEST" || fn == "LEAST") && !a->args.empty()) {
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::Coalesce;
+                    e->op = fn;
+                    bool has_t = false;
+                    WarpType rt = WarpType::INT64;
+                    bool all_null = true;
+                    for (const auto& arg_a : a->args) {
+                        auto ai = bind(arg_a, allow_agg, allow_win);
+                        if (!(ai->kind == ExprIR::Kind::Lit && ai->is_null)) {
+                            rt = has_t ? promote_numeric(rt, ai->dtype) : ai->dtype;
+                            has_t = true;
+                            if (!ai->nullable) all_null = false;
+                        }
+                        e->args.push_back(ai);
+                    }
+                    e->dtype = rt;
+                    e->nullable = all_null;
+                    return e;
                 }
 
                 if (fn == "COALESCE") {
@@ -1046,7 +1222,19 @@ struct Binder {
                     return e;
                 }
 
-                // Math unary functions
+                // Math unary functions (including 2-arg ROUND(x, digits))
+                if (fn == "ROUND" && a->args.size() == 2) {
+                    auto x = bind(a->args[0], allow_agg, allow_win);
+                    auto d = bind(a->args[1], allow_agg, allow_win);
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::Binary;
+                    e->op = "ROUND2";
+                    e->left = x;
+                    e->right = d;
+                    e->dtype = WarpType::FLOAT64;
+                    e->nullable = x->nullable || d->nullable;
+                    return e;
+                }
                 if (fn == "ABS" || fn == "SQRT" || fn == "EXP" || fn == "LN" || fn == "LOG" || fn == "ROUND" || fn == "FLOOR" || fn == "CEIL" || fn == "CEILING" || fn == "ERF") {
                     auto arg = bind(a->args[0], allow_agg, allow_win);
                     auto e = std::make_shared<ExprIR>();
@@ -1103,7 +1291,118 @@ struct Binder {
                     return e;
                 }
 
+                // JSON extraction functions
+                if ((fn == "JSON_EXTRACT" || fn == "JSON_EXTRACT_STRING" || fn == "JSON_EXTRACT_DOUBLE" || fn == "JSON_EXTRACT_INT") && a->args.size() == 2) {
+                    auto doc = bind(a->args[0], allow_agg, allow_win);
+                    auto pth = bind(a->args[1], allow_agg, allow_win);
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::StringFunc;
+                    e->op = fn;
+                    e->args = {doc, pth};
+                    if (fn == "JSON_EXTRACT_DOUBLE") e->dtype = WarpType::FLOAT64;
+                    else if (fn == "JSON_EXTRACT_INT") e->dtype = WarpType::INT64;
+                    else e->dtype = WarpType::GERMAN_STRING;
+                    e->nullable = true;
+                    return e;
+                }
+
+                if ((fn == "NOW" || fn == "CURRENT_TIMESTAMP") && a->args.empty()) {
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::DateFunc;
+                    e->op = "NOW";
+                    e->dtype = WarpType::TIMESTAMPTZ;
+                    e->nullable = false;
+                    return e;
+                }
+                if (fn == "CURRENT_DATE" && a->args.empty()) {
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::DateFunc;
+                    e->op = "CURRENT_DATE";
+                    e->dtype = WarpType::DATE32;
+                    e->nullable = false;
+                    return e;
+                }
+                if (fn == "STRFTIME" && a->args.size() == 2) {
+                    auto dt = bind(a->args[0], allow_agg, allow_win);
+                    auto fmt = bind(a->args[1], allow_agg, allow_win);
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::StringFunc;
+                    e->op = "STRFTIME";
+                    e->args = {dt, fmt};
+                    e->dtype = WarpType::GERMAN_STRING;
+                    e->nullable = dt->nullable || fmt->nullable;
+                    return e;
+                }
+                if (fn == "STRPTIME" && a->args.size() == 2) {
+                    auto s = bind(a->args[0], allow_agg, allow_win);
+                    auto fmt = bind(a->args[1], allow_agg, allow_win);
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::StringFunc;
+                    e->op = "STRPTIME";
+                    e->args = {s, fmt};
+                    e->dtype = WarpType::TIMESTAMP;
+                    e->nullable = s->nullable || fmt->nullable;
+                    return e;
+                }
+
                 // String functions
+                if (fn == "STRPOS" || fn == "INSTR") {
+                    if (a->args.size() != 2) throw std::runtime_error(fn + " requires 2 arguments");
+                    auto s = bind(a->args[0], allow_agg, allow_win);
+                    auto sub = bind(a->args[1], allow_agg, allow_win);
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::StringFunc;
+                    e->op = "STRPOS";
+                    e->args = {s, sub};
+                    e->dtype = WarpType::INT32;
+                    e->nullable = s->nullable || sub->nullable;
+                    return e;
+                }
+                if (fn == "REGEXP_MATCHES") {
+                    if (a->args.size() != 2) throw std::runtime_error("REGEXP_MATCHES requires 2 arguments");
+                    auto s = bind(a->args[0], allow_agg, allow_win);
+                    auto pat = bind(a->args[1], allow_agg, allow_win);
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::StringFunc;
+                    e->op = "REGEXP_MATCHES";
+                    e->args = {s, pat};
+                    e->dtype = WarpType::BOOL;
+                    e->nullable = s->nullable || pat->nullable;
+                    return e;
+                }
+                if (fn == "REGEXP_REPLACE") {
+                    if (a->args.size() < 3 || a->args.size() > 4) throw std::runtime_error("REGEXP_REPLACE requires 3 or 4 arguments");
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::StringFunc;
+                    e->op = "REGEXP_REPLACE";
+                    e->dtype = WarpType::GERMAN_STRING;
+                    bool any_n = false;
+                    for (const auto& arg_a : a->args) {
+                        auto ai = bind(arg_a, allow_agg, allow_win);
+                        any_n = any_n || ai->nullable;
+                        e->args.push_back(ai);
+                    }
+                    e->nullable = any_n;
+                    return e;
+                }
+                if (fn == "REPLACE" || fn == "SPLIT_PART" || fn == "LEFT" || fn == "RIGHT" ||
+                    fn == "LPAD" || fn == "RPAD" || fn == "CONCAT_WS") {
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::StringFunc;
+                    e->op = fn;
+                    e->dtype = WarpType::GERMAN_STRING;
+                    bool any_n = false;
+                    for (const auto& arg_a : a->args) {
+                        auto ai = bind(arg_a, allow_agg, allow_win);
+                        any_n = any_n || ai->nullable;
+                        e->args.push_back(ai);
+                    }
+                    if ((fn == "LPAD" || fn == "RPAD") && e->args.size() == 2) {
+                        e->args.push_back(make_lit_str(" "));
+                    }
+                    e->nullable = (fn == "CONCAT_WS") ? (e->args.empty() ? false : e->args[0]->nullable) : any_n;
+                    return e;
+                }
                 if (fn == "LENGTH" || fn == "CHAR_LENGTH" || fn == "STRLEN") {
                     auto arg = bind(a->args[0], allow_agg, allow_win);
                     auto e = std::make_shared<ExprIR>();
@@ -1565,10 +1864,32 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     std::shared_ptr<TableMeta> probe_tbl = resolve_tbl(stmt.from.table_name);
     std::string probe_alias = stmt.from.alias.empty() ? probe_tbl->name : stmt.from.alias;
     std::vector<RawJoin> raw_joins;
+    std::set<std::string> using_cols_lower;
+    std::vector<std::pair<std::string, std::shared_ptr<TableMeta>>> seen_tables = {{probe_alias, probe_tbl}};
     for (const auto& j : stmt.joins) {
         auto rt = resolve_tbl(j.right.table_name);
         std::string ra = j.right.alias.empty() ? rt->name : j.right.alias;
-        raw_joins.push_back({j.join_type, rt, ra, j.on_expr, false});
+        ExprAstPtr on_e = j.on_expr;
+        if (!j.using_cols.empty()) {
+            std::vector<ExprAstPtr> eqs;
+            if (on_e) eqs.push_back(on_e);
+            for (const auto& uc : j.using_cols) {
+                using_cols_lower.insert(to_lower(uc));
+                std::string left_alias;
+                for (const auto& st_p : seen_tables) {
+                    if (st_p.second->find_col(uc) >= 0) { left_alias = st_p.first; break; }
+                }
+                if (left_alias.empty()) throw std::runtime_error("USING column '" + uc + "' not found on left side of join");
+                if (rt->find_col(uc) < 0) throw std::runtime_error("USING column '" + uc + "' not found on right side of join");
+                auto lc = std::make_shared<ExprAst>(); lc->kind = ExprAst::Kind::Column; lc->table_name = left_alias; lc->sval = uc;
+                auto rc = std::make_shared<ExprAst>(); rc->kind = ExprAst::Kind::Column; rc->table_name = ra; rc->sval = uc;
+                auto eq = std::make_shared<ExprAst>(); eq->kind = ExprAst::Kind::Binary; eq->sval = "="; eq->left = lc; eq->right = rc;
+                eqs.push_back(eq);
+            }
+            on_e = combine_ast_and(eqs);
+        }
+        raw_joins.push_back({j.join_type, rt, ra, on_e, false});
+        seen_tables.emplace_back(ra, rt);
     }
 
     // Normalize single RIGHT JOIN -> LEFT JOIN by swapping
@@ -1609,7 +1930,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
 
         // Probe-bind all ON clauses inside the clique + WHERE to discover single-table filters & equi-join edges
         std::map<int32_t, WarpType> tmp_params;
-        Binder probe_b{{}, {}, udfs_, tmp_params, nullptr, nullptr, {}, nullptr};
+        Binder probe_b{{}, {}, udfs_, tmp_params, nullptr, nullptr, {}, nullptr, using_cols_lower};
         for (size_t m = 0; m < M; ++m) probe_b.slots.push_back({nodes[m].alias, nodes[m].table, static_cast<int32_t>(m), false, false});
         for (size_t k = clique_joins; k < raw_joins.size(); ++k) {
             bool is_sa = (raw_joins[k].join_type == "SEMI" || raw_joins[k].join_type == "ANTI");
@@ -1736,7 +2057,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     plan.probe_table = probe_tbl;
     plan.probe_alias = probe_alias;
 
-    Binder binder{{}, {}, udfs_, plan.params, nullptr, nullptr, {}, nullptr};
+    Binder binder{{}, {}, udfs_, plan.params, nullptr, nullptr, {}, nullptr, using_cols_lower};
     bool probe_nullable_outer = false;
     for (const auto& rj : raw_joins) {
         if (rj.join_type == "FULL" || rj.join_type == "RIGHT") probe_nullable_outer = true;
@@ -2097,10 +2418,15 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     plan.probe_filter = combine_conjuncts(probe_conjs);
     plan.post_join_filter = combine_conjuncts(post_conjs);
 
-    // Expand SELECT * and t.*
+    // Expand SELECT * / t.* with optional EXCLUDE (...) and REPLACE (...) and USING deduplication
     std::vector<SelectItemAst> expanded_items;
     for (const auto& it : stmt.items) {
         if (it.expr->kind == ExprAst::Kind::Star) {
+            std::set<std::string> excl_lower;
+            for (const auto& ec : it.expr->star_exclude) excl_lower.insert(to_lower(ec));
+            std::unordered_map<std::string, ExprAstPtr> repl_lower;
+            for (const auto& rp : it.expr->star_replace) repl_lower[to_lower(rp.second)] = rp.first;
+            std::set<std::string> emitted_using;
             for (const auto& s : binder.slots) {
                 if (!it.expr->table_name.empty() && to_lower(it.expr->table_name) != to_lower(s.alias) && to_lower(it.expr->table_name) != to_lower(s.table->name)) {
                     continue;
@@ -2110,11 +2436,31 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
                     if (jt == "SEMI" || jt == "ANTI") continue;
                 }
                 for (const auto& cm : s.table->columns) {
-                    auto ca = std::make_shared<ExprAst>();
-                    ca->kind = ExprAst::Kind::Column;
-                    ca->table_name = s.alias;
-                    ca->sval = cm.name;
-                    expanded_items.push_back({ca, cm.name});
+                    std::string cl = to_lower(cm.name);
+                    if (excl_lower.contains(cl)) continue;
+                    if (it.expr->table_name.empty() && using_cols_lower.contains(cl)) {
+                        if (!emitted_using.insert(cl).second) continue;
+                        auto rit = repl_lower.find(cl);
+                        if (rit != repl_lower.end()) {
+                            expanded_items.push_back({rit->second, cm.name});
+                        } else {
+                            auto ca = std::make_shared<ExprAst>();
+                            ca->kind = ExprAst::Kind::Column;
+                            ca->sval = cm.name; // unqualified triggers coalesced USING resolution
+                            expanded_items.push_back({ca, cm.name});
+                        }
+                        continue;
+                    }
+                    auto rit = repl_lower.find(cl);
+                    if (rit != repl_lower.end()) {
+                        expanded_items.push_back({rit->second, cm.name});
+                    } else {
+                        auto ca = std::make_shared<ExprAst>();
+                        ca->kind = ExprAst::Kind::Column;
+                        ca->table_name = s.alias;
+                        ca->sval = cm.name;
+                        expanded_items.push_back({ca, cm.name});
+                    }
                 }
             }
         } else {
@@ -2122,8 +2468,18 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         }
     }
 
+    // Resolve GROUP BY ALL
+    std::vector<ExprAstPtr> eff_group_by = stmt.group_by;
+    if (stmt.group_by_all) {
+        for (const auto& it : expanded_items) {
+            if (it.expr && !ast_contains_agg(it.expr) && !ast_contains_window(it.expr)) {
+                eff_group_by.push_back(it.expr);
+            }
+        }
+    }
+
     // Detect aggregate and window queries
-    bool has_agg = !stmt.group_by.empty() || ast_contains_agg(stmt.having_expr);
+    bool has_agg = !eff_group_by.empty() || ast_contains_agg(stmt.having_expr);
     bool has_win = false;
     for (const auto& it : expanded_items) {
         if (ast_contains_agg(it.expr)) has_agg = true;
@@ -2136,8 +2492,8 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     if (has_agg) {
         binder.aggs = &plan.aggregates;
         binder.group_keys = &plan.group_keys;
-        for (size_t gi = 0; gi < stmt.group_by.size(); ++gi) {
-            ExprAstPtr ga = stmt.group_by[gi];
+        for (size_t gi = 0; gi < eff_group_by.size(); ++gi) {
+            ExprAstPtr ga = eff_group_by[gi];
             // Support GROUP BY 1 (ordinal) or alias
             if (ga->kind == ExprAst::Kind::LitInt && ga->ival >= 1 && static_cast<size_t>(ga->ival) <= expanded_items.size()) {
                 ga = expanded_items[static_cast<size_t>(ga->ival - 1)].expr;
@@ -2185,7 +2541,14 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         plan.having = binder.bind(stmt.having_expr, true, false);
     }
 
-    // Bind ORDER BY
+    // Bind ORDER BY (including ORDER BY ALL [ASC|DESC])
+    if (stmt.order_by_all) {
+        for (size_t oi = 0; oi < plan.outputs.size(); ++oi) {
+            if (!plan.outputs[oi].hidden_order_col) {
+                plan.order_by.push_back({static_cast<int32_t>(oi), stmt.order_by_all_desc, false});
+            }
+        }
+    }
     for (const auto& oa : stmt.order_by) {
         int32_t col_idx = -1;
         if (oa.expr->kind == ExprAst::Kind::LitInt && oa.expr->ival >= 1 && static_cast<size_t>(oa.expr->ival) <= plan.outputs.size()) {
@@ -2361,7 +2724,13 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     // Group-by strategy: Dense direct-indexed array vs 2-pass Radix vs Thread-Local Hash
     if (plan.is_aggregate && !plan.group_keys.empty()) {
         bool has_cd = false;
-        for (const auto& ag : plan.aggregates) if (ag.func == "COUNT_DISTINCT") has_cd = true;
+        for (const auto& ag : plan.aggregates) {
+            if (ag.func != "COUNT_STAR" && ag.func != "COUNT" && ag.func != "SUM" &&
+                ag.func != "AVG" && ag.func != "MIN" && ag.func != "MAX") {
+                has_cd = true;
+            }
+            if (ag.filter != nullptr) has_cd = true;
+        }
 
         int64_t est = 64;
         auto key_bounds = [&](const ExprIRPtr& g_ir, int64_t& lo_out, int64_t& hi_out) -> bool {
@@ -2466,7 +2835,11 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         collect_cols_and_udfs(js.asof_build_expr, cols_per_slot, udfs_map);
     }
     for (const auto& gk : plan.group_keys) collect_cols_and_udfs(std::get<1>(gk), cols_per_slot, udfs_map);
-    for (const auto& ag : plan.aggregates) collect_cols_and_udfs(ag.arg, cols_per_slot, udfs_map);
+    for (const auto& ag : plan.aggregates) {
+        collect_cols_and_udfs(ag.arg, cols_per_slot, udfs_map);
+        collect_cols_and_udfs(ag.arg2, cols_per_slot, udfs_map);
+        collect_cols_and_udfs(ag.filter, cols_per_slot, udfs_map);
+    }
     collect_cols_and_udfs(plan.having, cols_per_slot, udfs_map);
     for (const auto& ws : plan.windows) {
         collect_cols_and_udfs(ws.arg, cols_per_slot, udfs_map);

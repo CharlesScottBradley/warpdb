@@ -2,6 +2,25 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [0.5.0] - 2026-12-26
+
+### Added & Optimized (Milestone 6: Daily-Driver Analytical SQL Engine, Pure-C++23 ZSTD/GZIP Parquet, Parallel NDJSON, Fast Path, & Performance Hunt #1)
+- **Zero-Compile Fast-Path Evaluator (`cpp/src/runtime_fastpath.cpp`, `cpp/include/warpdb/lz4_mini.hpp`):**
+  - Evaluates constant-only `SELECT`, unfiltered `SELECT COUNT(*)`, and unfiltered `SELECT ... LIMIT k` (`k <= 1024`, using partial-prefix `lz4_decompress_prefix` on `STR_LZ4` columns) directly without codegen or compilation (`num_compiles = 0`).
+  - Achieves sub-millisecond cold latency on `60M`-row SF10 `lineitem`: `COUNT(*)` **`0.060 ms`** macOS / **`0.043 ms`** ARM64 Linux; `LIMIT 10` **`0.558 ms`** macOS / **`0.455 ms`** ARM64 Linux.
+- **Pure-C++23 DEFLATE/GZIP + RFC-8878 ZSTD Parquet, Streaming Projection, Globs, & Hive Partitioning (`cpp/include/warpdb/{deflate_mini,zstd_mini}.hpp`, `cpp/src/{parquet_io,runtime_catalog}.cpp`):**
+  - Embedded zero-dependency C++23 RFC-1951 DEFLATE/GZIP and RFC-8878 ZSTD frame decoders so standalone FTLC-compiled `build/warpdb` reads `UNCOMPRESSED`, `SNAPPY`, `GZIP`, and `ZSTD` Parquet files with zero `dlopen`.
+  - Added metadata-only Parquet footer `COUNT(*)` (`0` compiles), streaming column projection, per-row-group min/max statistics pruning, POSIX and recursive `**` globbing, Hive `key=val` virtual partition columns with partition pruning, and fixed Parquet Thrift `LogicalType` nesting on `TIMESTAMP`/`TIME` export (verified by DuckDB round-trip).
+- **Native Parallel JSON / NDJSON Engine & Compiled `json_extract*` (`cpp/include/warpdb/json_io.hpp`, `cpp/src/{json_io,codegen_core,codegen_expr}.cpp`):**
+  - Multi-threaded chunked NDJSON/JSON reader (`read_json`, `read_ndjson`, globbing, schema inference) and `COPY TO JSON` writer, plus compiled zero-allocation `json_extract`, `json_extract_string`, `json_extract_int`, `json_extract_double`, `->`, and `->>` operators (`100K`-row NDJSON + `json_extract*` **`10.33 ms`** / `607.2 MB/s` on macOS, **`4.94x`** faster than DuckDB; **`19.24 ms`** / `326.1 MB/s` on ARM64 Linux, **`3.00x`** faster than DuckDB).
+- **Daily-Driver SQL Surface & Statistical/Ordered Aggregates (`cpp/src/{parser,planner,codegen_core,codegen_expr,codegen_agg,runtime_exec}.cpp`, `src/warpdb/{runtime,__init__}.py`):**
+  - Clauses and syntax: `QUALIFY`, `AGG(...) FILTER (WHERE pred)`, `GROUP BY ALL`, `ORDER BY ALL`, `SELECT * EXCLUDE (...)` / `REPLACE (...)`, `JOIN ... USING (...)`, `TRY_CAST` (matching DuckDB rounded decimal-string integer semantics), `ROLLUP`/`CUBE`/`GROUPING SETS`, `PIVOT`/`UNPIVOT`, and strict NULL-propagating `||` vs. NULL-skipping `CONCAT`.
+  - Functions and aggregates: `STRFTIME`/`STRPTIME`/`NOW()`/`CURRENT_DATE`, `REPLACE`/`SPLIT_PART`/`STRPOS`/`INSTR`/`LEFT`/`RIGHT`/`LPAD`/`RPAD`/`CONCAT_WS`, conditional-header `REGEXP_MATCHES`/`REGEXP_REPLACE` (`#include <regex>` emitted only when referenced), `NULLIF`/`IF`/`GREATEST`/`LEAST`/`ROUND(x, d)`, `STRING_AGG`, `STDDEV_SAMP`/`STDDEV_POP`, `VAR_SAMP`/`VAR_POP`, `MEDIAN`/`QUANTILE`/`PERCENTILE_CONT`, `ARG_MAX`/`ARG_MIN`, `FIRST`/`LAST`, and Python helpers `warpdb.read_parquet`/`read_csv`/`read_json`.
+- **Cross-Platform Verification (`tests/test_m6b_parquet_json_sql_fastpath.py`, `bench/run_m6_usability_bench.py`, `results/m6_*.json`, `M6_VERDICT.md`):**
+  - Upgraded FTLC to `0.4.24` on both platforms (`0` warnings under `ftlc -std=c++23 -O3 -Wall -Wextra -Werror`, `clang++`, and `g++`).
+  - Expanded suite by `66` tests to **`367 / 367` PASS** on both Apple Silicon macOS and ARM64 Linux (`0` regressions, `0` `ftlc --diff-opt` UB diffs).
+  - Locked ARM64 Linux TPC-H (`ftlc 0.4.24`): SF1 **`3.084x`** (`19/22` wins, `138.71 ms` vs. DuckDB `301.03 ms`) and SF10 **`2.459x`** (`21/22` wins, `650.65 ms` warm / `717.41 ms` wall vs. DuckDB `1,430.09 ms`, beating GCC `2.368x` / `710.78 ms`). Zero-disk `10M`-row SHM Arrow replacement scan beats DuckDB warm by **`4.47x`** exec / **`3.00x`** wall on macOS and **`4.16x`** exec / **`3.41x`** wall on ARM64 Linux with `0` disk bytes written.
+
 ## [0.5.0-a] - 2026-12-26
 
 ### Added & Optimized (Milestone 6a: Rich Types, Zero-Disk SHM Replacement Scans, & Performance Hunt #1)

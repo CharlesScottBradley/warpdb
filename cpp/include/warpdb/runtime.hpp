@@ -189,7 +189,9 @@ private:
     void materialize_file_source(
         TableSourceAst& ts,
         std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
-        std::vector<std::string>& temp_dirs);
+        std::vector<std::string>& temp_dirs,
+        const SelectStmt* ctx_stmt = nullptr,
+        const std::map<int32_t, ParamValue>* params = nullptr);
     std::optional<ExecResult> try_execute_fastpath(
         const SelectStmt& stmt,
         const ExecOptions& opts,

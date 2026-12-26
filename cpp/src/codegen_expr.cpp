@@ -7,7 +7,7 @@ void Codegen::init_scaled_i128_aggs() {
     scaled_agg_wide_.assign(p_.aggregates.size(), 0);
     for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
         const auto& a = p_.aggregates[ai];
-        if ((a.func != "SUM" && a.func != "AVG") || a.dtype != WarpType::FLOAT64 || !a.arg || is_decimal(a.arg->dtype)) {
+        if (a.filter != nullptr || (a.func != "SUM" && a.func != "AVG") || a.dtype != WarpType::FLOAT64 || !a.arg || is_decimal(a.arg->dtype)) {
             continue;
         }
         int32_t sc = 0;
@@ -491,7 +491,16 @@ std::pair<std::string, std::string> Codegen::emit_expr(
         return "r_" + std::to_string(slot);
     };
 
+    auto to_double_expr = [&](const ExprIRPtr& child, const std::string& cv) -> std::string {
+        if (is_decimal(child->dtype) && child->decimal_scale > 0) {
+            double p10 = std::pow(10.0, static_cast<double>(child->decimal_scale));
+            return "(static_cast<double>(" + cv + ") / " + cpp_double_lit(p10) + ")";
+        }
+        return "static_cast<double>(" + cv + ")";
+    };
+
     auto as_gs = [&](const ExprIRPtr& child, const std::string& cv) -> std::string {
+        if (child->kind == ExprIR::Kind::Lit && child->is_null) return "GSView{}";
         if (child->dtype == WarpType::GERMAN_STRING) return cv;
         if (child->dtype == WarpType::DICT_STRING) {
             std::string k = std::to_string(child->table_slot) + "." + std::to_string(child->col_index);
@@ -500,15 +509,7 @@ std::pair<std::string, std::string> Codegen::emit_expr(
                 return "gs_from_cstr(kColDictStr_" + std::to_string(it->second) + "[" + cv + "])";
             }
         }
-        return cv;
-    };
-
-    auto to_double_expr = [&](const ExprIRPtr& child, const std::string& cv) -> std::string {
-        if (is_decimal(child->dtype) && child->decimal_scale > 0) {
-            double p10 = std::pow(10.0, static_cast<double>(child->decimal_scale));
-            return "(static_cast<double>(" + cv + ") / " + cpp_double_lit(p10) + ")";
-        }
-        return "static_cast<double>(" + cv + ")";
+        return "gs_from_num(" + to_double_expr(child, cv) + ")";
     };
 
     auto rescale_to_dec = [&](const ExprIRPtr& child, const std::string& cv, WarpType target_dt, int32_t target_s) -> std::string {
@@ -598,6 +599,22 @@ std::pair<std::string, std::string> Codegen::emit_expr(
                 }
                 return {"(" + ok + " ? (" + agg_var + ".a" + ai + "_sum / double(" + agg_var + ".a" + ai + "_cnt)) : 0.0)", ok};
             }
+            if (sp.func == "VAR_SAMP") {
+                std::string ok = "(" + agg_var + ".a" + ai + "_cnt > 1)";
+                return {"(" + ok + " ? (" + agg_var + ".a" + ai + "_m2 / double(" + agg_var + ".a" + ai + "_cnt - 1)) : 0.0)", ok};
+            }
+            if (sp.func == "VAR_POP") {
+                std::string ok = "(" + agg_var + ".a" + ai + "_cnt > 0)";
+                return {"(" + ok + " ? (" + agg_var + ".a" + ai + "_m2 / double(" + agg_var + ".a" + ai + "_cnt)) : 0.0)", ok};
+            }
+            if (sp.func == "STDDEV_SAMP") {
+                std::string ok = "(" + agg_var + ".a" + ai + "_cnt > 1)";
+                return {"(" + ok + " ? std::sqrt(" + agg_var + ".a" + ai + "_m2 / double(" + agg_var + ".a" + ai + "_cnt - 1)) : 0.0)", ok};
+            }
+            if (sp.func == "STDDEV_POP") {
+                std::string ok = "(" + agg_var + ".a" + ai + "_cnt > 0)";
+                return {"(" + ok + " ? std::sqrt(" + agg_var + ".a" + ai + "_m2 / double(" + agg_var + ".a" + ai + "_cnt)) : 0.0)", ok};
+            }
             if (sp.func == "SUM" && is_scaled_i128_agg(static_cast<size_t>(e->ref_index))) {
                 int32_t sc = scaled_agg_scale_[static_cast<size_t>(e->ref_index)];
                 if (sc == 0) return {"static_cast<double>(" + agg_var + ".a" + ai + ")", "(" + agg_var + ".a" + ai + "_has != 0)"};
@@ -616,6 +633,27 @@ std::pair<std::string, std::string> Codegen::emit_expr(
 
         case ExprIR::Kind::Cast: {
             auto [av, aok] = emit_expr(e->left, stmts, row_var_0, agg_var, key_var, win_var, cse, branchless, build_override_slot, build_override_idx);
+            if (is_string(e->left->dtype) && e->dtype != WarpType::GERMAN_STRING && e->dtype != WarpType::DICT_STRING) {
+                std::string gv = as_gs(e->left, av);
+                std::string rv = fresh("tc"), rok = fresh("tcok");
+                stmts.push_back("bool " + rok + " = false;");
+                if (e->dtype == WarpType::INT32 || e->dtype == WarpType::INT64) {
+                    stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = (" + aok + ") ? static_cast<" + std::string(cpp_type_name(e->dtype)) + ">(warp_try_parse_i64(" + gv + ", " + rok + ")) : 0;");
+                } else if (e->dtype == WarpType::FLOAT32 || e->dtype == WarpType::FLOAT64) {
+                    stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = (" + aok + ") ? static_cast<" + std::string(cpp_type_name(e->dtype)) + ">(warp_try_parse_f64(" + gv + ", " + rok + ")) : 0;");
+                } else if (e->dtype == WarpType::BOOL) {
+                    stmts.push_back("uint8_t " + rv + " = (" + aok + ") ? warp_try_parse_bool(" + gv + ", " + rok + ") : uint8_t(0);");
+                } else if (e->dtype == WarpType::DATE32) {
+                    stmts.push_back("int32_t " + rv + " = (" + aok + ") ? warp_try_parse_date(" + gv + ", " + rok + ") : int32_t(0);");
+                } else if (is_timestamp(e->dtype)) {
+                    stmts.push_back("int64_t " + rv + " = (" + aok + ") ? warp_try_parse_ts(" + gv + ", " + rok + ") : int64_t(0);");
+                } else if (is_decimal(e->dtype)) {
+                    stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = (" + aok + ") ? static_cast<" + std::string(cpp_type_name(e->dtype)) + ">(warp_try_parse_dec128(" + gv + ", " + std::to_string(e->decimal_scale) + ", " + rok + ")) : 0;");
+                } else {
+                    stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + "{};");
+                }
+                return {rv, rok};
+            }
             if (e->dtype == WarpType::BOOL) return {"uint8_t((" + av + ") != 0)", aok};
             if (e->dtype == WarpType::GERMAN_STRING) {
                 if (e->left->dtype == WarpType::GERMAN_STRING || e->left->dtype == WarpType::DICT_STRING) return {as_gs(e->left, av), aok};
@@ -646,6 +684,8 @@ std::pair<std::string, std::string> Codegen::emit_expr(
         }
 
         case ExprIR::Kind::DateFunc: {
+            if (e->op == "NOW") return {"warp_now_us()", "true"};
+            if (e->op == "CURRENT_DATE") return {"warp_current_date()", "true"};
             auto [av, aok] = emit_expr(e->left, stmts, row_var_0, agg_var, key_var, win_var, cse, branchless, build_override_slot, build_override_idx);
             if (e->op.rfind("DATE_DIFF_", 0) == 0 && e->right) {
                 auto [bv, bok] = emit_expr(e->right, stmts, row_var_0, agg_var, key_var, win_var, cse, branchless, build_override_slot, build_override_idx);
@@ -709,6 +749,102 @@ std::pair<std::string, std::string> Codegen::emit_expr(
         }
 
         case ExprIR::Kind::StringFunc: {
+            if (e->op == "JSON_EXTRACT" || e->op == "JSON_EXTRACT_STRING" ||
+                e->op == "JSON_EXTRACT_DOUBLE" || e->op == "JSON_EXTRACT_INT") {
+                auto [dv, dok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                std::string res = fresh("jv");
+                std::string jok = fresh("jok");
+                std::string in_ok = (dok == "true" && pok == "true") ? "true" : ("((" + dok + ") && (" + pok + "))");
+                stmts.push_back("bool " + jok + " = false;");
+                if (e->op == "JSON_EXTRACT_DOUBLE") {
+                    stmts.push_back("double " + res + " = (" + in_ok + ") ? warp_json_extract_dbl(" + as_gs(e->args[0], dv) + ", " + as_gs(e->args[1], pv) + ", " + jok + ") : 0.0;");
+                } else if (e->op == "JSON_EXTRACT_INT") {
+                    stmts.push_back("int64_t " + res + " = (" + in_ok + ") ? warp_json_extract_i64(" + as_gs(e->args[0], dv) + ", " + as_gs(e->args[1], pv) + ", " + jok + ") : 0LL;");
+                } else {
+                    std::string uq = (e->op == "JSON_EXTRACT_STRING") ? "true" : "false";
+                    stmts.push_back("GSView " + res + " = (" + in_ok + ") ? warp_json_extract(" + as_gs(e->args[0], dv) + ", " + as_gs(e->args[1], pv) + ", " + uq + ", " + jok + ") : GSView{};");
+                }
+                return {res, jok};
+            }
+            if (e->op == "STRFTIME") {
+                auto [dv, dok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                auto [fv, fok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                std::string ok = (dok == "true" && fok == "true") ? "true" : ("((" + dok + ") && (" + fok + "))");
+                std::string is_ts = is_timestamp(e->args[0]->dtype) ? "true" : "false";
+                return {"warp_strftime(static_cast<int64_t>(" + dv + "), " + is_ts + ", " + as_gs(e->args[1], fv) + ")", ok};
+            }
+            if (e->op == "STRPTIME") {
+                auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                auto [fv, fok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                std::string ok = (sok == "true" && fok == "true") ? "true" : ("((" + sok + ") && (" + fok + "))");
+                return {"warp_strptime(" + as_gs(e->args[0], sv) + ", " + as_gs(e->args[1], fv) + ")", ok};
+            }
+            if (e->op == "STRPOS") {
+                auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                auto [nv, nok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                std::string ok = (sok == "true" && nok == "true") ? "true" : ("((" + sok + ") && (" + nok + "))");
+                return {"gs_strpos(" + as_gs(e->args[0], sv) + ", " + as_gs(e->args[1], nv) + ")", ok};
+            }
+            if (e->op == "REPLACE") {
+                auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                auto [fv, fok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                auto [tv, tok] = emit_expr(e->args[2], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                std::string ok = (sok == "true" && fok == "true" && tok == "true") ? "true" : ("((" + sok + ") && (" + fok + ") && (" + tok + "))");
+                return {"gs_replace(" + as_gs(e->args[0], sv) + ", " + as_gs(e->args[1], fv) + ", " + as_gs(e->args[2], tv) + ")", ok};
+            }
+            if (e->op == "SPLIT_PART") {
+                auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                auto [dv, dok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                auto [iv, iok] = emit_expr(e->args[2], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                std::string ok = (sok == "true" && dok == "true" && iok == "true") ? "true" : ("((" + sok + ") && (" + dok + ") && (" + iok + "))");
+                return {"gs_split_part(" + as_gs(e->args[0], sv) + ", " + as_gs(e->args[1], dv) + ", int32_t(" + iv + "))", ok};
+            }
+            if (e->op == "LEFT" || e->op == "RIGHT") {
+                auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                auto [nv, nok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                std::string ok = (sok == "true" && nok == "true") ? "true" : ("((" + sok + ") && (" + nok + "))");
+                std::string fn = (e->op == "LEFT") ? "gs_left" : "gs_right";
+                return {fn + "(" + as_gs(e->args[0], sv) + ", int32_t(" + nv + "))", ok};
+            }
+            if (e->op == "LPAD" || e->op == "RPAD") {
+                auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                auto [nv, nok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                auto [pv, pok] = emit_expr(e->args[2], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                std::string ok = (sok == "true" && nok == "true" && pok == "true") ? "true" : ("((" + sok + ") && (" + nok + ") && (" + pok + "))");
+                std::string fn = (e->op == "LPAD") ? "gs_lpad" : "gs_rpad";
+                return {fn + "(" + as_gs(e->args[0], sv) + ", int32_t(" + nv + "), " + as_gs(e->args[2], pv) + ")", ok};
+            }
+            if (e->op == "CONCAT_WS") {
+                auto [sepv, sepok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                std::string res = fresh("cws"), first_f = fresh("cwsf");
+                stmts.push_back("GSView " + res + " = GSView{}; bool " + first_f + " = true;");
+                stmts.push_back("GSView " + res + "_sep = " + as_gs(e->args[0], sepv) + ";");
+                for (size_t ai = 1; ai < e->args.size(); ++ai) {
+                    auto [av, aok] = emit_expr(e->args[ai], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                    std::string ags = as_gs(e->args[ai], av);
+                    if (aok == "true") {
+                        stmts.push_back("if (!" + first_f + ") " + res + " = gs_concat(" + res + ", " + res + "_sep); " + res + " = gs_concat(" + res + ", " + ags + "); " + first_f + " = false;");
+                    } else {
+                        stmts.push_back("if (" + aok + ") { if (!" + first_f + ") " + res + " = gs_concat(" + res + ", " + res + "_sep); " + res + " = gs_concat(" + res + ", " + ags + "); " + first_f + " = false; }");
+                    }
+                }
+                return {res, sepok};
+            }
+            if (e->op == "REGEXP_MATCHES") {
+                auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                std::string ok = (sok == "true" && pok == "true") ? "true" : ("((" + sok + ") && (" + pok + "))");
+                return {"warp_regex_matches(" + as_gs(e->args[0], sv) + ", " + as_gs(e->args[1], pv) + ")", ok};
+            }
+            if (e->op == "REGEXP_REPLACE") {
+                auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                auto [rv, rok] = emit_expr(e->args[2], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                bool gflag = (e->args.size() >= 4 && e->args[3]->kind == ExprIR::Kind::Lit && e->args[3]->sval.contains('g'));
+                std::string ok = (sok == "true" && pok == "true" && rok == "true") ? "true" : ("((" + sok + ") && (" + pok + ") && (" + rok + "))");
+                return {"warp_regex_replace(" + as_gs(e->args[0], sv) + ", " + as_gs(e->args[1], pv) + ", " + as_gs(e->args[2], rv) + ", " + (gflag ? "true" : "false") + ")", ok};
+            }
             if (e->op == "LENGTH") {
                 auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
                 return {"gs_utf8_len(" + as_gs(e->args[0], av) + ")", aok};
@@ -729,6 +865,18 @@ std::pair<std::string, std::string> Codegen::emit_expr(
                 }
                 std::string ok = (sok == "true" && pok == "true" && lok == "true") ? "true" : ("((" + sok + ") && (" + pok + ") && (" + lok + "))");
                 return {"gs_substr(" + as_gs(e->args[0], sv) + ", int32_t(" + pv + "), int32_t(" + lv + "))", ok};
+            }
+            if (e->op == "CONCAT_STRICT") {
+                auto [lv, lok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                auto [rv, rok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                std::string ok = (lok == "true" && rok == "true") ? "true" : ("((" + lok + ") && (" + rok + "))");
+                std::string res = fresh("cats");
+                if (ok == "true") {
+                    stmts.push_back("GSView " + res + " = gs_concat(" + as_gs(e->args[0], lv) + ", " + as_gs(e->args[1], rv) + ");");
+                } else {
+                    stmts.push_back("GSView " + res + " = (" + ok + ") ? gs_concat(" + as_gs(e->args[0], lv) + ", " + as_gs(e->args[1], rv) + ") : GSView{};");
+                }
+                return {res, ok};
             }
             if (e->op == "CONCAT") {
                 std::string res = fresh("cat");
@@ -851,6 +999,11 @@ std::pair<std::string, std::string> Codegen::emit_expr(
             }
             if (e->op == "/") return {"(" + to_double_expr(e->left, lv) + " / " + to_double_expr(e->right, rv) + ")", both_ok};
             if (e->op == "POW") return {"std::pow(" + to_double_expr(e->left, lv) + ", " + to_double_expr(e->right, rv) + ")", both_ok};
+            if (e->op == "ROUND2") {
+                std::string sc = fresh("rsc");
+                stmts.push_back("double " + sc + " = std::pow(10.0, double(" + rv + "));");
+                return {"(std::round(" + to_double_expr(e->left, lv) + " * " + sc + ") / " + sc + ")", both_ok};
+            }
             if (e->op == "%") return {"(int64_t(" + lv + ") % int64_t(" + rv + "))", both_ok};
             if (is_decimal(e->dtype)) {
                 if (e->op == "+" || e->op == "-") {
@@ -1002,6 +1155,21 @@ std::pair<std::string, std::string> Codegen::emit_expr(
         }
 
         case ExprIR::Kind::Coalesce: {
+            if (e->op == "GREATEST" || e->op == "LEAST") {
+                std::string rv = fresh("glv"), ro = fresh("glok");
+                std::string ct = cpp_type_name(e->dtype);
+                std::string z = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (ct + "(0)");
+                stmts.push_back(ct + " " + rv + " = " + z + ";");
+                stmts.push_back("bool " + ro + " = false;");
+                bool is_g = (e->op == "GREATEST");
+                for (const auto& arg : e->args) {
+                    auto [av, aok] = emit_expr(arg, stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                    std::string cv = (e->dtype == WarpType::GERMAN_STRING) ? as_gs(arg, av) : ("static_cast<" + ct + ">(" + av + ")");
+                    std::string tmp = fresh("glt");
+                    stmts.push_back("if (" + aok + ") { " + ct + " " + tmp + " = " + cv + "; if (!" + ro + " || " + (is_g ? gt_expr(tmp, rv, e->dtype) : lt_expr(tmp, rv, e->dtype)) + ") { " + rv + " = " + tmp + "; " + ro + " = true; } }");
+                }
+                return {rv, ro};
+            }
             std::string rv = fresh("coalv"), ro = fresh("coalok");
             std::string ct = cpp_type_name(e->dtype);
             std::string z = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (ct + "(0)");

@@ -168,6 +168,10 @@ void Session::import_file_as_table(const std::string& file_path, const std::stri
         if ((lp.size() >= 8 && lp.substr(lp.size() - 8) == ".parquet") ||
             (lp.size() >= 3 && lp.substr(lp.size() - 3) == ".pq")) {
             fmt = "parquet";
+        } else if ((lp.size() >= 6 && lp.substr(lp.size() - 6) == ".jsonl") ||
+                   (lp.size() >= 7 && lp.substr(lp.size() - 7) == ".ndjson") ||
+                   (lp.size() >= 5 && lp.substr(lp.size() - 5) == ".json")) {
+            fmt = "json";
         } else {
             fmt = "csv";
         }
@@ -178,6 +182,8 @@ void Session::import_file_as_table(const std::string& file_path, const std::stri
     remove_dir_quiet(dest);
     if (fmt == "parquet") {
         tables_[lname] = import_parquet_to_warpdb(file_path, dest, lname);
+    } else if (fmt == "json" || fmt == "ndjson" || fmt == "jsonl") {
+        tables_[lname] = import_json_to_warpdb(file_path, dest, lname);
     } else if (fmt == "csv") {
         tables_[lname] = import_csv_to_warpdb(file_path, dest, lname);
     } else {
@@ -188,21 +194,59 @@ void Session::import_file_as_table(const std::string& file_path, const std::stri
 void Session::materialize_file_source(
     TableSourceAst& ts,
     std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
-    std::vector<std::string>&) {
-    struct stat st{};
-    if (::stat(ts.file_path.c_str(), &st) != 0) {
-        throw std::runtime_error("File not found: " + ts.file_path);
+    std::vector<std::string>&,
+    const SelectStmt* ctx_stmt,
+    const std::map<int32_t, ParamValue>* params) {
+    std::vector<std::string> matched = expand_file_glob(ts.file_path);
+    std::ostringstream key_ss;
+    key_ss << ts.file_format << "|" << ts.file_path << "|";
+    for (const auto& fp : matched) {
+        struct stat st{};
+        if (::stat(fp.c_str(), &st) != 0) throw std::runtime_error("File not found: " + fp);
+        key_ss << fp << ":" << st.st_mtime << ":" << st.st_size << ";";
     }
-    std::string ckey = ts.file_format + "|" + ts.file_path + "|" + std::to_string(st.st_mtime) + "|" + std::to_string(st.st_size);
+
+    std::set<std::string> proj_cols;
+    std::vector<PqFilterPred> preds;
+    if ((ts.file_format == "parquet" || ts.file_format == "json") && ctx_stmt != nullptr) {
+        bool has_star = false;
+        runtime_detail::collect_projected_cols_ast(*ctx_stmt, proj_cols, has_star);
+        if (has_star) proj_cols.clear();
+        if (ts.file_format == "parquet" && ctx_stmt->joins.empty() && ctx_stmt->where_expr) {
+            bool all_exact = true;
+            runtime_detail::extract_pq_filter_preds(ctx_stmt->where_expr, params, preds, all_exact);
+        }
+        if (!proj_cols.empty()) {
+            key_ss << "|P:";
+            for (const auto& c : proj_cols) key_ss << c << ",";
+        }
+        if (!preds.empty()) {
+            key_ss << "|F:";
+            for (const auto& pr : preds) {
+                key_ss << pr.col_lower << pr.op;
+                if (pr.op == "IN") {
+                    for (int64_t v : pr.in_ints) key_ss << v << ",";
+                    for (const auto& s : pr.in_strs) key_ss << s << ",";
+                } else if (pr.is_string) key_ss << pr.sval;
+                else if (pr.is_float) key_ss << pr.dval;
+                else key_ss << pr.ival;
+                key_ss << ";";
+            }
+        }
+    }
+
+    std::string ckey = key_ss.str();
     std::string tname = "_file_" + hash_hex_128(ckey);
     auto it = file_cache_.find(ckey);
     if (it == file_cache_.end()) {
         std::string tdir = db_dir_ + "/" + tname;
         std::shared_ptr<TableMeta> tm;
         if (ts.file_format == "parquet") {
-            tm = import_parquet_to_warpdb(ts.file_path, tdir, tname);
+            tm = import_parquet_to_warpdb(ts.file_path, tdir, tname, proj_cols, preds);
+        } else if (ts.file_format == "json") {
+            tm = import_json_to_warpdb(ts.file_path, tdir, tname, proj_cols);
         } else {
-            tm = import_csv_to_warpdb(ts.file_path, tdir, tname);
+            tm = import_csv_to_warpdb(matched[0], tdir, tname);
         }
         file_cache_[ckey] = tm;
         it = file_cache_.find(ckey);
@@ -451,5 +495,165 @@ void Session::register_cpp_udf(
     spec->helpers = helpers;
     udfs_[spec->name] = spec;
 }
+
+namespace runtime_detail {
+
+static bool ast_lit_to_pq(const ExprAstPtr& e, const std::map<int32_t, ParamValue>* params, int64_t& iv, double& dv, std::string& sv, bool& is_flt, bool& is_str) {
+    if (!e) return false;
+    is_flt = false;
+    is_str = false;
+    if (e->kind == ExprAst::Kind::LitInt || e->kind == ExprAst::Kind::LitDate ||
+        e->kind == ExprAst::Kind::LitTimestamp || e->kind == ExprAst::Kind::LitTimestamptz ||
+        e->kind == ExprAst::Kind::LitTime) {
+        iv = e->ival;
+        dv = static_cast<double>(e->ival);
+        return true;
+    }
+    if (e->kind == ExprAst::Kind::LitFloat) {
+        is_flt = true;
+        dv = e->dval;
+        return true;
+    }
+    if (e->kind == ExprAst::Kind::LitString) {
+        is_str = true;
+        sv = e->sval;
+        return true;
+    }
+    if (e->kind == ExprAst::Kind::Unary && e->sval == "-" && e->left) {
+        if (ast_lit_to_pq(e->left, params, iv, dv, sv, is_flt, is_str) && !is_str) {
+            iv = -iv;
+            dv = -dv;
+            return true;
+        }
+        return false;
+    }
+    if (e->kind == ExprAst::Kind::Cast && e->left && e->left->kind == ExprAst::Kind::LitString) {
+        try {
+            WarpType wt = sql_type_to_warp(e->sval);
+            if (wt == WarpType::DATE32) { iv = parse_date_literal(e->left->sval); return true; }
+            if (wt == WarpType::TIMESTAMP || wt == WarpType::TIMESTAMPTZ) { iv = parse_timestamp_literal(e->left->sval); return true; }
+            if (wt == WarpType::TIME) { iv = parse_time_literal(e->left->sval); return true; }
+        } catch (...) {}
+        return false;
+    }
+    if (e->kind == ExprAst::Kind::Param && params) {
+        auto it = params->find(static_cast<int32_t>(e->ival));
+        if (it == params->end() || it->second.is_null) return false;
+        if (is_string(it->second.dtype)) { is_str = true; sv = it->second.sval; return true; }
+        if (is_float(it->second.dtype)) { is_flt = true; dv = it->second.dval; return true; }
+        iv = it->second.ival;
+        dv = static_cast<double>(iv);
+        return true;
+    }
+    return false;
+}
+
+static std::string flip_cmp_op(const std::string& op) {
+    if (op == "<") return ">";
+    if (op == "<=") return ">=";
+    if (op == ">") return "<";
+    if (op == ">=") return "<=";
+    return op;
+}
+
+void extract_pq_filter_preds(
+    const ExprAstPtr& expr,
+    const std::map<int32_t, ParamValue>* params,
+    std::vector<PqFilterPred>& out,
+    bool& all_exact) {
+    if (!expr) return;
+    if (expr->kind == ExprAst::Kind::Binary && expr->sval == "AND") {
+        extract_pq_filter_preds(expr->left, params, out, all_exact);
+        extract_pq_filter_preds(expr->right, params, out, all_exact);
+        return;
+    }
+    if (expr->kind == ExprAst::Kind::Binary &&
+        (expr->sval == "=" || expr->sval == "!=" || expr->sval == "<" || expr->sval == "<=" || expr->sval == ">" || expr->sval == ">=")) {
+        int64_t iv = 0; double dv = 0.0; std::string sv; bool is_f = false, is_s = false;
+        if (expr->left && expr->left->kind == ExprAst::Kind::Column && ast_lit_to_pq(expr->right, params, iv, dv, sv, is_f, is_s)) {
+            PqFilterPred p;
+            p.col_lower = to_lower(expr->left->sval);
+            p.op = expr->sval;
+            p.ival = iv; p.dval = dv; p.sval = sv; p.is_float = is_f; p.is_string = is_s;
+            out.push_back(std::move(p));
+            return;
+        }
+        if (expr->right && expr->right->kind == ExprAst::Kind::Column && ast_lit_to_pq(expr->left, params, iv, dv, sv, is_f, is_s)) {
+            PqFilterPred p;
+            p.col_lower = to_lower(expr->right->sval);
+            p.op = flip_cmp_op(expr->sval);
+            p.ival = iv; p.dval = dv; p.sval = sv; p.is_float = is_f; p.is_string = is_s;
+            out.push_back(std::move(p));
+            return;
+        }
+    }
+    if (expr->kind == ExprAst::Kind::Between && !expr->negated && expr->left && expr->left->kind == ExprAst::Kind::Column) {
+        int64_t iv1 = 0, iv2 = 0; double dv1 = 0.0, dv2 = 0.0; std::string sv1, sv2; bool f1 = false, s1 = false, f2 = false, s2 = false;
+        if (ast_lit_to_pq(expr->right, params, iv1, dv1, sv1, f1, s1) &&
+            ast_lit_to_pq(expr->third, params, iv2, dv2, sv2, f2, s2)) {
+            std::string cl = to_lower(expr->left->sval);
+            PqFilterPred p1; p1.col_lower = cl; p1.op = ">="; p1.ival = iv1; p1.dval = dv1; p1.sval = sv1; p1.is_float = f1; p1.is_string = s1;
+            PqFilterPred p2; p2.col_lower = cl; p2.op = "<="; p2.ival = iv2; p2.dval = dv2; p2.sval = sv2; p2.is_float = f2; p2.is_string = s2;
+            out.push_back(std::move(p1));
+            out.push_back(std::move(p2));
+            return;
+        }
+    }
+    if (expr->kind == ExprAst::Kind::InList && !expr->negated && expr->left && expr->left->kind == ExprAst::Kind::Column && !expr->args.empty()) {
+        PqFilterPred p;
+        p.col_lower = to_lower(expr->left->sval);
+        p.op = "IN";
+        bool ok = true;
+        bool saw_str = false, saw_int = false;
+        for (const auto& a : expr->args) {
+            int64_t iv = 0; double dv = 0.0; std::string sv; bool is_f = false, is_s = false;
+            if (!ast_lit_to_pq(a, params, iv, dv, sv, is_f, is_s) || is_f) { ok = false; break; }
+            if (is_s) { saw_str = true; p.in_strs.push_back(std::move(sv)); }
+            else { saw_int = true; p.in_ints.push_back(iv); }
+        }
+        if (ok && (saw_str != saw_int)) {
+            p.is_string = saw_str;
+            out.push_back(std::move(p));
+            return;
+        }
+    }
+    all_exact = false;
+}
+
+static void collect_expr_cols(const ExprAstPtr& e, std::set<std::string>& out, bool& has_star) {
+    if (!e) return;
+    if (e->kind == ExprAst::Kind::Star) { has_star = true; return; }
+    if (e->kind == ExprAst::Kind::Column) { out.insert(to_lower(e->sval)); return; }
+    if (e->kind == ExprAst::Kind::FuncCall && e->sval == "COUNT" && e->args.size() == 1 && e->args[0] && e->args[0]->kind == ExprAst::Kind::Star) {
+        // COUNT(*) does not require projecting all columns
+        return;
+    }
+    collect_expr_cols(e->left, out, has_star);
+    collect_expr_cols(e->right, out, has_star);
+    collect_expr_cols(e->third, out, has_star);
+    for (const auto& a : e->args) collect_expr_cols(a, out, has_star);
+    for (const auto& w : e->whens) {
+        collect_expr_cols(w.first, out, has_star);
+        collect_expr_cols(w.second, out, has_star);
+    }
+    if (e->window.has_value()) {
+        for (const auto& p : e->window->partition_by) collect_expr_cols(p, out, has_star);
+        for (const auto& o : e->window->order_by) collect_expr_cols(o.expr, out, has_star);
+    }
+}
+
+void collect_projected_cols_ast(
+    const SelectStmt& stmt,
+    std::set<std::string>& out_cols_lower,
+    bool& has_star) {
+    for (const auto& it : stmt.items) collect_expr_cols(it.expr, out_cols_lower, has_star);
+    collect_expr_cols(stmt.where_expr, out_cols_lower, has_star);
+    for (const auto& g : stmt.group_by) collect_expr_cols(g, out_cols_lower, has_star);
+    collect_expr_cols(stmt.having_expr, out_cols_lower, has_star);
+    for (const auto& o : stmt.order_by) collect_expr_cols(o.expr, out_cols_lower, has_star);
+    for (const auto& j : stmt.joins) collect_expr_cols(j.on_expr, out_cols_lower, has_star);
+}
+
+}  // namespace runtime_detail
 
 }  // namespace warpdb

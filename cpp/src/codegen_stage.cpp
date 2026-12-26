@@ -245,7 +245,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         return generate_query_cpp(msp.stages[0].plan, bake_table_paths, bake_static_rgs);
     }
 
-    bool any_gs = false, any_date = false, any_lz4 = false;
+    bool any_gs = false, any_date = false, any_lz4 = false, any_json = false, any_regex = false;
     std::map<std::string, std::shared_ptr<UdfSpec>> all_udfs;
     size_t n_disk = msp.disk_tables.size();
     std::vector<std::map<int32_t, ColumnMeta>> disk_cols(n_disk);
@@ -253,6 +253,8 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         if (codegen_detail::plan_uses_german_strings(st.plan) || st.scalar_type == WarpType::GERMAN_STRING) any_gs = true;
         if (codegen_detail::plan_uses_date_funcs(st.plan)) any_date = true;
         if (codegen_detail::plan_uses_str_lz4(st.plan)) any_lz4 = true;
+        if (codegen_detail::plan_uses_json_funcs(st.plan)) any_json = true;
+        if (codegen_detail::plan_uses_regex_funcs(st.plan)) any_regex = true;
         for (const auto& u : st.plan.udfs_used) all_udfs[u->cpp_fn_name] = u;
         for (size_t s = 0; s < st.slot_inputs.size() && s < st.plan.cols_used_per_slot.size(); ++s) {
             if (!st.slot_inputs[s].is_stage) {
@@ -267,7 +269,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
     }
 
     std::ostringstream out;
-    out << codegen_detail::Codegen(msp.stages.back().plan, bake_table_paths).generate_preamble_only(any_gs, any_date, any_lz4);
+    out << codegen_detail::Codegen(msp.stages.back().plan, bake_table_paths).generate_preamble_only(any_gs, any_date, any_lz4, any_json, any_regex);
     for (const auto& kv : all_udfs) {
         out << kv.second->emit_cpp() << "\n\n";
     }

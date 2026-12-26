@@ -91,8 +91,11 @@ struct ExprIR {
 };
 
 struct AggSpec {
-    std::string func; // COUNT_STAR, COUNT, SUM, AVG, MIN, MAX, COUNT_DISTINCT
+    std::string func; // COUNT_STAR, COUNT, SUM, AVG, MIN, MAX, COUNT_DISTINCT, STRING_AGG, STDDEV_SAMP, STDDEV_POP, VAR_SAMP, VAR_POP, MEDIAN, QUANTILE, ARG_MAX, ARG_MIN, FIRST, LAST
     ExprIRPtr arg;
+    ExprIRPtr arg2;   // separator for STRING_AGG, ordering expr for ARG_MAX/ARG_MIN
+    ExprIRPtr filter; // optional FILTER (WHERE pred)
+    double quantile_p = 0.5;
     WarpType dtype = WarpType::INT64;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;

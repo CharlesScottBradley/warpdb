@@ -668,12 +668,22 @@ ExprAstPtr qualify_inner_cols(const ExprAstPtr& e, const ScopeNames& inner, cons
     return c;
 }
 
+bool is_agg_func_name(const std::string& fn) {
+    return fn == "COUNT" || fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX" ||
+           fn == "STRING_AGG" || fn == "GROUP_CONCAT" ||
+           fn == "STDDEV" || fn == "STDDEV_SAMP" || fn == "STDDEV_POP" ||
+           fn == "VAR_SAMP" || fn == "VAR_POP" || fn == "VARIANCE" ||
+           fn == "MEDIAN" || fn == "QUANTILE" || fn == "QUANTILE_CONT" || fn == "PERCENTILE_CONT" ||
+           fn == "ARG_MAX" || fn == "ARG_MIN" || fn == "MAX_BY" || fn == "MIN_BY" ||
+           fn == "FIRST" || fn == "LAST" || fn == "ANY_VALUE";
+}
+
 bool ast_has_agg_fn(const ExprAstPtr& e) {
     if (!e) return false;
     if (e->kind == ExprAst::Kind::FuncCall && !e->window.has_value()) {
-        if (e->sval == "COUNT" || e->sval == "SUM" || e->sval == "AVG" || e->sval == "MIN" || e->sval == "MAX") return true;
+        if (is_agg_func_name(e->sval)) return true;
     }
-    if (ast_has_agg_fn(e->left) || ast_has_agg_fn(e->right) || ast_has_agg_fn(e->third)) return true;
+    if (ast_has_agg_fn(e->left) || ast_has_agg_fn(e->right) || ast_has_agg_fn(e->third) || ast_has_agg_fn(e->filter_expr)) return true;
     for (const auto& a : e->args) if (ast_has_agg_fn(a)) return true;
     for (const auto& w : e->whens) if (ast_has_agg_fn(w.first) || ast_has_agg_fn(w.second)) return true;
     return false;
@@ -740,7 +750,7 @@ bool ast_has_agg_win_subq_or_star(const ExprAstPtr& e) {
         e->kind == ExprAst::Kind::ExistsSubquery || e->kind == ExprAst::Kind::InSubquery) return true;
     if (e->kind == ExprAst::Kind::FuncCall) {
         if (e->window.has_value()) return true;
-        if (e->sval == "COUNT" || e->sval == "SUM" || e->sval == "AVG" || e->sval == "MIN" || e->sval == "MAX") return true;
+        if (is_agg_func_name(e->sval)) return true;
     }
     if (ast_has_agg_win_subq_or_star(e->left) || ast_has_agg_win_subq_or_star(e->right) || ast_has_agg_win_subq_or_star(e->third)) return true;
     for (const auto& a : e->args) if (ast_has_agg_win_subq_or_star(a)) return true;
@@ -1175,7 +1185,7 @@ ExecResult Session::execute_select_stmt(
     auto materialize_source = [&](TableSourceAst& ts) {
         // Expand direct file source ('file.parquet' / 'file.csv')
         if (!ts.file_path.empty()) {
-            materialize_file_source(ts, scope_tables, temp_dirs);
+            materialize_file_source(ts, scope_tables, temp_dirs, &resolved, &opts.params);
             return;
         }
         // Expand registered VIEW if table_name matches a view and not shadowed by a CTE/table
@@ -1787,7 +1797,7 @@ bool Session::try_build_multistage_plan(
 
         auto lower_source = [&](TableSourceAst& ts) -> bool {
             if (!ts.file_path.empty()) {
-                materialize_file_source(ts, local_tables, temp_dirs);
+                materialize_file_source(ts, local_tables, temp_dirs, &resolved, &opts.params);
                 return true;
             }
             expand_view(ts);
@@ -1980,25 +1990,37 @@ static ResultTable concat_results(const std::vector<ResultTable>& parts) {
     ResultTable out;
     size_t ncols = parts[0].columns.size();
     out.columns.resize(ncols);
+    auto is_all_null_col = [](const ResultColumn& col, int64_t nr) -> bool {
+        if (nr == 0) return true;
+        if (!col.nullable || col.valid.size() < static_cast<size_t>(nr)) return false;
+        for (int64_t r = 0; r < nr; ++r) if (col.valid[static_cast<size_t>(r)] != 0) return false;
+        return true;
+    };
     for (size_t c = 0; c < ncols; ++c) {
         out.columns[c].name = parts[0].columns[c].name;
-        out.columns[c].dtype = parts[0].columns[c].dtype;
-        out.columns[c].decimal_precision = parts[0].columns[c].decimal_precision;
-        out.columns[c].decimal_scale = parts[0].columns[c].decimal_scale;
-        // Promote dtype across branches if needed (e.g. DICT_STRING + GERMAN_STRING -> GERMAN_STRING, INT32 + INT64 -> INT64)
-        for (size_t p = 1; p < parts.size(); ++p) {
-            if (parts[p].columns[c].dtype != out.columns[c].dtype) {
-                out.columns[c].dtype = promote_numeric(out.columns[c].dtype, parts[p].columns[c].dtype);
+        bool has_typed = false;
+        for (size_t p = 0; p < parts.size(); ++p) {
+            const auto& pc = parts[p].columns[c];
+            if (pc.nullable) out.columns[c].nullable = true;
+            if (is_all_null_col(pc, parts[p].num_rows)) continue;
+            if (!has_typed) {
+                out.columns[c].dtype = pc.dtype;
+                out.columns[c].decimal_precision = pc.decimal_precision;
+                out.columns[c].decimal_scale = pc.decimal_scale;
+                has_typed = true;
+            } else {
+                if (pc.dtype != out.columns[c].dtype) {
+                    out.columns[c].dtype = promote_numeric(out.columns[c].dtype, pc.dtype);
+                }
+                if (pc.decimal_precision > out.columns[c].decimal_precision) out.columns[c].decimal_precision = pc.decimal_precision;
+                if (pc.decimal_scale > out.columns[c].decimal_scale) out.columns[c].decimal_scale = pc.decimal_scale;
             }
-            if (parts[p].columns[c].decimal_precision > out.columns[c].decimal_precision) {
-                out.columns[c].decimal_precision = parts[p].columns[c].decimal_precision;
-            }
-            if (parts[p].columns[c].decimal_scale > out.columns[c].decimal_scale) {
-                out.columns[c].decimal_scale = parts[p].columns[c].decimal_scale;
-            }
-            if (parts[p].columns[c].nullable) out.columns[c].nullable = true;
         }
-        if (parts[0].columns[c].nullable) out.columns[c].nullable = true;
+        if (!has_typed) {
+            out.columns[c].dtype = parts[0].columns[c].dtype;
+            out.columns[c].decimal_precision = parts[0].columns[c].decimal_precision;
+            out.columns[c].decimal_scale = parts[0].columns[c].decimal_scale;
+        }
         if (out.columns[c].dtype == WarpType::DICT_STRING) {
             // Convert dict_string UNIONs cleanly to GERMAN_STRING so differing dictionaries never collide
             out.columns[c].dtype = WarpType::GERMAN_STRING;
@@ -2174,10 +2196,315 @@ static ResultTable apply_set_op(const ResultTable& lhs, const ResultTable& rhs, 
     return filter_rows_by_indices(lhs, keep);
 }
 
+static std::string ast_sig(const ExprAstPtr& e) {
+    if (!e) return "";
+    if (e->kind == ExprAst::Kind::Column) {
+        return "C:" + to_lower(e->table_name) + "." + to_lower(e->sval);
+    }
+    if (e->kind == ExprAst::Kind::LitInt) return "I:" + std::to_string(e->ival);
+    if (e->kind == ExprAst::Kind::LitString) return "S:" + e->sval;
+    std::string s = "K" + std::to_string(static_cast<int>(e->kind)) + ":" + e->sval + "(" + ast_sig(e->left) + "," + ast_sig(e->right);
+    for (const auto& a : e->args) s += "," + ast_sig(a);
+    return s + ")";
+}
+
+static ExprAstPtr subst_select_aliases(const ExprAstPtr& e, const std::unordered_map<std::string, ExprAstPtr>& amap) {
+    if (!e) return nullptr;
+    if (e->kind == ExprAst::Kind::Column && e->table_name.empty()) {
+        auto it = amap.find(to_lower(e->sval));
+        if (it != amap.end()) return it->second;
+        return e;
+    }
+    auto c = std::make_shared<ExprAst>(*e);
+    c->left = subst_select_aliases(e->left, amap);
+    c->right = subst_select_aliases(e->right, amap);
+    c->third = subst_select_aliases(e->third, amap);
+    c->filter_expr = subst_select_aliases(e->filter_expr, amap);
+    for (auto& a : c->args) a = subst_select_aliases(a, amap);
+    for (auto& w : c->whens) {
+        w.first = subst_select_aliases(w.first, amap);
+        w.second = subst_select_aliases(w.second, amap);
+    }
+    return c;
+}
+
+static ExprAstPtr nullify_omitted_group_expr(
+    const ExprAstPtr& e,
+    const std::set<std::string>& all_sigs,
+    const std::set<std::string>& active_sigs,
+    const std::unordered_map<std::string, std::string>& alias_to_sig) {
+    if (!e) return nullptr;
+    if (e->kind == ExprAst::Kind::FuncCall && !e->window.has_value() && is_agg_func_name(e->sval)) {
+        return e;
+    }
+    std::string sg = ast_sig(e);
+    if (!sg.empty() && all_sigs.contains(sg) && !active_sigs.contains(sg)) {
+        auto n = std::make_shared<ExprAst>();
+        n->kind = ExprAst::Kind::LitNull;
+        return n;
+    }
+    if (e->kind == ExprAst::Kind::Column && e->table_name.empty()) {
+        auto it = alias_to_sig.find(to_lower(e->sval));
+        if (it != alias_to_sig.end() && all_sigs.contains(it->second) && !active_sigs.contains(it->second)) {
+            auto n = std::make_shared<ExprAst>();
+            n->kind = ExprAst::Kind::LitNull;
+            return n;
+        }
+    }
+    auto c = std::make_shared<ExprAst>(*e);
+    c->left = nullify_omitted_group_expr(e->left, all_sigs, active_sigs, alias_to_sig);
+    c->right = nullify_omitted_group_expr(e->right, all_sigs, active_sigs, alias_to_sig);
+    c->third = nullify_omitted_group_expr(e->third, all_sigs, active_sigs, alias_to_sig);
+    for (auto& a : c->args) a = nullify_omitted_group_expr(a, all_sigs, active_sigs, alias_to_sig);
+    for (auto& w : c->whens) {
+        w.first = nullify_omitted_group_expr(w.first, all_sigs, active_sigs, alias_to_sig);
+        w.second = nullify_omitted_group_expr(w.second, all_sigs, active_sigs, alias_to_sig);
+    }
+    return c;
+}
+
+static SelectStmtPtr lower_qualify_branch(const SelectStmtPtr& s) {
+    if (!s || !s->qualify_expr) return s;
+    std::unordered_map<std::string, ExprAstPtr> amap;
+    for (const auto& it : s->items) {
+        if (!it.alias.empty() && it.expr) amap[to_lower(it.alias)] = it.expr;
+    }
+    auto inner = std::make_shared<SelectStmt>(*s);
+    inner->qualify_expr.reset();
+    inner->order_by.clear();
+    inner->order_by_all = false;
+    inner->limit.reset();
+    inner->offset = 0;
+
+    ExprAstPtr q_sub = subst_select_aliases(s->qualify_expr, amap);
+    inner->items.push_back({q_sub, "__qualify_ok"});
+
+    auto iq = std::make_shared<QueryStmt>();
+    iq->branches.push_back(inner);
+
+    auto outer = std::make_shared<SelectStmt>();
+    outer->has_from = true;
+    outer->from.subquery = iq;
+    outer->from.alias = "__qsub";
+    auto star = std::make_shared<ExprAst>();
+    star->kind = ExprAst::Kind::Star;
+    star->star_exclude.push_back("__qualify_ok");
+    outer->items.push_back({star, ""});
+
+    auto wcol = std::make_shared<ExprAst>();
+    wcol->kind = ExprAst::Kind::Column;
+    wcol->sval = "__qualify_ok";
+    outer->where_expr = wcol;
+    outer->order_by = s->order_by;
+    outer->order_by_all = s->order_by_all;
+    outer->order_by_all_desc = s->order_by_all_desc;
+    outer->limit = s->limit;
+    outer->offset = s->offset;
+    return outer;
+}
+
+static std::string pivot_lit_label(const ExprAstPtr& e) {
+    if (!e) return "col";
+    if (e->kind == ExprAst::Kind::LitString) return e->sval;
+    if (e->kind == ExprAst::Kind::LitInt) return std::to_string(e->ival);
+    if (e->kind == ExprAst::Kind::LitBool) return e->bval ? "true" : "false";
+    if (e->kind == ExprAst::Kind::LitDate || e->kind == ExprAst::Kind::LitTimestamp) return e->sval;
+    return "val";
+}
+
+static ExprAstPtr attach_agg_filter_ast(const ExprAstPtr& e, const ExprAstPtr& fpred) {
+    if (!e) return nullptr;
+    auto c = std::make_shared<ExprAst>(*e);
+    if (c->kind == ExprAst::Kind::FuncCall && !c->window.has_value() && is_agg_func_name(c->sval)) {
+        if (c->filter_expr) {
+            auto band = std::make_shared<ExprAst>();
+            band->kind = ExprAst::Kind::Binary;
+            band->sval = "AND";
+            band->left = c->filter_expr;
+            band->right = fpred;
+            c->filter_expr = band;
+        } else {
+            c->filter_expr = fpred;
+        }
+        return c;
+    }
+    c->left = attach_agg_filter_ast(e->left, fpred);
+    c->right = attach_agg_filter_ast(e->right, fpred);
+    c->third = attach_agg_filter_ast(e->third, fpred);
+    for (auto& a : c->args) a = attach_agg_filter_ast(a, fpred);
+    return c;
+}
+
 ExecResult Session::execute_query_stmt(
-    const QueryStmt& qstmt,
+    const QueryStmt& qstmt_in,
     const ExecOptions& opts,
     std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables) {
+    // High-level SQL rewrites: PIVOT, UNPIVOT, GROUPING SETS/ROLLUP/CUBE, QUALIFY
+    QueryStmt qstmt = qstmt_in;
+    if (qstmt.pivot.has_value()) {
+        PivotAst pv = *qstmt.pivot;
+        qstmt.pivot.reset();
+        auto local_t = scope_tables;
+        std::vector<std::string> ptemps;
+        if (!pv.source.file_path.empty()) {
+            materialize_file_source(pv.source, local_t, ptemps);
+        }
+        std::vector<ExprAstPtr> pvals = pv.in_values;
+        if (pvals.empty()) {
+            auto dq = std::make_shared<QueryStmt>();
+            auto ds = std::make_shared<SelectStmt>();
+            ds->has_from = true;
+            ds->distinct = true;
+            ds->from = pv.source;
+            ds->items.push_back({pv.on_expr, "_pv"});
+            auto not_null = std::make_shared<ExprAst>();
+            not_null->kind = ExprAst::Kind::Unary;
+            not_null->sval = "IS_NOT_NULL";
+            not_null->left = pv.on_expr;
+            ds->where_expr = not_null;
+            OrderAst oa; oa.expr = pv.on_expr; ds->order_by.push_back(oa);
+            dq->branches.push_back(ds);
+            ExecOptions sub_o = opts; sub_o.use_worker = 0;
+            auto dr = execute_query_stmt(*dq, sub_o, local_t);
+            if (!dr.table.columns.empty()) {
+                for (int64_t r = 0; r < dr.table.num_rows; ++r) {
+                    pvals.push_back(result_cell_to_lit(dr.table.columns[0], r));
+                }
+            }
+        }
+        auto sel = std::make_shared<SelectStmt>();
+        sel->has_from = true;
+        sel->from = pv.source;
+        sel->group_by = pv.group_by;
+        for (const auto& gb : pv.group_by) {
+            std::string nm = (gb->kind == ExprAst::Kind::Column) ? gb->sval : "";
+            sel->items.push_back({gb, nm});
+        }
+        for (const auto& val : pvals) {
+            std::string vlbl = pivot_lit_label(val);
+            auto eq = std::make_shared<ExprAst>();
+            eq->kind = ExprAst::Kind::Binary;
+            eq->sval = "=";
+            eq->left = pv.on_expr;
+            eq->right = val;
+            for (size_t ai = 0; ai < pv.using_aggs.size(); ++ai) {
+                std::string aname = vlbl;
+                if (pv.using_aggs.size() > 1) {
+                    std::string suf = !pv.using_aggs[ai].alias.empty() ? pv.using_aggs[ai].alias : ("agg" + std::to_string(ai));
+                    aname += "_" + suf;
+                }
+                sel->items.push_back({attach_agg_filter_ast(pv.using_aggs[ai].expr, eq), aname});
+            }
+        }
+        sel->order_by = qstmt.outer_order_by;
+        sel->limit = qstmt.outer_limit;
+        sel->offset = qstmt.outer_offset;
+        qstmt.outer_order_by.clear();
+        qstmt.outer_limit.reset();
+        qstmt.outer_offset = 0;
+        qstmt.branches = {sel};
+        auto res = execute_query_stmt(qstmt, opts, local_t);
+        for (const auto& d : ptemps) remove_dir_quiet(d);
+        return res;
+    }
+    if (qstmt.unpivot.has_value()) {
+        UnpivotAst up = *qstmt.unpivot;
+        qstmt.unpivot.reset();
+        auto local_t = scope_tables;
+        std::vector<std::string> utemps;
+        if (!up.source.file_path.empty()) {
+            materialize_file_source(up.source, local_t, utemps);
+        }
+        auto tit = local_t.find(to_lower(up.source.table_name));
+        if (tit == local_t.end()) throw std::runtime_error("UNPIVOT unknown table: " + up.source.table_name);
+        std::set<std::string> on_set;
+        for (const auto& c : up.on_cols) on_set.insert(to_lower(c));
+        std::vector<std::string> id_cols;
+        for (const auto& cm : tit->second->columns) {
+            if (!on_set.contains(to_lower(cm.name))) id_cols.push_back(cm.name);
+        }
+        qstmt.branches.clear();
+        qstmt.set_ops.clear();
+        for (size_t ci = 0; ci < up.on_cols.size(); ++ci) {
+            auto bs = std::make_shared<SelectStmt>();
+            bs->has_from = true;
+            bs->from = up.source;
+            for (const auto& ic : id_cols) {
+                auto c = std::make_shared<ExprAst>();
+                c->kind = ExprAst::Kind::Column; c->sval = ic;
+                bs->items.push_back({c, ic});
+            }
+            auto nl = std::make_shared<ExprAst>();
+            nl->kind = ExprAst::Kind::LitString; nl->sval = up.on_cols[ci];
+            bs->items.push_back({nl, up.name_col});
+            auto vc = std::make_shared<ExprAst>();
+            vc->kind = ExprAst::Kind::Column; vc->sval = up.on_cols[ci];
+            bs->items.push_back({vc, up.value_col});
+            auto nn = std::make_shared<ExprAst>();
+            nn->kind = ExprAst::Kind::Unary; nn->sval = "IS_NOT_NULL"; nn->left = vc;
+            bs->where_expr = nn;
+            if (ci > 0) qstmt.set_ops.push_back("UNION_ALL");
+            qstmt.branches.push_back(bs);
+        }
+        auto res = execute_query_stmt(qstmt, opts, local_t);
+        for (const auto& d : utemps) remove_dir_quiet(d);
+        return res;
+    }
+
+    // Rewrite QUALIFY and GROUPING SETS / ROLLUP / CUBE on branches
+    {
+        bool need_expand_gs = false;
+        for (auto& br : qstmt.branches) {
+            if (br && br->qualify_expr) br = lower_qualify_branch(br);
+            if (br && !br->grouping_sets.empty()) need_expand_gs = true;
+        }
+        if (need_expand_gs && qstmt.branches.size() == 1) {
+            auto s = qstmt.branches[0];
+            std::set<std::string> all_sigs;
+            for (const auto& gs : s->grouping_sets) {
+                for (const auto& ge : gs) all_sigs.insert(ast_sig(ge));
+            }
+            std::unordered_map<std::string, std::string> alias_to_sig;
+            for (const auto& it : s->items) {
+                if (!it.alias.empty() && it.expr) alias_to_sig[to_lower(it.alias)] = ast_sig(it.expr);
+            }
+            qstmt.branches.clear();
+            qstmt.set_ops.clear();
+            for (size_t gi = 0; gi < s->grouping_sets.size(); ++gi) {
+                const auto& gs = s->grouping_sets[gi];
+                std::set<std::string> active_sigs;
+                for (const auto& ge : gs) active_sigs.insert(ast_sig(ge));
+                auto bs = std::make_shared<SelectStmt>(*s);
+                bs->grouping_sets.clear();
+                bs->group_by = gs;
+                bs->order_by.clear();
+                bs->order_by_all = false;
+                bs->limit.reset();
+                bs->offset = 0;
+                for (auto& it : bs->items) {
+                    if (it.alias.empty() && it.expr && it.expr->kind == ExprAst::Kind::Column) it.alias = it.expr->sval;
+                    it.expr = nullify_omitted_group_expr(it.expr, all_sigs, active_sigs, alias_to_sig);
+                }
+                if (bs->having_expr) {
+                    bs->having_expr = nullify_omitted_group_expr(bs->having_expr, all_sigs, active_sigs, alias_to_sig);
+                }
+                if (gi > 0) qstmt.set_ops.push_back("UNION_ALL");
+                qstmt.branches.push_back(bs);
+            }
+            qstmt.outer_order_by = s->order_by;
+            qstmt.outer_limit = s->limit;
+            qstmt.outer_offset = s->offset;
+        }
+    }
+
+    // M6b Zero-Compile Fast-Path: constant SELECT, unfiltered COUNT(*), and unfiltered LIMIT k (k <= 1024)
+    if (!opts.emit_facts && qstmt.ctes.empty() && qstmt.branches.size() == 1 &&
+        qstmt.outer_order_by.empty() && !qstmt.outer_limit.has_value() && qstmt.outer_offset == 0) {
+        if (auto fast = try_execute_fastpath(*qstmt.branches[0], opts, scope_tables)) {
+            return *fast;
+        }
+    }
+
     // Fast-path: Single-Binary Multi-Stage In-RAM Fusion (zero temp disk, 1 compile, persistent --serve worker)
     {
         std::vector<std::string> msp_temps;
@@ -2462,6 +2789,10 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             write_result_to_parquet(qr.table, parsed.copy_to.path);
         } else if (parsed.copy_to.format == "csv") {
             write_result_to_csv(qr.table, parsed.copy_to.path);
+        } else if (parsed.copy_to.format == "json" || parsed.copy_to.format == "ndjson" || parsed.copy_to.format == "jsonl") {
+            write_result_to_json(qr.table, parsed.copy_to.path, false);
+        } else if (parsed.copy_to.format == "json_array") {
+            write_result_to_json(qr.table, parsed.copy_to.path, true);
         } else {
             throw std::runtime_error("Unsupported COPY TO format: " + parsed.copy_to.format);
         }

@@ -153,7 +153,10 @@ inline bool plan_uses_german_strings(const QueryPlan& p) {
         if (expr_uses_german_or_strfunc(j.build_filter) || expr_uses_german_or_strfunc(j.post_filter)) return true;
     }
     for (const auto& gk : p.group_keys) if (expr_uses_german_or_strfunc(std::get<1>(gk))) return true;
-    for (const auto& ag : p.aggregates) if (expr_uses_german_or_strfunc(ag.arg)) return true;
+    for (const auto& ag : p.aggregates) {
+        if (ag.func == "STRING_AGG" || expr_uses_german_or_strfunc(ag.arg) ||
+            expr_uses_german_or_strfunc(ag.arg2) || expr_uses_german_or_strfunc(ag.filter)) return true;
+    }
     for (const auto& ws : p.windows) {
         if (expr_uses_german_or_strfunc(ws.arg) || expr_uses_german_or_strfunc(ws.default_expr)) return true;
         for (const auto& pe : ws.partition_by) if (expr_uses_german_or_strfunc(pe)) return true;
@@ -165,7 +168,8 @@ inline bool plan_uses_german_strings(const QueryPlan& p) {
 
 inline bool expr_uses_date_func(const ExprIRPtr& e) {
     if (!e) return false;
-    if (e->kind == ExprIR::Kind::DateFunc || is_temporal(e->dtype)) return true;
+    if (e->kind == ExprIR::Kind::DateFunc || is_temporal(e->dtype) ||
+        (e->kind == ExprIR::Kind::StringFunc && (e->op == "STRFTIME" || e->op == "STRPTIME"))) return true;
     if (expr_uses_date_func(e->left) || expr_uses_date_func(e->right)) return true;
     for (const auto& a : e->args) if (expr_uses_date_func(a)) return true;
     for (const auto& w : e->whens) if (expr_uses_date_func(w.first) || expr_uses_date_func(w.second)) return true;
@@ -178,7 +182,9 @@ inline bool plan_uses_date_funcs(const QueryPlan& p) {
         if (expr_uses_date_func(j.build_filter) || expr_uses_date_func(j.post_filter)) return true;
     }
     for (const auto& gk : p.group_keys) if (expr_uses_date_func(std::get<1>(gk))) return true;
-    for (const auto& ag : p.aggregates) if (expr_uses_date_func(ag.arg)) return true;
+    for (const auto& ag : p.aggregates) {
+        if (expr_uses_date_func(ag.arg) || expr_uses_date_func(ag.arg2) || expr_uses_date_func(ag.filter)) return true;
+    }
     for (const auto& oc : p.outputs) if (expr_uses_date_func(oc.expr)) return true;
     return false;
 }
@@ -189,6 +195,38 @@ inline bool plan_uses_str_lz4(const QueryPlan& p) {
     }
     return false;
 }
+
+inline bool expr_uses_op_prefix(const ExprIRPtr& e, std::string_view pfx) {
+    if (!e) return false;
+    if (e->kind == ExprIR::Kind::StringFunc && e->op.rfind(pfx, 0) == 0) return true;
+    if (expr_uses_op_prefix(e->left, pfx) || expr_uses_op_prefix(e->right, pfx)) return true;
+    for (const auto& a : e->args) if (expr_uses_op_prefix(a, pfx)) return true;
+    for (const auto& w : e->whens) if (expr_uses_op_prefix(w.first, pfx) || expr_uses_op_prefix(w.second, pfx)) return true;
+    return false;
+}
+
+inline bool plan_uses_op_prefix(const QueryPlan& p, std::string_view pfx) {
+    if (expr_uses_op_prefix(p.probe_filter, pfx) || expr_uses_op_prefix(p.post_join_filter, pfx) || expr_uses_op_prefix(p.having, pfx)) return true;
+    for (const auto& j : p.joins) {
+        if (expr_uses_op_prefix(j.build_filter, pfx) || expr_uses_op_prefix(j.post_filter, pfx)) return true;
+        for (const auto& k : j.probe_keys) if (expr_uses_op_prefix(k, pfx)) return true;
+        for (const auto& k : j.build_keys) if (expr_uses_op_prefix(k, pfx)) return true;
+    }
+    for (const auto& gk : p.group_keys) if (expr_uses_op_prefix(std::get<1>(gk), pfx)) return true;
+    for (const auto& ag : p.aggregates) {
+        if (expr_uses_op_prefix(ag.arg, pfx) || expr_uses_op_prefix(ag.arg2, pfx) || expr_uses_op_prefix(ag.filter, pfx)) return true;
+    }
+    for (const auto& ws : p.windows) {
+        if (expr_uses_op_prefix(ws.arg, pfx) || expr_uses_op_prefix(ws.default_expr, pfx)) return true;
+        for (const auto& pe : ws.partition_by) if (expr_uses_op_prefix(pe, pfx)) return true;
+        for (const auto& oe : ws.order_by) if (expr_uses_op_prefix(oe.expr, pfx)) return true;
+    }
+    for (const auto& oc : p.outputs) if (expr_uses_op_prefix(oc.expr, pfx)) return true;
+    return false;
+}
+
+inline bool plan_uses_json_funcs(const QueryPlan& p) { return plan_uses_op_prefix(p, "JSON_"); }
+inline bool plan_uses_regex_funcs(const QueryPlan& p) { return plan_uses_op_prefix(p, "REGEXP_"); }
 
 inline std::string cpp_pow10_i128_lit(int32_t s) {
     if (s <= 0) return "static_cast<__int128>(1)";
@@ -207,7 +245,9 @@ public:
           bake_static_rgs_(bake_static_rgs),
           uses_gs_(plan_uses_german_strings(plan)),
           uses_date_(plan_uses_date_funcs(plan)),
-          uses_str_lz4_(plan_uses_str_lz4(plan)) {
+          uses_str_lz4_(plan_uses_str_lz4(plan)),
+          uses_json_(plan_uses_json_funcs(plan)),
+          uses_regex_(plan_uses_regex_funcs(plan)) {
         for (size_t i = 0; i < p_.outputs.size(); ++i) {
             if (!p_.outputs[i].hidden_order_col) visible_out_indices_.push_back(i);
         }
@@ -215,7 +255,7 @@ public:
         init_scaled_i128_aggs();
     }
     std::string generate();
-    std::string generate_preamble_only(bool u_gs, bool u_date, bool u_lz4);
+    std::string generate_preamble_only(bool u_gs, bool u_date, bool u_lz4, bool u_json = false, bool u_regex = false);
     static void collect_stage_scalar_ids(const ExprIRPtr& e, std::set<int32_t>& ids) {
         if (!e) return;
         if (e->kind == ExprIR::Kind::StageScalarRef) { ids.insert(e->ref_index); return; }
@@ -400,6 +440,8 @@ private:
     bool uses_gs_;
     bool uses_date_;
     bool uses_str_lz4_;
+    bool uses_json_;
+    bool uses_regex_;
     bool witness_collecting_ = false;
     bool late_collecting_ = false;
 };

@@ -491,6 +491,33 @@ def sql(
         del frame
 
 
+def read_parquet(path: Union[str, Path], **kwargs: Any) -> QueryResult:
+    """Read one or more Parquet files (supports globs and Hive partitions) into a QueryResult."""
+    global _DEFAULT_CON
+    if _DEFAULT_CON is None:
+        _DEFAULT_CON = Connection()
+    p_esc = str(path).replace("'", "''")
+    return _DEFAULT_CON.sql(f"SELECT * FROM read_parquet('{p_esc}')", **kwargs)
+
+
+def read_csv(path: Union[str, Path], **kwargs: Any) -> QueryResult:
+    """Read a CSV file into a QueryResult."""
+    global _DEFAULT_CON
+    if _DEFAULT_CON is None:
+        _DEFAULT_CON = Connection()
+    p_esc = str(path).replace("'", "''")
+    return _DEFAULT_CON.sql(f"SELECT * FROM read_csv('{p_esc}')", **kwargs)
+
+
+def read_json(path: Union[str, Path], **kwargs: Any) -> QueryResult:
+    """Read one or more JSON/NDJSON files (supports globs) into a QueryResult."""
+    global _DEFAULT_CON
+    if _DEFAULT_CON is None:
+        _DEFAULT_CON = Connection()
+    p_esc = str(path).replace("'", "''")
+    return _DEFAULT_CON.sql(f"SELECT * FROM read_json('{p_esc}')", **kwargs)
+
+
 def format_explain(plan: Any, stats: Optional[ExecutionStats] = None) -> str:
     del stats
     if isinstance(plan, PlanSummary) and plan._con is not None:

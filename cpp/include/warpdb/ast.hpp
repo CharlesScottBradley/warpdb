@@ -75,8 +75,11 @@ struct ExprAst {
     ExprAstPtr left;
     ExprAstPtr right;
     ExprAstPtr third;
+    ExprAstPtr filter_expr; // AGG(...) FILTER (WHERE pred)
     std::vector<ExprAstPtr> args;
     std::vector<std::pair<ExprAstPtr, ExprAstPtr>> whens;
+    std::vector<std::string> star_exclude; // * EXCLUDE (c1, c2)
+    std::vector<std::pair<ExprAstPtr, std::string>> star_replace; // * REPLACE (expr AS c1, ...)
     QueryStmtPtr subquery;
     std::optional<WindowSpecAst> window;
     Kind kind = Kind::LitNull;
@@ -106,6 +109,7 @@ struct JoinAst {
     std::string join_type; // INNER, LEFT, RIGHT, FULL, SEMI, ANTI, CROSS, COMMA, ASOF, LEFT_ASOF
     TableSourceAst right;
     ExprAstPtr on_expr;
+    std::vector<std::string> using_cols; // JOIN ... USING (c1, c2)
 };
 
 struct SelectStmt {
@@ -114,12 +118,32 @@ struct SelectStmt {
     std::vector<JoinAst> joins;
     ExprAstPtr where_expr;
     std::vector<ExprAstPtr> group_by;
+    std::vector<std::vector<ExprAstPtr>> grouping_sets; // ROLLUP / CUBE / GROUPING SETS
     ExprAstPtr having_expr;
+    ExprAstPtr qualify_expr; // QUALIFY <pred>
     std::vector<OrderAst> order_by;
     std::optional<int64_t> limit;
     int64_t offset = 0;
     bool distinct = false;
     bool has_from = false;
+    bool group_by_all = false;
+    bool order_by_all = false;
+    bool order_by_all_desc = false;
+};
+
+struct PivotAst {
+    TableSourceAst source;
+    ExprAstPtr on_expr;
+    std::vector<ExprAstPtr> in_values;
+    std::vector<SelectItemAst> using_aggs;
+    std::vector<ExprAstPtr> group_by;
+};
+
+struct UnpivotAst {
+    TableSourceAst source;
+    std::vector<std::string> on_cols;
+    std::string name_col = "name";
+    std::string value_col = "value";
 };
 
 struct CteAst {
@@ -135,6 +159,8 @@ struct QueryStmt {
     std::vector<OrderAst> outer_order_by;
     std::optional<int64_t> outer_limit;
     int64_t outer_offset = 0;
+    std::optional<PivotAst> pivot;
+    std::optional<UnpivotAst> unpivot;
 };
 
 struct CreateUdfStmt {
