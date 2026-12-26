@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import decimal
 import math
+import os
 import random
 from pathlib import Path
 from typing import Any, List, Tuple
@@ -178,7 +179,8 @@ def _build_fuzz_tables(seed: int = SEED):
 @pytest.fixture(scope="module")
 def fuzz_env(tmp_path_factory: pytest.TempPathFactory):
     root = tmp_path_factory.mktemp("fuzz_diff")
-    wcon = warpdb.connect(db_dir=root / "wdb")
+    fb = os.environ.get("WARPDB_FUZZ_BACKEND") or None
+    wcon = warpdb.connect(db_dir=root / "wdb", backend=fb)
     dcon = duckdb.connect()
     t_main, t_dim, t_aux, t_sorted = _build_fuzz_tables()
     wcon.register("t_main", t_main, string_mode="german")
@@ -621,8 +623,8 @@ def test_fuzz_08_cpp_udf_udaf_50_and_ftlc_diff_opt_20(fuzz_env) -> None:
             )
         _assert_equal(wcon.sql(w_sql).fetchall(), dcon.execute(d_sql).fetchall(), w_sql)
 
-    # 20 diverse generated C++23 query kernels verified with `ftlc --diff-opt` (O0 vs O3 UB check)
-    if wcon.backend == "ftlc":
+    # 20 diverse generated C++23 query kernels verified with `ftlc`/`warpcc --diff-opt` (O0 vs O3 UB check)
+    if wcon.backend in ("ftlc", "warpcc"):
         diff_queries = [
             "SELECT grp, COUNT(*), SUM(val), AVG(val) FROM t_main WHERE k1 > 10 GROUP BY grp ORDER BY grp",
             "SELECT cat, SUM(dec) FROM t_main WHERE dec IS NOT NULL GROUP BY cat ORDER BY cat",
@@ -651,5 +653,7 @@ def test_fuzz_08_cpp_udf_udaf_50_and_ftlc_diff_opt_20(fuzz_env) -> None:
             out_dir = root / f"diffopt_out_{idx}"
             out_dir.mkdir(exist_ok=True)
             src_file.write_text(cpp_src, encoding="utf-8")
-            ok, msg = warpdb.verify_ftlc_diff_opt(src_file, ["--out", str(out_dir), "--threads", "4", "--quiet"])
-            assert ok, f"ftlc --diff-opt failed on query #{idx}: {q}\n{msg}"
+            ok, msg = warpdb.verify_ftlc_diff_opt(
+                src_file, ["--out", str(out_dir), "--threads", "4", "--quiet"], backend=wcon.backend
+            )
+            assert ok, f"{wcon.backend} --diff-opt failed on query #{idx}: {q}\n{msg}"

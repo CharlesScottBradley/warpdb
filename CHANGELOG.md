@@ -2,6 +2,21 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [1.1.0] - 2026-12-26
+
+### Added & Optimized (7 General FTLC-Native Codegen & Planner Upgrades + First-Class `warpcc` Backend)
+- **First-Class `--backend warpcc` Integration (`cpp/src/{runtime_catalog,runtime_exec,cli_main}.cpp`, `src/warpdb/{compiler,cli}.py`):**
+  - Added auto-discovery and full runtime/CLI/Python support for `warpcc` (independent MIT fork of FTLC `0.4.24` with native ARM64 non-clobbering atomics, 128-bit `adds`/`adc` and `subs`/`sbc` fusion, cold-call register residency, and 4-slot best-fit `__ftl_big_cache`), including `--facts` telemetry and `--diff-opt` UB verification while keeping stock `ftlc` as the default backend.
+- **Worker Pointer Hoisting, Per-Row CSE, & Certified Per-Morsel `int64_t` Accumulators (`cpp/include/warpdb/codegen_internal.hpp`, `cpp/src/{codegen_expr,codegen_agg,codegen_stage}.cpp`):**
+  - Hoisted `const T* __restrict` column pointers and morsel loop state into worker registers, added per-row column and scaled sub-expression CSE, switched hot aggregate flags (`d_seen`, `a*_has`) to TBAA-clean `int32_t`, elided `a*_has` on non-null `SUM` when a canonical `COUNT` exists, added aggregate CSE across `SUM`/`AVG`/`COUNT*`, and added overflow-certified per-morsel `int64_t` `MorselDense` accumulators (`morsel_rows * max_abs_row <= 2.0e18`, zero-fanout join guard, exact `__int128` fallback), cutting macOS SF10 `Q01` from `22.64 ms` to **`8.28 ms`** (`2.73x` faster, beating Clang `9.52 ms`).
+- **Constant Folding, `OR`-Interval Coalescing, & Outer SWAR-8 Join Filtering (`cpp/src/{planner,codegen_join}.cpp`):**
+  - Added IR constant folding before compressed comparison rewriting, coalesced overlapping/contiguous single-column `OR` intervals and `DICT_STRING` `OR` equalities into `InList` (preserving 3VL `NULL` semantics), stripped redundant `uint8_t` boolean-cast wrappers, and enabled portable 64-bit SWAR-8 `InList <= 4` and outer probe filtering before joins on `>= 1M`-row probes with direct `__builtin_ctzll(_m8) >> 3`, cutting macOS SF10 `Q19` from `6.18 ms` to **`2.75 ms`** (`15.3x` vs. DuckDB, `16.9x` vs. Polars).
+- **Compact Zero-Init Hash Buckets, Key-Aligned Zero-Atomic Witness Scans, `EXTRACT(YEAR)` Dense Bounds, & RG-Hoisted `STR_LZ4` Masks (`cpp/src/{planner,codegen_core,codegen_expr,codegen_join,codegen_agg}.cpp`):**
+  - Shrunk single-int `JoinBuildTable` and `LateProbeHashTable` buckets to `8 B` (`int32_t`) or `16 B` (`int64_t`) with all-zero `head1`, added `alignas(64)` `Part` structs, `warp_mix_i64`, `64`-row `WARP_PREFETCH` batches, reusable `FlatGroupMap::reset`, `EXTRACT(YEAR)` dense-array bounds, outer-slot hoisting in `LateProbeHashTable` probes (`Q09` SF10 macOS `71.34 ms -> 45.55 ms`), RG-hoisted `StrLz4Rg::build_contains_mask` for `LEFT JOIN` build filters (`Q13` `56.49 ms -> 47.71 ms`), and key-aligned zero-atomic `32 B` `std::calloc` sorted witness scans with automatic atomic fallback on unsorted tables (`Q21` `77.44 ms -> 55.13 ms`).
+- **Cross-Platform Verification & Benchmarks (`tests/{test_v1_1_optimizations,test_fuzz_differential}.py`, `bench/run_tpch_shootout.py`, `scripts/generate_benchmark_card.py`, `results/v1_1_tpch_*.json`, `docs/warpdb_v1_1_benchmarks.{svg,png}`, `V1_1_VERDICT.md`):**
+  - Passed `660 / 660` macOS and `659 / 659` applicable ARM64 Linux tests (`0` compiler warnings across `ftlc`, `warpcc`, `clang++`, `g++`), `2,100 / 2,100` differential fuzz queries (`1,050` `ftlc` + `1,050` `warpcc`), `44 / 44` TPC-H `--diff-opt` checks, and `0` sanitizer findings (`UBSan` macOS, `ASan + UBSan + LSan` Linux).
+  - Locked 5-engine TPC-H SF10 shootout (`results/v1_1_tpch_*.json`): Apple Silicon macOS idle `warpcc` **`429.32 ms`** (**`2.018x`** vs. DuckDB, **`2.711x`** vs. Polars, `29.2x` faster compile than Clang); ARM64 Linux `warpcc` **`2.929x`** vs. DuckDB (**`22/22` sweep**), **`3.520x`** vs. Polars, `0.947x` of `GCC -O3` at `32.1x` faster compile.
+
 ## [1.0.0] - 2026-12-26
 
 ### Added, Hardened, & Audited (Milestone 9: Release Security Hardening, Multi-Table Transactions, PEP 249 DB-API 2.0, Lazy `WarpRelation`, No-FTLC Fallback, Adversarial Audit, & Turnkey Packaging)

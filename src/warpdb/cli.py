@@ -39,7 +39,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         sp = sub.add_parser(name)
         sp.add_argument("sql_or_file", help="SQL query string or path to a .sql file")
         sp.add_argument("--table", action="append", default=[], help="Register table NAME=PATH (.warpdb dir, .parquet, or .csv)")
-        sp.add_argument("--backend", default=None, choices=["ftlc", "clang", "gcc"])
+        sp.add_argument("--backend", default=None, choices=["ftlc", "warpcc", "clang", "gcc"])
         if name == "compile":
             sp.add_argument("-o", "--output", required=True, help="Output standalone executable path")
             sp.add_argument("--no-bake-paths", action="store_true", help="Do not bake default table paths into binary")

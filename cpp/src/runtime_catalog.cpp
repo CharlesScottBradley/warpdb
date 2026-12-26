@@ -597,6 +597,29 @@ std::string Session::resolve_compiler(const std::string& backend) const {
         if (!f.empty()) return f;
         throw std::runtime_error("FTLC binary not found in $WARPDB_FTLC_BIN, ~/.ftlc/bin/ftlc, or PATH");
     }
+    if (b == "warpcc") {
+        if (const char* e = std::getenv("WARPDB_WARPCC_BIN")) {
+            if (*e != '\0' && ::access(e, X_OK) == 0) return e;
+            throw std::runtime_error("Configured WARPDB_WARPCC_BIN is not executable");
+        }
+        if (const char* e = std::getenv("WARPCC_BIN")) {
+            if (*e != '\0' && ::access(e, X_OK) == 0) return e;
+            throw std::runtime_error("Configured WARPCC_BIN is not executable");
+        }
+        if (const char* e = std::getenv("WARPCC")) {
+            if (*e != '\0' && ::access(e, X_OK) == 0) return e;
+            throw std::runtime_error("Configured WARPCC is not executable");
+        }
+        std::string f = find_in_path("warpcc");
+        if (!f.empty()) return f;
+        if (const char* h = std::getenv("HOME")) {
+            for (const char* rel : {"/.local/bin/warpcc", "/warpcc/warpcc"}) {
+                std::string hb = std::string(h) + rel;
+                if (::access(hb.c_str(), X_OK) == 0) return hb;
+            }
+        }
+        throw std::runtime_error("warpcc binary not found in $WARPCC_BIN, PATH, or ~/.local/bin/warpcc");
+    }
     if (b == "clang" || b == "clang++") {
         std::string f = find_in_path("clang++");
         if (!f.empty()) return f;
@@ -611,10 +634,10 @@ std::string Session::resolve_compiler(const std::string& backend) const {
 }
 
 std::string Session::pick_default_backend() const {
-    for (const char* b : {"ftlc", "clang", "gcc"}) {
+    for (const char* b : {"ftlc", "warpcc", "clang", "gcc"}) {
         try { resolve_compiler(b); return b; } catch (...) {}
     }
-    throw std::runtime_error("No supported C++ compiler found (ftlc, clang++, g++)");
+    throw std::runtime_error("No supported C++ compiler found (ftlc, warpcc, clang++, g++)");
 }
 
 void Session::register_table_dir(const std::string& name, const std::string& dir_path) {

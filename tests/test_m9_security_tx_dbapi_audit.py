@@ -621,11 +621,12 @@ def test_concurrent_mvcc_writer_and_readers_stress(tmp_path: Path) -> None:
 
 
 def test_version_1_0_0_consistency(tmp_path: Path) -> None:
-    assert warpdb.__version__ == "1.0.0"
+    ver = warpdb.__version__
+    assert ver == "1.1.0"
     con = warpdb.connect(db_dir=tmp_path / "ver_db")
     try:
-        assert con.sql("PRAGMA version").fetchall() == [("1.0.0",)]
+        assert con.sql("PRAGMA version").fetchall() == [(ver,)]
     finally:
         con.close()
     p = subprocess.run([str(CLI_BIN), "--version"], capture_output=True, text=True, check=True)
-    assert "1.0.0" in p.stdout
+    assert ver in p.stdout

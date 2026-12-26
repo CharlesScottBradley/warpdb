@@ -133,7 +133,7 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
         const auto& inp = st.slot_inputs[s];
         const auto& stbl = (s == 0) ? p_.probe_table : p_.joins[s - 1].build_table;
         for (const auto& cm : p_.cols_used_per_slot[s]) {
-            std::string pfx = "s" + std::to_string(s) + "_c" + std::to_string(cm.index);
+            std::string pfx = "_g_s" + std::to_string(s) + "_c" + std::to_string(cm.index);
             if (cm.phys_encoding == PhysEncoding::CONSTANT) continue;
             if (inp.is_stage) {
                 std::string src = "sst.st_" + std::to_string(inp.index);
@@ -169,6 +169,9 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
                 }
             }
         }
+        if (s == 0 && !inp.is_stage && stbl && !stbl->tombstone_file.empty()) {
+            out_ << "    const uint64_t* __restrict _g_s0_tomb = nullptr;\n";
+        }
     }
 
     // Compute active_rgs (statically baked when non-parameterized disk probe has pruned RGs -> zero temp file I/O!)
@@ -195,11 +198,12 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
         size_t fs = std::get<0>(fl);
         int32_t fci = std::get<1>(fl);
         int64_t frgs = std::get<2>(fl);
-        std::string pfx = "s" + std::to_string(fs) + "_c" + std::to_string(fci);
+        std::string pfx = "_g_s" + std::to_string(fs) + "_c" + std::to_string(fci);
         out_ << "    " << pfx << "_lzdec.load_parallel(" << pfx << "_raw, t_rows[" << fs << "], " << frgs << "LL, nthreads);\n"
              << "    " << pfx << " = " << pfx << "_lzdec.dgs.data();\n"
              << "    " << pfx << "_b = " << pfx << "_lzdec.blob.data();\n";
     }
+    emit_hoist_worker_ptrs("    ", false);
 
     if (!p_.joins.empty()) emit_join_builds();
     if (p_.has_windows) {

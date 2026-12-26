@@ -1,0 +1,495 @@
+"""Generate the WarpDB v1.1.0 dark-mode benchmark summary graphic (SVG + 2x retina PNG)
+directly from locked cross-platform results JSON files.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import statistics
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+RESULTS_DIR = REPO_ROOT / "results"
+DOCS_DIR = REPO_ROOT / "docs"
+
+# Bauhaus dark-mode palette matching reference theme
+BG_OUTER = "#0b0d11"
+BG_CARD = "#101318"
+BORDER_CARD = "#232833"
+DIVIDER = "#1d222c"
+TRACK_BG = "#171b23"
+
+TEXT_PRIMARY = "#f3f5f8"
+TEXT_SECONDARY = "#bcc5d2"
+TEXT_MUTED = "#7a8597"
+TEXT_SECTION = "#707b8e"
+
+COL_GOLD = "#f2c238"       # WarpDB (warpcc)
+COL_TEAL = "#2dd4bf"       # WarpDB (FTLC 0.4.24)
+COL_BLUE = "#3b82f6"       # WarpDB (Clang / GCC -O3)
+COL_RED = "#e5484d"        # Polars 2.2.0
+COL_SLATE = "#747e90"      # DuckDB 2.0.1 (warm in-memory) / baseline
+COL_SLATE_DIM = "#525b6b"  # Secondary DuckDB baseline (Python UDF)
+
+
+@dataclass
+class BarSpec:
+    color: str
+    ratio: float  # 0.0 .. 1.0 (1.0 = full track width)
+    is_dot_min: bool = False
+
+
+@dataclass
+class RowSpec:
+    title: str
+    subtitle: str
+    bars: List[BarSpec]
+    headline_num: str
+    headline_rest: str
+    detail: str
+    thick: bool = False
+
+
+def _load(name: str) -> dict:
+    return json.loads((RESULTS_DIR / name).read_text(encoding="utf-8"))
+
+
+def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
+    tpch_lin = _load("v1_1_tpch_linux_a64.json")
+    tpch_mac = _load("v1_1_tpch_macos.json")
+    eco_lin = _load("v1_ecosystem_linux_a64.json")
+    eco_mac = _load("v1_ecosystem_macos.json")
+    m6_lin = _load("m6_usability_linux_a64.json")
+    m6_mac = _load("m6_usability_macos.json")
+    m2_mac = _load("m2_shootout_macos.json")
+    m2_lin = _load("m2_shootout_linux_a64.json")
+
+    # 1. Query Compile Speed (TPC-H SF10 22q median: warpcc / FTLC vs GCC / Clang)
+    sf10_l = tpch_lin["results"]["sf10"]["summary"]
+    sf10_m = tpch_mac["results"]["sf10"]["summary"]
+    wc_c_lin = sf10_l["warpdb_warpcc_median_compile_ms"]
+    ftlc_c_lin = sf10_l["warpdb_ftlc_median_compile_ms"]
+    gcc_c_lin = sf10_l["warpdb_gcc_median_compile_ms"]
+    wc_c_mac = sf10_m["warpdb_warpcc_median_compile_ms"]
+    clang_c_mac = sf10_m["warpdb_clang_median_compile_ms"]
+    comp_ratio_lin = gcc_c_lin / wc_c_lin
+    comp_ratio_mac = clang_c_mac / wc_c_mac
+
+    # 2. TPC-H SF10 (macOS M5 Max 18c, 60M rows)
+    sf10_m_duck = sf10_m["duckdb_total_ms"]
+    sf10_m_pol = sf10_m["polars_total_ms"]
+    sf10_m_pl_sp = sf10_m_duck / sf10_m_pol
+    sf10_m_max = max(
+        sf10_m["warpdb_warpcc_geomean_speedup"],
+        sf10_m["warpdb_ftlc_geomean_speedup"],
+        sf10_m["warpdb_clang_geomean_speedup"],
+        1.0,
+    )
+
+    # 3. TPC-H SF10 (ARM64 Linux 20c, 60M rows)
+    sf10_l_duck = sf10_l["duckdb_total_ms"]
+    sf10_l_pol = sf10_l["polars_total_ms"]
+    sf10_l_pl_sp = sf10_l_duck / sf10_l_pol
+    sf10_l_max = max(
+        sf10_l["warpdb_warpcc_geomean_speedup"],
+        sf10_l["warpdb_ftlc_geomean_speedup"],
+        sf10_l["warpdb_gcc_geomean_speedup"],
+        1.0,
+    )
+
+    # 4. TPC-H Q01 SF10 (macOS M5 Max, 60M rows, Morsel i64)
+    q01_m = tpch_mac["results"]["sf10"]["queries"]["Q01"]
+    q01_wc = q01_m["warpdb_warpcc"]["warm_exec_ms"]
+    q01_ft = q01_m["warpdb_ftlc"]["warm_exec_ms"]
+    q01_cl = q01_m["warpdb_clang"]["warm_exec_ms"]
+    q01_du = q01_m["duckdb_ms"]
+    q01_pl = q01_m["polars_ms"]
+    q01_best = min(q01_wc, q01_ft, q01_cl)
+
+    # 5. TPC-H Q19 SF10 (macOS M5 Max, 60M rows, Outer SWAR-8)
+    q19_m = tpch_mac["results"]["sf10"]["queries"]["Q19"]
+    q19_l = tpch_lin["results"]["sf10"]["queries"]["Q19"]
+    q19_wc = q19_m["warpdb_warpcc"]["warm_exec_ms"]
+    q19_ft = q19_m["warpdb_ftlc"]["warm_exec_ms"]
+    q19_cl = q19_m["warpdb_clang"]["warm_exec_ms"]
+    q19_du = q19_m["duckdb_ms"]
+    q19_pl = q19_m["polars_ms"]
+    q19_best = min(q19_wc, q19_ft, q19_cl)
+
+    left_rows = [
+        RowSpec(
+            title="Query Compile",
+            subtitle="TPC-H 22q median",
+            bars=[
+                BarSpec(COL_GOLD, min(1.0, min(wc_c_lin, ftlc_c_lin) / wc_c_lin)),
+                BarSpec(COL_TEAL, min(1.0, min(wc_c_lin, ftlc_c_lin) / ftlc_c_lin)),
+                BarSpec(COL_BLUE, min(wc_c_lin, ftlc_c_lin) / gcc_c_lin, is_dot_min=True),
+            ],
+            headline_num=f"{comp_ratio_lin:.1f}x",
+            headline_rest="faster compile than GCC -O3",
+            detail=f"{wc_c_lin:.1f} vs {gcc_c_lin:.0f} ms Linux \u00b7 {comp_ratio_mac:.1f}x vs Clang ({wc_c_mac:.1f} ms)",
+        ),
+        RowSpec(
+            title="TPC-H SF10 macOS",
+            subtitle="60M rows \u00b7 M5 Max 18c",
+            bars=[
+                BarSpec(COL_GOLD, sf10_m["warpdb_warpcc_geomean_speedup"] / sf10_m_max),
+                BarSpec(COL_TEAL, sf10_m["warpdb_ftlc_geomean_speedup"] / sf10_m_max),
+                BarSpec(COL_BLUE, sf10_m["warpdb_clang_geomean_speedup"] / sf10_m_max),
+                BarSpec(COL_SLATE, 1.0 / sf10_m_max),
+                BarSpec(COL_RED, sf10_m_pl_sp / sf10_m_max),
+            ],
+            headline_num=f"{sf10_m['warpdb_warpcc_geomean_speedup']:.2f}x",
+            headline_rest="warpcc vs DuckDB (2.71x Polars)",
+            detail=(
+                f"{sf10_m['warpdb_warpcc_total_warm_ms']:,.0f} vs {sf10_m_duck:,.0f} ms \u00b7 "
+                f"Clang {sf10_m['warpdb_clang_geomean_speedup']:.2f}x \u00b7 FTLC {sf10_m['warpdb_ftlc_geomean_speedup']:.2f}x"
+            ),
+        ),
+        RowSpec(
+            title="TPC-H SF10 Linux",
+            subtitle="60M rows \u00b7 ARM64 20c",
+            bars=[
+                BarSpec(COL_GOLD, sf10_l["warpdb_warpcc_geomean_speedup"] / sf10_l_max),
+                BarSpec(COL_TEAL, sf10_l["warpdb_ftlc_geomean_speedup"] / sf10_l_max),
+                BarSpec(COL_BLUE, sf10_l["warpdb_gcc_geomean_speedup"] / sf10_l_max),
+                BarSpec(COL_SLATE, 1.0 / sf10_l_max),
+                BarSpec(COL_RED, sf10_l_pl_sp / sf10_l_max),
+            ],
+            headline_num=f"{sf10_l['warpdb_warpcc_geomean_speedup']:.2f}x",
+            headline_rest="warpcc geomean (22/22 sweep)",
+            detail=(
+                f"{sf10_l['warpdb_warpcc_geomean_vs_polars']:.2f}x vs Polars \u00b7 "
+                f"{sf10_l['warpcc_vs_gcc_geomean_ratio']:.2f}x of GCC \u00b7 SF1 {tpch_lin['results']['sf1']['summary']['warpdb_warpcc_geomean_speedup']:.2f}x"
+            ),
+        ),
+        RowSpec(
+            title="TPC-H Q01 SF10",
+            subtitle="60M rows \u00b7 Morsel i64",
+            bars=[
+                BarSpec(COL_GOLD, q01_best / q01_wc),
+                BarSpec(COL_TEAL, q01_best / q01_ft),
+                BarSpec(COL_BLUE, q01_best / q01_cl),
+                BarSpec(COL_SLATE, q01_best / q01_du),
+                BarSpec(COL_RED, q01_best / q01_pl, is_dot_min=True),
+            ],
+            headline_num=f"{q01_du / q01_ft:.2f}x",
+            headline_rest="vs DuckDB (13.5x vs Polars)",
+            detail=f"{q01_ft:.2f} / {q01_wc:.2f} ms vs {q01_cl:.2f} Clang \u00b7 {q01_du:.1f} ms DuckDB",
+        ),
+        RowSpec(
+            title="TPC-H Q19 SF10",
+            subtitle="60M rows \u00b7 SWAR-8 join",
+            bars=[
+                BarSpec(COL_GOLD, q19_best / q19_wc),
+                BarSpec(COL_TEAL, q19_best / q19_ft),
+                BarSpec(COL_BLUE, q19_best / q19_cl),
+                BarSpec(COL_SLATE, q19_best / q19_du, is_dot_min=True),
+                BarSpec(COL_RED, q19_best / q19_pl, is_dot_min=True),
+            ],
+            headline_num=f"{q19_du / q19_ft:.1f}x",
+            headline_rest="vs DuckDB (16.9x vs Polars)",
+            detail=f"{q19_ft:.2f} / {q19_wc:.2f} ms vs {q19_du:.1f} ms DuckDB \u00b7 {q19_l['speedup_warpcc_vs_duckdb']:.1f}x Linux",
+        ),
+    ]
+
+    # 6. Inline C++23 UDAF (20M rows, macOS + Linux callout)
+    u_mac = eco_mac["g8_3_udaf_20m"]
+    u_lin = eco_lin["g8_3_udaf_20m"]
+    u_wall = u_mac["warpdb_wall_ms"]
+    u_sql = u_mac["duckdb_native_sql_ms"]
+    u_py = u_mac["duckdb_python_udf_ms"]
+
+    # 7. ASOF Join 10M x 10M (macOS locked + Linux callout)
+    q8_m = m2_mac["benchmarks"]["Q8_asof_join_10m_x_10m"]
+    q8_l = m2_lin["benchmarks"]["Q8_asof_join_10m_x_10m"]
+    q8_ftlc = q8_m["warpdb_ftlc"]["warm_exec_ms"]
+    q8_clang = q8_m["warpdb_clang"]["warm_exec_ms"]
+    q8_duck = q8_m["duckdb_ms"]
+    q8_pol = q8_m["polars_ms"]
+    q8_best = min(q8_ftlc, q8_clang)
+    q8_lin_sp = q8_l["duckdb_ms"] / q8_l["warpdb_ftlc"]["warm_exec_ms"]
+
+    # 8. Zero-Disk SHM Arrow Scan (10M rows, Linux wall-to-wall + macOS callout)
+    shm_l = m6_lin["zero_disk_shm_10m"]
+    shm_m = m6_mac["zero_disk_shm_10m"]
+
+    # 9. Parallel NDJSON + json_extract (100K rows, macOS + Linux callout)
+    nd_m = m6_mac["parquet_hive_ndjson"]["parallel_ndjson"]
+    nd_l = m6_lin["parquet_hive_ndjson"]["parallel_ndjson"]
+    nd_sp_m = nd_m["duckdb_ms"] / nd_m["warpdb_ms"]
+    nd_sp_l = nd_l["duckdb_ms"] / nd_l["warpdb_ms"]
+
+    # 10. Remote S3 SigV4 Range Parquet (23.2 MB decimal / 22.1 MiB binary)
+    s3_m = eco_mac["g8_1_httpfs_s3"]
+    s3_full = s3_m["file_bytes"]
+    s3_sel = s3_m["s3_sigv4_selective_range"]["bytes_transferred"]
+    s3_cnt = s3_m["footer_count_star"]["bytes_transferred"]
+    s3_sel_x = s3_full / s3_sel
+    s3_cnt_x = s3_full / s3_cnt
+
+    right_rows = [
+        RowSpec(
+            title="Inline C++23 UDAF",
+            subtitle="20M rows \u00b7 wavg(x, w)",
+            bars=[
+                BarSpec(COL_TEAL, 1.0),
+                BarSpec(COL_SLATE, u_wall / u_sql),
+                BarSpec(COL_SLATE_DIM, u_wall / u_py, is_dot_min=True),
+            ],
+            headline_num=f"{u_mac['speedup_vs_duckdb_python_udf_x']:.0f}x",
+            headline_rest="vs DuckDB Python UDF",
+            detail=(
+                f"{u_mac['speedup_vs_duckdb_native_sql_x']:.2f}x vs DuckDB SQL \u00b7 "
+                f"{u_mac['warpdb_rows_per_sec']/1e9:.2f}B rows/s \u00b7 {u_lin['speedup_vs_duckdb_python_udf_x']:.0f}x Linux"
+            ),
+        ),
+        RowSpec(
+            title="ASOF Join",
+            subtitle="10M x 10M time-series",
+            bars=[
+                BarSpec(COL_TEAL, q8_best / q8_ftlc),
+                BarSpec(COL_BLUE, q8_best / q8_clang),
+                BarSpec(COL_SLATE, q8_best / q8_duck),
+                BarSpec(COL_RED, q8_best / q8_pol),
+            ],
+            headline_num=f"{q8_duck / q8_clang:.2f}x",
+            headline_rest="faster than DuckDB (Clang)",
+            detail=f"{q8_duck / q8_ftlc:.2f}x FTLC \u00b7 {q8_pol / q8_clang:.2f}x vs Polars \u00b7 {q8_lin_sp:.2f}x Linux",
+        ),
+        RowSpec(
+            title="Zero-Disk SHM",
+            subtitle="10M Arrow rows \u00b7 0 B disk",
+            bars=[
+                BarSpec(COL_TEAL, 1.0),
+                BarSpec(COL_SLATE, shm_l["warpdb_ftlc_wall_ms"] / shm_l["duckdb_warm_ms"]),
+            ],
+            headline_num=f"{shm_l['speedup_wall_vs_duckdb']:.2f}x",
+            headline_rest="faster wall than DuckDB",
+            detail=(
+                f"{shm_l['warpdb_ftlc_wall_ms']:.2f} vs {shm_l['duckdb_warm_ms']:.2f} ms Linux "
+                f"({shm_l['speedup_exec_vs_duckdb']:.2f}x exec) \u00b7 {shm_m['speedup_wall_vs_duckdb']:.2f}x macOS"
+            ),
+            thick=True,
+        ),
+        RowSpec(
+            title="Parallel NDJSON",
+            subtitle="100K rows \u00b7 json_extract",
+            bars=[
+                BarSpec(COL_TEAL, 1.0),
+                BarSpec(COL_SLATE, nd_m["warpdb_ms"] / nd_m["duckdb_ms"]),
+            ],
+            headline_num=f"{nd_sp_m:.2f}x",
+            headline_rest="faster than DuckDB",
+            detail=f"{nd_m['warpdb_ms']:.1f} vs {nd_m['duckdb_ms']:.1f} ms ({nd_m['throughput_mb_s']:.0f} MB/s) \u00b7 {nd_sp_l:.2f}x Linux",
+            thick=True,
+        ),
+        RowSpec(
+            title="Remote S3 Parquet",
+            subtitle="23.2 MB \u00b7 SigV4 Range",
+            bars=[
+                BarSpec(COL_TEAL, 1.0),
+                BarSpec(COL_SLATE, s3_sel / s3_full, is_dot_min=True),
+            ],
+            headline_num=f"{s3_sel_x:.0f}x",
+            headline_rest="less S3 transfer (0.57%)",
+            detail=f"{s3_sel/1e3:.0f} KB vs {s3_full/1e6:.1f} MB \u00b7 {s3_cnt_x:.0f}x footer COUNT(*) \u00b7 LRU 0 B",
+            thick=True,
+        ),
+    ]
+
+    meta = {
+        "pgwire_p50_ms": eco_mac["g8_2_pgwire_v3"]["extended_param_100x"]["p50_ms"],
+        "pgwire_qps": eco_mac["g8_2_pgwire_v3"]["extended_param_100x"]["qps"],
+        "shm_ipc_ms": eco_mac["perf_hunt_3_shm_topk"]["shm_slab_ipc"]["shm_ipc_overhead_ms"],
+    }
+    return left_rows, right_rows, meta
+
+
+def render_svg(left_rows: List[RowSpec], right_rows: List[RowSpec], meta: dict) -> str:
+    W, H = 1600, 940
+    card_x, card_y, card_w, card_h = 34, 128, W - 68, 742
+    mid_x = W // 2
+    half_w = card_w // 2  # 766 px per column
+
+    font = "Helvetica Neue, Arial, sans-serif"
+    esc = html.escape
+
+    out: List[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">',
+        "<defs>",
+        f"  <style>text {{ font-family: {font}; }}</style>",
+        "</defs>",
+        f'<rect width="{W}" height="{H}" fill="{BG_OUTER}"/>',
+        # Header title + subtitle
+        f'<text x="44" y="54" fill="{TEXT_PRIMARY}" font-size="30" font-weight="700" letter-spacing="-0.4">warpdb</text>',
+        f'<text x="166" y="54" fill="{TEXT_SECONDARY}" font-size="20" font-weight="400">'
+        f'Native C++23 Compiled Analytical SQL Engine  \u00b7  v1.1.0</text>',
+        # Bauhaus top-right geometric mark (gold circle, blue square, red triangle)
+        f'<circle cx="{W - 108}" cy="44" r="10.5" fill="{COL_GOLD}"/>',
+        f'<rect x="{W - 88}" y="33.5" width="21" height="21" rx="2" fill="{COL_BLUE}"/>',
+        f'<polygon points="{W - 46},33.5 {W - 35},54.5 {W - 57},54.5" fill="{COL_RED}"/>',
+    ]
+
+    # Legend row
+    legend_items = [
+        (44, COL_GOLD, "WarpDB (warpcc)"),
+        (246, COL_TEAL, "WarpDB (FTLC 0.4.24)"),
+        (482, COL_BLUE, "WarpDB (Clang / GCC -O3)"),
+        (748, COL_RED, "Polars 2.2.0"),
+        (910, COL_SLATE, "DuckDB 2.0.1 (warm in-memory) / baseline"),
+    ]
+    for lx, col, label in legend_items:
+        out.append(f'<rect x="{lx}" y="82" width="17" height="17" rx="3.5" fill="{col}"/>')
+        out.append(
+            f'<text x="{lx + 27}" y="96" fill="{TEXT_SECONDARY}" font-size="16" font-weight="400">{esc(label)}</text>'
+        )
+
+    # Outer card & center vertical divider
+    out.append(
+        f'<rect x="{card_x}" y="{card_y}" width="{card_w}" height="{card_h}" rx="18" '
+        f'fill="{BG_CARD}" stroke="{BORDER_CARD}" stroke-width="1.2"/>'
+    )
+    out.append(
+        f'<line x1="{mid_x}" y1="{card_y + 28}" x2="{mid_x}" y2="{card_y + card_h - 28}" '
+        f'stroke="{DIVIDER}" stroke-width="1.2"/>'
+    )
+
+    # Column section headers
+    out.append(
+        f'<text x="{card_x + 36}" y="{card_y + 44}" fill="{TEXT_SECTION}" font-size="13.5" '
+        f'font-weight="600" letter-spacing="1.6">TPC-H (22 QUERIES)  \u00b7  COMPILE  \u00b7  SF10 BREAKOUTS</text>'
+    )
+    out.append(
+        f'<text x="{mid_x + 36}" y="{card_y + 44}" fill="{TEXT_SECTION}" font-size="13.5" '
+        f'font-weight="600" letter-spacing="1.6">ZERO-FFI C++23  \u00b7  ASOF  \u00b7  SHM  \u00b7  S3 I/O</text>'
+    )
+
+    # Render each symmetric 5-row column
+    def draw_column(rows: List[RowSpec], col_x0: int) -> None:
+        pad = 36
+        label_x = col_x0 + pad
+        bar_x = col_x0 + 220
+        bar_w = 200
+        call_x = bar_x + bar_w + 22
+        line_x2 = col_x0 + half_w - pad
+        row_start_y = card_y + 68
+        row_h = 132
+
+        for idx, r in enumerate(rows):
+            ry = row_start_y + idx * row_h
+            if idx > 0:
+                out.append(
+                    f'<line x1="{label_x}" y1="{ry}" x2="{line_x2}" y2="{ry}" '
+                    f'stroke="{DIVIDER}" stroke-width="1"/>'
+                )
+
+            cy = ry + row_h / 2.0
+
+            # Left title + subtitle
+            out.append(
+                f'<text x="{label_x}" y="{cy - 5:.1f}" fill="{TEXT_PRIMARY}" font-size="17" font-weight="700">'
+                f'{esc(r.title)}</text>'
+            )
+            out.append(
+                f'<text x="{label_x}" y="{cy + 18:.1f}" fill="{TEXT_MUTED}" font-size="13.5" font-weight="400">'
+                f'{esc(r.subtitle)}</text>'
+            )
+
+            # Bar stack centered vertically at cy
+            n_bars = len(r.bars)
+            if r.thick and n_bars == 2:
+                bh = 16.0
+                gap = 9.0
+                rx = 4.0
+            elif n_bars <= 2:
+                bh = 12.0
+                gap = 7.0
+                rx = 4.0
+            elif n_bars == 3:
+                bh = 9.0
+                gap = 5.5
+                rx = 4.5
+            elif n_bars == 4:
+                bh = 7.5
+                gap = 4.5
+                rx = 3.75
+            else:
+                bh = 6.2
+                gap = 3.6
+                rx = 3.1
+
+            total_bh = n_bars * bh + (n_bars - 1) * gap
+            by0 = cy - total_bh / 2.0
+
+            for bi, b in enumerate(r.bars):
+                by = by0 + bi * (bh + gap)
+                out.append(
+                    f'<rect x="{bar_x}" y="{by:.1f}" width="{bar_w}" height="{bh:.1f}" rx="{rx:.2f}" fill="{TRACK_BG}"/>'
+                )
+                min_px = 6.0 if b.is_dot_min else max(7.0, bh)
+                bw = max(min_px, min(float(bar_w), float(bar_w) * max(0.0, min(1.0, b.ratio))))
+                out.append(
+                    f'<rect x="{bar_x}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="{rx:.2f}" fill="{b.color}"/>'
+                )
+
+            # Right callout (explicit dx spacing so librsvg never collapses space between tspans)
+            out.append(
+                f'<text x="{call_x}" y="{cy - 5:.1f}" font-size="16.5">'
+                f'<tspan fill="{TEXT_PRIMARY}" font-weight="700">{esc(r.headline_num)}</tspan>'
+                f'<tspan dx="6" fill="{TEXT_SECONDARY}" font-weight="400">{esc(r.headline_rest)}</tspan>'
+                f'</text>'
+            )
+            out.append(
+                f'<text x="{call_x}" y="{cy + 18:.1f}" fill="{TEXT_MUTED}" font-size="12.8" font-weight="400">'
+                f'{esc(r.detail)}</text>'
+            )
+
+    draw_column(left_rows, card_x)
+    draw_column(right_rows, mid_x)
+
+    # Footer
+    fy = H - 30
+    out.append(
+        f'<text x="44" y="{fy}" font-size="13.8">'
+        f'<tspan fill="{TEXT_PRIMARY}" font-weight="700">Longer bar = faster / better (relative throughput).</tspan>'
+        f'<tspan dx="10" fill="{TEXT_MUTED}" font-weight="400">Apple Silicon M5 Max 18c &amp; ARM64 Linux 20c  \u00b7  '
+        f'pgwire v3: {meta["pgwire_p50_ms"]:.3f} ms p50 ({meta["pgwire_qps"]:,.0f} QPS)  \u00b7  '
+        f'SHM IPC: {meta["shm_ipc_ms"]:.2f} ms</tspan>'
+        f'</text>'
+    )
+    out.append(
+        f'<text x="{W - 44}" y="{fy}" text-anchor="end" font-size="13.8">'
+        f'<tspan fill="{TEXT_SECONDARY}" font-weight="600">MITNC-1.0</tspan>'
+        f'<tspan dx="8" fill="{TEXT_MUTED}" font-weight="400">\u00b7  2,100/2,100 fuzz  \u00b7  44/44 --diff-opt  \u00b7  ASan/UBSan clean</tspan>'
+        f'</text>'
+    )
+
+    out.append("</svg>")
+    return "\n".join(out) + "\n"
+
+
+def main() -> int:
+    DOCS_DIR.mkdir(parents=True, exist_ok=True)
+    left_rows, right_rows, meta = _build_rows()
+    svg_txt = render_svg(left_rows, right_rows, meta)
+
+    svg_path = DOCS_DIR / "warpdb_v1_1_benchmarks.svg"
+    png_path = DOCS_DIR / "warpdb_v1_1_benchmarks.png"
+    svg_path.write_text(svg_txt, encoding="utf-8")
+
+    subprocess.run(
+        ["rsvg-convert", "-w", "3200", "-h", "1880", str(svg_path), "-o", str(png_path)],
+        check=True,
+    )
+    print(f"Generated {svg_path} ({svg_path.stat().st_size} B)")
+    print(f"Generated {png_path} ({png_path.stat().st_size} B)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -258,6 +258,7 @@ public:
         }
         init_streaming_lz4_cols();
         init_scaled_i128_aggs();
+        init_agg_cse();
     }
     std::string generate();
     std::string generate_preamble_only(bool u_gs, bool u_date, bool u_lz4, bool u_json = false, bool u_regex = false, bool u_spill = false);
@@ -311,16 +312,34 @@ public:
     }
     void init_streaming_lz4_cols();
     void init_scaled_i128_aggs();
+    void init_agg_cse();
     bool analyze_scaled_i128(const ExprIRPtr& e, int32_t& out_scale, double& out_max_abs, bool& out_uses_scaled) const;
+    std::string scaled_expr_key(const ExprIRPtr& e) const;
     std::string emit_scaled_i128_expr(
         const ExprIRPtr& e,
         int32_t target_scale,
         std::vector<std::string>& stmts,
         const std::string& row_var_0 = "i",
-        bool use_i128_arith = false);
+        bool use_i128_arith = false,
+        std::unordered_map<std::string, std::string>* sc_cse = nullptr);
     bool is_scaled_i128_agg(size_t ai) const {
         return ai < scaled_agg_scale_.size() && scaled_agg_scale_[ai] >= 0;
     }
+    bool is_scaled_morsel_i64_agg(size_t ai) const {
+        return ai < scaled_agg_morsel_i64_.size() && scaled_agg_morsel_i64_[ai] != 0;
+    }
+    bool agg_has_own_sum(size_t ai) const {
+        return ai >= agg_sum_alias_.size() || agg_sum_alias_[ai] < 0;
+    }
+    bool agg_has_own_cnt(size_t ai) const {
+        return ai >= agg_cnt_alias_.size() || agg_cnt_alias_[ai] < 0;
+    }
+    bool agg_elides_has(size_t ai) const {
+        return ai < agg_has_elided_cnt_.size() && agg_has_elided_cnt_[ai] >= 0;
+    }
+    std::string agg_cnt_field(size_t ai, const std::string& agg_var) const;
+    bool is_bool_01_expr(const ExprIRPtr& e) const;
+    void emit_hoist_worker_ptrs(const std::string& ind, bool include_active_rgs = true, int32_t only_slot = -1);
     bool has_late_build_inverted() const {
         return !p_.joins.empty() && p_.joins.back().late_build_inverted;
     }
@@ -387,6 +406,23 @@ public:
     bool can_spill_external_sort() const;
     bool is_inverted_semi() const;
     bool is_parallel_join_build(const JoinStep& js) const;
+    bool is_single_int_join(const JoinStep& js) const;
+    bool witness_ci_is_unique(size_t ci) const;
+    bool witness_check_is_sorted(size_t w) const;
+    bool witness_val_fits_i32(size_t w) const;
+    bool agg_is_all_zero_init() const;
+    struct RgLikeSpec {
+        int32_t slot = 0;
+        int32_t col_index = 0;
+        std::string s1;
+        std::string s2;
+        std::string var_name;
+    };
+    std::vector<RgLikeSpec> collect_rg_like_masks(const ExprIRPtr& filt, int32_t slot, const std::vector<int32_t>& stream_cols) const;
+    void collect_outer_hoists(
+        int32_t outer_slot,
+        std::vector<std::string>& stmts_out,
+        std::unordered_map<std::string, std::pair<std::string, std::string>>& map_out);
     bool join_handled_by_witness(size_t j) const;
     std::vector<int32_t> witness_active_inners() const;
     std::vector<int32_t> late_payload_slots() const;
@@ -416,7 +452,12 @@ public:
     void emit_probe_lz4_decode(const std::string& ind);
     bool try_emit_swar_rg_loop(const std::vector<std::string>& body, const std::string& ind);
     void emit_prefetch_batch_rg_loop(const std::vector<std::string>& body, const std::string& ind);
-    void emit_morsel_scan(const std::vector<std::string>& body, bool bind_rg_out_vec = false);
+    void emit_morsel_scan(
+        const std::vector<std::string>& body,
+        bool bind_rg_out_vec = false,
+        const std::vector<std::string>& morsel_init = {},
+        const std::vector<std::string>& morsel_flush = {},
+        const std::vector<std::string>& outer_hoist = {});
     void emit_general_global_agg();
     void emit_global_agg_to_rows();
     void emit_group_entry_to_row(const std::string& ind, int64_t topk_push = 0);
@@ -443,6 +484,12 @@ private:
     std::vector<int32_t> scaled_agg_scale_;
     std::vector<uint8_t> scaled_agg_wide_;
     std::vector<uint8_t> scaled_agg_fits_i64_;
+    std::vector<uint8_t> scaled_agg_morsel_i64_;
+    std::vector<int32_t> agg_sum_alias_;
+    std::vector<int32_t> agg_cnt_alias_;
+    std::vector<int32_t> agg_has_elided_cnt_;
+    std::unordered_map<std::string, std::pair<std::string, std::string>> hoisted_exprs_;
+    std::unordered_map<std::string, std::string> rg_like_masks_;
     int tmp_id_ = 0;
     bool bake_paths_;
     bool bake_static_rgs_;

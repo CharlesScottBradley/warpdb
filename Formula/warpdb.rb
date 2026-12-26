@@ -1,7 +1,7 @@
 class Warpdb < Formula
   desc "Native C++23 compiled analytical SQL engine with FTLC and C++23 fallback"
   homepage "https://github.com/CharlesScottBradley/warpdb"
-  url "https://github.com/CharlesScottBradley/warpdb/archive/refs/tags/v1.0.0.tar.gz"
+  url "https://github.com/CharlesScottBradley/warpdb/archive/refs/tags/v1.1.0.tar.gz"
   # Replace with the published release tarball SHA-256 upon public release
   sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
   # Source-available MITNC-1.0 (SPDX: LicenseRef-MITNC-1.0)
@@ -18,7 +18,7 @@ class Warpdb < Formula
   end
 
   test do
-    assert_match "warpdb 1.0.0", shell_output("#{bin}/warpdb --version")
+    assert_match "warpdb 1.1.0", shell_output("#{bin}/warpdb --version")
     out = shell_output("#{bin}/warpdb --format csv -c 'SELECT 20 + 22 AS ans'")
     assert_match "42", out
   end

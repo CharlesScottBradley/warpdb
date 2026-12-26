@@ -304,6 +304,16 @@ x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
 return x ^ (x >> 31);
 }
 
+static inline uint64_t warp_mix_i64(uint64_t k) {
+uint64_t h = k * 0x9e3779b97f4a7c15ULL;
+h ^= (h >> 32);
+return h ? h : 1ULL;
+}
+
+static __attribute__((noinline)) void warp_cold_memcpy(void* dst, const void* src, size_t n) {
+std::memcpy(dst, src, n);
+}
+
 static inline void warp_print_dec128(__int128 v, int32_t scale) {
     bool neg = v < 0;
     unsigned __int128 u = neg ? (static_cast<unsigned __int128>(-(v + 1)) + 1) : static_cast<unsigned __int128>(v);
@@ -1157,7 +1167,7 @@ static inline int64_t warp_json_extract_i64(const GSView& doc, const GSView& pat
     }
     if (uses_str_lz4_) {
         out_ << R"(
-static inline bool warp_lz4_decompress_prefix(
+static __attribute__((noinline)) bool warp_lz4_decompress_prefix(
     const uint8_t* src,
     size_t src_len,
     uint8_t* dst,
@@ -1184,7 +1194,7 @@ while (ip < src_len && op < stop_at) {
                 std::memcpy(dst + op + 8, &v1, 8);
             }
         } else {
-            std::memcpy(dst + op, src + ip, lit_len);
+            warp_cold_memcpy(dst + op, src + ip, lit_len);
         }
         ip += lit_len; op += lit_len;
     }
@@ -1242,7 +1252,7 @@ const char* chars = nullptr;
 size_t cur_rcnt = 0;
 size_t cur_chars_len = 0;
 int32_t cur_rg = -1;
-inline void decode_rg(const uint8_t* raw_file, int32_t rg_id, size_t rcnt) {
+__attribute__((noinline)) void decode_rg(const uint8_t* raw_file, int32_t rg_id, size_t rcnt) {
     const uint64_t* rg_offs = reinterpret_cast<const uint64_t*>(raw_file + 8);
     uint64_t bo = rg_offs[static_cast<size_t>(rg_id)];
     uint32_t raw_hdr = 0, comp_b = 0;
@@ -1278,7 +1288,7 @@ inline void decode_rg(const uint8_t* raw_file, int32_t rg_id, size_t rcnt) {
     lcache_used = 0;
     for (int s = 0; s < 4; ++s) lcache[s].rg = -1;
 }
-inline void decode_rg_until(const uint8_t* raw_file, int32_t rg_id, size_t rcnt, size_t max_local) {
+__attribute__((noinline)) void decode_rg_until(const uint8_t* raw_file, int32_t rg_id, size_t rcnt, size_t max_local) {
     if (max_local + 1 >= rcnt) { decode_rg(raw_file, rg_id, rcnt); return; }
     const uint64_t* rg_offs = reinterpret_cast<const uint64_t*>(raw_file + 8);
     uint64_t bo = rg_offs[static_cast<size_t>(rg_id)];
@@ -1337,7 +1347,7 @@ inline void decode_rg_until(const uint8_t* raw_file, int32_t rg_id, size_t rcnt,
     lcache_used = 0;
     for (int s = 0; s < 4; ++s) lcache[s].rg = -1;
 }
-inline void build_contains_mask(std::vector<uint8_t>& out_mask, const char* s1, uint32_t l1, const char* s2, uint32_t l2) const {
+__attribute__((noinline)) void build_contains_mask(std::vector<uint8_t>& out_mask, const char* s1, uint32_t l1, const char* s2, uint32_t l2) const {
     out_mask.assign(cur_rcnt, 0);
     if (cur_rcnt == 0 || cur_chars_len < l1 + l2) return;
     const char* cur_p = chars;
@@ -2203,7 +2213,7 @@ void Codegen::emit_main() {
     if (can_stdin) {
         // Declare storage vectors & pointers for optional --stdin CSV streaming ETL mode
         for (const auto& cm : p_.cols_used_per_slot[0]) {
-            std::string pfx = "s0_c" + std::to_string(cm.index);
+            std::string pfx = "_g_s0_c" + std::to_string(cm.index);
             out_ << "    MmapBuf " << pfx << "_mb;\n";
             if (cm.dtype == WarpType::GERMAN_STRING) {
                 out_ << "    MmapBuf " << pfx << "_bb;\n"
@@ -2273,7 +2283,7 @@ void Codegen::emit_main() {
         }
         out_ << "            }\n";
         for (const auto& cm : p_.cols_used_per_slot[0]) {
-            std::string pfx = "s0_c" + std::to_string(cm.index);
+            std::string pfx = "_g_s0_c" + std::to_string(cm.index);
             size_t cidx = static_cast<size_t>(cm.index);
             out_ << "            {\n"
                  << "                const std::string& _cell = (" << cidx << "ULL < _flds.size()) ? _flds[" << cidx << "ULL] : std::string();\n"
@@ -2330,7 +2340,7 @@ void Codegen::emit_main() {
         }
         out_ << "                if (!_skip) {\n";
         for (const auto& cm : p_.cols_used_per_slot[0]) {
-            std::string pfx = "s0_c" + std::to_string(cm.index);
+            std::string pfx = "_g_s0_c" + std::to_string(cm.index);
             size_t cidx = static_cast<size_t>(cm.index);
             out_ << "                    {\n"
                  << "                        const std::string& _cell = (" << cidx << "ULL < _flds.size()) ? _flds[" << cidx << "ULL] : std::string();\n"
@@ -2368,7 +2378,7 @@ void Codegen::emit_main() {
         out_ << "                    ++_srows;\n                }\n            }\n        }\n"
              << "        t_rows[0] = _srows;\n        rg_file = nullptr;\n";
         for (const auto& cm : p_.cols_used_per_slot[0]) {
-            std::string pfx = "s0_c" + std::to_string(cm.index);
+            std::string pfx = "_g_s0_c" + std::to_string(cm.index);
             out_ << "        " << pfx << " = " << pfx << "_st_vec.data();\n";
             if (cm.dtype == WarpType::GERMAN_STRING) {
                 out_ << "        " << pfx << "_b = " << pfx << "_st_blob.data();\n";
@@ -2379,7 +2389,7 @@ void Codegen::emit_main() {
         }
         out_ << "    } else {\n";
         for (const auto& cm : p_.cols_used_per_slot[0]) {
-            std::string pfx = "s0_c" + std::to_string(cm.index);
+            std::string pfx = "_g_s0_c" + std::to_string(cm.index);
             out_ << "        std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.data_file << "\", t_dirs[0]); " << pfx << "_mb.open_ro(fpath);\n";
             if (cm.dtype == WarpType::GERMAN_STRING) {
                 out_ << "        " << pfx << " = static_cast<const DiskGS*>(" << pfx << "_mb.ptr);\n";
@@ -2399,7 +2409,7 @@ void Codegen::emit_main() {
         for (size_t s = 0; s < n_slots; ++s) {
             const auto& stbl = (s == 0) ? p_.probe_table : p_.joins[s - 1].build_table;
             for (const auto& cm : p_.cols_used_per_slot[s]) {
-                std::string pfx = "s" + std::to_string(s) + "_c" + std::to_string(cm.index);
+                std::string pfx = "_g_s" + std::to_string(s) + "_c" + std::to_string(cm.index);
                 if (cm.phys_encoding == PhysEncoding::CONSTANT) {
                     continue;
                 }
@@ -2429,7 +2439,7 @@ void Codegen::emit_main() {
             }
             if (s == 0 && !stbl->tombstone_file.empty()) {
                 out_ << "    MmapBuf s0_tomb_mb; std::snprintf(fpath, sizeof(fpath), \"%s/" << stbl->tombstone_file << "\", t_dirs[0]); s0_tomb_mb.open_ro(fpath);\n";
-                out_ << "    const uint64_t* __restrict s0_tomb = static_cast<const uint64_t*>(s0_tomb_mb.ptr);\n";
+                out_ << "    const uint64_t* __restrict _g_s0_tomb = static_cast<const uint64_t*>(s0_tomb_mb.ptr);\n";
             }
         }
     }
@@ -2472,11 +2482,12 @@ void Codegen::emit_main() {
         size_t fs = std::get<0>(fl);
         int32_t fci = std::get<1>(fl);
         int64_t frgs = std::get<2>(fl);
-        std::string pfx = "s" + std::to_string(fs) + "_c" + std::to_string(fci);
+        std::string pfx = "_g_s" + std::to_string(fs) + "_c" + std::to_string(fci);
         out_ << "    " << pfx << "_lzdec.load_parallel(" << pfx << "_raw, t_rows[" << fs << "], " << frgs << "LL, nthreads);\n";
         out_ << "    " << pfx << " = " << pfx << "_lzdec.dgs.data();\n";
         out_ << "    " << pfx << "_b = " << pfx << "_lzdec.blob.data();\n";
     }
+    emit_hoist_worker_ptrs("    ", false);
 
     if (!p_.joins.empty()) emit_join_builds();
 
@@ -2537,6 +2548,47 @@ void Codegen::emit_main() {
          << "        else std::fputs(\"OK\\n\", stdout);\n"
          << "        std::fflush(stdout);\n    }\n"
          << "    std::fflush(nullptr); _exit(0);\n}\n";
+}
+
+void Codegen::emit_hoist_worker_ptrs(const std::string& ind, bool include_active_rgs, int32_t only_slot) {
+    size_t n_slots = p_.cols_used_per_slot.size();
+    for (size_t s = 0; s < n_slots; ++s) {
+        if (only_slot >= 0 && static_cast<int32_t>(s) != only_slot) continue;
+        for (const auto& cm : p_.cols_used_per_slot[s]) {
+            if (cm.phys_encoding == PhysEncoding::CONSTANT) continue;
+            std::string pfx = "s" + std::to_string(s) + "_c" + std::to_string(cm.index);
+            std::string gpfx = "_g_" + pfx;
+            if (cm.dtype == WarpType::GERMAN_STRING) {
+                if (cm.phys_encoding == PhysEncoding::STR_LZ4) {
+                    out_ << ind << "[[maybe_unused]] const uint8_t* __restrict " << pfx << "_raw = " << gpfx << "_raw;\n";
+                    if (!is_streaming_or_lazy_lz4(static_cast<int32_t>(s), cm.index)) {
+                        out_ << ind << "[[maybe_unused]] const DiskGS* __restrict " << pfx << " = " << gpfx << ";\n";
+                        out_ << ind << "[[maybe_unused]] const char* __restrict " << pfx << "_b = " << gpfx << "_b;\n";
+                    }
+                } else {
+                    out_ << ind << "[[maybe_unused]] const DiskGS* __restrict " << pfx << " = " << gpfx << ";\n";
+                    out_ << ind << "[[maybe_unused]] const char* __restrict " << pfx << "_b = " << gpfx << "_b;\n";
+                }
+            } else {
+                std::string phys_ct = phys_cpp_type(cm);
+                out_ << ind << "[[maybe_unused]] const " << phys_ct << "* __restrict " << pfx << " = " << gpfx << ";\n";
+            }
+            if (cm.has_nulls && !cm.valid_file.empty()) {
+                out_ << ind << "[[maybe_unused]] const uint8_t* __restrict " << pfx << "_v = " << gpfx << "_v;\n";
+            } else if (cm.has_nulls && (s > 0 ? p_.joins[s - 1].build_table->is_virtual : p_.probe_table->is_virtual)) {
+                out_ << ind << "[[maybe_unused]] const uint8_t* __restrict " << pfx << "_v = " << gpfx << "_v;\n";
+            }
+        }
+        if (s == 0 && p_.probe_table && !p_.probe_table->tombstone_file.empty() && !p_.probe_table->is_virtual) {
+            out_ << ind << "[[maybe_unused]] const uint64_t* __restrict s0_tomb = _g_s0_tomb;\n";
+        }
+    }
+    if (include_active_rgs) {
+        out_ << ind << "[[maybe_unused]] const int32_t* __restrict _ar_p = active_rgs.data();\n"
+             << ind << "[[maybe_unused]] const size_t _ar_n = active_rgs.size();\n"
+             << ind << "[[maybe_unused]] const int64_t _tr0 = t_rows[0];\n"
+             << ind << "[[maybe_unused]] const int64_t _rgsz = rg_size;\n";
+    }
 }
 
 }  // namespace warpdb::codegen_detail

@@ -1840,6 +1840,598 @@ std::map<int32_t, ExprIRPtr> extract_or_slot_projections(const ExprIRPtr& or_exp
     return out;
 }
 
+// Constant folding pass over bound ExprIR (runs BEFORE direct-on-compressed SCALED_* rewriting & zone-map pruning).
+ExprIRPtr fold_ir_constants(const ExprIRPtr& e) {
+    if (!e) return nullptr;
+    auto copy_children = [&]() -> ExprIRPtr {
+        auto nl = fold_ir_constants(e->left);
+        auto nr = fold_ir_constants(e->right);
+        bool changed = (nl != e->left) || (nr != e->right);
+        std::vector<ExprIRPtr> nargs;
+        if (!e->args.empty()) {
+            nargs.reserve(e->args.size());
+            for (const auto& a : e->args) {
+                auto na = fold_ir_constants(a);
+                if (na != a) changed = true;
+                nargs.push_back(std::move(na));
+            }
+        }
+        std::vector<std::pair<ExprIRPtr, ExprIRPtr>> nwhens;
+        if (!e->whens.empty()) {
+            nwhens.reserve(e->whens.size());
+            for (const auto& wt : e->whens) {
+                auto nw = fold_ir_constants(wt.first);
+                auto nt = fold_ir_constants(wt.second);
+                if (nw != wt.first || nt != wt.second) changed = true;
+                nwhens.emplace_back(std::move(nw), std::move(nt));
+            }
+        }
+        if (!changed) return e;
+        auto c = std::make_shared<ExprIR>(*e);
+        c->left = std::move(nl);
+        c->right = std::move(nr);
+        if (!e->args.empty()) c->args = std::move(nargs);
+        if (!e->whens.empty()) c->whens = std::move(nwhens);
+        return c;
+    };
+
+    ExprIRPtr cur = copy_children();
+
+    auto make_bool_lit = [](bool v) {
+        auto r = std::make_shared<ExprIR>();
+        r->kind = ExprIR::Kind::Lit;
+        r->dtype = WarpType::BOOL;
+        r->bval = v;
+        r->ival = v ? 1 : 0;
+        return r;
+    };
+
+    if (cur->kind == ExprIR::Kind::Unary && cur->left && cur->left->kind == ExprIR::Kind::Lit && !cur->left->is_null) {
+        const auto& l = *cur->left;
+        if (cur->op == "NOT" && l.dtype == WarpType::BOOL) {
+            return make_bool_lit(!l.bval);
+        }
+        if (cur->op == "NEG") {
+            if (l.dtype == WarpType::INT32 && l.ival != INT32_MIN) {
+                auto r = std::make_shared<ExprIR>(l);
+                r->ival = -l.ival;
+                return r;
+            }
+            if (l.dtype == WarpType::INT64 && l.ival != INT64_MIN) {
+                auto r = std::make_shared<ExprIR>(l);
+                r->ival = -l.ival;
+                return r;
+            }
+            if (is_float(l.dtype)) {
+                auto r = std::make_shared<ExprIR>(l);
+                r->dval = -l.dval;
+                r->sval.clear();
+                return r;
+            }
+            if (is_decimal(l.dtype) && l.i128val != (static_cast<__int128>(INT64_MIN) << 64)) {
+                auto r = std::make_shared<ExprIR>(l);
+                r->i128val = -l.i128val;
+                r->ival = static_cast<int64_t>(r->i128val);
+                return r;
+            }
+        }
+    }
+
+    if (cur->kind == ExprIR::Kind::Cast && !cur->bval && cur->left && cur->left->kind == ExprIR::Kind::Lit && !cur->left->is_null) {
+        const auto& l = *cur->left;
+        WarpType src = l.dtype;
+        WarpType dst = cur->dtype;
+        if ((src == WarpType::INT32 || src == WarpType::INT64 || src == WarpType::FLOAT32 || src == WarpType::FLOAT64 || src == WarpType::BOOL) &&
+            (dst == WarpType::INT32 || dst == WarpType::INT64 || dst == WarpType::FLOAT32 || dst == WarpType::FLOAT64 || dst == WarpType::BOOL)) {
+            double dv = is_float(src) ? l.dval : static_cast<double>(l.ival);
+            if (is_float(dst)) {
+                auto r = std::make_shared<ExprIR>();
+                r->kind = ExprIR::Kind::Lit;
+                r->dtype = dst;
+                r->dval = (dst == WarpType::FLOAT32) ? static_cast<double>(static_cast<float>(dv)) : dv;
+                return r;
+            }
+            if (dst == WarpType::BOOL) {
+                return make_bool_lit(is_float(src) ? (l.dval != 0.0) : (l.ival != 0));
+            }
+            if (is_float(src)) {
+                if (std::isfinite(dv) && dv >= -9.0e18 && dv <= 9.0e18) {
+                    int64_t iv = static_cast<int64_t>(std::llrint(dv));
+                    if (dst == WarpType::INT64 || (iv >= INT32_MIN && iv <= INT32_MAX)) {
+                        auto r = std::make_shared<ExprIR>();
+                        r->kind = ExprIR::Kind::Lit;
+                        r->dtype = dst;
+                        r->ival = iv;
+                        return r;
+                    }
+                }
+            } else {
+                if (dst == WarpType::INT64 || (l.ival >= INT32_MIN && l.ival <= INT32_MAX)) {
+                    auto r = std::make_shared<ExprIR>();
+                    r->kind = ExprIR::Kind::Lit;
+                    r->dtype = dst;
+                    r->ival = l.ival;
+                    return r;
+                }
+            }
+        }
+    }
+
+    if (cur->kind == ExprIR::Kind::Binary && cur->left && cur->right) {
+        // Boolean identity simplification (strictly preserves 3VL when nullable)
+        if (cur->op == "AND") {
+            if (cur->left->kind == ExprIR::Kind::Lit && !cur->left->is_null && cur->left->dtype == WarpType::BOOL) {
+                if (cur->left->bval) return cur->right;
+                if (!cur->right->nullable) return make_bool_lit(false);
+            }
+            if (cur->right->kind == ExprIR::Kind::Lit && !cur->right->is_null && cur->right->dtype == WarpType::BOOL) {
+                if (cur->right->bval) return cur->left;
+                if (!cur->left->nullable) return make_bool_lit(false);
+            }
+        } else if (cur->op == "OR") {
+            if (cur->left->kind == ExprIR::Kind::Lit && !cur->left->is_null && cur->left->dtype == WarpType::BOOL) {
+                if (!cur->left->bval) return cur->right;
+                if (!cur->right->nullable) return make_bool_lit(true);
+            }
+            if (cur->right->kind == ExprIR::Kind::Lit && !cur->right->is_null && cur->right->dtype == WarpType::BOOL) {
+                if (!cur->right->bval) return cur->left;
+                if (!cur->left->nullable) return make_bool_lit(true);
+            }
+        }
+
+        if (cur->left->kind == ExprIR::Kind::Lit && cur->right->kind == ExprIR::Kind::Lit &&
+            !cur->left->is_null && !cur->right->is_null) {
+            const auto& l = *cur->left;
+            const auto& r = *cur->right;
+            auto is_plain_int = [](WarpType t) { return t == WarpType::INT32 || t == WarpType::INT64; };
+
+            if (cur->op == "+" || cur->op == "-" || cur->op == "*" || cur->op == "/") {
+                if (is_plain_int(l.dtype) && is_plain_int(r.dtype) && cur->op != "/" && is_plain_int(cur->dtype)) {
+                    __int128 a = l.ival, b = r.ival, res = 0;
+                    if (cur->op == "+") res = a + b;
+                    else if (cur->op == "-") res = a - b;
+                    else res = a * b;
+                    bool fits = (cur->dtype == WarpType::INT32)
+                                    ? (res >= INT32_MIN && res <= INT32_MAX)
+                                    : (res >= INT64_MIN && res <= INT64_MAX);
+                    if (fits) {
+                        auto out = std::make_shared<ExprIR>();
+                        out->kind = ExprIR::Kind::Lit;
+                        out->dtype = cur->dtype;
+                        out->ival = static_cast<int64_t>(res);
+                        return out;
+                    }
+                } else if ((is_float(cur->dtype)) &&
+                           (is_plain_int(l.dtype) || is_float(l.dtype)) &&
+                           (is_plain_int(r.dtype) || is_float(r.dtype))) {
+                    double a = is_float(l.dtype) ? l.dval : static_cast<double>(l.ival);
+                    double b = is_float(r.dtype) ? r.dval : static_cast<double>(r.ival);
+                    if (cur->op == "/" && b == 0.0) return cur;
+                    double res = 0.0;
+                    if (cur->op == "+") res = a + b;
+                    else if (cur->op == "-") res = a - b;
+                    else if (cur->op == "*") res = a * b;
+                    else res = a / b;
+                    if (std::isfinite(res)) {
+                        auto out = std::make_shared<ExprIR>();
+                        out->kind = ExprIR::Kind::Lit;
+                        out->dtype = cur->dtype;
+                        out->dval = (cur->dtype == WarpType::FLOAT32) ? static_cast<double>(static_cast<float>(res)) : res;
+                        return out;
+                    }
+                } else if (is_decimal(cur->dtype) && cur->op != "/" &&
+                           (is_decimal(l.dtype) || is_plain_int(l.dtype)) &&
+                           (is_decimal(r.dtype) || is_plain_int(r.dtype))) {
+                    int32_t ls = is_decimal(l.dtype) ? l.decimal_scale : 0;
+                    int32_t rs = is_decimal(r.dtype) ? r.decimal_scale : 0;
+                    __int128 lv = is_decimal(l.dtype) ? l.i128val : static_cast<__int128>(l.ival);
+                    __int128 rv = is_decimal(r.dtype) ? r.i128val : static_cast<__int128>(r.ival);
+                    auto ok_mag = [](__int128 x) {
+                        __int128 ax = (x < 0) ? -x : x;
+                        return ax <= static_cast<__int128>(100000000000000000LL);
+                    };
+                    if (ok_mag(lv) && ok_mag(rv)) {
+                        __int128 res = 0;
+                        bool ok = true;
+                        if (cur->op == "+" || cur->op == "-") {
+                            int32_t ts = cur->decimal_scale;
+                            if (ts < ls || ts < rs || (ts - ls) > 18 || (ts - rs) > 18) {
+                                ok = false;
+                            } else {
+                                __int128 sl = lv * pow10_i128(ts - ls);
+                                __int128 sr = rv * pow10_i128(ts - rs);
+                                res = (cur->op == "+") ? (sl + sr) : (sl - sr);
+                            }
+                        } else {
+                            if (cur->decimal_scale == ls + rs) res = lv * rv;
+                            else ok = false;
+                        }
+                        if (ok) {
+                            bool fits = (cur->dtype == WarpType::DECIMAL128) ||
+                                        (res >= INT64_MIN && res <= INT64_MAX);
+                            if (fits) {
+                                auto out = std::make_shared<ExprIR>();
+                                out->kind = ExprIR::Kind::Lit;
+                                out->dtype = cur->dtype;
+                                out->decimal_precision = cur->decimal_precision;
+                                out->decimal_scale = cur->decimal_scale;
+                                out->i128val = res;
+                                out->ival = static_cast<int64_t>(res);
+                                return out;
+                            }
+                        }
+                    }
+                }
+            } else if (cur->op == "=" || cur->op == "!=" || cur->op == "<" || cur->op == "<=" || cur->op == ">" || cur->op == ">=") {
+                if ((is_plain_int(l.dtype) || l.dtype == WarpType::DATE32) && l.dtype == r.dtype) {
+                    bool res = false;
+                    if (cur->op == "=") res = (l.ival == r.ival);
+                    else if (cur->op == "!=") res = (l.ival != r.ival);
+                    else if (cur->op == "<") res = (l.ival < r.ival);
+                    else if (cur->op == "<=") res = (l.ival <= r.ival);
+                    else if (cur->op == ">") res = (l.ival > r.ival);
+                    else res = (l.ival >= r.ival);
+                    return make_bool_lit(res);
+                }
+                if ((is_plain_int(l.dtype) || is_float(l.dtype)) &&
+                    (is_plain_int(r.dtype) || is_float(r.dtype)) &&
+                    (is_float(l.dtype) || is_float(r.dtype))) {
+                    double a = is_float(l.dtype) ? l.dval : static_cast<double>(l.ival);
+                    double b = is_float(r.dtype) ? r.dval : static_cast<double>(r.ival);
+                    bool res = false;
+                    if (cur->op == "=") res = (a == b);
+                    else if (cur->op == "!=") res = (a != b);
+                    else if (cur->op == "<") res = (a < b);
+                    else if (cur->op == "<=") res = (a <= b);
+                    else if (cur->op == ">") res = (a > b);
+                    else res = (a >= b);
+                    return make_bool_lit(res);
+                }
+            }
+        }
+    }
+    return cur;
+}
+
+// Coalesce overlapping/touching single-column OR range intervals and collapse pure single-column OR equalities into InList.
+// Example: (l_quantity >= 1 AND l_quantity <= 11) OR (l_quantity >= 10 AND l_quantity <= 20) OR (l_quantity >= 20 AND l_quantity <= 30)
+//       => l_quantity >= 1 AND l_quantity <= 30.
+ExprIRPtr coalesce_or_intervals(const ExprIRPtr& e) {
+    if (!e) return nullptr;
+    if (e->kind == ExprIR::Kind::Binary && e->op == "AND") {
+        auto nl = coalesce_or_intervals(e->left);
+        auto nr = coalesce_or_intervals(e->right);
+        if (nl == e->left && nr == e->right) return e;
+        auto c = std::make_shared<ExprIR>(*e);
+        c->left = nl;
+        c->right = nr;
+        c->nullable = nl->nullable || nr->nullable;
+        return c;
+    }
+    if (!(e->kind == ExprIR::Kind::Binary && e->op == "OR")) return e;
+
+    std::vector<ExprIRPtr> raw_branches;
+    split_ir_or(e, raw_branches);
+    if (raw_branches.size() < 2) return e;
+
+    struct SingleColInterval {
+        ExprIRPtr col;
+        bool is_int = false;
+        bool has_lo = false, lo_inc = true;
+        bool has_hi = false, hi_inc = true;
+        int64_t lo_i = 0, hi_i = 0;
+        double lo_d = 0.0, hi_d = 0.0;
+    };
+
+    auto parse_branch = [](const ExprIRPtr& br, SingleColInterval& out) -> bool {
+        std::vector<ExprIRPtr> cs;
+        split_conjuncts(br, cs);
+        if (cs.empty()) return false;
+        ExprIRPtr col;
+        bool is_int = false;
+        SingleColInterval iv;
+        for (const auto& c : cs) {
+            if (c->kind != ExprIR::Kind::Binary ||
+                (c->op != "=" && c->op != "<" && c->op != "<=" && c->op != ">" && c->op != ">=")) {
+                return false;
+            }
+            const ExprIRPtr* cp = nullptr;
+            const ExprIRPtr* lp = nullptr;
+            std::string op = c->op;
+            if (c->left && c->right && c->left->kind == ExprIR::Kind::ColRef && c->right->kind == ExprIR::Kind::Lit && !c->right->is_null) {
+                cp = &c->left; lp = &c->right;
+            } else if (c->left && c->right && c->right->kind == ExprIR::Kind::ColRef && c->left->kind == ExprIR::Kind::Lit && !c->left->is_null) {
+                cp = &c->right; lp = &c->left;
+                if (op == "<") op = ">";
+                else if (op == "<=") op = ">=";
+                else if (op == ">") op = "<";
+                else if (op == ">=") op = "<=";
+            } else {
+                return false;
+            }
+            const ExprIRPtr& ce = *cp;
+            const ExprIRPtr& le = *lp;
+            if (ce->dtype == WarpType::GERMAN_STRING || le->dtype == WarpType::GERMAN_STRING ||
+                ce->dtype == WarpType::DECIMAL128 || le->dtype == WarpType::DECIMAL128 ||
+                ce->dtype == WarpType::BOOL) {
+                return false;
+            }
+            if (is_decimal(ce->dtype) && (!is_decimal(le->dtype) || le->decimal_scale != ce->decimal_scale)) return false;
+            if (!col) {
+                col = ce;
+                is_int = (ce->dtype == WarpType::INT32 || ce->dtype == WarpType::INT64 ||
+                          ce->dtype == WarpType::DATE32 || ce->dtype == WarpType::TIMESTAMP ||
+                          ce->dtype == WarpType::TIMESTAMPTZ || ce->dtype == WarpType::TIME ||
+                          ce->dtype == WarpType::DICT_STRING || ce->dtype == WarpType::DECIMAL64);
+                if (is_int && is_float(le->dtype)) return false;
+                iv.col = col;
+                iv.is_int = is_int;
+            } else {
+                if (ce->table_slot != col->table_slot || ce->col_index != col->col_index) return false;
+                if (is_int && is_float(le->dtype)) return false;
+            }
+            if (is_int) {
+                if (ce->dtype == WarpType::DICT_STRING && op != "=") return false;
+                int64_t v = le->ival;
+                if (op == "=") {
+                    if (!iv.has_lo || v > iv.lo_i || (v == iv.lo_i && !iv.lo_inc)) { iv.has_lo = true; iv.lo_i = v; iv.lo_inc = true; }
+                    if (!iv.has_hi || v < iv.hi_i || (v == iv.hi_i && !iv.hi_inc)) { iv.has_hi = true; iv.hi_i = v; iv.hi_inc = true; }
+                } else if (op == ">=") {
+                    if (!iv.has_lo || v > iv.lo_i) { iv.has_lo = true; iv.lo_i = v; iv.lo_inc = true; }
+                } else if (op == ">") {
+                    if (v == INT64_MAX) { iv.has_lo = true; iv.lo_i = INT64_MAX; iv.lo_inc = false; }
+                    else {
+                        int64_t v1 = v + 1;
+                        if (!iv.has_lo || v1 > iv.lo_i) { iv.has_lo = true; iv.lo_i = v1; iv.lo_inc = true; }
+                    }
+                } else if (op == "<=") {
+                    if (!iv.has_hi || v < iv.hi_i) { iv.has_hi = true; iv.hi_i = v; iv.hi_inc = true; }
+                } else if (op == "<") {
+                    if (v == INT64_MIN) { iv.has_hi = true; iv.hi_i = INT64_MIN; iv.hi_inc = false; }
+                    else {
+                        int64_t v1 = v - 1;
+                        if (!iv.has_hi || v1 < iv.hi_i) { iv.has_hi = true; iv.hi_i = v1; iv.hi_inc = true; }
+                    }
+                }
+            } else {
+                double v = is_float(le->dtype) ? le->dval : static_cast<double>(le->ival);
+                if (!std::isfinite(v)) return false;
+                if (op == "=") {
+                    if (!iv.has_lo || v > iv.lo_d) { iv.has_lo = true; iv.lo_d = v; iv.lo_inc = true; }
+                    if (!iv.has_hi || v < iv.hi_d) { iv.has_hi = true; iv.hi_d = v; iv.hi_inc = true; }
+                } else if (op == ">=" || op == ">") {
+                    bool inc = (op == ">=");
+                    if (!iv.has_lo || v > iv.lo_d || (v == iv.lo_d && !inc && iv.lo_inc)) { iv.has_lo = true; iv.lo_d = v; iv.lo_inc = inc; }
+                } else if (op == "<=" || op == "<") {
+                    bool inc = (op == "<=");
+                    if (!iv.has_hi || v < iv.hi_d || (v == iv.hi_d && !inc && iv.hi_inc)) { iv.has_hi = true; iv.hi_d = v; iv.hi_inc = inc; }
+                }
+            }
+        }
+        out = iv;
+        return true;
+    };
+
+    using SlotColKey = std::pair<int32_t, int32_t>;
+    std::map<SlotColKey, std::vector<SingleColInterval>> grouped;
+    std::vector<ExprIRPtr> other_branches;
+    std::vector<SlotColKey> group_order;
+    for (const auto& br : raw_branches) {
+        SingleColInterval iv;
+        if (parse_branch(br, iv)) {
+            SlotColKey k{iv.col->table_slot, iv.col->col_index};
+            if (!grouped.contains(k)) group_order.push_back(k);
+            grouped[k].push_back(std::move(iv));
+        } else {
+            other_branches.push_back(coalesce_or_intervals(br));
+        }
+    }
+
+    bool any_simplified = false;
+    std::vector<ExprIRPtr> out_branches;
+
+    auto make_lit_for = [](const ExprIRPtr& col, bool is_int, int64_t iv, double dv) -> ExprIRPtr {
+        auto l = std::make_shared<ExprIR>();
+        l->kind = ExprIR::Kind::Lit;
+        l->dtype = col->dtype;
+        l->decimal_precision = col->decimal_precision;
+        l->decimal_scale = col->decimal_scale;
+        if (is_int) {
+            l->ival = iv;
+            l->i128val = static_cast<__int128>(iv);
+        } else {
+            l->dval = dv;
+        }
+        return l;
+    };
+    auto make_cmp = [](const ExprIRPtr& col, const std::string& op, const ExprIRPtr& lit) -> ExprIRPtr {
+        auto b = std::make_shared<ExprIR>();
+        b->kind = ExprIR::Kind::Binary;
+        b->op = op;
+        b->dtype = WarpType::BOOL;
+        b->nullable = col->nullable;
+        b->left = col;
+        b->right = lit;
+        return b;
+    };
+
+    for (const auto& gk : group_order) {
+        auto& vec = grouped[gk];
+        if (vec.size() < 2) {
+            // Re-emit original single branch cleanly
+            const auto& iv = vec[0];
+            std::vector<ExprIRPtr> parts;
+            if (iv.is_int && iv.has_lo && iv.has_hi && iv.lo_inc && iv.hi_inc && iv.lo_i == iv.hi_i) {
+                parts.push_back(make_cmp(iv.col, "=", make_lit_for(iv.col, true, iv.lo_i, 0.0)));
+            } else if (!iv.is_int && iv.has_lo && iv.has_hi && iv.lo_inc && iv.hi_inc && iv.lo_d == iv.hi_d) {
+                parts.push_back(make_cmp(iv.col, "=", make_lit_for(iv.col, false, 0, iv.lo_d)));
+            } else {
+                if (iv.has_lo) parts.push_back(make_cmp(iv.col, iv.lo_inc ? ">=" : ">", make_lit_for(iv.col, iv.is_int, iv.lo_i, iv.lo_d)));
+                if (iv.has_hi) parts.push_back(make_cmp(iv.col, iv.hi_inc ? "<=" : "<", make_lit_for(iv.col, iv.is_int, iv.hi_i, iv.hi_d)));
+            }
+            if (!parts.empty()) out_branches.push_back(combine_conjuncts(parts));
+            continue;
+        }
+        const ExprIRPtr col = vec[0].col;
+        bool is_int = vec[0].is_int;
+        bool is_dict = (col->dtype == WarpType::DICT_STRING);
+
+        if (is_dict) {
+            // Collapse DICT_STRING = c1 OR DICT_STRING = c2 ... into a single InList (deduped)
+            std::vector<int64_t> codes;
+            for (const auto& iv : vec) {
+                if (iv.has_lo && iv.has_hi && iv.lo_i == iv.hi_i) codes.push_back(iv.lo_i);
+            }
+            std::sort(codes.begin(), codes.end());
+            codes.erase(std::unique(codes.begin(), codes.end()), codes.end());
+            if (codes.size() == 1) {
+                out_branches.push_back(make_cmp(col, "=", make_lit_for(col, true, codes[0], 0.0)));
+            } else if (codes.size() >= 2) {
+                auto inl = std::make_shared<ExprIR>();
+                inl->kind = ExprIR::Kind::InList;
+                inl->left = col;
+                inl->dtype = WarpType::BOOL;
+                inl->nullable = col->nullable;
+                for (int64_t cd : codes) inl->args.push_back(make_lit_for(col, true, cd, 0.0));
+                out_branches.push_back(inl);
+            }
+            any_simplified = true;
+            continue;
+        }
+
+        // Filter out empty intervals
+        std::vector<SingleColInterval> non_empty;
+        for (const auto& iv : vec) {
+            if (is_int) {
+                if (iv.has_lo && iv.has_hi && (iv.lo_i > iv.hi_i || (iv.lo_i == iv.hi_i && !(iv.lo_inc && iv.hi_inc)))) {
+                    any_simplified = true;
+                    continue;
+                }
+            } else {
+                if (iv.has_lo && iv.has_hi && (iv.lo_d > iv.hi_d || (iv.lo_d == iv.hi_d && !(iv.lo_inc && iv.hi_inc)))) {
+                    any_simplified = true;
+                    continue;
+                }
+            }
+            non_empty.push_back(iv);
+        }
+        if (non_empty.empty()) {
+            auto fl = std::make_shared<ExprIR>();
+            fl->kind = ExprIR::Kind::Lit;
+            fl->dtype = WarpType::BOOL;
+            fl->bval = false;
+            fl->ival = 0;
+            out_branches.push_back(fl);
+            any_simplified = true;
+            continue;
+        }
+
+        std::sort(non_empty.begin(), non_empty.end(), [&](const SingleColInterval& a, const SingleColInterval& b) {
+            if (a.has_lo != b.has_lo) return !a.has_lo;
+            if (!a.has_lo) return false;
+            if (is_int) {
+                if (a.lo_i != b.lo_i) return a.lo_i < b.lo_i;
+            } else {
+                if (a.lo_d != b.lo_d) return a.lo_d < b.lo_d;
+            }
+            return a.lo_inc && !b.lo_inc;
+        });
+
+        std::vector<SingleColInterval> merged;
+        merged.push_back(non_empty[0]);
+        for (size_t i = 1; i < non_empty.size(); ++i) {
+            auto& cur = merged.back();
+            const auto& nxt = non_empty[i];
+            bool can_merge = false;
+            if (!cur.has_hi) {
+                can_merge = true;
+            } else if (!nxt.has_lo) {
+                can_merge = true;
+            } else if (is_int) {
+                if (nxt.lo_i < cur.hi_i) can_merge = true;
+                else if (nxt.lo_i == cur.hi_i && (cur.hi_inc || nxt.lo_inc)) can_merge = true;
+                else if (cur.hi_inc && nxt.lo_inc && cur.hi_i < INT64_MAX && nxt.lo_i == cur.hi_i + 1) can_merge = true;
+            } else {
+                if (nxt.lo_d < cur.hi_d) can_merge = true;
+                else if (nxt.lo_d == cur.hi_d && (cur.hi_inc || nxt.lo_inc)) can_merge = true;
+            }
+            if (can_merge) {
+                any_simplified = true;
+                if (!nxt.has_hi) {
+                    cur.has_hi = false;
+                } else if (cur.has_hi) {
+                    if (is_int) {
+                        if (nxt.hi_i > cur.hi_i || (nxt.hi_i == cur.hi_i && nxt.hi_inc)) {
+                            cur.hi_i = nxt.hi_i;
+                            cur.hi_inc = nxt.hi_inc;
+                        }
+                    } else {
+                        if (nxt.hi_d > cur.hi_d || (nxt.hi_d == cur.hi_d && nxt.hi_inc)) {
+                            cur.hi_d = nxt.hi_d;
+                            cur.hi_inc = nxt.hi_inc;
+                        }
+                    }
+                }
+            } else {
+                merged.push_back(nxt);
+            }
+        }
+
+        // If all merged items are pure single-point integer equalities (>= 2), collapse into InList
+        bool all_eq_pts = is_int && merged.size() >= 2;
+        for (const auto& iv : merged) {
+            if (!(iv.has_lo && iv.has_hi && iv.lo_inc && iv.hi_inc && iv.lo_i == iv.hi_i)) { all_eq_pts = false; break; }
+        }
+        if (all_eq_pts && merged.size() <= 16) {
+            auto inl = std::make_shared<ExprIR>();
+            inl->kind = ExprIR::Kind::InList;
+            inl->left = col;
+            inl->dtype = WarpType::BOOL;
+            inl->nullable = col->nullable;
+            for (const auto& iv : merged) inl->args.push_back(make_lit_for(col, true, iv.lo_i, 0.0));
+            out_branches.push_back(inl);
+            any_simplified = true;
+            continue;
+        }
+
+        for (const auto& iv : merged) {
+            if (!iv.has_lo && !iv.has_hi) {
+                if (!col->nullable) {
+                    auto tl = std::make_shared<ExprIR>();
+                    tl->kind = ExprIR::Kind::Lit;
+                    tl->dtype = WarpType::BOOL;
+                    tl->bval = true;
+                    tl->ival = 1;
+                    out_branches.push_back(tl);
+                } else {
+                    auto nn = std::make_shared<ExprIR>();
+                    nn->kind = ExprIR::Kind::Unary;
+                    nn->op = "IS_NOT_NULL";
+                    nn->left = col;
+                    nn->dtype = WarpType::BOOL;
+                    nn->nullable = false;
+                    out_branches.push_back(nn);
+                }
+                continue;
+            }
+            std::vector<ExprIRPtr> parts;
+            if (is_int && iv.has_lo && iv.has_hi && iv.lo_inc && iv.hi_inc && iv.lo_i == iv.hi_i) {
+                parts.push_back(make_cmp(col, "=", make_lit_for(col, true, iv.lo_i, 0.0)));
+            } else if (!is_int && iv.has_lo && iv.has_hi && iv.lo_inc && iv.hi_inc && iv.lo_d == iv.hi_d) {
+                parts.push_back(make_cmp(col, "=", make_lit_for(col, false, 0, iv.lo_d)));
+            } else {
+                if (iv.has_lo) parts.push_back(make_cmp(col, iv.lo_inc ? ">=" : ">", make_lit_for(col, is_int, iv.lo_i, iv.lo_d)));
+                if (iv.has_hi) parts.push_back(make_cmp(col, iv.hi_inc ? "<=" : "<", make_lit_for(col, is_int, iv.hi_i, iv.hi_d)));
+            }
+            out_branches.push_back(combine_conjuncts(parts));
+        }
+    }
+
+    if (!any_simplified) return e;
+    for (auto& ob : other_branches) out_branches.push_back(std::move(ob));
+    return fold_ir_constants(combine_ir_or(out_branches));
+}
+
 double estimate_filter_selectivity(const std::vector<ExprIRPtr>& conjs) {
     double sel = 1.0;
     for (const auto& c : conjs) {
@@ -2103,7 +2695,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     std::vector<std::vector<ExprIRPtr>> clique_join_conjs(raw_joins.size());
     std::vector<ExprIRPtr> post_conjs;
     if (factored_where) {
-        auto where_ir = binder.bind(factored_where, false, false);
+        auto where_ir = coalesce_or_intervals(fold_ir_constants(binder.bind(factored_where, false, false)));
         std::vector<ExprIRPtr> all_c;
         split_conjuncts(where_ir, all_c);
         for (const auto& c : all_c) {
@@ -2128,15 +2720,16 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
                 if (c->kind == ExprIR::Kind::Binary && c->op == "OR") {
                     for (const auto& kv : extract_or_slot_projections(c)) {
                         int32_t s = kv.first;
+                        ExprIRPtr proj_e = coalesce_or_intervals(fold_ir_constants(kv.second));
                         if (s == 0) {
-                            if (!probe_nullable_outer) probe_conjs.push_back(kv.second);
+                            if (!probe_nullable_outer) split_conjuncts(proj_e, probe_conjs);
                         } else {
                             int32_t ji = s - 1;
                             if (ji >= 0 && static_cast<size_t>(ji) < raw_joins.size() &&
                                 (raw_joins[static_cast<size_t>(ji)].join_type == "INNER" ||
                                  raw_joins[static_cast<size_t>(ji)].join_type == "SEMI" ||
                                  raw_joins[static_cast<size_t>(ji)].join_type == "ASOF")) {
-                                build_conjs[static_cast<size_t>(ji)].push_back(kv.second);
+                                split_conjuncts(proj_e, build_conjs[static_cast<size_t>(ji)]);
                             }
                         }
                     }
@@ -2166,7 +2759,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
 
         std::vector<ExprIRPtr> on_conjs = clique_join_conjs[j];
         if (rj.on_ast) {
-            auto on_ir = binder.bind(rj.on_ast, false, false);
+            auto on_ir = coalesce_or_intervals(fold_ir_constants(binder.bind(rj.on_ast, false, false)));
             split_conjuncts(on_ir, on_conjs);
         }
 
@@ -2318,8 +2911,8 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
             }
         }
 
-        js.build_filter = combine_conjuncts(build_conjs[j]);
-        js.post_filter = combine_conjuncts(step_post);
+        js.build_filter = coalesce_or_intervals(fold_ir_constants(combine_conjuncts(build_conjs[j])));
+        js.post_filter = coalesce_or_intervals(fold_ir_constants(combine_conjuncts(step_post)));
         plan.joins.push_back(std::move(js));
     }
 
@@ -2442,8 +3035,8 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         }
     }
 
-    plan.probe_filter = combine_conjuncts(probe_conjs);
-    plan.post_join_filter = combine_conjuncts(post_conjs);
+    plan.probe_filter = coalesce_or_intervals(fold_ir_constants(combine_conjuncts(probe_conjs)));
+    plan.post_join_filter = coalesce_or_intervals(fold_ir_constants(combine_conjuncts(post_conjs)));
 
     // Expand SELECT * / t.* with optional EXCLUDE (...) and REPLACE (...) and USING deduplication
     std::vector<SelectItemAst> expanded_items;
@@ -2565,7 +3158,15 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
 
     // Bind HAVING
     if (stmt.having_expr) {
-        plan.having = binder.bind(stmt.having_expr, true, false);
+        plan.having = fold_ir_constants(binder.bind(stmt.having_expr, true, false));
+    }
+    for (auto& ag : plan.aggregates) {
+        ag.arg = fold_ir_constants(ag.arg);
+        ag.arg2 = fold_ir_constants(ag.arg2);
+        ag.filter = fold_ir_constants(ag.filter);
+    }
+    for (auto& oc : plan.outputs) {
+        oc.expr = fold_ir_constants(oc.expr);
     }
 
     // Bind ORDER BY (including ORDER BY ALL [ASC|DESC])
@@ -2760,8 +3361,52 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         }
 
         int64_t est = 64;
+        auto date32_to_year = [](int64_t z) -> int64_t {
+            int64_t z1 = z + 719468LL;
+            int64_t era = (z1 >= 0 ? z1 : z1 - 146096LL) / 146097LL;
+            uint64_t doe = static_cast<uint64_t>(z1 - era * 146097LL);
+            uint64_t yoe = (doe - doe / 1460ULL + doe / 36524ULL - doe / 146096ULL) / 365ULL;
+            int64_t y = static_cast<int64_t>(yoe) + era * 400LL;
+            uint64_t doy = doe - (365ULL * yoe + yoe / 4ULL - yoe / 100ULL);
+            uint64_t mp = (5ULL * doy + 2ULL) / 153ULL;
+            uint64_t m = mp + (mp < 10ULL ? 3ULL : static_cast<uint64_t>(-9LL));
+            return y + (m <= 2ULL ? 1LL : 0LL);
+        };
         auto key_bounds = [&](const ExprIRPtr& g_ir, int64_t& lo_out, int64_t& hi_out) -> bool {
-            if (!g_ir || g_ir->nullable || g_ir->kind != ExprIR::Kind::ColRef) return false;
+            if (!g_ir || g_ir->nullable) return false;
+            if (g_ir->kind == ExprIR::Kind::DateFunc && g_ir->op == "EXTRACT_YEAR" &&
+                g_ir->left && !g_ir->left->nullable && g_ir->left->kind == ExprIR::Kind::ColRef &&
+                (g_ir->left->dtype == WarpType::DATE32 || is_timestamp(g_ir->left->dtype))) {
+                const auto& cm = binder.slots[static_cast<size_t>(g_ir->left->table_slot)].table->columns[static_cast<size_t>(g_ir->left->col_index)];
+                if (cm.zone_maps.empty()) return false;
+                bool any_b = false;
+                int64_t lo = 0, hi = 0;
+                for (const auto& z : cm.zone_maps) {
+                    if (z.has_bounds && !z.is_float) {
+                        if (!any_b) { lo = z.min_i; hi = z.max_i; any_b = true; }
+                        else { if (z.min_i < lo) lo = z.min_i; if (z.max_i > hi) hi = z.max_i; }
+                    }
+                }
+                if (!any_b || hi < lo) return false;
+                if (is_timestamp(g_ir->left->dtype)) {
+                    auto ts_days = [](int64_t us) -> int64_t {
+                        int64_t q = us / 86400000000LL;
+                        int64_t r = us % 86400000000LL;
+                        return (r < 0) ? (q - 1) : q;
+                    };
+                    lo = ts_days(lo);
+                    hi = ts_days(hi);
+                }
+                int64_t ylo = date32_to_year(lo);
+                int64_t yhi = date32_to_year(hi);
+                if (yhi >= ylo && (yhi - ylo + 1) <= 4096) {
+                    lo_out = ylo;
+                    hi_out = yhi;
+                    return true;
+                }
+                return false;
+            }
+            if (g_ir->kind != ExprIR::Kind::ColRef) return false;
             const auto& cm = binder.slots[static_cast<size_t>(g_ir->table_slot)].table->columns[static_cast<size_t>(g_ir->col_index)];
             if (cm.dtype == WarpType::DICT_STRING && !cm.dict_values.empty()) {
                 lo_out = 0;

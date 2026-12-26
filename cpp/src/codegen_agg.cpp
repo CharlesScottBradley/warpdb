@@ -35,6 +35,62 @@ bool Codegen::can_use_fast_4way_global_agg() const {
     return true;
 }
 
+bool Codegen::agg_is_all_zero_init() const {
+    for (const auto& a : p_.aggregates) {
+        if (a.func == "COUNT_DISTINCT" || a.func == "STRING_AGG" || a.func == "QUANTILE" || a.func == "CPP_UDAF") {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Codegen::collect_outer_hoists(
+    int32_t outer_slot,
+    std::vector<std::string>& stmts_out,
+    std::unordered_map<std::string, std::pair<std::string, std::string>>& map_out) {
+    auto only_uses_slot = [&](auto&& self, const ExprIRPtr& e, bool& saw) -> bool {
+        if (!e) return true;
+        if (e->kind == ExprIR::Kind::ColRef) {
+            if (e->table_slot != outer_slot) return false;
+            saw = true;
+            return true;
+        }
+        if (!self(self, e->left, saw) || !self(self, e->right, saw)) return false;
+        for (const auto& a : e->args) if (!self(self, a, saw)) return false;
+        for (const auto& w : e->whens) if (!self(self, w.first, saw) || !self(self, w.second, saw)) return false;
+        return true;
+    };
+    auto walk = [&](auto&& self, const ExprIRPtr& e) -> void {
+        if (!e) return;
+        if (e->kind == ExprIR::Kind::DateFunc && !e->nullable && e->dtype != WarpType::GERMAN_STRING) {
+            bool saw = false;
+            if (only_uses_slot(only_uses_slot, e, saw) && saw) {
+                std::string ek = scaled_expr_key(e);
+                if (!ek.empty() && !map_out.contains(ek)) {
+                    std::vector<std::string> sub;
+                    auto [ev, eok] = emit_expr(e, sub);
+                    if (eok == "true") {
+                        for (const auto& s : sub) stmts_out.push_back(s);
+                        std::string hv = fresh("oh");
+                        stmts_out.push_back("const " + std::string(cpp_type_name(e->dtype)) + " " + hv + " = static_cast<" + std::string(cpp_type_name(e->dtype)) + ">(" + ev + ");");
+                        map_out[ek] = {hv, "true"};
+                    }
+                }
+                return;
+            }
+        }
+        self(self, e->left);
+        self(self, e->right);
+        for (const auto& a : e->args) self(self, a);
+        for (const auto& w : e->whens) { self(self, w.first); self(self, w.second); }
+    };
+    for (const auto& gk : p_.group_keys) walk(walk, std::get<1>(gk));
+    for (const auto& ag : p_.aggregates) {
+        walk(walk, ag.arg);
+        walk(walk, ag.filter);
+    }
+}
+
 void Codegen::emit_agg_structs() {
     if (!p_.group_keys.empty()) {
         out_ << "struct GroupKey {\n";
@@ -52,13 +108,17 @@ void Codegen::emit_agg_structs() {
             else out_ << eq;
         }
         out_ << ";\n    }\n};\n";
-        out_ << "static inline uint64_t hash_group_key(const GroupKey& g) {\n    uint64_t h = 0x517cc1b727220a95ULL;\n";
-        for (size_t ki = 0; ki < p_.group_keys.size(); ++ki) {
-            const auto& g = std::get<1>(p_.group_keys[ki]);
-            emit_hash_field(out_, "g.k" + std::to_string(ki), g->dtype, std::to_string(ki));
-            if (g->nullable) out_ << "    h = warp_mix64(h ^ uint64_t(g.kv" << ki << "));\n";
+        if (p_.group_keys.size() == 1 && is_integer(std::get<1>(p_.group_keys[0])->dtype) && !std::get<1>(p_.group_keys[0])->nullable) {
+            out_ << "static inline uint64_t hash_group_key(const GroupKey& g) {\n    return warp_mix_i64(static_cast<uint64_t>(g.k0));\n}\n\n";
+        } else {
+            out_ << "static inline uint64_t hash_group_key(const GroupKey& g) {\n    uint64_t h = 0x517cc1b727220a95ULL;\n";
+            for (size_t ki = 0; ki < p_.group_keys.size(); ++ki) {
+                const auto& g = std::get<1>(p_.group_keys[ki]);
+                emit_hash_field(out_, "g.k" + std::to_string(ki), g->dtype, std::to_string(ki));
+                if (g->nullable) out_ << "    h = warp_mix64(h ^ uint64_t(g.kv" << ki << "));\n";
+            }
+            out_ << "    return h ? h : 1ULL;\n}\n\n";
         }
-        out_ << "    return h ? h : 1ULL;\n}\n\n";
     }
 
     bool has_fin = false;
@@ -70,52 +130,71 @@ void Codegen::emit_agg_structs() {
     for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
         const auto& a = p_.aggregates[ai];
         if (a.func == "COUNT_STAR" || a.func == "COUNT") {
-            out_ << "    int64_t a" << ai << " = 0;\n";
+            if (agg_has_own_cnt(ai)) out_ << "    int64_t a" << ai << " = 0;\n";
         } else if (a.func == "SUM") {
-            std::string sum_ct = is_scaled_i128_agg(ai) ? "__int128" : cpp_type_name(a.dtype);
-            out_ << "    " << sum_ct << " a" << ai << " = 0;\n    uint8_t a" << ai << "_has = 0;\n";
+            if (agg_has_own_sum(ai)) {
+                std::string sum_ct = is_scaled_i128_agg(ai) ? "__int128" : cpp_type_name(a.dtype);
+                out_ << "    " << sum_ct << " a" << ai << " = 0;\n";
+                if (!agg_elides_has(ai)) out_ << "    int32_t a" << ai << "_has = 0;\n";
+            }
         } else if (a.func == "AVG") {
-            if (is_scaled_i128_agg(ai) || (a.arg && is_decimal(a.arg->dtype))) {
-                out_ << "    __int128 a" << ai << "_isum = 0;\n    int64_t a" << ai << "_cnt = 0;\n";
-            } else {
-                out_ << "    double a" << ai << "_sum = 0.0;\n    int64_t a" << ai << "_cnt = 0;\n";
+            if (agg_has_own_sum(ai)) {
+                if (is_scaled_i128_agg(ai) || (a.arg && is_decimal(a.arg->dtype))) {
+                    out_ << "    __int128 a" << ai << "_isum = 0;\n";
+                } else {
+                    out_ << "    double a" << ai << "_sum = 0.0;\n";
+                }
+            }
+            if (agg_has_own_cnt(ai)) {
+                out_ << "    int64_t a" << ai << "_cnt = 0;\n";
             }
         } else if (a.func == "MIN") {
-            out_ << "    " << cpp_type_name(a.dtype) << " a" << ai << " = " << init_min_val(a.dtype) << ";\n    uint8_t a" << ai << "_has = 0;\n";
+            out_ << "    " << cpp_type_name(a.dtype) << " a" << ai << "{};\n    int32_t a" << ai << "_has = 0;\n";
         } else if (a.func == "MAX") {
-            out_ << "    " << cpp_type_name(a.dtype) << " a" << ai << " = " << init_max_val(a.dtype) << ";\n    uint8_t a" << ai << "_has = 0;\n";
+            out_ << "    " << cpp_type_name(a.dtype) << " a" << ai << "{};\n    int32_t a" << ai << "_has = 0;\n";
         } else if (a.func == "COUNT_DISTINCT") {
             out_ << "    std::vector<" << cpp_type_name(a.arg->dtype) << "> a" << ai << "_vals;\n    int64_t a" << ai << " = 0;\n";
         } else if (a.func == "STRING_AGG") {
-            out_ << "    std::vector<GSView> a" << ai << "_parts;\n    GSView a" << ai << "_sep{};\n    GSView a" << ai << "{};\n    uint8_t a" << ai << "_has = 0;\n";
+            out_ << "    std::vector<GSView> a" << ai << "_parts;\n    GSView a" << ai << "_sep{};\n    GSView a" << ai << "{};\n    int32_t a" << ai << "_has = 0;\n";
         } else if (a.func == "STDDEV_SAMP" || a.func == "STDDEV_POP" || a.func == "VAR_SAMP" || a.func == "VAR_POP") {
             out_ << "    int64_t a" << ai << "_cnt = 0;\n    double a" << ai << "_mean = 0.0;\n    double a" << ai << "_m2 = 0.0;\n";
         } else if (a.func == "QUANTILE") {
-            out_ << "    std::vector<double> a" << ai << "_vals;\n    double a" << ai << " = 0.0;\n    uint8_t a" << ai << "_has = 0;\n";
+            out_ << "    std::vector<double> a" << ai << "_vals;\n    double a" << ai << " = 0.0;\n    int32_t a" << ai << "_has = 0;\n";
         } else if (a.func == "ARG_MAX" || a.func == "ARG_MIN") {
-            out_ << "    " << cpp_type_name(a.dtype) << " a" << ai << "{};\n    " << cpp_type_name(a.arg2->dtype) << " a" << ai << "_ord{};\n    uint8_t a" << ai << "_has = 0;\n";
+            out_ << "    " << cpp_type_name(a.dtype) << " a" << ai << "{};\n    " << cpp_type_name(a.arg2->dtype) << " a" << ai << "_ord{};\n    int32_t a" << ai << "_has = 0;\n";
         } else if (a.func == "FIRST" || a.func == "LAST") {
-            out_ << "    " << cpp_type_name(a.dtype) << " a" << ai << "{};\n    uint8_t a" << ai << "_has = 0;\n";
+            out_ << "    " << cpp_type_name(a.dtype) << " a" << ai << "{};\n    int32_t a" << ai << "_has = 0;\n";
         } else if (a.func == "CPP_UDAF") {
-            out_ << "    " << a.udaf->cpp_fn_name << "::State a" << ai << "_udaf{};\n    uint8_t a" << ai << "_has = 0;\n";
+            out_ << "    " << a.udaf->cpp_fn_name << "::State a" << ai << "_udaf{};\n    int32_t a" << ai << "_has = 0;\n";
         }
     }
-    for (int32_t fds : p_.fd_tracked_slots) {
-        out_ << "    int32_t fd_r_" << fds << " = -1;\n";
+    if (!p_.fd_tracked_slots.empty()) {
+        for (int32_t fds : p_.fd_tracked_slots) {
+            out_ << "    int32_t fd_r_" << fds << " = 0;\n";
+        }
+        out_ << "    int32_t fd_has = 0;\n";
     }
     out_ << "    void merge(const AggState& o) {\n";
     for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
         const auto& a = p_.aggregates[ai];
         std::string id = std::to_string(ai);
         if (a.func == "COUNT_STAR" || a.func == "COUNT") {
-            out_ << "        a" << id << " += o.a" << id << ";\n";
+            if (agg_has_own_cnt(ai)) out_ << "        a" << id << " += o.a" << id << ";\n";
         } else if (a.func == "SUM") {
-            out_ << "        if (o.a" << id << "_has) { a" << id << " += o.a" << id << "; a" << id << "_has = 1; }\n";
+            if (agg_has_own_sum(ai)) {
+                if (agg_elides_has(ai)) out_ << "        a" << id << " += o.a" << id << ";\n";
+                else out_ << "        if (o.a" << id << "_has) { a" << id << " += o.a" << id << "; a" << id << "_has = 1; }\n";
+            }
         } else if (a.func == "AVG") {
-            if (is_scaled_i128_agg(ai) || (a.arg && is_decimal(a.arg->dtype))) {
-                out_ << "        a" << id << "_isum += o.a" << id << "_isum; a" << id << "_cnt += o.a" << id << "_cnt;\n";
-            } else {
-                out_ << "        a" << id << "_sum += o.a" << id << "_sum; a" << id << "_cnt += o.a" << id << "_cnt;\n";
+            if (agg_has_own_sum(ai)) {
+                if (is_scaled_i128_agg(ai) || (a.arg && is_decimal(a.arg->dtype))) {
+                    out_ << "        a" << id << "_isum += o.a" << id << "_isum;\n";
+                } else {
+                    out_ << "        a" << id << "_sum += o.a" << id << "_sum;\n";
+                }
+            }
+            if (agg_has_own_cnt(ai)) {
+                out_ << "        a" << id << "_cnt += o.a" << id << "_cnt;\n";
             }
         } else if (a.func == "MIN") {
             out_ << "        if (o.a" << id << "_has) { if (!a" << id << "_has || " << lt_expr("o.a" + id, "a" + id, a.dtype) << ") a" << id << " = o.a" << id << "; a" << id << "_has = 1; }\n";
@@ -145,8 +224,12 @@ void Codegen::emit_agg_structs() {
                  << a.udaf->cpp_fn_name << "::merge(a" << id << "_udaf, o.a" << id << "_udaf); } }\n";
         }
     }
-    for (int32_t fds : p_.fd_tracked_slots) {
-        out_ << "        if (fd_r_" << fds << " < 0) fd_r_" << fds << " = o.fd_r_" << fds << ";\n";
+    if (!p_.fd_tracked_slots.empty()) {
+        out_ << "        if (!fd_has && o.fd_has) { fd_has = 1;";
+        for (int32_t fds : p_.fd_tracked_slots) {
+            out_ << " fd_r_" << fds << " = o.fd_r_" << fds << ";";
+        }
+        out_ << " }\n";
     }
     out_ << "    }\n";
     if (has_fin) {
@@ -194,47 +277,59 @@ void Codegen::emit_agg_structs() {
     out_ << "};\n\n";
 
     if (!p_.group_keys.empty()) {
-        out_ << R"(struct FlatGroupMap {
-struct Entry { uint64_t hash = 0; GroupKey key{}; AggState val{}; };
-std::vector<Entry> slots;
-size_t count = 0;
-size_t mask = 0;
-
-explicit FlatGroupMap(size_t init_cap = 256) {
-    size_t cap = 16;
-    while (cap < init_cap) cap <<= 1;
-    slots.resize(cap);
-    mask = cap - 1;
-}
-__attribute__((noinline)) void grow() {
-    size_t ncap = slots.size() * 2;
-    std::vector<Entry> ns(ncap);
-    size_t nmask = ncap - 1;
-    for (auto& e : slots) {
-        if (!e.hash) continue;
-        size_t idx = e.hash & nmask;
-        while (ns[idx].hash) idx = (idx + 1) & nmask;
-        ns[idx] = std::move(e);
-    }
-    slots.swap(ns);
-    mask = nmask;
-}
-inline AggState& get_or_insert(const GroupKey& k, uint64_t h) {
-    if ((count + 1) * 10 >= slots.size() * 7) grow();
-    size_t idx = h & mask;
-    while (true) {
-        if (!slots[idx].hash) {
-            slots[idx].hash = h;
-            slots[idx].key = k;
-            ++count;
-            return slots[idx].val;
+        bool all_z = agg_is_all_zero_init();
+        out_ << "struct FlatGroupMap {\n"
+             << "struct Entry { uint64_t hash = 0; GroupKey key{}; AggState val{}; };\n"
+             << "std::vector<Entry> slots;\n"
+             << "size_t count = 0;\n"
+             << "size_t mask = 0;\n"
+             << "size_t cur_cap = 0;\n\n"
+             << "explicit FlatGroupMap(size_t init_cap = 256) {\n"
+             << "    reset(init_cap);\n"
+             << "}\n"
+             << "void reset(size_t init_cap) {\n"
+             << "    size_t cap = 16;\n"
+             << "    while (cap < init_cap) cap <<= 1;\n";
+        if (all_z) {
+            out_ << "    if (slots.size() < cap) slots.resize(cap);\n"
+                 << "    std::memset(slots.data(), 0, cap * sizeof(Entry));\n";
+        } else {
+            out_ << "    slots.assign(cap, Entry{});\n";
         }
-        if (slots[idx].hash == h && slots[idx].key == k) return slots[idx].val;
-        idx = (idx + 1) & mask;
-    }
-}
-};
-)";
+        out_ << "    count = 0;\n"
+             << "    mask = cap - 1;\n"
+             << "    cur_cap = cap;\n"
+             << "}\n"
+             << "__attribute__((noinline)) void grow() {\n"
+             << "    size_t ncap = cur_cap * 2;\n"
+             << "    std::vector<Entry> ns(ncap);\n"
+             << "    size_t nmask = ncap - 1;\n"
+             << "    for (size_t i = 0; i < cur_cap; ++i) {\n"
+             << "        auto& e = slots[i];\n"
+             << "        if (!e.hash) continue;\n"
+             << "        size_t idx = e.hash & nmask;\n"
+             << "        while (ns[idx].hash) idx = (idx + 1) & nmask;\n"
+             << "        ns[idx] = std::move(e);\n"
+             << "    }\n"
+             << "    slots.swap(ns);\n"
+             << "    mask = nmask;\n"
+             << "    cur_cap = ncap;\n"
+             << "}\n"
+             << "inline AggState& get_or_insert(const GroupKey& k, uint64_t h) {\n"
+             << "    if ((count + 1) * 10 >= cur_cap * 7) grow();\n"
+             << "    size_t idx = h & mask;\n"
+             << "    while (true) {\n"
+             << "        if (!slots[idx].hash) {\n"
+             << "            slots[idx].hash = h;\n"
+             << "            slots[idx].key = k;\n"
+             << "            ++count;\n"
+             << "            return slots[idx].val;\n"
+             << "        }\n"
+             << "        if (slots[idx].hash == h && slots[idx].key == k) return slots[idx].val;\n"
+             << "        idx = (idx + 1) & mask;\n"
+             << "    }\n"
+             << "}\n"
+             << "};\n";
         if (p_.use_radix_agg) {
             if (use_radix_rle()) {
                 out_ << "struct RadixItem {\n    uint64_t hash;\n    GroupKey key;\n    AggState val;\n};\n\n";
@@ -242,13 +337,28 @@ inline AggState& get_or_insert(const GroupKey& k, uint64_t h) {
                 out_ << "struct RadixItem {\n    uint64_t hash;\n    GroupKey key;\n";
                 for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
                     const auto& a = p_.aggregates[ai];
-                    if (a.func == "CPP_UDAF") {
+                    if (a.func == "COUNT_STAR" || a.func == "COUNT") {
+                        if (!agg_has_own_cnt(ai)) continue;
+                        if (a.filter != nullptr || (a.arg && a.arg->nullable)) out_ << "    uint8_t vv" << ai << " = 0;\n";
+                    } else if (a.func == "SUM") {
+                        if (!agg_has_own_sum(ai)) continue;
+                        std::string vct = is_scaled_i128_agg(ai) ? "__int128" : cpp_type_name(a.arg->dtype);
+                        out_ << "    " << vct << " v" << ai << "{};\n";
+                        if (a.arg->nullable || a.filter != nullptr) out_ << "    uint8_t vv" << ai << " = 0;\n";
+                    } else if (a.func == "AVG") {
+                        if (!agg_has_own_sum(ai) && !agg_has_own_cnt(ai)) continue;
+                        if (agg_has_own_sum(ai)) {
+                            std::string vct = is_scaled_i128_agg(ai) ? "__int128" : cpp_type_name(a.arg->dtype);
+                            out_ << "    " << vct << " v" << ai << "{};\n";
+                        }
+                        if (a.arg->nullable || a.filter != nullptr) out_ << "    uint8_t vv" << ai << " = 0;\n";
+                    } else if (a.func == "CPP_UDAF") {
                         for (size_t k = 0; k < a.udaf_args.size(); ++k) {
                             out_ << "    " << cpp_type_name(a.udaf->args[k].second) << " u" << ai << "_" << k << "{};\n";
                         }
                         out_ << "    uint8_t uv" << ai << " = 0;\n";
                     } else if (a.arg) {
-                        std::string vct = is_scaled_i128_agg(ai) ? "__int128" : cpp_type_name(a.arg->dtype);
+                        std::string vct = cpp_type_name(a.arg->dtype);
                         out_ << "    " << vct << " v" << ai << "{};\n";
                         if (a.arg->nullable || a.filter != nullptr) out_ << "    uint8_t vv" << ai << " = 0;\n";
                     } else if (a.filter != nullptr) {
@@ -305,10 +415,23 @@ void Codegen::emit_window_structs() {
 }
 
 void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::string& target_var, const std::string& ind) {
+    std::unordered_map<std::string, std::string> sc_cse;
+    std::unordered_map<std::string, std::pair<std::string, std::string>> row_cse;
     for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
         const auto& a = p_.aggregates[ai];
         std::string aid = std::to_string(ai);
+        if (a.func == "COUNT_STAR") {
+            if (!agg_has_own_cnt(ai)) continue;
+        } else if (a.func == "COUNT") {
+            if (!agg_has_own_cnt(ai)) continue;
+        } else if (a.func == "SUM") {
+            if (!agg_has_own_sum(ai)) continue;
+        } else if (a.func == "AVG") {
+            if (!agg_has_own_sum(ai) && !agg_has_own_cnt(ai)) continue;
+        }
         std::string cur_ind = ind;
+        auto* use_sc_cse = a.filter ? nullptr : &sc_cse;
+        auto* use_row_cse = a.filter ? nullptr : &row_cse;
         if (a.filter) {
             std::vector<std::string> fsub;
             auto [fv, fok] = emit_expr(a.filter, fsub);
@@ -326,7 +449,7 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
             std::vector<std::string> uvals;
             std::string all_ok = "true";
             for (size_t k = 0; k < a.udaf_args.size(); ++k) {
-                auto [uv, uok] = emit_expr(a.udaf_args[k], sub);
+                auto [uv, uok] = emit_expr(a.udaf_args[k], sub, "i", "st", "gk", "wr", use_row_cse);
                 std::string ct = cpp_type_name(a.udaf->args[k].second);
                 uvals.push_back(a.udaf->args[k].second == WarpType::GERMAN_STRING ? uv : ("static_cast<" + ct + ">(" + uv + ")"));
                 if (uok != "true") {
@@ -348,20 +471,24 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
         }
         if (is_scaled_i128_agg(ai)) {
             std::vector<std::string> sub;
-            std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], sub, "i", scaled_agg_wide_[ai] != 0);
-            for (const auto& s : sub) stmts.push_back(cur_ind + s);
             if (a.func == "SUM") {
+                std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], sub, "i", scaled_agg_wide_[ai] != 0, use_sc_cse);
+                for (const auto& s : sub) stmts.push_back(cur_ind + s);
                 stmts.push_back(cur_ind + target_var + ".a" + aid + " += static_cast<__int128>(" + av + ");");
-                stmts.push_back(cur_ind + target_var + ".a" + aid + "_has = 1;");
+                if (!agg_elides_has(ai)) stmts.push_back(cur_ind + target_var + ".a" + aid + "_has = 1;");
             } else {
-                stmts.push_back(cur_ind + target_var + ".a" + aid + "_isum += static_cast<__int128>(" + av + ");");
-                stmts.push_back(cur_ind + target_var + ".a" + aid + "_cnt += 1;");
+                if (agg_has_own_sum(ai)) {
+                    std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], sub, "i", scaled_agg_wide_[ai] != 0, use_sc_cse);
+                    for (const auto& s : sub) stmts.push_back(cur_ind + s);
+                    stmts.push_back(cur_ind + target_var + ".a" + aid + "_isum += static_cast<__int128>(" + av + ");");
+                }
+                if (agg_has_own_cnt(ai)) stmts.push_back(cur_ind + target_var + ".a" + aid + "_cnt += 1;");
             }
             if (a.filter) stmts.push_back(ind + "}");
             continue;
         }
         std::vector<std::string> sub;
-        auto [av, aok] = emit_expr(a.arg, sub);
+        auto [av, aok] = emit_expr(a.arg, sub, "i", "st", "gk", "wr", use_row_cse);
         for (const auto& s : sub) stmts.push_back(cur_ind + s);
         std::string in2 = cur_ind;
         if (aok != "true") { stmts.push_back(cur_ind + "if (" + aok + ") {"); in2 = cur_ind + "    "; }
@@ -369,14 +496,16 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
             stmts.push_back(in2 + target_var + ".a" + aid + " += 1;");
         } else if (a.func == "SUM") {
             stmts.push_back(in2 + target_var + ".a" + aid + " += static_cast<" + std::string(cpp_type_name(a.dtype)) + ">(" + av + ");");
-            stmts.push_back(in2 + target_var + ".a" + aid + "_has = 1;");
+            if (!agg_elides_has(ai)) stmts.push_back(in2 + target_var + ".a" + aid + "_has = 1;");
         } else if (a.func == "AVG") {
-            if (a.arg && is_decimal(a.arg->dtype)) {
-                stmts.push_back(in2 + target_var + ".a" + aid + "_isum += static_cast<__int128>(" + av + ");");
-            } else {
-                stmts.push_back(in2 + target_var + ".a" + aid + "_sum += double(" + av + ");");
+            if (agg_has_own_sum(ai)) {
+                if (a.arg && is_decimal(a.arg->dtype)) {
+                    stmts.push_back(in2 + target_var + ".a" + aid + "_isum += static_cast<__int128>(" + av + ");");
+                } else {
+                    stmts.push_back(in2 + target_var + ".a" + aid + "_sum += double(" + av + ");");
+                }
             }
-            stmts.push_back(in2 + target_var + ".a" + aid + "_cnt += 1;");
+            if (agg_has_own_cnt(ai)) stmts.push_back(in2 + target_var + ".a" + aid + "_cnt += 1;");
         } else if (a.func == "MIN") {
             std::string v = fresh("mn");
             std::string cv = (a.dtype == WarpType::GERMAN_STRING) ? av : ("static_cast<" + std::string(cpp_type_name(a.dtype)) + ">(" + av + ")");
@@ -424,9 +553,14 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
         if (aok != "true") stmts.push_back(cur_ind + "}");
         if (a.filter) stmts.push_back(ind + "}");
     }
-    for (int32_t fds : p_.fd_tracked_slots) {
-        std::string rv = (fds == 0) ? "i" : ("r_" + std::to_string(fds));
-        stmts.push_back(ind + target_var + ".fd_r_" + std::to_string(fds) + " = static_cast<int32_t>(" + rv + ");");
+    if (!p_.fd_tracked_slots.empty()) {
+        std::string fdu = ind + "if (!" + target_var + ".fd_has) { " + target_var + ".fd_has = 1;";
+        for (int32_t fds : p_.fd_tracked_slots) {
+            std::string rv = (fds == 0) ? "i" : ("r_" + std::to_string(fds));
+            fdu += " " + target_var + ".fd_r_" + std::to_string(fds) + " = static_cast<int32_t>(" + rv + ");";
+        }
+        fdu += " }";
+        stmts.push_back(fdu);
     }
 }
 
@@ -440,90 +574,117 @@ void Codegen::emit_fast_4way_global_agg() {
          << "    std::atomic<size_t> next_rg{0};\n"
          << "    auto worker = [&](unsigned tid) {\n"
          << "        AggState st{};\n";
+    emit_hoist_worker_ptrs("        ", true);
     for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
         const auto& a = p_.aggregates[ai];
         if (a.func == "COUNT_STAR" || a.func == "COUNT") {
-            out_ << "        int64_t c" << ai << "_0=0,c" << ai << "_1=0,c" << ai << "_2=0,c" << ai << "_3=0;\n";
+            if (agg_has_own_cnt(ai)) out_ << "        int64_t c" << ai << "_0=0,c" << ai << "_1=0,c" << ai << "_2=0,c" << ai << "_3=0;\n";
         } else if (a.func == "SUM") {
-            std::string sum_ct = is_scaled_i128_agg(ai) ? "__int128" : cpp_type_name(a.dtype);
-            out_ << "        " << sum_ct << " s" << ai << "_0=0,s" << ai << "_1=0,s" << ai << "_2=0,s" << ai << "_3=0;\n";
-            out_ << "        int64_t h" << ai << "_0=0,h" << ai << "_1=0,h" << ai << "_2=0,h" << ai << "_3=0;\n";
-        } else if (a.func == "AVG") {
-            if (is_scaled_i128_agg(ai) || (a.arg && is_decimal(a.arg->dtype))) {
-                out_ << "        __int128 s" << ai << "_0=0,s" << ai << "_1=0,s" << ai << "_2=0,s" << ai << "_3=0;\n";
+            if (!agg_has_own_sum(ai)) continue;
+            if (is_scaled_morsel_i64_agg(ai)) {
+                out_ << "        __int128 s" << ai << "_tot = 0;\n";
             } else {
-                out_ << "        double s" << ai << "_0=0,s" << ai << "_1=0,s" << ai << "_2=0,s" << ai << "_3=0;\n";
+                std::string sum_ct = is_scaled_i128_agg(ai) ? "__int128" : cpp_type_name(a.dtype);
+                out_ << "        " << sum_ct << " s" << ai << "_0=0,s" << ai << "_1=0,s" << ai << "_2=0,s" << ai << "_3=0;\n";
             }
-            out_ << "        int64_t c" << ai << "_0=0,c" << ai << "_1=0,c" << ai << "_2=0,c" << ai << "_3=0;\n";
+            if (!agg_elides_has(ai)) out_ << "        int64_t h" << ai << "_0=0,h" << ai << "_1=0,h" << ai << "_2=0,h" << ai << "_3=0;\n";
+        } else if (a.func == "AVG") {
+            if (agg_has_own_sum(ai)) {
+                if (is_scaled_morsel_i64_agg(ai)) {
+                    out_ << "        __int128 s" << ai << "_tot = 0;\n";
+                } else if (is_scaled_i128_agg(ai) || (a.arg && is_decimal(a.arg->dtype))) {
+                    out_ << "        __int128 s" << ai << "_0=0,s" << ai << "_1=0,s" << ai << "_2=0,s" << ai << "_3=0;\n";
+                } else {
+                    out_ << "        double s" << ai << "_0=0,s" << ai << "_1=0,s" << ai << "_2=0,s" << ai << "_3=0;\n";
+                }
+            }
+            if (agg_has_own_cnt(ai)) out_ << "        int64_t c" << ai << "_0=0,c" << ai << "_1=0,c" << ai << "_2=0,c" << ai << "_3=0;\n";
         }
     }
     out_ << "        for (;;) {\n"
          << "            if (WARP_CANCELLED()) break;\n"
          << "            size_t pos = next_rg.fetch_add(1, std::memory_order_relaxed);\n"
-         << "            if (pos >= active_rgs.size()) break;\n"
-         << "            int64_t lo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"
-         << "            int64_t hi = std::min(t_rows[0], lo + rg_size);\n"
-         << "            int64_t i = lo;\n"
+         << "            if (pos >= _ar_n) break;\n"
+         << "            int64_t lo = static_cast<int64_t>(_ar_p[pos]) * _rgsz;\n"
+         << "            int64_t hi = std::min(_tr0, lo + _rgsz);\n";
+    for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
+        const auto& a = p_.aggregates[ai];
+        if ((a.func == "SUM" || a.func == "AVG") && agg_has_own_sum(ai) && is_scaled_morsel_i64_agg(ai)) {
+            out_ << "            int64_t m" << ai << "_0=0,m" << ai << "_1=0,m" << ai << "_2=0,m" << ai << "_3=0;\n";
+        }
+    }
+    out_ << "            int64_t i = lo;\n"
          << "            for (; i + 4 <= hi; i += 4) {\n";
     for (int lane = 0; lane < 4; ++lane) {
         std::string idx = "(i + " + std::to_string(lane) + ")";
         std::vector<std::string> ls;
         std::unordered_map<std::string, std::pair<std::string, std::string>> l_cse;
+        std::unordered_map<std::string, std::string> l_sc_cse;
         std::string cvar = "1";
         if (p_.probe_filter) {
             auto [fv, _] = emit_expr(p_.probe_filter, ls, idx, "st", "gk", "wr", &l_cse, true);
             cvar = "_ok_" + std::to_string(lane);
-            ls.push_back("int32_t " + cvar + " = ((" + fv + ") != 0) ? 1 : 0;");
+            ls.push_back("int32_t " + cvar + " = (" + fv + ") ? 1 : 0;");
         }
         for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
             const auto& a = p_.aggregates[ai];
             std::string aid = std::to_string(ai) + "_" + std::to_string(lane);
             if (a.func == "COUNT_STAR" || a.func == "COUNT") {
-                ls.push_back("c" + aid + " += " + cvar + ";");
+                if (agg_has_own_cnt(ai)) ls.push_back("c" + aid + " += " + cvar + ";");
             } else if (a.func == "SUM") {
-                if (is_scaled_i128_agg(ai)) {
-                    std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], ls, idx, scaled_agg_wide_[ai] != 0);
+                if (!agg_has_own_sum(ai)) continue;
+                if (is_scaled_morsel_i64_agg(ai)) {
+                    std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], ls, idx, false, &l_sc_cse);
+                    if (p_.probe_filter) {
+                        ls.push_back("m" + aid + " += " + cvar + " ? (" + av + ") : 0LL;");
+                        if (!agg_elides_has(ai)) ls.push_back("h" + aid + " += " + cvar + ";");
+                    } else {
+                        ls.push_back("m" + aid + " += (" + av + ");");
+                        if (!agg_elides_has(ai)) ls.push_back("h" + aid + " += 1;");
+                    }
+                } else if (is_scaled_i128_agg(ai)) {
+                    std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], ls, idx, scaled_agg_wide_[ai] != 0, &l_sc_cse);
                     if (p_.probe_filter) {
                         ls.push_back("s" + aid + " += " + cvar + " ? static_cast<__int128>(" + av + ") : static_cast<__int128>(0);");
-                        ls.push_back("h" + aid + " += " + cvar + ";");
+                        if (!agg_elides_has(ai)) ls.push_back("h" + aid + " += " + cvar + ";");
                     } else {
                         ls.push_back("s" + aid + " += static_cast<__int128>(" + av + ");");
-                        ls.push_back("h" + aid + " += 1;");
+                        if (!agg_elides_has(ai)) ls.push_back("h" + aid + " += 1;");
                     }
                 } else {
                     auto [av, _] = emit_expr(a.arg, ls, idx, "st", "gk", "wr", &l_cse, true);
                     std::string ct = cpp_type_name(a.dtype);
                     if (p_.probe_filter) {
                         ls.push_back("s" + aid + " += " + cvar + " ? static_cast<" + ct + ">(" + av + ") : " + ct + "(0);");
-                        ls.push_back("h" + aid + " += " + cvar + ";");
+                        if (!agg_elides_has(ai)) ls.push_back("h" + aid + " += " + cvar + ";");
                     } else {
                         ls.push_back("s" + aid + " += static_cast<" + ct + ">(" + av + ");");
-                        ls.push_back("h" + aid + " += 1;");
+                        if (!agg_elides_has(ai)) ls.push_back("h" + aid + " += 1;");
                     }
                 }
             } else if (a.func == "AVG") {
-                if (is_scaled_i128_agg(ai)) {
-                    std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], ls, idx, scaled_agg_wide_[ai] != 0);
-                    if (p_.probe_filter) {
-                        ls.push_back("s" + aid + " += " + cvar + " ? static_cast<__int128>(" + av + ") : static_cast<__int128>(0);");
-                        ls.push_back("c" + aid + " += " + cvar + ";");
+                if (agg_has_own_sum(ai)) {
+                    if (is_scaled_morsel_i64_agg(ai)) {
+                        std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], ls, idx, false, &l_sc_cse);
+                        if (p_.probe_filter) ls.push_back("m" + aid + " += " + cvar + " ? (" + av + ") : 0LL;");
+                        else ls.push_back("m" + aid + " += (" + av + ");");
+                    } else if (is_scaled_i128_agg(ai)) {
+                        std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], ls, idx, scaled_agg_wide_[ai] != 0, &l_sc_cse);
+                        if (p_.probe_filter) ls.push_back("s" + aid + " += " + cvar + " ? static_cast<__int128>(" + av + ") : static_cast<__int128>(0);");
+                        else ls.push_back("s" + aid + " += static_cast<__int128>(" + av + ");");
                     } else {
-                        ls.push_back("s" + aid + " += static_cast<__int128>(" + av + ");");
-                        ls.push_back("c" + aid + " += 1;");
-                    }
-                } else {
-                    auto [av, _] = emit_expr(a.arg, ls, idx, "st", "gk", "wr", &l_cse, true);
-                    bool dec_avg = (a.arg && is_decimal(a.arg->dtype));
-                    if (p_.probe_filter) {
-                        if (dec_avg) ls.push_back("s" + aid + " += " + cvar + " ? static_cast<__int128>(" + av + ") : static_cast<__int128>(0);");
-                        else ls.push_back("s" + aid + " += " + cvar + " ? double(" + av + ") : 0.0;");
-                        ls.push_back("c" + aid + " += " + cvar + ";");
-                    } else {
-                        if (dec_avg) ls.push_back("s" + aid + " += static_cast<__int128>(" + av + ");");
-                        else ls.push_back("s" + aid + " += double(" + av + ");");
-                        ls.push_back("c" + aid + " += 1;");
+                        auto [av, _] = emit_expr(a.arg, ls, idx, "st", "gk", "wr", &l_cse, true);
+                        bool dec_avg = (a.arg && is_decimal(a.arg->dtype));
+                        if (p_.probe_filter) {
+                            if (dec_avg) ls.push_back("s" + aid + " += " + cvar + " ? static_cast<__int128>(" + av + ") : static_cast<__int128>(0);");
+                            else ls.push_back("s" + aid + " += " + cvar + " ? double(" + av + ") : 0.0;");
+                        } else {
+                            if (dec_avg) ls.push_back("s" + aid + " += static_cast<__int128>(" + av + ");");
+                            else ls.push_back("s" + aid + " += double(" + av + ");");
+                        }
                     }
                 }
+                if (agg_has_own_cnt(ai)) ls.push_back("c" + aid + " += " + cvar + ";");
             }
         }
         for (const auto& s : ls) out_ << "                " << s << "\n";
@@ -531,50 +692,73 @@ void Codegen::emit_fast_4way_global_agg() {
     out_ << "            }\n            for (; i < hi; ++i) {\n";
     std::vector<std::string> ts;
     std::unordered_map<std::string, std::pair<std::string, std::string>> t_cse;
+    std::unordered_map<std::string, std::string> t_sc_cse;
     if (p_.probe_filter) {
         auto [fv, _] = emit_expr(p_.probe_filter, ts, "i", "st", "gk", "wr", &t_cse, true);
-        ts.push_back("if ((" + fv + ") == 0) continue;");
+        ts.push_back("if (!(" + fv + ")) continue;");
     }
     for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
         const auto& a = p_.aggregates[ai];
-        if (a.func == "COUNT_STAR" || a.func == "COUNT") ts.push_back("c" + std::to_string(ai) + "_0 += 1;");
-        else if (a.func == "SUM") {
-            if (is_scaled_i128_agg(ai)) {
-                std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], ts, "i", scaled_agg_wide_[ai] != 0);
-                ts.push_back("s" + std::to_string(ai) + "_0 += static_cast<__int128>(" + av + "); h" + std::to_string(ai) + "_0 += 1;");
+        if (a.func == "COUNT_STAR" || a.func == "COUNT") {
+            if (agg_has_own_cnt(ai)) ts.push_back("c" + std::to_string(ai) + "_0 += 1;");
+        } else if (a.func == "SUM") {
+            if (!agg_has_own_sum(ai)) continue;
+            std::string hupd = agg_elides_has(ai) ? "" : (" h" + std::to_string(ai) + "_0 += 1;");
+            if (is_scaled_morsel_i64_agg(ai)) {
+                std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], ts, "i", false, &t_sc_cse);
+                ts.push_back("m" + std::to_string(ai) + "_0 += (" + av + ");" + hupd);
+            } else if (is_scaled_i128_agg(ai)) {
+                std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], ts, "i", scaled_agg_wide_[ai] != 0, &t_sc_cse);
+                ts.push_back("s" + std::to_string(ai) + "_0 += static_cast<__int128>(" + av + ");" + hupd);
             } else {
                 auto [av, _] = emit_expr(a.arg, ts, "i", "st", "gk", "wr", &t_cse, true);
-                ts.push_back("s" + std::to_string(ai) + "_0 += static_cast<" + std::string(cpp_type_name(a.dtype)) + ">(" + av + "); h" + std::to_string(ai) + "_0 += 1;");
+                ts.push_back("s" + std::to_string(ai) + "_0 += static_cast<" + std::string(cpp_type_name(a.dtype)) + ">(" + av + ");" + hupd);
             }
         } else if (a.func == "AVG") {
-            if (is_scaled_i128_agg(ai)) {
-                std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], ts, "i", scaled_agg_wide_[ai] != 0);
-                ts.push_back("s" + std::to_string(ai) + "_0 += static_cast<__int128>(" + av + "); c" + std::to_string(ai) + "_0 += 1;");
-            } else {
-                auto [av, _] = emit_expr(a.arg, ts, "i", "st", "gk", "wr", &t_cse, true);
-                if (a.arg && is_decimal(a.arg->dtype)) {
-                    ts.push_back("s" + std::to_string(ai) + "_0 += static_cast<__int128>(" + av + "); c" + std::to_string(ai) + "_0 += 1;");
+            if (agg_has_own_sum(ai)) {
+                if (is_scaled_morsel_i64_agg(ai)) {
+                    std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], ts, "i", false, &t_sc_cse);
+                    ts.push_back("m" + std::to_string(ai) + "_0 += (" + av + ");");
+                } else if (is_scaled_i128_agg(ai)) {
+                    std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], ts, "i", scaled_agg_wide_[ai] != 0, &t_sc_cse);
+                    ts.push_back("s" + std::to_string(ai) + "_0 += static_cast<__int128>(" + av + ");");
                 } else {
-                    ts.push_back("s" + std::to_string(ai) + "_0 += double(" + av + "); c" + std::to_string(ai) + "_0 += 1;");
+                    auto [av, _] = emit_expr(a.arg, ts, "i", "st", "gk", "wr", &t_cse, true);
+                    if (a.arg && is_decimal(a.arg->dtype)) {
+                        ts.push_back("s" + std::to_string(ai) + "_0 += static_cast<__int128>(" + av + ");");
+                    } else {
+                        ts.push_back("s" + std::to_string(ai) + "_0 += double(" + av + ");");
+                    }
                 }
             }
+            if (agg_has_own_cnt(ai)) ts.push_back("c" + std::to_string(ai) + "_0 += 1;");
         }
     }
     for (const auto& s : ts) out_ << "                " << s << "\n";
-    out_ << "            }\n        }\n";
+    out_ << "            }\n";
     for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
         const auto& a = p_.aggregates[ai];
-        if (a.func == "COUNT_STAR" || a.func == "COUNT") out_ << "        st.a" << ai << " = c" << ai << "_0+c" << ai << "_1+c" << ai << "_2+c" << ai << "_3;\n";
-        else if (a.func == "SUM") {
-            out_ << "        st.a" << ai << " = (s" << ai << "_0+s" << ai << "_1)+(s" << ai << "_2+s" << ai << "_3);\n";
-            out_ << "        st.a" << ai << "_has = ((h" << ai << "_0|h" << ai << "_1|h" << ai << "_2|h" << ai << "_3)!=0)?1:0;\n";
+        if ((a.func == "SUM" || a.func == "AVG") && agg_has_own_sum(ai) && is_scaled_morsel_i64_agg(ai)) {
+            out_ << "            s" << ai << "_tot += (static_cast<__int128>(m" << ai << "_0) + static_cast<__int128>(m" << ai << "_1)) + (static_cast<__int128>(m" << ai << "_2) + static_cast<__int128>(m" << ai << "_3));\n";
+        }
+    }
+    out_ << "        }\n";
+    for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
+        const auto& a = p_.aggregates[ai];
+        if (a.func == "COUNT_STAR" || a.func == "COUNT") {
+            if (agg_has_own_cnt(ai)) out_ << "        st.a" << ai << " = c" << ai << "_0+c" << ai << "_1+c" << ai << "_2+c" << ai << "_3;\n";
+        } else if (a.func == "SUM") {
+            if (!agg_has_own_sum(ai)) continue;
+            if (is_scaled_morsel_i64_agg(ai)) out_ << "        st.a" << ai << " = s" << ai << "_tot;\n";
+            else out_ << "        st.a" << ai << " = (s" << ai << "_0+s" << ai << "_1)+(s" << ai << "_2+s" << ai << "_3);\n";
+            if (!agg_elides_has(ai)) out_ << "        st.a" << ai << "_has = ((h" << ai << "_0|h" << ai << "_1|h" << ai << "_2|h" << ai << "_3)!=0)?1:0;\n";
         } else if (a.func == "AVG") {
-            if (is_scaled_i128_agg(ai) || (a.arg && is_decimal(a.arg->dtype))) {
-                out_ << "        st.a" << ai << "_isum = (s" << ai << "_0+s" << ai << "_1)+(s" << ai << "_2+s" << ai << "_3);\n";
-            } else {
-                out_ << "        st.a" << ai << "_sum = (s" << ai << "_0+s" << ai << "_1)+(s" << ai << "_2+s" << ai << "_3);\n";
+            if (agg_has_own_sum(ai)) {
+                if (is_scaled_morsel_i64_agg(ai)) out_ << "        st.a" << ai << "_isum = s" << ai << "_tot;\n";
+                else if (is_scaled_i128_agg(ai) || (a.arg && is_decimal(a.arg->dtype))) out_ << "        st.a" << ai << "_isum = (s" << ai << "_0+s" << ai << "_1)+(s" << ai << "_2+s" << ai << "_3);\n";
+                else out_ << "        st.a" << ai << "_sum = (s" << ai << "_0+s" << ai << "_1)+(s" << ai << "_2+s" << ai << "_3);\n";
             }
-            out_ << "        st.a" << ai << "_cnt = c" << ai << "_0+c" << ai << "_1+c" << ai << "_2+c" << ai << "_3;\n";
+            if (agg_has_own_cnt(ai)) out_ << "        st.a" << ai << "_cnt = c" << ai << "_0+c" << ai << "_1+c" << ai << "_2+c" << ai << "_3;\n";
         }
     }
     out_ << "        locals[tid].st = std::move(st);\n    };\n";
@@ -597,18 +781,120 @@ void Codegen::emit_probe_lz4_decode(const std::string& ind) {
 
 void Codegen::emit_general_global_agg() {
     bool has_cd = false;
-    for (const auto& a : p_.aggregates) {
+    bool any_morsel_i64 = false;
+    for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
+        const auto& a = p_.aggregates[ai];
         if (a.func == "COUNT_DISTINCT" || a.func == "STRING_AGG" || a.func == "QUANTILE") has_cd = true;
+        if ((a.func == "SUM" || a.func == "AVG") && agg_has_own_sum(ai) && is_scaled_morsel_i64_agg(ai)) {
+            any_morsel_i64 = true;
+        }
     }
+    bool has_full = (p_.joins.size() == 1 && p_.joins[0].join_type == "FULL");
+    if (has_full) any_morsel_i64 = false;
     out_ << "    struct alignas(64) PadAgg { AggState st; };\n"
          << "    std::vector<PadAgg> locals(nthreads);\n"
          << "    std::atomic<size_t> next_rg{0};\n"
          << "    auto worker = [&](unsigned tid) {\n"
          << "        AggState st{};\n";
+    emit_hoist_worker_ptrs("        ", true);
     emit_probe_lz4_decls("        ");
     std::vector<std::string> body;
-    emit_agg_update_lines(body, "st", "");
-    emit_morsel_scan(body, false);
+    std::vector<std::string> m_init, m_flush;
+    if (any_morsel_i64) {
+        std::unordered_map<std::string, std::string> sc_cse;
+        std::unordered_map<std::string, std::pair<std::string, std::string>> row_cse;
+        for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
+            const auto& a = p_.aggregates[ai];
+            std::string aid = std::to_string(ai);
+            if ((a.func == "SUM" || a.func == "AVG") && agg_has_own_sum(ai) && is_scaled_morsel_i64_agg(ai)) {
+                m_init.push_back("int64_t _mi_" + aid + " = 0;");
+                if (a.func == "SUM" && !agg_elides_has(ai)) m_init.push_back("int32_t _mh_" + aid + " = 0;");
+                if (a.func == "AVG" && agg_has_own_cnt(ai)) m_init.push_back("int64_t _mc_" + aid + " = 0;");
+                std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], body, "i", false, &sc_cse);
+                body.push_back("_mi_" + aid + " += (" + av + ");");
+                if (a.func == "SUM") {
+                    if (!agg_elides_has(ai)) {
+                        body.push_back("_mh_" + aid + " = 1;");
+                        m_flush.push_back("if (_mh_" + aid + ") { st.a" + aid + " += static_cast<__int128>(_mi_" + aid + "); st.a" + aid + "_has = 1; }");
+                    } else {
+                        m_flush.push_back("st.a" + aid + " += static_cast<__int128>(_mi_" + aid + ");");
+                    }
+                } else {
+                    m_flush.push_back("st.a" + aid + "_isum += static_cast<__int128>(_mi_" + aid + ");");
+                    if (agg_has_own_cnt(ai)) {
+                        body.push_back("_mc_" + aid + " += 1;");
+                        m_flush.push_back("st.a" + aid + "_cnt += _mc_" + aid + ";");
+                    }
+                }
+            } else {
+                if (a.func == "COUNT_STAR") {
+                    if (!agg_has_own_cnt(ai)) continue;
+                    if (a.filter) {
+                        std::vector<std::string> fsub;
+                        auto [fv, fok] = emit_expr(a.filter, fsub);
+                        for (const auto& s : fsub) body.push_back(s);
+                        body.push_back("if ((" + fok + ") && ((" + fv + ") != 0)) st.a" + aid + " += 1;");
+                    } else {
+                        body.push_back("st.a" + aid + " += 1;");
+                    }
+                } else if (a.func == "COUNT") {
+                    if (!agg_has_own_cnt(ai)) continue;
+                    auto [av, aok] = emit_expr(a.arg, body, "i", "st", "gk", "wr", a.filter ? nullptr : &row_cse);
+                    (void)av;
+                    std::string cond = aok;
+                    if (a.filter) {
+                        auto [fv, fok] = emit_expr(a.filter, body);
+                        cond = "(" + cond + ") && (" + fok + ") && ((" + fv + ") != 0)";
+                    }
+                    if (cond == "true") body.push_back("st.a" + aid + " += 1;");
+                    else body.push_back("if (" + cond + ") st.a" + aid + " += 1;");
+                } else if (a.func == "SUM" || a.func == "AVG") {
+                    if (!agg_has_own_sum(ai) && !agg_has_own_cnt(ai)) continue;
+                    std::string ind_a;
+                    if (a.filter) {
+                        auto [fv, fok] = emit_expr(a.filter, body);
+                        body.push_back("if ((" + fok + ") && ((" + fv + ") != 0)) {");
+                        ind_a = "    ";
+                    }
+                    if (is_scaled_i128_agg(ai)) {
+                        if (agg_has_own_sum(ai)) {
+                            std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], body, "i", scaled_agg_wide_[ai] != 0, a.filter ? nullptr : &sc_cse);
+                            if (a.func == "SUM") {
+                                body.push_back(ind_a + "st.a" + aid + " += static_cast<__int128>(" + av + ");");
+                                if (!agg_elides_has(ai)) body.push_back(ind_a + "st.a" + aid + "_has = 1;");
+                            } else {
+                                body.push_back(ind_a + "st.a" + aid + "_isum += static_cast<__int128>(" + av + ");");
+                            }
+                        }
+                        if (a.func == "AVG" && agg_has_own_cnt(ai)) body.push_back(ind_a + "st.a" + aid + "_cnt += 1;");
+                    } else {
+                        auto [av, aok] = emit_expr(a.arg, body, "i", "st", "gk", "wr", a.filter ? nullptr : &row_cse);
+                        std::string in2 = ind_a;
+                        if (aok != "true") { body.push_back(ind_a + "if (" + aok + ") {"); in2 += "    "; }
+                        if (a.func == "SUM") {
+                            body.push_back(in2 + "st.a" + aid + " += static_cast<" + std::string(cpp_type_name(a.dtype)) + ">(" + av + ");");
+                            if (!agg_elides_has(ai)) body.push_back(in2 + "st.a" + aid + "_has = 1;");
+                        } else {
+                            if (agg_has_own_sum(ai)) {
+                                if (a.arg && is_decimal(a.arg->dtype)) body.push_back(in2 + "st.a" + aid + "_isum += static_cast<__int128>(" + av + ");");
+                                else body.push_back(in2 + "st.a" + aid + "_sum += double(" + av + ");");
+                            }
+                            if (agg_has_own_cnt(ai)) body.push_back(in2 + "st.a" + aid + "_cnt += 1;");
+                        }
+                        if (aok != "true") body.push_back(ind_a + "}");
+                    }
+                    if (a.filter) body.push_back("}");
+                } else {
+                    body.clear(); m_init.clear(); m_flush.clear();
+                    emit_agg_update_lines(body, "st", "");
+                    break;
+                }
+            }
+        }
+    } else {
+        emit_agg_update_lines(body, "st", "");
+    }
+    emit_morsel_scan(body, false, m_init, m_flush);
     out_ << "        locals[tid].st = std::move(st);\n    };\n";
     emit_thread_launch();
     out_ << "    AggState final_st{};\n    for (unsigned tid = 0; tid < nthreads; ++tid) final_st.merge(locals[tid].st);\n";
@@ -787,6 +1073,7 @@ void Codegen::emit_dense_array_group_agg() {
              << "    std::atomic<size_t> next_rg{0};\n"
              << "    auto worker = [&](unsigned tid) {\n"
              << "        (void)tid;\n";
+        emit_hoist_worker_ptrs("        ", true);
         emit_probe_lz4_decls("        ");
         std::vector<std::string> body, ks;
         std::string raw_slot = emit_slot_expr(ks, false);
@@ -826,22 +1113,188 @@ void Codegen::emit_dense_array_group_agg() {
         return;
     }
 
+    // Per-morsel L1-resident int64_t accumulator array for small dense GROUP BY (e.g. TPC-H Q01: span = 6)
+    bool use_morsel_i64_dense = (span <= 64 && !has_cd && p_.fd_tracked_slots.empty() &&
+                                 !has_late_build_inverted() && !p_.witness.enabled &&
+                                 !is_inverted_semi() && !use_grace_spill_join());
+    if (use_morsel_i64_dense) {
+        bool any_mi64 = false;
+        for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
+            const auto& a = p_.aggregates[ai];
+            if (a.filter != nullptr || (a.func != "COUNT_STAR" && a.func != "COUNT" && a.func != "SUM" && a.func != "AVG")) {
+                use_morsel_i64_dense = false;
+                break;
+            }
+            if ((a.func == "SUM" || a.func == "AVG") && agg_has_own_sum(ai)) {
+                if (is_scaled_i128_agg(ai)) {
+                    if (is_scaled_morsel_i64_agg(ai)) any_mi64 = true;
+                    else { use_morsel_i64_dense = false; break; }
+                } else if (a.arg && is_decimal(a.arg->dtype)) {
+                    use_morsel_i64_dense = false;
+                    break;
+                }
+            }
+        }
+        if (!any_mi64) use_morsel_i64_dense = false;
+    }
+
     out_ << "    std::vector<std::vector<AggState>> d_aggs(nthreads);\n"
-         << "    std::vector<std::vector<uint8_t>> d_seen(nthreads);\n"
+         << "    std::vector<std::vector<int32_t>> d_seen(nthreads);\n"
          << "    std::atomic<size_t> next_rg{0};\n"
          << "    auto worker = [&](unsigned tid) {\n"
          << "        d_aggs[tid].resize(" << alloc_span << "ULL);\n"
          << "        d_seen[tid].assign(" << alloc_span << "ULL, 0);\n"
          << "        AggState* __restrict my_a = d_aggs[tid].data();\n"
-         << "        uint8_t* __restrict my_s = d_seen[tid].data();\n";
+         << "        int32_t* __restrict my_s = d_seen[tid].data();\n";
+    emit_hoist_worker_ptrs("        ", true);
     emit_probe_lz4_decls("        ");
-    if (use_sink) {
+    if (use_morsel_i64_dense) {
+        out_ << "        struct MorselDense {\n"
+             << "            int32_t seen = 0;\n";
+        for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
+            const auto& a = p_.aggregates[ai];
+            if (a.func == "COUNT_STAR" || a.func == "COUNT") {
+                if (agg_has_own_cnt(ai)) out_ << "            int64_t a" << ai << " = 0;\n";
+            } else if (a.func == "SUM") {
+                if (!agg_has_own_sum(ai)) continue;
+                std::string sct = is_scaled_morsel_i64_agg(ai) ? "int64_t" : cpp_type_name(a.dtype);
+                out_ << "            " << sct << " a" << ai << " = 0;\n";
+                if (!agg_elides_has(ai)) out_ << "            int32_t a" << ai << "_has = 0;\n";
+            } else if (a.func == "AVG") {
+                if (agg_has_own_sum(ai)) {
+                    out_ << "            " << (is_scaled_morsel_i64_agg(ai) ? "int64_t a" : "double a") << ai << (is_scaled_morsel_i64_agg(ai) ? "_isum = 0;\n" : "_sum = 0.0;\n");
+                }
+                if (agg_has_own_cnt(ai)) out_ << "            int64_t a" << ai << "_cnt = 0;\n";
+            }
+        }
+        out_ << "        };\n";
+        auto emit_morsel_dense_updates = [&](std::vector<std::string>& stmts, const std::string& ind_u) {
+            std::unordered_map<std::string, std::string> sc_cse;
+            std::unordered_map<std::string, std::pair<std::string, std::string>> row_cse;
+            for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
+                const auto& a = p_.aggregates[ai];
+                std::string aid = std::to_string(ai);
+                if (a.func == "COUNT_STAR") {
+                    if (agg_has_own_cnt(ai)) stmts.push_back(ind_u + "mst.a" + aid + " += 1;");
+                } else if (a.func == "COUNT") {
+                    if (!agg_has_own_cnt(ai)) continue;
+                    std::vector<std::string> sub;
+                    auto [av, aok] = emit_expr(a.arg, sub, "i", "st", "gk", "wr", &row_cse);
+                    (void)av;
+                    for (const auto& s : sub) stmts.push_back(ind_u + s);
+                    if (aok == "true") stmts.push_back(ind_u + "mst.a" + aid + " += 1;");
+                    else stmts.push_back(ind_u + "if (" + aok + ") mst.a" + aid + " += 1;");
+                } else if (a.func == "SUM") {
+                    if (!agg_has_own_sum(ai)) continue;
+                    if (is_scaled_morsel_i64_agg(ai)) {
+                        std::vector<std::string> sub;
+                        std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], sub, "i", false, &sc_cse);
+                        for (const auto& s : sub) stmts.push_back(ind_u + s);
+                        stmts.push_back(ind_u + "mst.a" + aid + " += (" + av + ");");
+                        if (!agg_elides_has(ai)) stmts.push_back(ind_u + "mst.a" + aid + "_has = 1;");
+                    } else {
+                        std::vector<std::string> sub;
+                        auto [av, aok] = emit_expr(a.arg, sub, "i", "st", "gk", "wr", &row_cse);
+                        for (const auto& s : sub) stmts.push_back(ind_u + s);
+                        std::string upd = "mst.a" + aid + " += static_cast<" + std::string(cpp_type_name(a.dtype)) + ">(" + av + ");" +
+                                          (agg_elides_has(ai) ? "" : (" mst.a" + aid + "_has = 1;"));
+                        if (aok == "true") stmts.push_back(ind_u + upd);
+                        else stmts.push_back(ind_u + "if (" + aok + ") { " + upd + " }");
+                    }
+                } else if (a.func == "AVG") {
+                    if (!agg_has_own_sum(ai) && !agg_has_own_cnt(ai)) continue;
+                    if (is_scaled_morsel_i64_agg(ai)) {
+                        if (agg_has_own_sum(ai)) {
+                            std::vector<std::string> sub;
+                            std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], sub, "i", false, &sc_cse);
+                            for (const auto& s : sub) stmts.push_back(ind_u + s);
+                            stmts.push_back(ind_u + "mst.a" + aid + "_isum += (" + av + ");");
+                        }
+                        if (agg_has_own_cnt(ai)) stmts.push_back(ind_u + "mst.a" + aid + "_cnt += 1;");
+                    } else {
+                        std::vector<std::string> sub;
+                        auto [av, aok] = emit_expr(a.arg, sub, "i", "st", "gk", "wr", &row_cse);
+                        for (const auto& s : sub) stmts.push_back(ind_u + s);
+                        std::string upd;
+                        if (agg_has_own_sum(ai)) upd += "mst.a" + aid + "_sum += double(" + av + "); ";
+                        if (agg_has_own_cnt(ai)) upd += "mst.a" + aid + "_cnt += 1;";
+                        if (aok == "true") stmts.push_back(ind_u + upd);
+                        else stmts.push_back(ind_u + "if (" + aok + ") { " + upd + " }");
+                    }
+                }
+            }
+        };
+        std::vector<std::string> m_flush_lines;
+        m_flush_lines.push_back("for (size_t _ms = 0; _ms < kDenseSpan; ++_ms) {");
+        m_flush_lines.push_back("    if (!ma[_ms].seen) continue;");
+        m_flush_lines.push_back("    my_s[_ms] = 1;");
+        m_flush_lines.push_back("    AggState& dst = my_a[_ms]; const MorselDense& src = ma[_ms];");
+        for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
+            const auto& a = p_.aggregates[ai];
+            std::string aid = std::to_string(ai);
+            if (a.func == "COUNT_STAR" || a.func == "COUNT") {
+                if (agg_has_own_cnt(ai)) m_flush_lines.push_back("    dst.a" + aid + " += src.a" + aid + ";");
+            } else if (a.func == "SUM") {
+                if (!agg_has_own_sum(ai)) continue;
+                if (is_scaled_morsel_i64_agg(ai)) {
+                    if (agg_elides_has(ai)) m_flush_lines.push_back("    dst.a" + aid + " += static_cast<__int128>(src.a" + aid + ");");
+                    else m_flush_lines.push_back("    if (src.a" + aid + "_has) { dst.a" + aid + " += static_cast<__int128>(src.a" + aid + "); dst.a" + aid + "_has = 1; }");
+                } else {
+                    if (agg_elides_has(ai)) m_flush_lines.push_back("    dst.a" + aid + " += src.a" + aid + ";");
+                    else m_flush_lines.push_back("    if (src.a" + aid + "_has) { dst.a" + aid + " += src.a" + aid + "; dst.a" + aid + "_has = 1; }");
+                }
+            } else if (a.func == "AVG") {
+                if (agg_has_own_sum(ai)) {
+                    if (is_scaled_morsel_i64_agg(ai)) m_flush_lines.push_back("    dst.a" + aid + "_isum += static_cast<__int128>(src.a" + aid + "_isum);");
+                    else m_flush_lines.push_back("    dst.a" + aid + "_sum += src.a" + aid + "_sum;");
+                }
+                if (agg_has_own_cnt(ai)) m_flush_lines.push_back("    dst.a" + aid + "_cnt += src.a" + aid + "_cnt;");
+            }
+        }
+        m_flush_lines.push_back("}");
+
+        if (use_sink) {
+            out_ << "        for (;;) {\n"
+                 << "            if (WARP_CANCELLED()) break;\n"
+                 << "            size_t pos = next_rg.fetch_add(1, std::memory_order_relaxed);\n"
+                 << "            if (pos >= _ar_n) break;\n"
+                 << "            int64_t lo = static_cast<int64_t>(_ar_p[pos]) * _rgsz;\n"
+                 << "            int64_t hi = std::min(_tr0, lo + _rgsz);\n"
+                 << "            MorselDense ma[" << alloc_span << "ULL]{};\n"
+                 << "            for (int64_t i = lo; i < hi; ++i) {\n";
+            std::vector<std::string> pfs, ks, agb;
+            auto [pv, _1] = emit_expr(p_.probe_filter, pfs, "i", "st", "gk", "wr", nullptr, true);
+            for (const auto& s : pfs) out_ << "                " << s << "\n";
+            std::string raw_slot = emit_slot_expr(ks, true);
+            for (const auto& s : ks) out_ << "                " << s << "\n";
+            out_ << "                size_t _raw_slot = " << raw_slot << ";\n"
+                 << "                size_t _slot = (" << pv << ") ? _raw_slot : kDenseSpan;\n"
+                 << "                MorselDense& mst = ma[_slot];\n"
+                 << "                mst.seen = 1;\n";
+            emit_morsel_dense_updates(agb, "                ");
+            for (const auto& s : agb) out_ << s << "\n";
+            out_ << "            }\n";
+            for (const auto& s : m_flush_lines) out_ << "            " << s << "\n";
+            out_ << "        }\n    };\n";
+        } else {
+            std::vector<std::string> body, ks;
+            std::string raw_slot = emit_slot_expr(ks, false);
+            for (const auto& s : ks) body.push_back(s);
+            body.push_back("size_t _slot = " + raw_slot + ";");
+            body.push_back("MorselDense& mst = ma[_slot];");
+            body.push_back("mst.seen = 1;");
+            emit_morsel_dense_updates(body, "");
+            std::vector<std::string> m_init = {"MorselDense ma[" + std::to_string(alloc_span) + "ULL]{};"};
+            emit_morsel_scan(body, false, m_init, m_flush_lines);
+            out_ << "    };\n";
+        }
+    } else if (use_sink) {
         out_ << "        for (;;) {\n"
              << "            if (WARP_CANCELLED()) break;\n"
              << "            size_t pos = next_rg.fetch_add(1, std::memory_order_relaxed);\n"
-             << "            if (pos >= active_rgs.size()) break;\n"
-             << "            int64_t lo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"
-             << "            int64_t hi = std::min(t_rows[0], lo + rg_size);\n"
+             << "            if (pos >= _ar_n) break;\n"
+             << "            int64_t lo = static_cast<int64_t>(_ar_p[pos]) * _rgsz;\n"
+             << "            int64_t hi = std::min(_tr0, lo + _rgsz);\n"
              << "            for (int64_t i = lo; i < hi; ++i) {\n";
         std::vector<std::string> pfs, ks, agb;
         auto [pv, _1] = emit_expr(p_.probe_filter, pfs, "i", "st", "gk", "wr", nullptr, true);
@@ -849,13 +1302,17 @@ void Codegen::emit_dense_array_group_agg() {
         std::string raw_slot = emit_slot_expr(ks, true);
         for (const auto& s : ks) out_ << "                " << s << "\n";
         out_ << "                size_t _raw_slot = " << raw_slot << ";\n"
-             << "                size_t _slot = ((" << pv << ") != 0) ? _raw_slot : kDenseSpan;\n"
+             << "                size_t _slot = (" << pv << ") ? _raw_slot : kDenseSpan;\n"
              << "                my_s[_slot] = 1;\n"
              << "                AggState& st = my_a[_slot];\n";
         emit_agg_update_lines(agb, "st", "                ");
         for (const auto& s : agb) out_ << s << "\n";
         out_ << "            }\n        }\n    };\n";
     } else {
+        std::vector<std::string> outer_hoist;
+        if (has_late_build_inverted()) {
+            collect_outer_hoists(p_.joins.back().table_slot, outer_hoist, hoisted_exprs_);
+        }
         std::vector<std::string> body, ks;
         std::string raw_slot = emit_slot_expr(ks, false);
         for (const auto& s : ks) body.push_back(s);
@@ -863,7 +1320,8 @@ void Codegen::emit_dense_array_group_agg() {
         body.push_back("my_s[_slot] = 1;");
         body.push_back("AggState& st = my_a[_slot];");
         emit_agg_update_lines(body, "st", "");
-        emit_morsel_scan(body, false);
+        hoisted_exprs_.clear();
+        emit_morsel_scan(body, false, {}, {}, outer_hoist);
         out_ << "    };\n";
     }
     emit_thread_launch();
@@ -926,13 +1384,19 @@ void Codegen::emit_thread_local_group_agg() {
          << "    std::atomic<size_t> next_rg{0};\n"
          << "    auto worker = [&](unsigned tid) {\n"
          << "        FlatGroupMap& gm = maps[tid];\n";
+    emit_hoist_worker_ptrs("        ", true);
     emit_probe_lz4_decls("        ");
+    std::vector<std::string> outer_hoist;
+    if (has_late_build_inverted()) {
+        collect_outer_hoists(p_.joins.back().table_slot, outer_hoist, hoisted_exprs_);
+    }
     std::vector<std::string> body;
     emit_group_key_extract(body);
     body.push_back("uint64_t gh = hash_group_key(gk);");
     body.push_back("AggState& st = gm.get_or_insert(gk, gh);");
     emit_agg_update_lines(body, "st", "");
-    emit_morsel_scan(body, false);
+    hoisted_exprs_.clear();
+    emit_morsel_scan(body, false, {}, {}, outer_hoist);
     out_ << "    };\n";
     emit_thread_launch();
 
@@ -944,17 +1408,20 @@ void Codegen::emit_thread_local_group_agg() {
          << "            unsigned src = dst + step;\n"
          << "            if (src >= nthreads) return;\n"
          << "            FlatGroupMap& dm = maps[dst];\n"
-         << "            for (auto& e : maps[src].slots) {\n"
+         << "            for (size_t _si = 0; _si < maps[src].cur_cap; ++_si) {\n"
+         << "                auto& e = maps[src].slots[_si];\n"
          << "                if (!e.hash) continue;\n"
          << "                dm.get_or_insert(e.key, e.hash).merge(e.val);\n"
          << "            }\n"
-         << "            std::vector<FlatGroupMap::Entry>().swap(maps[src].slots);\n"
+         << (uses_spill_ ? "            std::vector<FlatGroupMap::Entry>().swap(maps[src].slots);\n"
+                         : "            maps[src].slots.clear();\n")
          << "        };\n"
          << "        warp_parallel(npairs, m_fn);\n"
          << "    }\n"
          << "    FlatGroupMap& merged = maps[0];\n"
          << "    std::vector<OutputRow> rows; rows.reserve(merged.count);\n"
-         << "    for (auto& e : merged.slots) {\n"
+         << "    for (size_t _si = 0; _si < merged.cur_cap; ++_si) {\n"
+         << "        auto& e = merged.slots[_si];\n"
          << "        if (!e.hash) continue;\n"
          << "        const GroupKey& gk = e.key; AggState& st = e.val;\n";
     if (has_cd) out_ << "        st.finalize();\n";
@@ -980,8 +1447,9 @@ void Codegen::emit_sorted_streaming_agg() {
          << "        bool has_cur = false;\n"
          << "        GroupKey cur_gk{};\n"
          << "        AggState cur_st{};\n";
+    emit_hoist_worker_ptrs("        ", true);
     emit_probe_lz4_decls("        ");
-    out_ << "        auto emit_done = [&](const GroupKey& gk, const AggState& st) {\n"
+    out_ << "        auto emit_done = [&](const GroupKey& gk, const AggState& st) __attribute__((noinline)) {\n"
          << "            if (!ch.has_first) { ch.has_first = true; ch.first_k = gk; ch.first_st = st; return; }\n";
     for (int32_t fds : p_.fd_tracked_slots) {
         if (fds == 0) out_ << "            [[maybe_unused]] int64_t i = st.fd_r_0;\n";
@@ -1146,6 +1614,7 @@ void Codegen::emit_radix_group_agg() {
     out_ << "    std::atomic<size_t> next_rg{0};\n"
          << "    auto worker = [&](unsigned tid) {\n"
          << "        auto& my_p = t_parts[tid];\n";
+    emit_hoist_worker_ptrs("        ", true);
     emit_probe_lz4_decls("        ");
     if (rle) {
         out_ << "        bool has_rle = false;\n"
@@ -1156,6 +1625,10 @@ void Codegen::emit_radix_group_agg() {
              << "            if (has_rle) { my_p[rle_h >> 58].push_back({rle_h, rle_gk, rle_st}); has_rle = false; }\n"
              << "        };\n";
     }
+    std::vector<std::string> outer_hoist;
+    if (has_late_build_inverted()) {
+        collect_outer_hoists(p_.joins.back().table_slot, outer_hoist, hoisted_exprs_);
+    }
     std::vector<std::string> body;
     emit_group_key_extract(body);
     if (rle) {
@@ -1164,8 +1637,13 @@ void Codegen::emit_radix_group_agg() {
     } else {
         body.push_back("uint64_t gh = hash_group_key(gk);");
         body.push_back("RadixItem ri{}; ri.hash = gh; ri.key = gk;");
+        std::unordered_map<std::string, std::string> r_sc_cse;
+        std::unordered_map<std::string, std::pair<std::string, std::string>> r_row_cse;
         for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
             const auto& a = p_.aggregates[ai];
+            if ((a.func == "COUNT_STAR" || a.func == "COUNT") && !agg_has_own_cnt(ai)) continue;
+            if (a.func == "SUM" && !agg_has_own_sum(ai)) continue;
+            if (a.func == "AVG" && !agg_has_own_sum(ai) && !agg_has_own_cnt(ai)) continue;
             std::string fcond = "true";
             if (a.filter) {
                 auto [fv, fok] = emit_expr(a.filter, body);
@@ -1174,7 +1652,7 @@ void Codegen::emit_radix_group_agg() {
             if (a.func == "CPP_UDAF") {
                 std::string all_ok = fcond;
                 for (size_t k = 0; k < a.udaf_args.size(); ++k) {
-                    auto [uv, uok] = emit_expr(a.udaf_args[k], body);
+                    auto [uv, uok] = emit_expr(a.udaf_args[k], body, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
                     std::string ct = cpp_type_name(a.udaf->args[k].second);
                     std::string cv = (a.udaf->args[k].second == WarpType::GERMAN_STRING) ? uv : ("static_cast<" + ct + ">(" + uv + ")");
                     body.push_back("ri.u" + std::to_string(ai) + "_" + std::to_string(k) + " = " + cv + ";");
@@ -1186,16 +1664,38 @@ void Codegen::emit_radix_group_agg() {
                 body.push_back("ri.uv" + std::to_string(ai) + " = (" + all_ok + ") ? 1 : 0;");
                 continue;
             }
+            if (a.func == "COUNT_STAR") {
+                if (a.filter) body.push_back("ri.vv" + std::to_string(ai) + " = (" + fcond + ") ? 1 : 0;");
+                continue;
+            }
+            if (a.func == "COUNT") {
+                if (a.arg->nullable || a.filter != nullptr) {
+                    auto [av, aok] = emit_expr(a.arg, body, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
+                    (void)av;
+                    std::string ok_c = (fcond == "true") ? aok : ("(" + fcond + " && (" + aok + "))");
+                    body.push_back("ri.vv" + std::to_string(ai) + " = (" + ok_c + ") ? 1 : 0;");
+                }
+                continue;
+            }
+            if (a.func == "AVG" && !agg_has_own_sum(ai)) {
+                if (a.arg->nullable || a.filter != nullptr) {
+                    auto [av, aok] = emit_expr(a.arg, body, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
+                    (void)av;
+                    std::string ok_c = (fcond == "true") ? aok : ("(" + fcond + " && (" + aok + "))");
+                    body.push_back("ri.vv" + std::to_string(ai) + " = (" + ok_c + ") ? 1 : 0;");
+                }
+                continue;
+            }
             if (!a.arg) {
                 if (a.filter) body.push_back("ri.vv" + std::to_string(ai) + " = (" + fcond + ") ? 1 : 0;");
                 continue;
             }
             if (is_scaled_i128_agg(ai)) {
-                std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], body, "i", scaled_agg_wide_[ai] != 0);
+                std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], body, "i", scaled_agg_wide_[ai] != 0, a.filter ? nullptr : &r_sc_cse);
                 body.push_back("ri.v" + std::to_string(ai) + " = static_cast<__int128>(" + av + ");");
                 continue;
             }
-            auto [av, aok] = emit_expr(a.arg, body);
+            auto [av, aok] = emit_expr(a.arg, body, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
             std::string cv = (a.arg->dtype == WarpType::GERMAN_STRING) ? av : ("static_cast<" + std::string(cpp_type_name(a.arg->dtype)) + ">(" + av + ")");
             std::string zv = (a.arg->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (std::string(cpp_type_name(a.arg->dtype)) + "(0)");
             if (a.arg->nullable || a.filter != nullptr) {
@@ -1219,7 +1719,8 @@ void Codegen::emit_radix_group_agg() {
                            "::pthread_mutex_unlock(&sp_mtx[_sp]); my_p[_sp].clear(); } }");
         }
     }
-    emit_morsel_scan(body, false);
+    hoisted_exprs_.clear();
+    emit_morsel_scan(body, false, {}, {}, outer_hoist);
     out_ << (rle ? "        flush_rle();\n" : "") << "    };\n";
     emit_thread_launch();
     if (spill) {
@@ -1230,6 +1731,7 @@ void Codegen::emit_radix_group_agg() {
     out_ << "    std::vector<std::vector<OutputRow>> part_rows(kParts);\n"
          << "    std::atomic<size_t> next_p{0};\n"
          << "    auto p_worker = [&](unsigned) {\n"
+         << "        FlatGroupMap gm(64);\n"
          << "        for (;;) {\n"
          << "            if (WARP_CANCELLED()) break;\n"
          << "            size_t pid = next_p.fetch_add(1, std::memory_order_relaxed);\n"
@@ -1244,7 +1746,7 @@ void Codegen::emit_radix_group_agg() {
         out_ << "            if (p_cnt == 0) continue;\n"
              << "            size_t p_cap = std::max<size_t>(64ULL, std::min<size_t>(p_cnt * 2ULL, " << est_pp << "ULL));\n";
     }
-    out_ << "            FlatGroupMap gm(p_cap);\n"
+    out_ << "            gm.reset(p_cap);\n"
          << "            auto ingest_ri = [&](const RadixItem& ri) {\n";
     if (rle) {
         out_ << "                gm.get_or_insert(ri.key, ri.hash).merge(ri.val);\n";
@@ -1260,35 +1762,47 @@ void Codegen::emit_radix_group_agg() {
                 continue;
             }
             if (a.func == "COUNT_STAR") {
+                if (!agg_has_own_cnt(ai)) continue;
                 if (a.filter != nullptr) out_ << "                if (ri.vv" << aid << ") st.a" << aid << " += 1;\n";
                 else out_ << "                st.a" << aid << " += 1;\n";
                 continue;
             }
+            if (a.func == "COUNT" && !agg_has_own_cnt(ai)) continue;
+            if (a.func == "SUM" && !agg_has_own_sum(ai)) continue;
+            if (a.func == "AVG" && !agg_has_own_sum(ai) && !agg_has_own_cnt(ai)) continue;
             std::string in2 = "                ";
             if (a.arg->nullable || a.filter != nullptr) { out_ << "                if (ri.vv" << aid << ") {\n"; in2 = "                    "; }
             if (a.func == "COUNT") out_ << in2 << "st.a" << aid << " += 1;\n";
             else if (a.func == "SUM") {
                 std::string sum_ct = is_scaled_i128_agg(ai) ? "__int128" : cpp_type_name(a.dtype);
-                out_ << in2 << "st.a" << aid << " += static_cast<" << sum_ct << ">(ri.v" << aid << "); st.a" << aid << "_has = 1;\n";
+                out_ << in2 << "st.a" << aid << " += static_cast<" << sum_ct << ">(ri.v" << aid << ");" << (agg_elides_has(ai) ? "\n" : (" st.a" + aid + "_has = 1;\n"));
             } else if (a.func == "AVG") {
-                if (is_scaled_i128_agg(ai) || (a.arg && is_decimal(a.arg->dtype))) {
-                    out_ << in2 << "st.a" << aid << "_isum += static_cast<__int128>(ri.v" << aid << "); st.a" << aid << "_cnt += 1;\n";
-                } else {
-                    out_ << in2 << "st.a" << aid << "_sum += double(ri.v" << aid << "); st.a" << aid << "_cnt += 1;\n";
+                if (agg_has_own_sum(ai)) {
+                    if (is_scaled_i128_agg(ai) || (a.arg && is_decimal(a.arg->dtype))) {
+                        out_ << in2 << "st.a" << aid << "_isum += static_cast<__int128>(ri.v" << aid << ");\n";
+                    } else {
+                        out_ << in2 << "st.a" << aid << "_sum += double(ri.v" << aid << ");\n";
+                    }
                 }
+                if (agg_has_own_cnt(ai)) out_ << in2 << "st.a" << aid << "_cnt += 1;\n";
             }
             else if (a.func == "MIN") out_ << in2 << "if (!st.a" << aid << "_has || " << lt_expr("ri.v" + aid, "st.a" + aid, a.dtype) << ") { st.a" << aid << " = ri.v" << aid << "; st.a" << aid << "_has = 1; }\n";
             else if (a.func == "MAX") out_ << in2 << "if (!st.a" << aid << "_has || " << gt_expr("ri.v" + aid, "st.a" + aid, a.dtype) << ") { st.a" << aid << " = ri.v" << aid << "; st.a" << aid << "_has = 1; }\n";
             if (a.arg->nullable || a.filter != nullptr) out_ << "                }\n";
         }
-        for (int32_t fds : p_.fd_tracked_slots) {
-            out_ << "                if (st.fd_r_" << fds << " < 0) st.fd_r_" << fds << " = ri.fd_r_" << fds << ";\n";
+        if (!p_.fd_tracked_slots.empty()) {
+            out_ << "                if (!st.fd_has) { st.fd_has = 1;";
+            for (int32_t fds : p_.fd_tracked_slots) {
+                out_ << " st.fd_r_" << fds << " = ri.fd_r_" << fds << ";";
+            }
+            out_ << " }\n";
         }
     }
     out_ << "            };\n"
          << "            for (unsigned t = 0; t < nthreads; ++t) {\n"
          << "                for (const auto& ri : t_parts[t][pid]) ingest_ri(ri);\n"
-         << "                std::vector<RadixItem>().swap(t_parts[t][pid]);\n"
+         << (spill ? "                std::vector<RadixItem>().swap(t_parts[t][pid]);\n"
+                   : "                t_parts[t][pid].clear();\n")
          << "            }\n";
     if (spill) {
         out_ << "            if (has_sp) {\n"
@@ -1316,7 +1830,8 @@ void Codegen::emit_radix_group_agg() {
     } else {
         out_ << "            auto& rows = part_rows[pid]; rows.reserve(gm.count);\n";
     }
-    out_ << "            for (auto& e : gm.slots) {\n"
+    out_ << "            for (size_t _si = 0; _si < gm.cur_cap; ++_si) {\n"
+         << "                auto& e = gm.slots[_si];\n"
          << "                if (!e.hash) continue;\n"
          << "                const GroupKey& gk = e.key; AggState& st = e.val;\n";
     emit_group_entry_to_row("                ", radix_topk);
@@ -1882,6 +2397,7 @@ void Codegen::emit_unaggregated_scan() {
          << "    std::atomic<size_t> next_rg{0};\n"
          << "    auto worker = [&](unsigned tid) {\n"
          << "        (void)tid;\n";
+    emit_hoist_worker_ptrs("        ", true);
     emit_probe_lz4_decls("        ");
     std::vector<std::string> body;
     body.push_back("OutputRow row{};");

@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="940" viewBox="0 0 1600 940">
+<defs>
+  <style>text { font-family: Helvetica Neue, Arial, sans-serif; }</style>
+</defs>
+<rect width="1600" height="940" fill="#0b0d11"/>
+<text x="44" y="54" fill="#f3f5f8" font-size="30" font-weight="700" letter-spacing="-0.4">warpdb</text>
+<text x="166" y="54" fill="#bcc5d2" font-size="20" font-weight="400">Native C++23 Compiled Analytical SQL Engine  ·  v1.1.0</text>
+<circle cx="1492" cy="44" r="10.5" fill="#f2c238"/>
+<rect x="1512" y="33.5" width="21" height="21" rx="2" fill="#3b82f6"/>
+<polygon points="1554,33.5 1565,54.5 1543,54.5" fill="#e5484d"/>
+<rect x="44" y="82" width="17" height="17" rx="3.5" fill="#f2c238"/>
+<text x="71" y="96" fill="#bcc5d2" font-size="16" font-weight="400">WarpDB (warpcc)</text>
+<rect x="246" y="82" width="17" height="17" rx="3.5" fill="#2dd4bf"/>
+<text x="273" y="96" fill="#bcc5d2" font-size="16" font-weight="400">WarpDB (FTLC 0.4.24)</text>
+<rect x="482" y="82" width="17" height="17" rx="3.5" fill="#3b82f6"/>
+<text x="509" y="96" fill="#bcc5d2" font-size="16" font-weight="400">WarpDB (Clang / GCC -O3)</text>
+<rect x="748" y="82" width="17" height="17" rx="3.5" fill="#e5484d"/>
+<text x="775" y="96" fill="#bcc5d2" font-size="16" font-weight="400">Polars 2.2.0</text>
+<rect x="910" y="82" width="17" height="17" rx="3.5" fill="#747e90"/>
+<text x="937" y="96" fill="#bcc5d2" font-size="16" font-weight="400">DuckDB 2.0.1 (warm in-memory) / baseline</text>
+<rect x="34" y="128" width="1532" height="742" rx="18" fill="#101318" stroke="#232833" stroke-width="1.2"/>
+<line x1="800" y1="156" x2="800" y2="842" stroke="#1d222c" stroke-width="1.2"/>
+<text x="70" y="172" fill="#707b8e" font-size="13.5" font-weight="600" letter-spacing="1.6">TPC-H (22 QUERIES)  ·  COMPILE  ·  SF10 BREAKOUTS</text>
+<text x="836" y="172" fill="#707b8e" font-size="13.5" font-weight="600" letter-spacing="1.6">ZERO-FFI C++23  ·  ASOF  ·  SHM  ·  S3 I/O</text>
+<text x="70" y="257.0" fill="#f3f5f8" font-size="17" font-weight="700">Query Compile</text>
+<text x="70" y="280.0" fill="#7a8597" font-size="13.5" font-weight="400">TPC-H 22q median</text>
+<rect x="254" y="243.0" width="200" height="9.0" rx="4.50" fill="#171b23"/>
+<rect x="254" y="243.0" width="200.0" height="9.0" rx="4.50" fill="#f2c238"/>
+<rect x="254" y="257.5" width="200" height="9.0" rx="4.50" fill="#171b23"/>
+<rect x="254" y="257.5" width="198.2" height="9.0" rx="4.50" fill="#2dd4bf"/>
+<rect x="254" y="272.0" width="200" height="9.0" rx="4.50" fill="#171b23"/>
+<rect x="254" y="272.0" width="6.2" height="9.0" rx="4.50" fill="#3b82f6"/>
+<text x="476" y="257.0" font-size="16.5"><tspan fill="#f3f5f8" font-weight="700">32.1x</tspan><tspan dx="6" fill="#bcc5d2" font-weight="400">faster compile than GCC -O3</tspan></text>
+<text x="476" y="280.0" fill="#7a8597" font-size="12.8" font-weight="400">39.2 vs 1257 ms Linux · 29.2x vs Clang (22.3 ms)</text>
+<line x1="70" y1="328" x2="764" y2="328" stroke="#1d222c" stroke-width="1"/>
+<text x="70" y="389.0" fill="#f3f5f8" font-size="17" font-weight="700">TPC-H SF10 macOS</text>
+<text x="70" y="412.0" fill="#7a8597" font-size="13.5" font-weight="400">60M rows · M5 Max 18c</text>
+<rect x="254" y="371.3" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="371.3" width="169.7" height="6.2" rx="3.10" fill="#f2c238"/>
+<rect x="254" y="381.1" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="381.1" width="162.7" height="6.2" rx="3.10" fill="#2dd4bf"/>
+<rect x="254" y="390.9" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="390.9" width="200.0" height="6.2" rx="3.10" fill="#3b82f6"/>
+<rect x="254" y="400.7" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="400.7" width="84.1" height="6.2" rx="3.10" fill="#747e90"/>
+<rect x="254" y="410.5" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="410.5" width="58.6" height="6.2" rx="3.10" fill="#e5484d"/>
+<text x="476" y="389.0" font-size="16.5"><tspan fill="#f3f5f8" font-weight="700">2.02x</tspan><tspan dx="6" fill="#bcc5d2" font-weight="400">warpcc vs DuckDB (2.71x Polars)</tspan></text>
+<text x="476" y="412.0" fill="#7a8597" font-size="12.8" font-weight="400">429 vs 806 ms · Clang 2.38x · FTLC 1.93x</text>
+<line x1="70" y1="460" x2="764" y2="460" stroke="#1d222c" stroke-width="1"/>
+<text x="70" y="521.0" fill="#f3f5f8" font-size="17" font-weight="700">TPC-H SF10 Linux</text>
+<text x="70" y="544.0" fill="#7a8597" font-size="13.5" font-weight="400">60M rows · ARM64 20c</text>
+<rect x="254" y="503.3" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="503.3" width="189.3" height="6.2" rx="3.10" fill="#f2c238"/>
+<rect x="254" y="513.1" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="513.1" width="188.4" height="6.2" rx="3.10" fill="#2dd4bf"/>
+<rect x="254" y="522.9" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="522.9" width="200.0" height="6.2" rx="3.10" fill="#3b82f6"/>
+<rect x="254" y="532.7" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="532.7" width="64.6" height="6.2" rx="3.10" fill="#747e90"/>
+<rect x="254" y="542.5" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="542.5" width="47.8" height="6.2" rx="3.10" fill="#e5484d"/>
+<text x="476" y="521.0" font-size="16.5"><tspan fill="#f3f5f8" font-weight="700">2.93x</tspan><tspan dx="6" fill="#bcc5d2" font-weight="400">warpcc geomean (22/22 sweep)</tspan></text>
+<text x="476" y="544.0" fill="#7a8597" font-size="12.8" font-weight="400">3.52x vs Polars · 0.95x of GCC · SF1 4.20x</text>
+<line x1="70" y1="592" x2="764" y2="592" stroke="#1d222c" stroke-width="1"/>
+<text x="70" y="653.0" fill="#f3f5f8" font-size="17" font-weight="700">TPC-H Q01 SF10</text>
+<text x="70" y="676.0" fill="#7a8597" font-size="13.5" font-weight="400">60M rows · Morsel i64</text>
+<rect x="254" y="635.3" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="635.3" width="192.8" height="6.2" rx="3.10" fill="#f2c238"/>
+<rect x="254" y="645.1" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="645.1" width="200.0" height="6.2" rx="3.10" fill="#2dd4bf"/>
+<rect x="254" y="654.9" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="654.9" width="173.9" height="6.2" rx="3.10" fill="#3b82f6"/>
+<rect x="254" y="664.7" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="664.7" width="27.7" height="6.2" rx="3.10" fill="#747e90"/>
+<rect x="254" y="674.5" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="674.5" width="14.9" height="6.2" rx="3.10" fill="#e5484d"/>
+<text x="476" y="653.0" font-size="16.5"><tspan fill="#f3f5f8" font-weight="700">7.22x</tspan><tspan dx="6" fill="#bcc5d2" font-weight="400">vs DuckDB (13.5x vs Polars)</tspan></text>
+<text x="476" y="676.0" fill="#7a8597" font-size="12.8" font-weight="400">8.28 / 8.59 ms vs 9.52 Clang · 59.8 ms DuckDB</text>
+<line x1="70" y1="724" x2="764" y2="724" stroke="#1d222c" stroke-width="1"/>
+<text x="70" y="785.0" fill="#f3f5f8" font-size="17" font-weight="700">TPC-H Q19 SF10</text>
+<text x="70" y="808.0" fill="#7a8597" font-size="13.5" font-weight="400">60M rows · SWAR-8 join</text>
+<rect x="254" y="767.3" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="767.3" width="164.2" height="6.2" rx="3.10" fill="#f2c238"/>
+<rect x="254" y="777.1" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="777.1" width="166.5" height="6.2" rx="3.10" fill="#2dd4bf"/>
+<rect x="254" y="786.9" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="786.9" width="200.0" height="6.2" rx="3.10" fill="#3b82f6"/>
+<rect x="254" y="796.7" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="796.7" width="10.9" height="6.2" rx="3.10" fill="#747e90"/>
+<rect x="254" y="806.5" width="200" height="6.2" rx="3.10" fill="#171b23"/>
+<rect x="254" y="806.5" width="9.9" height="6.2" rx="3.10" fill="#e5484d"/>
+<text x="476" y="785.0" font-size="16.5"><tspan fill="#f3f5f8" font-weight="700">15.3x</tspan><tspan dx="6" fill="#bcc5d2" font-weight="400">vs DuckDB (16.9x vs Polars)</tspan></text>
+<text x="476" y="808.0" fill="#7a8597" font-size="12.8" font-weight="400">2.75 / 2.79 ms vs 42.0 ms DuckDB · 10.4x Linux</text>
+<text x="836" y="257.0" fill="#f3f5f8" font-size="17" font-weight="700">Inline C++23 UDAF</text>
+<text x="836" y="280.0" fill="#7a8597" font-size="13.5" font-weight="400">20M rows · wavg(x, w)</text>
+<rect x="1020" y="243.0" width="200" height="9.0" rx="4.50" fill="#171b23"/>
+<rect x="1020" y="243.0" width="200.0" height="9.0" rx="4.50" fill="#2dd4bf"/>
+<rect x="1020" y="257.5" width="200" height="9.0" rx="4.50" fill="#171b23"/>
+<rect x="1020" y="257.5" width="53.0" height="9.0" rx="4.50" fill="#747e90"/>
+<rect x="1020" y="272.0" width="200" height="9.0" rx="4.50" fill="#171b23"/>
+<rect x="1020" y="272.0" width="6.0" height="9.0" rx="4.50" fill="#525b6b"/>
+<text x="1242" y="257.0" font-size="16.5"><tspan fill="#f3f5f8" font-weight="700">280x</tspan><tspan dx="6" fill="#bcc5d2" font-weight="400">vs DuckDB Python UDF</tspan></text>
+<text x="1242" y="280.0" fill="#7a8597" font-size="12.8" font-weight="400">3.77x vs DuckDB SQL · 4.12B rows/s · 465x Linux</text>
+<line x1="836" y1="328" x2="1530" y2="328" stroke="#1d222c" stroke-width="1"/>
+<text x="836" y="389.0" fill="#f3f5f8" font-size="17" font-weight="700">ASOF Join</text>
+<text x="836" y="412.0" fill="#7a8597" font-size="13.5" font-weight="400">10M x 10M time-series</text>
+<rect x="1020" y="372.2" width="200" height="7.5" rx="3.75" fill="#171b23"/>
+<rect x="1020" y="372.2" width="131.4" height="7.5" rx="3.75" fill="#2dd4bf"/>
+<rect x="1020" y="384.2" width="200" height="7.5" rx="3.75" fill="#171b23"/>
+<rect x="1020" y="384.2" width="200.0" height="7.5" rx="3.75" fill="#3b82f6"/>
+<rect x="1020" y="396.2" width="200" height="7.5" rx="3.75" fill="#171b23"/>
+<rect x="1020" y="396.2" width="39.1" height="7.5" rx="3.75" fill="#747e90"/>
+<rect x="1020" y="408.2" width="200" height="7.5" rx="3.75" fill="#171b23"/>
+<rect x="1020" y="408.2" width="27.2" height="7.5" rx="3.75" fill="#e5484d"/>
+<text x="1242" y="389.0" font-size="16.5"><tspan fill="#f3f5f8" font-weight="700">5.11x</tspan><tspan dx="6" fill="#bcc5d2" font-weight="400">faster than DuckDB (Clang)</tspan></text>
+<text x="1242" y="412.0" fill="#7a8597" font-size="12.8" font-weight="400">3.36x FTLC · 7.35x vs Polars · 3.97x Linux</text>
+<line x1="836" y1="460" x2="1530" y2="460" stroke="#1d222c" stroke-width="1"/>
+<text x="836" y="521.0" fill="#f3f5f8" font-size="17" font-weight="700">Zero-Disk SHM</text>
+<text x="836" y="544.0" fill="#7a8597" font-size="13.5" font-weight="400">10M Arrow rows · 0 B disk</text>
+<rect x="1020" y="505.5" width="200" height="16.0" rx="4.00" fill="#171b23"/>
+<rect x="1020" y="505.5" width="200.0" height="16.0" rx="4.00" fill="#2dd4bf"/>
+<rect x="1020" y="530.5" width="200" height="16.0" rx="4.00" fill="#171b23"/>
+<rect x="1020" y="530.5" width="58.5" height="16.0" rx="4.00" fill="#747e90"/>
+<text x="1242" y="521.0" font-size="16.5"><tspan fill="#f3f5f8" font-weight="700">3.41x</tspan><tspan dx="6" fill="#bcc5d2" font-weight="400">faster wall than DuckDB</tspan></text>
+<text x="1242" y="544.0" fill="#7a8597" font-size="12.8" font-weight="400">2.53 vs 8.65 ms Linux (4.16x exec) · 3.00x macOS</text>
+<line x1="836" y1="592" x2="1530" y2="592" stroke="#1d222c" stroke-width="1"/>
+<text x="836" y="653.0" fill="#f3f5f8" font-size="17" font-weight="700">Parallel NDJSON</text>
+<text x="836" y="676.0" fill="#7a8597" font-size="13.5" font-weight="400">100K rows · json_extract</text>
+<rect x="1020" y="637.5" width="200" height="16.0" rx="4.00" fill="#171b23"/>
+<rect x="1020" y="637.5" width="200.0" height="16.0" rx="4.00" fill="#2dd4bf"/>
+<rect x="1020" y="662.5" width="200" height="16.0" rx="4.00" fill="#171b23"/>
+<rect x="1020" y="662.5" width="40.5" height="16.0" rx="4.00" fill="#747e90"/>
+<text x="1242" y="653.0" font-size="16.5"><tspan fill="#f3f5f8" font-weight="700">4.94x</tspan><tspan dx="6" fill="#bcc5d2" font-weight="400">faster than DuckDB</tspan></text>
+<text x="1242" y="676.0" fill="#7a8597" font-size="12.8" font-weight="400">10.3 vs 51.1 ms (607 MB/s) · 3.00x Linux</text>
+<line x1="836" y1="724" x2="1530" y2="724" stroke="#1d222c" stroke-width="1"/>
+<text x="836" y="785.0" fill="#f3f5f8" font-size="17" font-weight="700">Remote S3 Parquet</text>
+<text x="836" y="808.0" fill="#7a8597" font-size="13.5" font-weight="400">23.2 MB · SigV4 Range</text>
+<rect x="1020" y="769.5" width="200" height="16.0" rx="4.00" fill="#171b23"/>
+<rect x="1020" y="769.5" width="200.0" height="16.0" rx="4.00" fill="#2dd4bf"/>
+<rect x="1020" y="794.5" width="200" height="16.0" rx="4.00" fill="#171b23"/>
+<rect x="1020" y="794.5" width="6.0" height="16.0" rx="4.00" fill="#747e90"/>
+<text x="1242" y="785.0" font-size="16.5"><tspan fill="#f3f5f8" font-weight="700">176x</tspan><tspan dx="6" fill="#bcc5d2" font-weight="400">less S3 transfer (0.57%)</tspan></text>
+<text x="1242" y="808.0" fill="#7a8597" font-size="12.8" font-weight="400">132 KB vs 23.2 MB · 441x footer COUNT(*) · LRU 0 B</text>
+<text x="44" y="910" font-size="13.8"><tspan fill="#f3f5f8" font-weight="700">Longer bar = faster / better (relative throughput).</tspan><tspan dx="10" fill="#7a8597" font-weight="400">Apple Silicon M5 Max 18c &amp; ARM64 Linux 20c  ·  pgwire v3: 0.705 ms p50 (1,418 QPS)  ·  SHM IPC: 0.14 ms</tspan></text>
+<text x="1556" y="910" text-anchor="end" font-size="13.8"><tspan fill="#bcc5d2" font-weight="600">MITNC-1.0</tspan><tspan dx="8" fill="#7a8597" font-weight="400">·  2,100/2,100 fuzz  ·  44/44 --diff-opt  ·  ASan/UBSan clean</tspan></text>
+</svg>

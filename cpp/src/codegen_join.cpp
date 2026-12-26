@@ -122,11 +122,104 @@ bool Codegen::is_unfiltered_identity_pj(const JoinStep& js) const {
     return is_identity_pj(js) && !js.build_filter && js.build_semi_checks.empty();
 }
 
+bool Codegen::is_single_int_join(const JoinStep& js) const {
+    if (js.key_types.size() != 1) return false;
+    WarpType kt = js.key_types[0];
+    return kt == WarpType::INT32 || kt == WarpType::INT64 || kt == WarpType::DATE32 ||
+           kt == WarpType::TIMESTAMP || kt == WarpType::TIMESTAMPTZ || kt == WarpType::TIME ||
+           kt == WarpType::DICT_STRING;
+}
+
+bool Codegen::witness_ci_is_unique(size_t ci) const {
+    if (ci >= p_.witness.count_inner_joins.size()) return false;
+    int32_t j_idx = p_.witness.count_inner_joins[ci];
+    if (j_idx < 0 || static_cast<size_t>(j_idx) >= p_.joins.size()) return false;
+    const auto& js = p_.joins[static_cast<size_t>(j_idx)];
+    if (js.build_keys.size() != 1 || js.build_keys[0]->kind != ExprIR::Kind::ColRef || !js.build_table) return false;
+    int32_t kci = js.build_keys[0]->col_index;
+    return kci >= 0 && static_cast<size_t>(kci) < js.build_table->columns.size() &&
+           js.build_table->columns[static_cast<size_t>(kci)].is_unique;
+}
+
+bool Codegen::witness_check_is_sorted(size_t w) const {
+    if (w >= p_.witness.checks.size()) return false;
+    int32_t j_idx = p_.witness.checks[w].join_idx;
+    if (j_idx < 0 || static_cast<size_t>(j_idx) >= p_.joins.size()) return false;
+    const auto& js = p_.joins[static_cast<size_t>(j_idx)];
+    if (js.build_keys.size() != 1 || js.build_keys[0]->kind != ExprIR::Kind::ColRef ||
+        js.build_keys[0]->nullable || !js.build_table) return false;
+    int32_t kci = js.build_keys[0]->col_index;
+    return kci >= 0 && static_cast<size_t>(kci) < js.build_table->columns.size() &&
+           js.build_table->columns[static_cast<size_t>(kci)].is_sorted;
+}
+
+bool Codegen::witness_val_fits_i32(size_t w) const {
+    if (w >= p_.witness.checks.size() || !p_.witness.checks[w].build_val) return false;
+    WarpType dt = p_.witness.checks[w].build_val->dtype;
+    return dt == WarpType::INT32 || dt == WarpType::DATE32 || dt == WarpType::DICT_STRING;
+}
+
+std::vector<Codegen::RgLikeSpec> Codegen::collect_rg_like_masks(
+    const ExprIRPtr& filt,
+    int32_t slot,
+    const std::vector<int32_t>& stream_cols) const {
+    std::vector<RgLikeSpec> specs;
+    if (!filt || stream_cols.empty()) return specs;
+    std::set<std::string> seen;
+    auto has_col = [&](int32_t ci) {
+        for (int32_t sc : stream_cols) if (sc == ci) return true;
+        return false;
+    };
+    auto walk = [&](auto&& self, const ExprIRPtr& e) -> void {
+        if (!e) return;
+        if (e->kind == ExprIR::Kind::Like && !e->case_insensitive && e->left &&
+            e->left->kind == ExprIR::Kind::ColRef && e->left->table_slot == slot &&
+            has_col(e->left->col_index)) {
+            const std::string& pat = e->sval;
+            if (!pat.contains('_') && pat.size() >= 3 && pat.front() == '%' && pat.back() == '%') {
+                std::vector<std::string> segs;
+                size_t sp = 0;
+                while (sp < pat.size()) {
+                    while (sp < pat.size() && pat[sp] == '%') ++sp;
+                    size_t st = sp;
+                    while (sp < pat.size() && pat[sp] != '%') ++sp;
+                    if (sp > st) segs.push_back(pat.substr(st, sp - st));
+                }
+                if (segs.size() == 1 || segs.size() == 2) {
+                    std::string s2 = (segs.size() == 2) ? segs[1] : "";
+                    std::string mkey = std::to_string(slot) + ":" + std::to_string(e->left->col_index) + ":" + segs[0] + "\x1f" + s2;
+                    if (seen.insert(mkey).second) {
+                        RgLikeSpec spc;
+                        spc.slot = slot;
+                        spc.col_index = e->left->col_index;
+                        spc.s1 = segs[0];
+                        spc.s2 = s2;
+                        spc.var_name = "_rlm_" + std::to_string(slot) + "_" + std::to_string(specs.size());
+                        specs.push_back(std::move(spc));
+                    }
+                }
+            }
+            return;
+        }
+        self(self, e->left);
+        self(self, e->right);
+        for (const auto& a : e->args) self(self, a);
+        for (const auto& w : e->whens) { self(self, w.first); self(self, w.second); }
+    };
+    walk(walk, filt);
+    return specs;
+}
+
 void Codegen::emit_witness_structs() {
     if (!p_.witness.enabled) return;
     auto active_in = witness_active_inners();
     size_t nc = p_.witness.count_inner_joins.size();
     size_t nw = p_.witness.checks.size();
+    bool all_sorted = true;
+    for (size_t w = 0; w < nw; ++w) {
+        if (!witness_check_is_sorted(w)) all_sorted = false;
+    }
+    bool all_zero_init = all_sorted;
     out_ << "struct WitnessCandRow {\n"
          << "    int64_t ckey = 0;\n";
     for (size_t w = 0; w < nw; ++w) {
@@ -140,37 +233,75 @@ void Codegen::emit_witness_structs() {
          << "struct WitnessCandMap {\n"
          << "    static constexpr size_t kParts = 64;\n"
          << "    struct Entry {\n"
-         << "        uint64_t hash = 0;\n"
          << "        int64_t key = 0;\n";
+    for (size_t w = 0; w < nw; ++w) {
+        if (witness_check_is_sorted(w)) {
+            if (witness_val_fits_i32(w)) {
+                out_ << "        int32_t wmin_" << w << " = 0;\n"
+                     << "        int32_t wmax_" << w << " = 0;\n";
+            } else {
+                out_ << "        int64_t wmin_" << w << " = 0;\n"
+                     << "        int64_t wmax_" << w << " = 0;\n";
+            }
+        } else {
+            out_ << "        std::atomic<int64_t> wmin_" << w << "{INT64_MAX};\n"
+                 << "        std::atomic<int64_t> wmax_" << w << "{INT64_MIN};\n";
+        }
+    }
     for (size_t ci = 0; ci < nc; ++ci) {
-        out_ << "        std::atomic<uint32_t> icnt_" << ci << "{0};\n";
+        if (!witness_ci_is_unique(ci)) {
+            out_ << "        std::atomic<uint32_t> icnt_" << ci << "{0};\n";
+        }
     }
     for (size_t w = 0; w < nw; ++w) {
-        out_ << "        std::atomic<int64_t> wmin_" << w << "{INT64_MAX};\n"
-             << "        std::atomic<int64_t> wmax_" << w << "{INT64_MIN};\n"
-             << "        std::atomic<uint32_t> wseen_" << w << "{0};\n";
+        if (!witness_check_is_sorted(w)) {
+            out_ << "        std::atomic<uint32_t> wseen_" << w << "{0};\n";
+        }
+    }
+    out_ << "        uint8_t occ = 0;\n";
+    for (size_t ci = 0; ci < nc; ++ci) {
+        if (witness_ci_is_unique(ci)) {
+            out_ << "        uint8_t icnt_" << ci << " = 0;\n";
+        }
+    }
+    for (size_t w = 0; w < nw; ++w) {
+        if (witness_check_is_sorted(w)) {
+            out_ << "        uint8_t wseen_" << w << " = 0;\n";
+        }
     }
     out_ << "    };\n"
-         << "    struct Part {\n"
+         << "    struct alignas(64) Part {\n"
          << "        Entry* entries = nullptr;\n"
          << "        size_t mask = 0, bloom_mask = 0;\n"
-         << "        std::vector<uint64_t> bloom;\n"
-         << "        ~Part() { delete[] entries; }\n"
-         << "        void init(size_t est) {\n"
-         << "            delete[] entries; entries = nullptr;\n"
-         << "            if (est == 0) { entries = new Entry[1](); mask = 0; bloom.assign(1, 0ULL); bloom_mask = 0; return; }\n"
-         << "            size_t cap = 64; while (cap < est * 2 + 64) cap <<= 1;\n"
-         << "            entries = new Entry[cap](); mask = cap - 1;\n"
-         << "            size_t bw = 64; while (bw * 64 < est * 12 + 1024) bw <<= 1;\n"
-         << "            bloom.assign(bw, 0ULL); bloom_mask = bw - 1;\n"
-         << "        }\n"
-         << "        inline void insert_key(int64_t k, uint64_t h) {\n"
+         << "        std::vector<uint64_t> bloom;\n";
+    if (all_zero_init) {
+        out_ << "        ~Part() { std::free(entries); }\n"
+             << "        void init(size_t est) {\n"
+             << "            std::free(entries); entries = nullptr;\n"
+             << "            if (est == 0) { entries = static_cast<Entry*>(std::calloc(1, sizeof(Entry))); mask = 0; bloom.assign(1, 0ULL); bloom_mask = 0; return; }\n"
+             << "            size_t cap = 64; while (cap < est * 2 + 64) cap <<= 1;\n"
+             << "            entries = static_cast<Entry*>(std::calloc(cap, sizeof(Entry))); mask = cap - 1;\n"
+             << "            size_t bw = 64; while (bw * 64 < est * 12 + 1024) bw <<= 1;\n"
+             << "            bloom.assign(bw, 0ULL); bloom_mask = bw - 1;\n"
+             << "        }\n";
+    } else {
+        out_ << "        ~Part() { delete[] entries; }\n"
+             << "        void init(size_t est) {\n"
+             << "            delete[] entries; entries = nullptr;\n"
+             << "            if (est == 0) { entries = new Entry[1](); mask = 0; bloom.assign(1, 0ULL); bloom_mask = 0; return; }\n"
+             << "            size_t cap = 64; while (cap < est * 2 + 64) cap <<= 1;\n"
+             << "            entries = new Entry[cap](); mask = cap - 1;\n"
+             << "            size_t bw = 64; while (bw * 64 < est * 12 + 1024) bw <<= 1;\n"
+             << "            bloom.assign(bw, 0ULL); bloom_mask = bw - 1;\n"
+             << "        }\n";
+    }
+    out_ << "        inline void insert_key(int64_t k, uint64_t h) {\n"
          << "            uint64_t w = (h >> 16) & bloom_mask; uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63));\n"
          << "            bloom[w] |= m;\n"
          << "            size_t idx = h & mask;\n"
          << "            while (true) {\n"
-         << "                if (!entries[idx].hash) { entries[idx].hash = h; entries[idx].key = k; return; }\n"
-         << "                if (entries[idx].hash == h && entries[idx].key == k) return;\n"
+         << "                if (!entries[idx].occ) { entries[idx].occ = 1; entries[idx].key = k; return; }\n"
+         << "                if (entries[idx].key == k) return;\n"
          << "                idx = (idx + 1) & mask;\n"
          << "            }\n"
          << "        }\n"
@@ -180,23 +311,25 @@ void Codegen::emit_witness_structs() {
          << "        }\n"
          << "        inline Entry* find_no_bloom(int64_t k, uint64_t h) const {\n"
          << "            size_t idx = h & mask;\n"
-         << "            while (entries[idx].hash) {\n"
-         << "                if (entries[idx].hash == h && entries[idx].key == k) return &entries[idx];\n"
+         << "            while (entries[idx].occ) {\n"
+         << "                if (entries[idx].key == k) return &entries[idx];\n"
          << "                idx = (idx + 1) & mask;\n"
          << "            }\n"
          << "            return nullptr;\n"
          << "        }\n"
          << "    };\n"
-         << "    Part parts[kParts];\n"
-         << "    static inline void atomic_min(std::atomic<int64_t>& a, int64_t v) {\n"
-         << "        int64_t c = a.load(std::memory_order_relaxed);\n"
-         << "        while (v < c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}\n"
-         << "    }\n"
-         << "    static inline void atomic_max(std::atomic<int64_t>& a, int64_t v) {\n"
-         << "        int64_t c = a.load(std::memory_order_relaxed);\n"
-         << "        while (v > c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}\n"
-         << "    }\n"
-         << "};\n\n";
+         << "    Part parts[kParts];\n";
+    if (!all_sorted) {
+        out_ << "    static inline void atomic_min(std::atomic<int64_t>& a, int64_t v) {\n"
+             << "        int64_t c = a.load(std::memory_order_relaxed);\n"
+             << "        while (v < c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}\n"
+             << "    }\n"
+             << "    static inline void atomic_max(std::atomic<int64_t>& a, int64_t v) {\n"
+             << "        int64_t c = a.load(std::memory_order_relaxed);\n"
+             << "        while (v > c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}\n"
+             << "    }\n";
+    }
+    out_ << "};\n\n";
 }
 
 std::vector<int32_t> Codegen::late_payload_slots() const {
@@ -242,8 +375,8 @@ void Codegen::emit_late_build_structs() {
     out_ << "};\n"
          << "struct LateProbeHashTable {\n"
          << "    static constexpr size_t kJParts = 64;\n"
-         << "    struct Bucket { " << ktype << " key = 0; int32_t head = -1; };\n"
-         << "    struct Part {\n"
+         << "    struct Bucket { " << ktype << " key = 0; uint32_t head1 = 0; };\n"
+         << "    struct alignas(64) Part {\n"
          << "        std::vector<Bucket> buckets;\n"
          << "        std::vector<LateProbeTuple> tuples;\n"
          << "        std::vector<int32_t> next_node;\n"
@@ -262,16 +395,16 @@ void Codegen::emit_late_build_structs() {
          << "            bloom[w] |= m;\n"
          << "            size_t idx = h & mask;\n"
          << "            while (true) {\n"
-         << "                if (buckets[idx].head < 0) {\n"
+         << "                if (!buckets[idx].head1) {\n"
          << "                    int32_t node = static_cast<int32_t>(tuples.size());\n"
          << "                    tuples.push_back(t); next_node.push_back(-1);\n"
-         << "                    buckets[idx].key = t.jkey; buckets[idx].head = node;\n"
+         << "                    buckets[idx].key = t.jkey; buckets[idx].head1 = static_cast<uint32_t>(node + 1);\n"
          << "                    return;\n"
          << "                }\n"
          << "                if (buckets[idx].key == t.jkey) {\n"
          << "                    int32_t node = static_cast<int32_t>(tuples.size());\n"
-         << "                    tuples.push_back(t); next_node.push_back(buckets[idx].head);\n"
-         << "                    buckets[idx].head = node;\n"
+         << "                    tuples.push_back(t); next_node.push_back(static_cast<int32_t>(buckets[idx].head1 - 1U));\n"
+         << "                    buckets[idx].head1 = static_cast<uint32_t>(node + 1);\n"
          << "                    return;\n"
          << "                }\n"
          << "                idx = (idx + 1) & mask;\n"
@@ -283,8 +416,8 @@ void Codegen::emit_late_build_structs() {
          << "        }\n"
          << "        inline int32_t find_head_no_bloom(" << ktype << " k, uint64_t h) const {\n"
          << "            size_t idx = h & mask;\n"
-         << "            while (buckets[idx].head >= 0) {\n"
-         << "                if (buckets[idx].key == k) return buckets[idx].head;\n"
+         << "            while (buckets[idx].head1) {\n"
+         << "                if (buckets[idx].key == k) return static_cast<int32_t>(buckets[idx].head1 - 1U);\n"
          << "                idx = (idx + 1) & mask;\n"
          << "            }\n"
          << "            return -1;\n"
@@ -520,26 +653,83 @@ void Codegen::emit_join_structs() {
         }
 
         // General Hash Join table with Bloom filter (64-partition parallel build for >= 64K build tables)
+        bool single_int = is_single_int_join(js);
         out_ << "struct JoinKey_" << jid << " {\n";
-        for (size_t ki = 0; ki < js.key_types.size(); ++ki) {
-            out_ << "    " << cpp_type_name(js.key_types[ki]) << " k" << ki << "{};\n";
+        if (single_int) {
+            out_ << "    " << cpp_type_name(js.key_types[0]) << " k0;\n"
+                 << "    bool operator==(const JoinKey_" << jid << "& o) const { return k0 == o.k0; }\n};\n"
+                 << "static inline uint64_t hash_join_key_" << jid << "(const JoinKey_" << jid << "& g) {\n"
+                 << "    return warp_mix_i64(static_cast<uint64_t>(g.k0));\n}\n";
+        } else {
+            for (size_t ki = 0; ki < js.key_types.size(); ++ki) {
+                out_ << "    " << cpp_type_name(js.key_types[ki]) << " k" << ki << "{};\n";
+            }
+            out_ << "    bool operator==(const JoinKey_" << jid << "& o) const { return ";
+            for (size_t ki = 0; ki < js.key_types.size(); ++ki) {
+                if (ki) out_ << " && ";
+                out_ << eq_expr("k" + std::to_string(ki), "o.k" + std::to_string(ki), js.key_types[ki]);
+            }
+            out_ << "; }\n};\n";
+            out_ << "static inline uint64_t hash_join_key_" << jid << "(const JoinKey_" << jid << "& g) {\n    uint64_t h = 0x9e3779b97f4a7c15ULL;\n";
+            for (size_t ki = 0; ki < js.key_types.size(); ++ki) emit_hash_field(out_, "g.k" + std::to_string(ki), js.key_types[ki], jid + "_" + std::to_string(ki));
+            out_ << "    return h ? h : 1ULL;\n}\n";
         }
-        out_ << "    bool operator==(const JoinKey_" << jid << "& o) const { return ";
-        for (size_t ki = 0; ki < js.key_types.size(); ++ki) {
-            if (ki) out_ << " && ";
-            out_ << eq_expr("k" + std::to_string(ki), "o.k" + std::to_string(ki), js.key_types[ki]);
-        }
-        out_ << "; }\n};\n";
-        out_ << "static inline uint64_t hash_join_key_" << jid << "(const JoinKey_" << jid << "& g) {\n    uint64_t h = 0x9e3779b97f4a7c15ULL;\n";
-        for (size_t ki = 0; ki < js.key_types.size(); ++ki) emit_hash_field(out_, "g.k" + std::to_string(ki), js.key_types[ki], jid + "_" + std::to_string(ki));
-        out_ << "    return h ? h : 1ULL;\n}\n";
         bool dedup = is_semi_anti_dedup(js);
         bool inv_s = (j == 0 && is_inverted_semi());
+        std::string bkt_decl = single_int
+            ? ("struct Bucket { " + std::string(cpp_type_name(js.key_types[0])) + " key = 0; uint32_t head1 = 0; };")
+            : ("struct Bucket { uint64_t hash = 0; JoinKey_" + jid + " key{}; uint32_t head1 = 0; };");
+        auto emit_jht_methods = [&](const std::string& pind) {
+            out_ << pind << "inline void insert(const JoinKey_" << jid << "& k, uint64_t h, int32_t row_id) {\n"
+                 << pind << "    if (use_bloom) { uint64_t w = (h >> 16) & bloom_mask; uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63)); bloom[w] |= m; }\n"
+                 << pind << "    size_t idx = h & mask;\n"
+                 << pind << "    while (true) {\n";
+            if (single_int) {
+                out_ << pind << "        if (!buckets[idx].head1) {\n"
+                     << pind << "            int32_t node = static_cast<int32_t>(row_ids.size()); row_ids.push_back(row_id); next_node.push_back(-1);\n"
+                     << pind << "            buckets[idx].key = k.k0; buckets[idx].head1 = static_cast<uint32_t>(node + 1); return;\n"
+                     << pind << "        }\n"
+                     << pind << "        if (buckets[idx].key == k.k0) {\n"
+                     << (dedup ? (pind + "            return;\n")
+                               : (pind + "            int32_t node = static_cast<int32_t>(row_ids.size()); row_ids.push_back(row_id); next_node.push_back(static_cast<int32_t>(buckets[idx].head1 - 1U)); buckets[idx].head1 = static_cast<uint32_t>(node + 1); return;\n"))
+                     << pind << "        }\n";
+            } else {
+                out_ << pind << "        if (!buckets[idx].hash) {\n"
+                     << pind << "            int32_t node = static_cast<int32_t>(row_ids.size()); row_ids.push_back(row_id); next_node.push_back(-1);\n"
+                     << pind << "            buckets[idx].hash = h; buckets[idx].key = k; buckets[idx].head1 = static_cast<uint32_t>(node + 1); return;\n"
+                     << pind << "        }\n"
+                     << pind << "        if (buckets[idx].hash == h && buckets[idx].key == k) {\n"
+                     << (dedup ? (pind + "            return;\n")
+                               : (pind + "            int32_t node = static_cast<int32_t>(row_ids.size()); row_ids.push_back(row_id); next_node.push_back(static_cast<int32_t>(buckets[idx].head1 - 1U)); buckets[idx].head1 = static_cast<uint32_t>(node + 1); return;\n"))
+                     << pind << "        }\n";
+            }
+            out_ << pind << "        idx = (idx + 1) & mask;\n"
+                 << pind << "    }\n"
+                 << pind << "}\n"
+                 << pind << "inline int bloom_may_contain(uint64_t h) const {\n"
+                 << pind << "    if (!use_bloom) return 1;\n"
+                 << pind << "    uint64_t w = (h >> 16) & bloom_mask; uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63));\n"
+                 << pind << "    return ((bloom[w] & m) == m) ? 1 : 0;\n"
+                 << pind << "}\n"
+                 << pind << "inline int32_t find_head_no_bloom(const JoinKey_" << jid << "& k, uint64_t h) const {\n"
+                 << pind << "    size_t idx = h & mask;\n";
+            if (single_int) {
+                out_ << pind << "    while (buckets[idx].head1) { if (buckets[idx].key == k.k0) return static_cast<int32_t>(buckets[idx].head1 - 1U); idx = (idx + 1) & mask; }\n";
+            } else {
+                out_ << pind << "    while (buckets[idx].hash) { if (buckets[idx].hash == h && buckets[idx].key == k) return static_cast<int32_t>(buckets[idx].head1 - 1U); idx = (idx + 1) & mask; }\n";
+            }
+            out_ << pind << "    return -1;\n"
+                 << pind << "}\n"
+                 << pind << "inline int32_t find_head(const JoinKey_" << jid << "& k, uint64_t h) const {\n"
+                 << pind << "    if (!bloom_may_contain(h)) return -1;\n"
+                 << pind << "    return find_head_no_bloom(k, h);\n"
+                 << pind << "}\n";
+        };
         if (is_parallel_join_build(js) || inv_s) {
             out_ << "struct JoinBuildTable_" << jid << " {\n"
                  << "    static constexpr size_t kJParts = 64;\n"
-                 << "    struct Bucket { uint64_t hash = 0; JoinKey_" << jid << " key{}; int32_t head = -1; };\n"
-                 << "    struct Part {\n"
+                 << "    " << bkt_decl << "\n"
+                 << "    struct alignas(64) Part {\n"
                  << "        std::vector<Bucket> buckets; std::vector<int32_t> row_ids; std::vector<int32_t> next_node; std::vector<uint64_t> bloom;\n";
             if (inv_s) out_ << "        std::atomic<uint8_t>* matched = nullptr; size_t matched_cap = 0;\n        ~Part() { delete[] matched; }\n";
             out_ << "        size_t mask = 0, bloom_mask = 0; uint64_t use_bloom = 0;\n"
@@ -551,36 +741,8 @@ void Codegen::emit_join_structs() {
                  << "            size_t cap = 64; while (cap < est_rows + (est_rows >> 1) + 64) cap <<= 1;\n"
                  << "            buckets.assign(cap, Bucket{}); mask = cap - 1; row_ids.reserve(est_rows); next_node.reserve(est_rows);\n"
                  << "            if (enable_bloom) { size_t bw = 64; while (bw * 64 < est_rows * 12 + 1024) bw <<= 1; bloom.assign(bw, 0ULL); bloom_mask = bw - 1; }\n"
-                 << "        }\n"
-                 << "        inline void insert(const JoinKey_" << jid << "& k, uint64_t h, int32_t row_id) {\n"
-                 << "            if (use_bloom) { uint64_t w = (h >> 16) & bloom_mask; uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63)); bloom[w] |= m; }\n"
-                 << "            size_t idx = h & mask;\n"
-                 << "            while (true) {\n"
-                 << "                if (!buckets[idx].hash) {\n"
-                 << "                    int32_t node = static_cast<int32_t>(row_ids.size()); row_ids.push_back(row_id); next_node.push_back(-1);\n"
-                 << "                    buckets[idx].hash = h; buckets[idx].key = k; buckets[idx].head = node; return;\n"
-                 << "                }\n"
-                 << "                if (buckets[idx].hash == h && buckets[idx].key == k) {\n"
-                 << (dedup ? "                    return;\n"
-                           : "                    int32_t node = static_cast<int32_t>(row_ids.size()); row_ids.push_back(row_id); next_node.push_back(buckets[idx].head); buckets[idx].head = node; return;\n")
-                 << "                }\n"
-                 << "                idx = (idx + 1) & mask;\n"
-                 << "            }\n"
-                 << "        }\n"
-                 << "        inline int bloom_may_contain(uint64_t h) const {\n"
-                 << "            if (!use_bloom) return 1;\n"
-                 << "            uint64_t w = (h >> 16) & bloom_mask; uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63));\n"
-                 << "            return ((bloom[w] & m) == m) ? 1 : 0;\n"
-                 << "        }\n"
-                 << "        inline int32_t find_head_no_bloom(const JoinKey_" << jid << "& k, uint64_t h) const {\n"
-                 << "            size_t idx = h & mask;\n"
-                 << "            while (buckets[idx].hash) { if (buckets[idx].hash == h && buckets[idx].key == k) return buckets[idx].head; idx = (idx + 1) & mask; }\n"
-                 << "            return -1;\n"
-                 << "        }\n"
-                 << "        inline int32_t find_head(const JoinKey_" << jid << "& k, uint64_t h) const {\n"
-                 << "            if (!bloom_may_contain(h)) return -1;\n"
-                 << "            return find_head_no_bloom(k, h);\n"
                  << "        }\n";
+            emit_jht_methods("        ");
             if (inv_s) {
                 out_ << "        inline void mark_all(const JoinKey_" << jid << "& k, uint64_t h) const {\n"
                      << "            if (!bloom_may_contain(h)) return;\n"
@@ -596,7 +758,7 @@ void Codegen::emit_join_structs() {
                  << "};\n\n";
         } else {
             out_ << "struct JoinBuildTable_" << jid << " {\n"
-                 << "    struct Bucket { uint64_t hash = 0; JoinKey_" << jid << " key{}; int32_t head = -1; };\n"
+                 << "    " << bkt_decl << "\n"
                  << "    std::vector<Bucket> buckets; std::vector<int32_t> row_ids; std::vector<int32_t> next_node; std::vector<uint64_t> bloom;\n"
                  << "    size_t mask = 0, bloom_mask = 0; uint64_t use_bloom = 0;\n"
                  << "    void init(size_t est_rows, bool enable_bloom) {\n"
@@ -604,34 +766,9 @@ void Codegen::emit_join_structs() {
                  << "        size_t cap = 64; while (cap < est_rows * 2 + 64) cap <<= 1;\n"
                  << "        buckets.assign(cap, Bucket{}); mask = cap - 1; row_ids.reserve(est_rows); next_node.reserve(est_rows); use_bloom = enable_bloom ? 1ULL : 0ULL;\n"
                  << "        if (enable_bloom) { size_t bw = 64; while (bw * 64 < est_rows * 12 + 1024) bw <<= 1; bloom.assign(bw, 0ULL); bloom_mask = bw - 1; }\n"
-                 << "    }\n"
-                 << "    inline void insert(const JoinKey_" << jid << "& k, uint64_t h, int32_t row_id) {\n"
-                 << "        if (use_bloom) { uint64_t w = (h >> 16) & bloom_mask; uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63)); bloom[w] |= m; }\n"
-                 << "        size_t idx = h & mask;\n"
-                 << "        while (true) {\n"
-                 << "            if (!buckets[idx].hash) { int32_t node = static_cast<int32_t>(row_ids.size()); row_ids.push_back(row_id); next_node.push_back(-1); buckets[idx].hash = h; buckets[idx].key = k; buckets[idx].head = node; return; }\n"
-                 << "            if (buckets[idx].hash == h && buckets[idx].key == k) {\n"
-                 << (dedup ? "                return;\n"
-                           : "                int32_t node = static_cast<int32_t>(row_ids.size()); row_ids.push_back(row_id); next_node.push_back(buckets[idx].head); buckets[idx].head = node; return;\n")
-                 << "            }\n"
-                 << "            idx = (idx + 1) & mask;\n"
-                 << "        }\n"
-                 << "    }\n"
-                 << "    inline int bloom_may_contain(uint64_t h) const {\n"
-                 << "        if (!use_bloom) return 1;\n"
-                 << "        uint64_t w = (h >> 16) & bloom_mask; uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63));\n"
-                 << "        return ((bloom[w] & m) == m) ? 1 : 0;\n"
-                 << "    }\n"
-                 << "    inline int32_t find_head_no_bloom(const JoinKey_" << jid << "& k, uint64_t h) const {\n"
-                 << "        size_t idx = h & mask;\n"
-                 << "        while (buckets[idx].hash) { if (buckets[idx].hash == h && buckets[idx].key == k) return buckets[idx].head; idx = (idx + 1) & mask; }\n"
-                 << "        return -1;\n"
-                 << "    }\n"
-                 << "    inline int32_t find_head(const JoinKey_" << jid << "& k, uint64_t h) const {\n"
-                 << "        if (!bloom_may_contain(h)) return -1;\n"
-                 << "        return find_head_no_bloom(k, h);\n"
-                 << "    }\n"
-                 << "};\n\n";
+                 << "    }\n";
+            emit_jht_methods("    ");
+            out_ << "};\n\n";
         }
     }
 }
@@ -729,7 +866,8 @@ void Codegen::emit_join_builds() {
              << "                for (unsigned t = 0; t < bt; ++t) {\n"
              << "                    auto& vec = t_parts[static_cast<size_t>(t) * 64ULL + pid];\n"
              << "                    for (const auto& br : vec) pt.insert(br.k, br.h, br.row_id);\n"
-             << "                    std::vector<SemiTmp>().swap(vec);\n"
+             << (uses_spill_ ? "                    std::vector<SemiTmp>().swap(vec);\n"
+                             : "                    vec.clear();\n")
              << "                }\n"
              << "            }\n        };\n"
              << "        warp_parallel(bt, p2);\n"
@@ -737,9 +875,9 @@ void Codegen::emit_join_builds() {
              << "            int64_t rlo = (t_rows[1] * tid) / bt;\n"
              << "            int64_t rhi = (t_rows[1] * (tid + 1)) / bt;\n"
              << "            bool has_pk = false; JoinKey_0 prev_k{};\n"
-             << "            for (int64_t r_blk = rlo; r_blk < rhi; r_blk += 16) {\n"
-             << "                int64_t r_end = (r_blk + 16 < rhi) ? (r_blk + 16) : rhi;\n"
-             << "                JoinKey_0 _bk[16]; uint64_t _bh[16]; int _bn = 0;\n"
+             << "            for (int64_t r_blk = rlo; r_blk < rhi; r_blk += 64) {\n"
+             << "                int64_t r_end = (r_blk + 64 < rhi) ? (r_blk + 64) : rhi;\n"
+             << "                JoinKey_0 _bk[64]; uint64_t _bh[64]; int _bn = 0;\n"
              << "                for (int64_t r_row = r_blk; r_row < r_end; ++r_row) {\n";
         if (js.build_filter) {
             std::vector<std::string> bs;
@@ -770,7 +908,7 @@ void Codegen::emit_join_builds() {
              << "                    WARP_PREFETCH(&_pt.bloom[(h >> 16) & _pt.bloom_mask]);\n"
              << "                    _bk[_bn] = bk; _bh[_bn] = h; ++_bn;\n"
              << "                }\n"
-             << "                int _bm[16]; int _bmn = 0;\n"
+             << "                int _bm[64]; int _bmn = 0;\n"
              << "                for (int _q = 0; _q < _bn; ++_q) {\n"
              << "                    const auto& _pt = jht_0.parts[_bh[_q] >> 58];\n"
              << "                    if (!_pt.bloom_may_contain(_bh[_q])) continue;\n"
@@ -1057,13 +1195,30 @@ void Codegen::emit_join_builds() {
             auto bs_it = build_stream_lz4_cols_.find(slot);
             bool has_blz4 = (bs_it != build_stream_lz4_cols_.end() && !bs_it->second.empty());
             int64_t brg_sz = js.build_table ? js.build_table->row_group_size : 65536LL;
+            auto blz4_masks = has_blz4 ? collect_rg_like_masks(js.build_filter, slot, bs_it->second) : std::vector<RgLikeSpec>{};
             auto emit_blz4_decls = [&](const std::string& ind) {
                 if (!has_blz4) return;
                 for (int32_t ci : bs_it->second) out_ << ind << "StrLz4Rg s" << slot << "_c" << ci << "_rg;\n";
+                for (const auto& sp : blz4_masks) out_ << ind << "std::vector<uint8_t> " << sp.var_name << "_v;\n";
             };
             auto emit_blz4_decode = [&](const std::string& ind) {
                 if (!has_blz4) return;
                 for (int32_t ci : bs_it->second) out_ << ind << "s" << slot << "_c" << ci << "_rg.decode_rg(s" << slot << "_c" << ci << "_raw, static_cast<int32_t>(_bg), static_cast<size_t>(b_hi - b_lo));\n";
+                for (const auto& sp : blz4_masks) {
+                    out_ << ind << "s" << sp.slot << "_c" << sp.col_index << "_rg.build_contains_mask(" << sp.var_name << "_v, \""
+                         << cpp_escape(sp.s1) << "\", " << sp.s1.size() << "U, ";
+                    if (sp.s2.empty()) out_ << "nullptr, 0U";
+                    else out_ << "\"" << cpp_escape(sp.s2) << "\", " << sp.s2.size() << "U";
+                    out_ << ");\n"
+                         << ind << "const uint8_t* __restrict " << sp.var_name << " = " << sp.var_name << "_v.data();\n";
+                }
+            };
+            auto bind_blz4_masks = [&]() {
+                rg_like_masks_.clear();
+                for (const auto& sp : blz4_masks) {
+                    std::string mkey = std::to_string(sp.slot) + ":" + std::to_string(sp.col_index) + ":" + sp.s1 + "\x1f" + sp.s2;
+                    rg_like_masks_[mkey] = sp.var_name;
+                }
             };
             if (is_unfiltered_identity_pj(js)) {
                 out_ << "    PerfectJoinTable_" << jid << " jht_" << jid << ";\n";
@@ -1080,6 +1235,7 @@ void Codegen::emit_join_builds() {
                 out_ << "            auto p1 = [&](unsigned tid) {\n"
                      << "                t_bits[tid].assign(kNWords, 0ULL);\n"
                      << "                uint64_t* __restrict lbp = t_bits[tid].data();\n";
+                emit_hoist_worker_ptrs("                ", false, slot);
                 emit_blz4_decls("                ");
                 if (has_blz4) {
                     out_ << "                for (;;) {\n                    int64_t _bg = next_brg.fetch_add(1, std::memory_order_relaxed);\n                    if (_bg >= n_brg) break;\n                    int64_t b_lo = _bg * " << brg_sz << "LL;\n                    int64_t b_hi = std::min<int64_t>(" << rc_var << ", b_lo + " << brg_sz << "LL);\n";
@@ -1090,8 +1246,10 @@ void Codegen::emit_join_builds() {
                 }
                 std::string ind = has_blz4 ? "                        " : "                    ";
                 if (js.build_filter) {
+                    bind_blz4_masks();
                     std::vector<std::string> bs;
                     auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                    rg_like_masks_.clear();
                     for (const auto& s : bs) out_ << ind << s << "\n";
                     out_ << ind << "if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
                 }
@@ -1125,6 +1283,7 @@ void Codegen::emit_join_builds() {
                 if (has_blz4) out_ << "            int64_t n_brg = (" << rc_var << " + " << brg_sz << "LL - 1) / " << brg_sz << "LL;\n            std::atomic<int64_t> next_brg{0};\n";
                 out_ << "            auto p1 = [&](unsigned tid) {\n"
                      << "                uint64_t cur_w = ~0ULL, cur_m = 0ULL;\n";
+                emit_hoist_worker_ptrs("                ", false, slot);
                 emit_blz4_decls("                ");
                 if (has_blz4) {
                     out_ << "                (void)tid;\n                for (;;) {\n                    int64_t _bg = next_brg.fetch_add(1, std::memory_order_relaxed);\n                    if (_bg >= n_brg) break;\n                    int64_t b_lo = _bg * " << brg_sz << "LL;\n                    int64_t b_hi = std::min<int64_t>(" << rc_var << ", b_lo + " << brg_sz << "LL);\n";
@@ -1134,8 +1293,10 @@ void Codegen::emit_join_builds() {
                     out_ << "                int64_t rlo = (" << rc_var << " * tid) / bt;\n                int64_t rhi = (" << rc_var << " * (tid + 1)) / bt;\n                for (int64_t r_row = rlo; r_row < rhi; ++r_row) {\n";
                 }
                 if (js.build_filter) {
+                    bind_blz4_masks();
                     std::vector<std::string> bs;
                     auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                    rg_like_masks_.clear();
                     for (const auto& s : bs) out_ << ind << s << "\n";
                     out_ << ind << "if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
                 }
@@ -1166,6 +1327,7 @@ void Codegen::emit_join_builds() {
                      << "        uint64_t* __restrict bp = jht_" << jid << ".bits.data();\n";
                 if (has_blz4) out_ << "        int64_t n_brg = (" << rc_var << " + " << brg_sz << "LL - 1) / " << brg_sz << "LL;\n        std::atomic<int64_t> next_brg{0};\n";
                 out_ << "        auto p1 = [&](unsigned tid) {\n";
+                emit_hoist_worker_ptrs("            ", false, slot);
                 emit_blz4_decls("            ");
                 if (has_blz4) {
                     out_ << "            (void)tid;\n            for (;;) {\n                int64_t _bg = next_brg.fetch_add(1, std::memory_order_relaxed);\n                if (_bg >= n_brg) break;\n                int64_t b_lo = _bg * " << brg_sz << "LL;\n                int64_t b_hi = std::min<int64_t>(" << rc_var << ", b_lo + " << brg_sz << "LL);\n";
@@ -1188,8 +1350,10 @@ void Codegen::emit_join_builds() {
                 }
                 std::string ind = has_blz4 ? "                        " : "                    ";
                 if (js.build_filter) {
+                    bind_blz4_masks();
                     std::vector<std::string> bs;
                     auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                    rg_like_masks_.clear();
                     for (const auto& s : bs) out_ << ind << s << "\n";
                     out_ << ind << "if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
                 }
@@ -1213,6 +1377,7 @@ void Codegen::emit_join_builds() {
                 }
                 if (has_blz4) out_ << "        int64_t n_brg = (" << rc_var << " + " << brg_sz << "LL - 1) / " << brg_sz << "LL;\n        std::atomic<int64_t> next_brg{0};\n";
                 out_ << "        auto p1 = [&](unsigned tid) {\n";
+                emit_hoist_worker_ptrs("            ", false, slot);
                 if (ubits) out_ << "            uint64_t cur_w = ~0ULL, cur_m = 0ULL;\n";
                 emit_blz4_decls("            ");
                 if (has_blz4) {
@@ -1224,8 +1389,10 @@ void Codegen::emit_join_builds() {
                 }
                 std::string ind = has_blz4 ? "                    " : "                ";
                 if (js.build_filter) {
+                    bind_blz4_masks();
                     std::vector<std::string> bs;
                     auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                    rg_like_masks_.clear();
                     for (const auto& s : bs) out_ << ind << s << "\n";
                     out_ << ind << "if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
                 }
@@ -1261,6 +1428,7 @@ void Codegen::emit_join_builds() {
                 if (has_blz4) out_ << "        int64_t n_brg = (" << rc_var << " + " << brg_sz << "LL - 1) / " << brg_sz << "LL;\n        std::atomic<int64_t> next_brg{0};\n";
                 out_ << "        auto p1 = [&](unsigned tid) {\n"
                      << "            auto* lp = t_parts.data() + static_cast<size_t>(tid) * kNSlices;\n";
+                emit_hoist_worker_ptrs("            ", false, slot);
                 emit_blz4_decls("            ");
                 if (has_blz4) {
                     out_ << "            for (;;) {\n                int64_t _bg = next_brg.fetch_add(1, std::memory_order_relaxed);\n                if (_bg >= n_brg) break;\n                int64_t b_lo = _bg * " << brg_sz << "LL;\n                int64_t b_hi = std::min<int64_t>(" << rc_var << ", b_lo + " << brg_sz << "LL);\n";
@@ -1273,8 +1441,10 @@ void Codegen::emit_join_builds() {
                 }
                 std::string ind = has_blz4 ? "                    " : "                ";
                 if (js.build_filter) {
+                    bind_blz4_masks();
                     std::vector<std::string> bs;
                     auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                    rg_like_masks_.clear();
                     for (const auto& s : bs) out_ << ind << s << "\n";
                     out_ << ind << "if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
                 }
@@ -1323,7 +1493,8 @@ void Codegen::emit_join_builds() {
                      << "                for (unsigned t = 0; t < bt; ++t) {\n"
                      << "                    auto& vec = t_parts[static_cast<size_t>(t) * kNSlices + sid];\n"
                      << "                    for (const auto& br : vec) rp[cnt[br.u - u_lo]++] = br.row_id;\n"
-                     << "                    std::vector<PjTmp_" << jid << ">().swap(vec);\n"
+                     << (uses_spill_ ? "                    std::vector<PjTmp_" + jid + ">().swap(vec);\n"
+                                     : "                    vec.clear();\n")
                      << "                }\n"
                      << "            }\n        };\n"
                      << "        warp_parallel(kNSlices <= 1 ? 1U : bt, p2);\n"
@@ -1338,6 +1509,14 @@ void Codegen::emit_join_builds() {
         auto bs_it = build_stream_lz4_cols_.find(slot);
         bool has_blz4 = (bs_it != build_stream_lz4_cols_.end() && !bs_it->second.empty());
         int64_t brg_sz = js.build_table ? js.build_table->row_group_size : 65536LL;
+        auto blz4_masks = has_blz4 ? collect_rg_like_masks(js.build_filter, slot, bs_it->second) : std::vector<RgLikeSpec>{};
+        auto bind_blz4_masks = [&]() {
+            rg_like_masks_.clear();
+            for (const auto& sp : blz4_masks) {
+                std::string mkey = std::to_string(sp.slot) + ":" + std::to_string(sp.col_index) + ":" + sp.s1 + "\x1f" + sp.s2;
+                rg_like_masks_[mkey] = sp.var_name;
+            }
+        };
         if (is_parallel_join_build(js)) {
             out_ << "    {\n"
                  << "        struct BuildTmp_" << jid << " { uint64_t h; JoinKey_" << jid << " k; int32_t row_id; };\n"
@@ -1346,10 +1525,20 @@ void Codegen::emit_join_builds() {
             if (has_blz4) out_ << "        int64_t n_brg = (" << rc_var << " + " << brg_sz << "LL - 1) / " << brg_sz << "LL;\n        std::atomic<int64_t> next_brg{0};\n";
             out_ << "        auto p1 = [&](unsigned tid) {\n"
                  << "            auto* lp = t_parts.data() + static_cast<size_t>(tid) * 64ULL;\n";
+            emit_hoist_worker_ptrs("            ", false, slot);
             if (has_blz4) {
                 for (int32_t ci : bs_it->second) out_ << "            StrLz4Rg s" << slot << "_c" << ci << "_rg;\n";
+                for (const auto& sp : blz4_masks) out_ << "            std::vector<uint8_t> " << sp.var_name << "_v;\n";
                 out_ << "            for (;;) {\n                int64_t _bg = next_brg.fetch_add(1, std::memory_order_relaxed);\n                if (_bg >= n_brg) break;\n                int64_t b_lo = _bg * " << brg_sz << "LL;\n                int64_t b_hi = std::min<int64_t>(" << rc_var << ", b_lo + " << brg_sz << "LL);\n";
                 for (int32_t ci : bs_it->second) out_ << "                s" << slot << "_c" << ci << "_rg.decode_rg(s" << slot << "_c" << ci << "_raw, static_cast<int32_t>(_bg), static_cast<size_t>(b_hi - b_lo));\n";
+                for (const auto& sp : blz4_masks) {
+                    out_ << "                s" << sp.slot << "_c" << sp.col_index << "_rg.build_contains_mask(" << sp.var_name << "_v, \""
+                         << cpp_escape(sp.s1) << "\", " << sp.s1.size() << "U, ";
+                    if (sp.s2.empty()) out_ << "nullptr, 0U";
+                    else out_ << "\"" << cpp_escape(sp.s2) << "\", " << sp.s2.size() << "U";
+                    out_ << ");\n"
+                         << "                const uint8_t* __restrict " << sp.var_name << " = " << sp.var_name << "_v.data();\n";
+                }
                 out_ << "                for (int64_t r_row = b_lo; r_row < b_hi; ++r_row) {\n";
             } else {
                 out_ << "            int64_t rlo = (" << rc_var << " * tid) / bt;\n"
@@ -1364,8 +1553,10 @@ void Codegen::emit_join_builds() {
             }
             std::string ind = has_blz4 ? "                    " : "                ";
             if (js.build_filter) {
+                bind_blz4_masks();
                 std::vector<std::string> bs;
                 auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                rg_like_masks_.clear();
                 for (const auto& s : bs) out_ << ind << s << "\n";
                 out_ << ind << "if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
             }
@@ -1401,7 +1592,8 @@ void Codegen::emit_join_builds() {
                  << "                for (unsigned t = 0; t < bt; ++t) {\n"
                  << "                    auto& vec = t_parts[static_cast<size_t>(t) * 64ULL + pid];\n"
                  << "                    for (const auto& br : vec) pt.insert(br.k, br.h, br.row_id);\n"
-                 << "                    std::vector<BuildTmp_" << jid << ">().swap(vec);\n"
+                 << (uses_spill_ ? "                    std::vector<BuildTmp_" + jid + ">().swap(vec);\n"
+                                 : "                    vec.clear();\n")
                  << "                }\n"
                  << "            }\n"
                  << "        };\n"
@@ -1413,17 +1605,28 @@ void Codegen::emit_join_builds() {
             out_ << "    bsurv_" << jid << ".reserve(static_cast<size_t>(" << rc_var << " > 1024 ? " << rc_var << " / 4 : " << rc_var << "));\n";
             if (has_blz4) {
                 for (int32_t ci : bs_it->second) out_ << "    StrLz4Rg s" << slot << "_c" << ci << "_rg;\n";
+                for (const auto& sp : blz4_masks) out_ << "    std::vector<uint8_t> " << sp.var_name << "_v;\n";
                 out_ << "    for (int64_t _bg = 0; _bg * " << brg_sz << "LL < " << rc_var << "; ++_bg) {\n"
                      << "        int64_t b_lo = _bg * " << brg_sz << "LL; int64_t b_hi = std::min<int64_t>(" << rc_var << ", b_lo + " << brg_sz << "LL);\n";
                 for (int32_t ci : bs_it->second) out_ << "        s" << slot << "_c" << ci << "_rg.decode_rg(s" << slot << "_c" << ci << "_raw, static_cast<int32_t>(_bg), static_cast<size_t>(b_hi - b_lo));\n";
+                for (const auto& sp : blz4_masks) {
+                    out_ << "        s" << sp.slot << "_c" << sp.col_index << "_rg.build_contains_mask(" << sp.var_name << "_v, \""
+                         << cpp_escape(sp.s1) << "\", " << sp.s1.size() << "U, ";
+                    if (sp.s2.empty()) out_ << "nullptr, 0U";
+                    else out_ << "\"" << cpp_escape(sp.s2) << "\", " << sp.s2.size() << "U";
+                    out_ << ");\n"
+                         << "        const uint8_t* __restrict " << sp.var_name << " = " << sp.var_name << "_v.data();\n";
+                }
                 out_ << "        for (int64_t r_row = b_lo; r_row < b_hi; ++r_row) {\n";
             } else {
                 out_ << "    for (int64_t r_row = 0; r_row < " << rc_var << "; ++r_row) {\n";
             }
             std::string ind = has_blz4 ? "            " : "        ";
             if (js.build_filter) {
+                bind_blz4_masks();
                 std::vector<std::string> bs;
                 auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                rg_like_masks_.clear();
                 for (const auto& s : bs) out_ << ind << s << "\n";
                 out_ << ind << "if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
             }
@@ -1491,8 +1694,9 @@ void Codegen::emit_late_build_probe_collect() {
          << "        std::vector<std::vector<LateRec>> t_parts(static_cast<size_t>(bt) * 64ULL);\n"
          << "        std::atomic<size_t> lb_next_rg{0};\n"
          << "        auto lb_p1 = [&](unsigned tid) {\n"
-         << "            auto* lp = t_parts.data() + static_cast<size_t>(tid) * 64ULL;\n"
-         << "            for (size_t p = 0; p < 64ULL; ++p) lp[p].reserve(256);\n"
+         << "            auto* lp = t_parts.data() + static_cast<size_t>(tid) * 64ULL;\n";
+    emit_hoist_worker_ptrs("            ", true);
+    out_ << "            for (size_t p = 0; p < 64ULL; ++p) lp[p].reserve(256);\n"
          << "            for (;;) {\n"
          << "                size_t pos = lb_next_rg.fetch_add(1, std::memory_order_relaxed);\n"
          << "                if (pos >= active_rgs.size()) break;\n"
@@ -1504,7 +1708,7 @@ void Codegen::emit_late_build_probe_collect() {
         std::vector<std::string> cbody;
         auto [lkv, _] = emit_expr(ljs.probe_keys[0], cbody);
         cbody.push_back(ktype + " _lk = static_cast<" + ktype + ">(" + lkv + ");");
-        cbody.push_back("uint64_t _lh = warp_mix64(static_cast<uint64_t>(_lk)); if (!_lh) _lh = 1ULL;");
+        cbody.push_back("uint64_t _lh = warp_mix_i64(static_cast<uint64_t>(_lk));");
         std::string tup = "{_lk";
         for (int32_t s : pslots) {
             if (s == 0) tup += ", static_cast<int32_t>(i)";
@@ -1537,7 +1741,8 @@ void Codegen::emit_late_build_probe_collect() {
          << "                for (unsigned t = 0; t < bt; ++t) {\n"
          << "                    auto& vec = t_parts[static_cast<size_t>(t) * 64ULL + pid];\n"
          << "                    for (const auto& rec : vec) pt.insert(rec.t, rec.h);\n"
-         << "                    std::vector<LateRec>().swap(vec);\n"
+         << (uses_spill_ ? "                    std::vector<LateRec>().swap(vec);\n"
+                         : "                    vec.clear();\n")
          << "                }\n"
          << "            }\n"
          << "        };\n"
@@ -1554,8 +1759,9 @@ void Codegen::emit_witness_pipeline_build() {
          << "        std::vector<std::vector<WitnessCandRow>> cand_vecs(nthreads);\n"
          << "        std::atomic<size_t> w_next_rg{0};\n"
          << "        auto w_p1 = [&](unsigned tid) {\n"
-         << "            auto& cv = cand_vecs[tid];\n"
-         << "            cv.reserve(4096);\n"
+         << "            auto& cv = cand_vecs[tid];\n";
+    emit_hoist_worker_ptrs("            ", true);
+    out_ << "            cv.reserve(4096);\n"
          << "            for (;;) {\n"
          << "                size_t pos = w_next_rg.fetch_add(1, std::memory_order_relaxed);\n"
          << "                if (pos >= active_rgs.size()) break;\n"
@@ -1591,7 +1797,7 @@ void Codegen::emit_witness_pipeline_build() {
          << "            auto w_k1 = [&](unsigned tid) {\n"
          << "                auto* lp = kparts.data() + static_cast<size_t>(tid) * 64ULL;\n"
          << "                for (const auto& cr : cand_vecs[tid]) {\n"
-         << "                    uint64_t h = warp_mix64(static_cast<uint64_t>(cr.ckey)); if (!h) h = 1ULL;\n"
+         << "                    uint64_t h = warp_mix_i64(static_cast<uint64_t>(cr.ckey));\n"
          << "                    lp[h >> 58].push_back({h, cr.ckey});\n"
          << "                }\n"
          << "            };\n"
@@ -1608,24 +1814,27 @@ void Codegen::emit_witness_pipeline_build() {
          << "                    for (unsigned t = 0; t < nthreads; ++t) {\n"
          << "                        auto& vec = kparts[static_cast<size_t>(t) * 64ULL + pid];\n"
          << "                        for (const auto& kr : vec) pt.insert_key(kr.k, kr.h);\n"
-         << "                        std::vector<WKeyRec>().swap(vec);\n"
+         << (uses_spill_ ? "                        std::vector<WKeyRec>().swap(vec);\n"
+                         : "                        vec.clear();\n")
          << "                    }\n"
          << "                }\n"
          << "            };\n"
          << "            warp_parallel(nthreads, w_k2);\n";
 
-    // Pass 2: Parallel 16-row WARP_PREFETCH scan of each count_inner_join (e.g. orders('F') in Q21)
+    // Pass 2: Parallel 64-row WARP_PREFETCH scan of each count_inner_join (e.g. orders('F') in Q21)
     for (size_t ci = 0; ci < nc; ++ci) {
         int32_t j_idx = p_.witness.count_inner_joins[ci];
         const auto& js = p_.joins[static_cast<size_t>(j_idx)];
         int32_t slot = js.table_slot;
+        bool ci_uniq = witness_ci_is_unique(ci);
         out_ << "            {\n"
-             << "                auto w_ci = [&](unsigned tid) {\n"
-             << "                    int64_t rlo = (t_rows[" << slot << "] * tid) / nthreads;\n"
+             << "                auto w_ci = [&](unsigned tid) {\n";
+        emit_hoist_worker_ptrs("                    ", false, slot);
+        out_ << "                    int64_t rlo = (t_rows[" << slot << "] * tid) / nthreads;\n"
              << "                    int64_t rhi = (t_rows[" << slot << "] * (tid + 1)) / nthreads;\n"
-             << "                    for (int64_t r_blk = rlo; r_blk < rhi; r_blk += 16) {\n"
-             << "                        int64_t r_end = (r_blk + 16 < rhi) ? (r_blk + 16) : rhi;\n"
-             << "                        int64_t _bk[16]; uint64_t _bh[16]; int _bn = 0;\n"
+             << "                    for (int64_t r_blk = rlo; r_blk < rhi; r_blk += 64) {\n"
+             << "                        int64_t r_end = (r_blk + 64 < rhi) ? (r_blk + 64) : rhi;\n"
+             << "                        int64_t _bk[64]; uint64_t _bh[64]; int _bn = 0;\n"
              << "                        for (int64_t r_row = r_blk; r_row < r_end; ++r_row) {\n";
         if (js.build_filter) {
             std::vector<std::string> bs;
@@ -1639,13 +1848,13 @@ void Codegen::emit_witness_pipeline_build() {
             for (const auto& s : ks) out_ << "                            " << s << "\n";
             if (kok != "true") out_ << "                            if (!(" << kok << ")) continue;\n";
             out_ << "                            int64_t k = static_cast<int64_t>(" << kv << ");\n"
-                 << "                            uint64_t h = warp_mix64(static_cast<uint64_t>(k)); if (!h) h = 1ULL;\n"
+                 << "                            uint64_t h = warp_mix_i64(static_cast<uint64_t>(k));\n"
                  << "                            const auto& _pt = wmap.parts[h >> 58];\n"
                  << "                            WARP_PREFETCH(&_pt.bloom[(h >> 16) & _pt.bloom_mask]);\n"
                  << "                            _bk[_bn] = k; _bh[_bn] = h; ++_bn;\n";
         }
         out_ << "                        }\n"
-             << "                        int _bm[16]; int _bmn = 0;\n"
+             << "                        int _bm[64]; int _bmn = 0;\n"
              << "                        for (int _q = 0; _q < _bn; ++_q) {\n"
              << "                            const auto& _pt = wmap.parts[_bh[_q] >> 58];\n"
              << "                            if (!_pt.bloom_may(_bh[_q])) continue;\n"
@@ -1656,7 +1865,8 @@ void Codegen::emit_witness_pipeline_build() {
              << "                            int _q = _bm[_qi];\n"
              << "                            const auto& _pt = wmap.parts[_bh[_q] >> 58];\n"
              << "                            auto* _e = _pt.find_no_bloom(_bk[_q], _bh[_q]);\n"
-             << "                            if (_e) _e->icnt_" << ci << ".fetch_add(1U, std::memory_order_relaxed);\n"
+             << (ci_uniq ? ("                            if (_e) _e->icnt_" + std::to_string(ci) + " = 1;\n")
+                         : ("                            if (_e) _e->icnt_" + std::to_string(ci) + ".fetch_add(1U, std::memory_order_relaxed);\n"))
              << "                        }\n"
              << "                    }\n"
              << "                };\n"
@@ -1674,7 +1884,8 @@ void Codegen::emit_witness_pipeline_build() {
                 const auto& gjs = p_.joins[static_cast<size_t>(p_.witness.checks[grp[0]].join_idx)];
                 if (gjs.build_table->path == js.build_table->path &&
                     gjs.build_keys[0]->kind == ExprIR::Kind::ColRef &&
-                    gjs.build_keys[0]->col_index == js.build_keys[0]->col_index) {
+                    gjs.build_keys[0]->col_index == js.build_keys[0]->col_index &&
+                    witness_check_is_sorted(grp[0]) == witness_check_is_sorted(w)) {
                     grp.push_back(w);
                     placed = true;
                     break;
@@ -1688,35 +1899,42 @@ void Codegen::emit_witness_pipeline_build() {
         const auto& grp = groups[gi];
         const auto& lead_js = p_.joins[static_cast<size_t>(p_.witness.checks[grp[0]].join_idx)];
         int32_t lead_slot = lead_js.table_slot;
-        bool sorted_run_scan = false;
-        if (lead_js.build_keys[0]->kind == ExprIR::Kind::ColRef && !lead_js.build_keys[0]->nullable &&
-            lead_js.build_table && !(grp.size() == 1 && lead_js.build_filter)) {
-            int32_t kci = lead_js.build_keys[0]->col_index;
-            if (kci >= 0 && static_cast<size_t>(kci) < lead_js.build_table->columns.size() &&
-                lead_js.build_table->columns[static_cast<size_t>(kci)].is_sorted) {
-                sorted_run_scan = true;
-            }
-        }
+        bool sorted_run_scan = witness_check_is_sorted(grp[0]);
         if (sorted_run_scan) {
-            std::string kexpr_r = emit_col_load_expr(lead_slot, lead_js.build_keys[0]->col_index, "r_cur");
+            int32_t kci = lead_js.build_keys[0]->col_index;
+            std::string kexpr_r = emit_col_load_expr(lead_slot, kci, "r_cur");
+            std::string kexpr_lo = emit_col_load_expr(lead_slot, kci, "rlo");
+            std::string kexpr_lo_m1 = emit_col_load_expr(lead_slot, kci, "rlo - 1");
+            std::string kexpr_hi = emit_col_load_expr(lead_slot, kci, "rhi");
+            std::string kexpr_hi_m1 = emit_col_load_expr(lead_slot, kci, "rhi - 1");
             out_ << "            {\n"
-                 << "                auto w_sc_" << gi << " = [&](unsigned tid) {\n"
-                 << "                    int64_t rlo = (t_rows[" << lead_slot << "] * tid) / nthreads;\n"
-                 << "                    int64_t rhi = (t_rows[" << lead_slot << "] * (tid + 1)) / nthreads;\n"
+                 << "                auto w_sc_" << gi << " = [&](unsigned tid) {\n";
+            emit_hoist_worker_ptrs("                    ", false);
+            out_ << "                    int64_t _wn = t_rows[" << lead_slot << "];\n"
+                 << "                    int64_t rlo = (_wn * tid) / nthreads;\n"
+                 << "                    int64_t rhi = (_wn * (tid + 1)) / nthreads;\n"
+                 << "                    if (tid > 0U && rlo > 0 && rlo < _wn) {\n"
+                 << "                        int64_t _pk = static_cast<int64_t>(" << kexpr_lo_m1 << ");\n"
+                 << "                        while (rlo < _wn && static_cast<int64_t>(" << kexpr_lo << ") == _pk) ++rlo;\n"
+                 << "                    }\n"
+                 << "                    if (tid + 1U < nthreads && rhi > 0 && rhi < _wn) {\n"
+                 << "                        int64_t _pk = static_cast<int64_t>(" << kexpr_hi_m1 << ");\n"
+                 << "                        while (rhi < _wn && static_cast<int64_t>(" << kexpr_hi << ") == _pk) ++rhi;\n"
+                 << "                    }\n"
                  << "                    int64_t r_cur = rlo;\n"
                  << "                    while (r_cur < rhi) {\n"
-                 << "                        int64_t _rs[16], _re[16], _bk[16]; uint64_t _bh[16]; int _bn = 0;\n"
-                 << "                        while (r_cur < rhi && _bn < 16) {\n"
+                 << "                        int64_t _rs[64], _re[64], _bk[64]; uint64_t _bh[64]; int _bn = 0;\n"
+                 << "                        while (r_cur < rhi && _bn < 64) {\n"
                  << "                            int64_t r_start = r_cur;\n"
                  << "                            int64_t k = static_cast<int64_t>(" << kexpr_r << ");\n"
                  << "                            ++r_cur;\n"
                  << "                            while (r_cur < rhi && static_cast<int64_t>(" << kexpr_r << ") == k) ++r_cur;\n"
-                 << "                            uint64_t h = warp_mix64(static_cast<uint64_t>(k)); if (!h) h = 1ULL;\n"
+                 << "                            uint64_t h = warp_mix_i64(static_cast<uint64_t>(k));\n"
                  << "                            const auto& _pt = wmap.parts[h >> 58];\n"
                  << "                            WARP_PREFETCH(&_pt.bloom[(h >> 16) & _pt.bloom_mask]);\n"
                  << "                            _rs[_bn] = r_start; _re[_bn] = r_cur; _bk[_bn] = k; _bh[_bn] = h; ++_bn;\n"
                  << "                        }\n"
-                 << "                        int _bm[16]; int _bmn = 0;\n"
+                 << "                        int _bm[64]; int _bmn = 0;\n"
                  << "                        for (int _q = 0; _q < _bn; ++_q) {\n"
                  << "                            const auto& _pt = wmap.parts[_bh[_q] >> 58];\n"
                  << "                            if (!_pt.bloom_may(_bh[_q])) continue;\n"
@@ -1729,16 +1947,26 @@ void Codegen::emit_witness_pipeline_build() {
                  << "                            auto* _e = _pt.find_no_bloom(_bk[_q], _bh[_q]);\n"
                  << "                            if (!_e) continue;\n";
             for (size_t ci = 0; ci < nc; ++ci) {
-                out_ << "                            if (_e->icnt_" << ci << ".load(std::memory_order_relaxed) == 0U) continue;\n";
+                if (witness_ci_is_unique(ci)) {
+                    out_ << "                            if (!_e->icnt_" << ci << ") continue;\n";
+                } else {
+                    out_ << "                            if (_e->icnt_" << ci << ".load(std::memory_order_relaxed) == 0U) continue;\n";
+                }
             }
             for (size_t w : grp) {
-                out_ << "                            uint8_t _ls_" << w << " = 0; int64_t _lmn_" << w << " = INT64_MAX, _lmx_" << w << " = INT64_MIN;\n";
+                if (witness_val_fits_i32(w)) {
+                    out_ << "                            uint8_t _ls_" << w << " = 0; int32_t _lmn_" << w << " = INT32_MAX, _lmx_" << w << " = INT32_MIN;\n";
+                } else {
+                    out_ << "                            uint8_t _ls_" << w << " = 0; int64_t _lmn_" << w << " = INT64_MAX, _lmx_" << w << " = INT64_MIN;\n";
+                }
             }
             out_ << "                            for (int64_t r_row = _rs[_q]; r_row < _re[_q]; ++r_row) {\n";
             for (size_t w : grp) {
                 const auto& ws = p_.witness.checks[w];
                 const auto& wjs = p_.joins[static_cast<size_t>(ws.join_idx)];
                 int32_t wslot = wjs.table_slot;
+                bool i32w = witness_val_fits_i32(w);
+                std::string wct = i32w ? "int32_t" : "int64_t";
                 std::string ind_w = "                                ";
                 if (wjs.build_filter) {
                     std::vector<std::string> bs;
@@ -1752,7 +1980,7 @@ void Codegen::emit_witness_pipeline_build() {
                 auto [vv, vok] = emit_expr(ws.build_val, vs, "0", "st", "gk", "wr", nullptr, false, wslot, "r_row");
                 for (const auto& s : vs) out_ << ind_w << s << "\n";
                 (void)vok;
-                out_ << ind_w << "int64_t _wv_" << w << " = static_cast<int64_t>(" << vv << ");\n"
+                out_ << ind_w << wct << " _wv_" << w << " = static_cast<" << wct << ">(" << vv << ");\n"
                      << ind_w << "_ls_" << w << " = 1; if (_wv_" << w << " < _lmn_" << w << ") _lmn_" << w << " = _wv_" << w << "; if (_wv_" << w << " > _lmx_" << w << ") _lmx_" << w << " = _wv_" << w << ";\n";
                 if (wjs.build_filter) {
                     out_ << "                                    }\n                                }\n";
@@ -1761,9 +1989,7 @@ void Codegen::emit_witness_pipeline_build() {
             out_ << "                            }\n";
             for (size_t w : grp) {
                 out_ << "                            if (_ls_" << w << ") {\n"
-                     << "                                if (!_e->wseen_" << w << ".load(std::memory_order_relaxed)) _e->wseen_" << w << ".store(1U, std::memory_order_relaxed);\n"
-                     << "                                if (_lmn_" << w << " < _e->wmin_" << w << ".load(std::memory_order_relaxed)) WitnessCandMap::atomic_min(_e->wmin_" << w << ", _lmn_" << w << ");\n"
-                     << "                                if (_lmx_" << w << " > _e->wmax_" << w << ".load(std::memory_order_relaxed)) WitnessCandMap::atomic_max(_e->wmax_" << w << ", _lmx_" << w << ");\n"
+                     << "                                _e->wseen_" << w << " = 1; _e->wmin_" << w << " = _lmn_" << w << "; _e->wmax_" << w << " = _lmx_" << w << ";\n"
                      << "                            }\n";
             }
             out_ << "                        }\n"
@@ -1774,12 +2000,13 @@ void Codegen::emit_witness_pipeline_build() {
             continue;
         }
         out_ << "            {\n"
-             << "                auto w_sc_" << gi << " = [&](unsigned tid) {\n"
-             << "                    int64_t rlo = (t_rows[" << lead_slot << "] * tid) / nthreads;\n"
+             << "                auto w_sc_" << gi << " = [&](unsigned tid) {\n";
+        emit_hoist_worker_ptrs("                    ", false);
+        out_ << "                    int64_t rlo = (t_rows[" << lead_slot << "] * tid) / nthreads;\n"
              << "                    int64_t rhi = (t_rows[" << lead_slot << "] * (tid + 1)) / nthreads;\n"
-             << "                    for (int64_t r_blk = rlo; r_blk < rhi; r_blk += 16) {\n"
-             << "                        int64_t r_end = (r_blk + 16 < rhi) ? (r_blk + 16) : rhi;\n"
-             << "                        int64_t _br[16]; int64_t _bk[16]; uint64_t _bh[16]; int _bn = 0;\n"
+             << "                    for (int64_t r_blk = rlo; r_blk < rhi; r_blk += 64) {\n"
+             << "                        int64_t r_end = (r_blk + 64 < rhi) ? (r_blk + 64) : rhi;\n"
+             << "                        int64_t _br[64]; int64_t _bk[64]; uint64_t _bh[64]; int _bn = 0;\n"
              << "                        for (int64_t r_row = r_blk; r_row < r_end; ++r_row) {\n";
         if (grp.size() == 1 && lead_js.build_filter) {
             std::vector<std::string> bs;
@@ -1793,13 +2020,13 @@ void Codegen::emit_witness_pipeline_build() {
             for (const auto& s : ks) out_ << "                            " << s << "\n";
             if (kok != "true") out_ << "                            if (!(" << kok << ")) continue;\n";
             out_ << "                            int64_t k = static_cast<int64_t>(" << kv << ");\n"
-                 << "                            uint64_t h = warp_mix64(static_cast<uint64_t>(k)); if (!h) h = 1ULL;\n"
+                 << "                            uint64_t h = warp_mix_i64(static_cast<uint64_t>(k));\n"
                  << "                            const auto& _pt = wmap.parts[h >> 58];\n"
                  << "                            WARP_PREFETCH(&_pt.bloom[(h >> 16) & _pt.bloom_mask]);\n"
                  << "                            _br[_bn] = r_row; _bk[_bn] = k; _bh[_bn] = h; ++_bn;\n";
         }
         out_ << "                        }\n"
-             << "                        int _bm[16]; int _bmn = 0;\n"
+             << "                        int _bm[64]; int _bmn = 0;\n"
              << "                        for (int _q = 0; _q < _bn; ++_q) {\n"
              << "                            const auto& _pt = wmap.parts[_bh[_q] >> 58];\n"
              << "                            if (!_pt.bloom_may(_bh[_q])) continue;\n"
@@ -1848,19 +2075,30 @@ void Codegen::emit_witness_pipeline_build() {
     out_ << "            auto w_f = [&](unsigned tid) {\n"
          << "                auto& outv = witness_surv_t[tid];\n"
          << "                for (const auto& cr : cand_vecs[tid]) {\n"
-         << "                    uint64_t h = warp_mix64(static_cast<uint64_t>(cr.ckey)); if (!h) h = 1ULL;\n"
+         << "                    uint64_t h = warp_mix_i64(static_cast<uint64_t>(cr.ckey));\n"
          << "                    const auto* _e = wmap.parts[h >> 58].find_no_bloom(cr.ckey, h);\n"
          << "                    if (!_e) continue;\n"
          << "                    uint64_t mult = 1ULL;\n";
     for (size_t ci = 0; ci < nc; ++ci) {
-        out_ << "                    { uint32_t _c = _e->icnt_" << ci << ".load(std::memory_order_relaxed); if (_c == 0U) continue; mult *= _c; }\n";
+        if (witness_ci_is_unique(ci)) {
+            out_ << "                    if (!_e->icnt_" << ci << ") continue;\n";
+        } else {
+            out_ << "                    { uint32_t _c = _e->icnt_" << ci << ".load(std::memory_order_relaxed); if (_c == 0U) continue; mult *= _c; }\n";
+        }
     }
     for (size_t w = 0; w < nw; ++w) {
         const auto& ws = p_.witness.checks[w];
-        out_ << "                    { bool _has_other = (_e->wseen_" << w << ".load(std::memory_order_relaxed) != 0U) && "
-             << "(_e->wmin_" << w << ".load(std::memory_order_relaxed) != cr.pv_" << w
-             << " || _e->wmax_" << w << ".load(std::memory_order_relaxed) != cr.pv_" << w << ");\n"
-             << "                      if (" << (ws.is_anti ? "_has_other" : "!_has_other") << ") continue; }\n";
+        if (witness_check_is_sorted(w)) {
+            out_ << "                    { bool _has_other = (_e->wseen_" << w << " != 0) && "
+                 << "(static_cast<int64_t>(_e->wmin_" << w << ") != cr.pv_" << w
+                 << " || static_cast<int64_t>(_e->wmax_" << w << ") != cr.pv_" << w << ");\n"
+                 << "                      if (" << (ws.is_anti ? "_has_other" : "!_has_other") << ") continue; }\n";
+        } else {
+            out_ << "                    { bool _has_other = (_e->wseen_" << w << ".load(std::memory_order_relaxed) != 0U) && "
+                 << "(_e->wmin_" << w << ".load(std::memory_order_relaxed) != cr.pv_" << w
+                 << " || _e->wmax_" << w << ".load(std::memory_order_relaxed) != cr.pv_" << w << ");\n"
+                 << "                      if (" << (ws.is_anti ? "_has_other" : "!_has_other") << ") continue; }\n";
+        }
     }
     if (p_.post_join_filter) {
         out_ << "                    [[maybe_unused]] int64_t i = cr.r0;\n";
@@ -2008,9 +2246,10 @@ void Codegen::emit_join_level(size_t j, const std::vector<std::string>& leaf_bod
             for (const auto& s : pf) out_ << ind << s << "\n";
             auto [kv, _2] = emit_expr(js.probe_keys[0], ks, "i", "st", "gk", "wr", nullptr, true);
             for (const auto& s : ks) out_ << ind << s << "\n";
+            out_ << ind << "if ((" << pv << ") == 0) continue;\n";
             out_ << ind << "uint64_t _pu0 = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_0);\n";
-            if (js.join_type == "SEMI") out_ << ind << "if (!(int((" << pv << ") != 0) & jht_0.bit_contains(_pu0))) continue;\n";
-            else out_ << ind << "if (!(int((" << pv << ") != 0) & (1 - jht_0.bit_contains(_pu0)))) continue;\n";
+            if (js.join_type == "SEMI") out_ << ind << "if (!jht_0.bit_contains(_pu0)) continue;\n";
+            else out_ << ind << "if (jht_0.bit_contains(_pu0)) continue;\n";
         } else {
             std::vector<std::string> ks;
             auto [kv, kok] = emit_expr(js.probe_keys[0], ks);
@@ -2087,8 +2326,9 @@ void Codegen::emit_join_level(size_t j, const std::vector<std::string>& leaf_bod
             for (const auto& s : pf) out_ << ind << s << "\n";
             auto [kv, _2] = emit_expr(js.probe_keys[0], ks, "i", "st", "gk", "wr", nullptr, true);
             for (const auto& s : ks) out_ << ind << s << "\n";
+            out_ << ind << "if ((" << pv << ") == 0) continue;\n";
             out_ << ind << "uint64_t _pu0 = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_0);\n";
-            out_ << ind << "if (!(int((" << pv << ") != 0) & jht_0.bit_contains(_pu0))) continue;\n";
+            out_ << ind << "if (!jht_0.bit_contains(_pu0)) continue;\n";
             out_ << ind << "uint32_t _jlo_0 = jht_0.offsets[_pu0], _jhi_0 = jht_0.offsets[_pu0 + 1];\n";
         } else {
             std::vector<std::string> ks;
@@ -2209,14 +2449,14 @@ void Codegen::emit_prefetch_batch_rg_loop(const std::vector<std::string>& body, 
     std::string ind2 = ind + "        ";
     std::string ind3 = ind + "            ";
     std::string ind4 = ind + "                ";
-    out_ << ind << "for (int64_t _ib = lo; _ib < hi; _ib += 16) {\n"
-         << ind1 << "int64_t _ie = std::min<int64_t>(hi, _ib + 16);\n"
-         << ind1 << "int64_t _bi[16];\n";
+    out_ << ind << "for (int64_t _ib = lo; _ib < hi; _ib += 64) {\n"
+         << ind1 << "int64_t _ie = std::min<int64_t>(hi, _ib + 64);\n"
+         << ind1 << "int64_t _bi[64];\n";
     for (int32_t j = 0; j < pk; ++j) {
-        out_ << ind1 << "int32_t _br_" << j << "[16];\n";
+        out_ << ind1 << "int32_t _br_" << j << "[64];\n";
     }
-    out_ << ind1 << "JoinKey_" << jid << " _bk[16];\n"
-         << ind1 << "uint64_t _bh[16];\n"
+    out_ << ind1 << "JoinKey_" << jid << " _bk[64];\n"
+         << ind1 << "uint64_t _bh[64];\n"
          << ind1 << "int _bn = 0;\n"
          << ind1 << "for (int64_t i = _ib; i < _ie; ++i) {\n";
     if (p_.probe_filter) {
@@ -2275,7 +2515,7 @@ void Codegen::emit_prefetch_batch_rg_loop(const std::vector<std::string>& body, 
          << ind2 << "_bh[_bn] = _h;\n"
          << ind2 << "++_bn;\n"
          << ind1 << "}\n"
-         << ind1 << "int _bm[16]; int _bmn = 0;\n"
+         << ind1 << "int _bm[64]; int _bmn = 0;\n"
          << ind1 << "for (int _q = 0; _q < _bn; ++_q) {\n"
          << ind2 << "const auto& _pp = jht_" << jid << ".parts[_bh[_q] >> 58];\n"
          << ind2 << "if (_pp.bloom_may_contain(_bh[_q])) {\n"
@@ -2326,7 +2566,12 @@ void Codegen::emit_prefetch_batch_rg_loop(const std::vector<std::string>& body, 
 
 bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const std::string& ind) {
     if (!p_.probe_table->tombstone_file.empty()) return false;
-    if (!p_.joins.empty() || !p_.probe_filter || p_.probe_filter->nullable || !probe_stream_lz4_cols_.empty()) {
+    if (!p_.probe_filter || p_.probe_filter->nullable || !probe_stream_lz4_cols_.empty()) {
+        return false;
+    }
+    bool has_joins = !p_.joins.empty();
+    if (has_joins && (p_.witness.enabled || is_inverted_semi() || has_late_build_inverted() || use_grace_spill_join() ||
+                      !p_.probe_table || p_.probe_table->num_rows < 1000000LL)) {
         return false;
     }
     // Split probe_filter into AND conjuncts
@@ -2347,6 +2592,8 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
         int bits = 8; // 8 or 16
         int64_t lo = 0;
         int64_t hi = 255;
+        bool has_in = false;
+        std::vector<int64_t> in_vals;
     };
     std::map<int32_t, SwarCol> swar_cols;
     std::vector<ExprIRPtr> residuals;
@@ -2354,7 +2601,60 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
 
     for (const auto& c : conjs) {
         bool absorbed = false;
-        if (c->kind == ExprIR::Kind::Binary &&
+        if (c->kind == ExprIR::Kind::InList && !c->negated && c->left && c->left->kind == ExprIR::Kind::ColRef &&
+            c->left->table_slot == 0 && !c->left->col_has_nulls && c->left->dtype != WarpType::GERMAN_STRING &&
+            !c->args.empty() && c->args.size() <= 4) {
+            const ColumnMeta* cm = col_meta_for(0, c->left->col_index);
+            if (cm && (cm->phys_encoding == PhysEncoding::DICT_U8 || cm->phys_encoding == PhysEncoding::FOR_U8 ||
+                       cm->phys_encoding == PhysEncoding::SCALED_U8)) {
+                bool ok_in = true;
+                std::vector<int64_t> vals;
+                for (const auto& lit : c->args) {
+                    if (!lit || lit->kind != ExprIR::Kind::Lit || lit->is_null || lit->dtype == WarpType::GERMAN_STRING) {
+                        ok_in = false;
+                        break;
+                    }
+                    if (cm->phys_encoding == PhysEncoding::DICT_U8) {
+                        if (is_float(lit->dtype)) { ok_in = false; break; }
+                        if (lit->ival >= 0 && lit->ival <= 255) vals.push_back(lit->ival);
+                    } else if (cm->phys_encoding == PhysEncoding::FOR_U8) {
+                        if (is_float(lit->dtype) || lit->dtype == WarpType::DECIMAL128) { ok_in = false; break; }
+                        int64_t d = lit->ival - cm->phys_base;
+                        if (d >= 0 && d <= 255) vals.push_back(d);
+                    } else {
+                        double lv = is_float(lit->dtype) ? lit->dval : static_cast<double>(lit->ival);
+                        if (!std::isfinite(lv)) { ok_in = false; break; }
+                        static constexpr double kPow10[5] = {1.0, 10.0, 100.0, 1000.0, 10000.0};
+                        double p10 = (cm->phys_scale >= 0 && cm->phys_scale <= 4) ? kPow10[cm->phys_scale] : std::pow(10.0, cm->phys_scale);
+                        for (int64_t r = 0; r <= 255; ++r) {
+                            double dv = (cm->phys_scale == 0) ? static_cast<double>(r) : (static_cast<double>(r) / p10);
+                            if (dv == lv) { vals.push_back(r); break; }
+                        }
+                    }
+                }
+                if (ok_in) {
+                    std::sort(vals.begin(), vals.end());
+                    vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
+                    auto it = swar_cols.find(c->left->col_index);
+                    if (it == swar_cols.end()) {
+                        swar_cols[c->left->col_index] = SwarCol{c->left->col_index, 8, 0, 255, false, {}};
+                        it = swar_cols.find(c->left->col_index);
+                    }
+                    if (!it->second.has_in) {
+                        it->second.has_in = true;
+                        it->second.in_vals = std::move(vals);
+                    } else {
+                        std::vector<int64_t> inter;
+                        std::set_intersection(it->second.in_vals.begin(), it->second.in_vals.end(),
+                                              vals.begin(), vals.end(), std::back_inserter(inter));
+                        it->second.in_vals = std::move(inter);
+                    }
+                    if (it->second.in_vals.empty()) always_false = true;
+                    absorbed = true;
+                }
+            }
+        }
+        if (!absorbed && c->kind == ExprIR::Kind::Binary &&
             (c->op == "=" || c->op == "<" || c->op == "<=" || c->op == ">" || c->op == ">=")) {
             const ExprIRPtr* col_p = nullptr;
             const ExprIRPtr* lit_p = nullptr;
@@ -2424,7 +2724,7 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                     if (ok_int) {
                         auto it = swar_cols.find(ce->col_index);
                         if (it == swar_cols.end()) {
-                            swar_cols[ce->col_index] = SwarCol{ce->col_index, bits, 0, max_t};
+                            swar_cols[ce->col_index] = SwarCol{ce->col_index, bits, 0, max_t, false, {}};
                             it = swar_cols.find(ce->col_index);
                         }
                         if (r_lo > it->second.lo) it->second.lo = r_lo;
@@ -2438,31 +2738,66 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
         if (!absorbed) residuals.push_back(c);
     }
 
+    for (auto& kv : swar_cols) {
+        auto& sc = kv.second;
+        if (sc.has_in) {
+            std::vector<int64_t> filt;
+            for (int64_t v : sc.in_vals) {
+                if (v >= sc.lo && v <= sc.hi) filt.push_back(v);
+            }
+            if (filt.empty()) {
+                always_false = true;
+            } else if (filt.size() == 1) {
+                sc.has_in = false;
+                sc.lo = sc.hi = filt[0];
+            } else if (filt.back() - filt.front() + 1 == static_cast<int64_t>(filt.size())) {
+                sc.has_in = false;
+                sc.lo = filt.front();
+                sc.hi = filt.back();
+            } else {
+                sc.in_vals = std::move(filt);
+            }
+        }
+    }
+
     if (always_false) {
         out_ << ind << "// SWAR predicate contradiction: 0 rows match\n";
         return true;
     }
 
     std::vector<SwarCol> u8_cols, u16_cols;
+    int u8_eq_or_in = 0;
     for (const auto& kv : swar_cols) {
         int64_t max_t = (kv.second.bits == 8) ? 255LL : 65535LL;
-        if (kv.second.lo <= 0 && kv.second.hi >= max_t) continue; // tautology
-        if (kv.second.bits == 8) u8_cols.push_back(kv.second);
-        else u16_cols.push_back(kv.second);
+        if (!kv.second.has_in && kv.second.lo <= 0 && kv.second.hi >= max_t) continue;
+        if (kv.second.bits == 8) {
+            if (kv.second.has_in || kv.second.lo == kv.second.hi) ++u8_eq_or_in;
+            u8_cols.push_back(kv.second);
+        } else {
+            u16_cols.push_back(kv.second);
+        }
     }
     if (u8_cols.empty() && u16_cols.empty()) return false;
+    if (has_joins && (!u16_cols.empty() || u8_cols.size() < 2 || u8_eq_or_in < 1)) return false;
 
     std::string ind1 = ind + "    ";
     std::string ind2 = ind + "        ";
     out_ << ind << "int64_t _sb = lo;\n"
          << ind << "for (; _sb + 8 <= hi; _sb += 8) {\n";
+    bool pure_u8 = !u8_cols.empty() && u16_cols.empty();
     if (!u8_cols.empty()) {
         out_ << ind1 << "constexpr uint64_t kM8 = 0x7F7F7F7F7F7F7F7FULL, kH8 = 0x8080808080808080ULL, kU8 = 0x0101010101010101ULL;\n"
              << ind1 << "uint64_t _f8 = 0ULL;\n";
         for (const auto& sc : u8_cols) {
             std::string cn = "s0_c" + std::to_string(sc.col_index);
             out_ << ind1 << "{ uint64_t _w; std::memcpy(&_w, " << cn << " + _sb, 8);\n";
-            if (sc.lo == sc.hi) {
+            if (sc.has_in) {
+                out_ << ind1 << "  uint64_t _ok_in = 0ULL;\n";
+                for (int64_t iv : sc.in_vals) {
+                    out_ << ind1 << "  { uint64_t _x = _w ^ (" << iv << "ULL * kU8); _ok_in |= (~(_x | ((_x & kM8) + kM8))) & kH8; }\n";
+                }
+                out_ << ind1 << "  _f8 |= (~_ok_in) & kH8; }\n";
+            } else if (sc.lo == sc.hi) {
                 out_ << ind1 << "  uint64_t _x = _w ^ (" << sc.lo << "ULL * kU8);\n"
                      << ind1 << "  _f8 |= (_x | ((_x & kM8) + kM8)) & kH8; }\n";
             } else {
@@ -2479,53 +2814,68 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                 out_ << ind1 << "}\n";
             }
         }
-        out_ << ind1 << "uint32_t _smask = static_cast<uint32_t>((((~_f8) & kH8) * 0x0002040810204081ULL) >> 56);\n";
+        if (pure_u8) {
+            out_ << ind1 << "uint64_t _m8 = (~_f8) & kH8;\n"
+                 << ind1 << "if (!_m8) continue;\n"
+                 << ind1 << "while (_m8) {\n"
+                 << ind2 << "int _sl = __builtin_ctzll(_m8) >> 3;\n"
+                 << ind2 << "_m8 &= (_m8 - 1ULL);\n"
+                 << ind2 << "int64_t i = _sb + _sl;\n";
+        } else {
+            out_ << ind1 << "uint32_t _smask = static_cast<uint32_t>((((~_f8) & kH8) * 0x0002040810204081ULL) >> 56);\n";
+        }
     } else {
         out_ << ind1 << "uint32_t _smask = 0xFFU;\n";
     }
-    if (!u16_cols.empty()) {
-        out_ << ind1 << "constexpr uint64_t kM16 = 0x7FFF7FFF7FFF7FFFULL, kH16 = 0x8000800080008000ULL, kU16 = 0x0001000100010001ULL;\n"
-             << ind1 << "uint64_t _f16_0 = 0ULL, _f16_1 = 0ULL;\n";
-        for (const auto& sc : u16_cols) {
-            std::string cn = "s0_c" + std::to_string(sc.col_index);
-            auto emit_u16_half = [&](const char* fvar, const char* off_s) {
-                out_ << ind1 << "{ uint64_t _w; std::memcpy(&_w, " << cn << " + _sb" << off_s << ", 8);\n";
-                if (sc.lo == sc.hi) {
-                    out_ << ind1 << "  uint64_t _x = _w ^ (" << sc.lo << "ULL * kU16);\n"
-                         << ind1 << "  " << fvar << " |= (_x | ((_x & kM16) + kM16)) & kH16; }\n";
-                } else {
-                    if (sc.lo > 0) {
-                        if (sc.lo < 32768) out_ << ind1 << "  " << fvar << " |= (~_w) & (~((_w & kM16) + " << (32768 - sc.lo) << "ULL * kU16)) & kH16;\n";
-                        else if (sc.lo == 32768) out_ << ind1 << "  " << fvar << " |= (~_w) & kH16;\n";
-                        else out_ << ind1 << "  " << fvar << " |= ((~_w) | (~((_w & kM16) + " << (65536 - sc.lo) << "ULL * kU16))) & kH16;\n";
+    if (!pure_u8) {
+        if (!u16_cols.empty()) {
+            out_ << ind1 << "constexpr uint64_t kM16 = 0x7FFF7FFF7FFF7FFFULL, kH16 = 0x8000800080008000ULL, kU16 = 0x0001000100010001ULL;\n"
+                 << ind1 << "uint64_t _f16_0 = 0ULL, _f16_1 = 0ULL;\n";
+            for (const auto& sc : u16_cols) {
+                std::string cn = "s0_c" + std::to_string(sc.col_index);
+                auto emit_u16_half = [&](const char* fvar, const char* off_s) {
+                    out_ << ind1 << "{ uint64_t _w; std::memcpy(&_w, " << cn << " + _sb" << off_s << ", 8);\n";
+                    if (sc.lo == sc.hi) {
+                        out_ << ind1 << "  uint64_t _x = _w ^ (" << sc.lo << "ULL * kU16);\n"
+                             << ind1 << "  " << fvar << " |= (_x | ((_x & kM16) + kM16)) & kH16; }\n";
+                    } else {
+                        if (sc.lo > 0) {
+                            if (sc.lo < 32768) out_ << ind1 << "  " << fvar << " |= (~_w) & (~((_w & kM16) + " << (32768 - sc.lo) << "ULL * kU16)) & kH16;\n";
+                            else if (sc.lo == 32768) out_ << ind1 << "  " << fvar << " |= (~_w) & kH16;\n";
+                            else out_ << ind1 << "  " << fvar << " |= ((~_w) | (~((_w & kM16) + " << (65536 - sc.lo) << "ULL * kU16))) & kH16;\n";
+                        }
+                        if (sc.hi < 65535) {
+                            if (sc.hi < 32767) out_ << ind1 << "  " << fvar << " |= (_w | ((_w & kM16) + " << (32767 - sc.hi) << "ULL * kU16)) & kH16;\n";
+                            else if (sc.hi == 32767) out_ << ind1 << "  " << fvar << " |= _w & kH16;\n";
+                            else out_ << ind1 << "  " << fvar << " |= (_w & ((_w & kM16) + " << (65535 - sc.hi) << "ULL * kU16)) & kH16;\n";
+                        }
+                        out_ << ind1 << "}\n";
                     }
-                    if (sc.hi < 65535) {
-                        if (sc.hi < 32767) out_ << ind1 << "  " << fvar << " |= (_w | ((_w & kM16) + " << (32767 - sc.hi) << "ULL * kU16)) & kH16;\n";
-                        else if (sc.hi == 32767) out_ << ind1 << "  " << fvar << " |= _w & kH16;\n";
-                        else out_ << ind1 << "  " << fvar << " |= (_w & ((_w & kM16) + " << (65535 - sc.hi) << "ULL * kU16)) & kH16;\n";
-                    }
-                    out_ << ind1 << "}\n";
-                }
-            };
-            emit_u16_half("_f16_0", "");
-            emit_u16_half("_f16_1", " + 4");
+                };
+                emit_u16_half("_f16_0", "");
+                emit_u16_half("_f16_1", " + 4");
+            }
+            out_ << ind1 << "uint32_t _m16 = static_cast<uint32_t>((((~_f16_0) & kH16) * 0x0000200040008001ULL) >> 60) | "
+                 << "static_cast<uint32_t>(((((~_f16_1) & kH16) * 0x0000200040008001ULL) >> 60) << 4);\n"
+                 << ind1 << "_smask &= _m16;\n";
         }
-        out_ << ind1 << "uint32_t _m16 = static_cast<uint32_t>((((~_f16_0) & kH16) * 0x0000200040008001ULL) >> 60) | "
-             << "static_cast<uint32_t>(((((~_f16_1) & kH16) * 0x0000200040008001ULL) >> 60) << 4);\n"
-             << ind1 << "_smask &= _m16;\n";
+        out_ << ind1 << "if (!_smask) continue;\n"
+             << ind1 << "while (_smask) {\n"
+             << ind2 << "int _sl = __builtin_ctz(_smask);\n"
+             << ind2 << "_smask &= (_smask - 1U);\n"
+             << ind2 << "int64_t i = _sb + _sl;\n";
     }
-    out_ << ind1 << "if (!_smask) continue;\n"
-         << ind1 << "while (_smask) {\n"
-         << ind2 << "int _sl = __builtin_ctz(_smask);\n"
-         << ind2 << "_smask &= (_smask - 1U);\n"
-         << ind2 << "int64_t i = _sb + _sl;\n";
     for (const auto& rc : residuals) {
         std::vector<std::string> rs;
         auto [rv, rok] = emit_expr(rc, rs, "i", "st", "gk", "wr", nullptr, is_branchless_safe(rc));
         for (const auto& s : rs) out_ << ind2 << s << "\n";
         out_ << ind2 << "if (!((" << rok << ") && ((" << rv << ") != 0))) continue;\n";
     }
-    for (const auto& s : body) out_ << ind2 << s << "\n";
+    if (has_joins) {
+        emit_join_level(0, body, ind2, false);
+    } else {
+        for (const auto& s : body) out_ << ind2 << s << "\n";
+    }
     out_ << ind1 << "}\n"
          << ind << "}\n"
          << ind << "for (int64_t i = _sb; i < hi; ++i) {\n";
@@ -2534,7 +2884,12 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
     return true;
 }
 
-void Codegen::emit_morsel_scan(const std::vector<std::string>& body, bool bind_rg_out_vec) {
+void Codegen::emit_morsel_scan(
+    const std::vector<std::string>& body,
+    bool bind_rg_out_vec,
+    const std::vector<std::string>& morsel_init,
+    const std::vector<std::string>& morsel_flush,
+    const std::vector<std::string>& outer_hoist) {
     if (use_grace_spill_join()) {
         const auto& js = p_.joins[0];
         std::string kt = cpp_type_name(js.key_types[0]);
@@ -2662,22 +3017,22 @@ void Codegen::emit_morsel_scan(const std::vector<std::string>& body, bool bind_r
         if (bind_rg_out_vec) out_ << "        auto& out_vec = rg_rows[tid];\n";
         out_ << "        int64_t _rlo = (t_rows[" << bslot << "] * tid) / nthreads;\n"
              << "        int64_t _rhi = (t_rows[" << bslot << "] * (tid + 1)) / nthreads;\n"
-             << "        for (int64_t r_blk = _rlo; r_blk < _rhi; r_blk += 16) {\n"
-             << "            int64_t r_end = (r_blk + 16 < _rhi) ? (r_blk + 16) : _rhi;\n"
-             << "            int64_t _br[16]; " << ktype << " _bk[16]; uint64_t _bh[16]; int _bn = 0;\n"
+             << "        for (int64_t r_blk = _rlo; r_blk < _rhi; r_blk += 64) {\n"
+             << "            int64_t r_end = (r_blk + 64 < _rhi) ? (r_blk + 64) : _rhi;\n"
+             << "            int64_t _br[64]; " << ktype << " _bk[64]; uint64_t _bh[64]; int _bn = 0;\n"
              << "            for (int64_t r_row = r_blk; r_row < r_end; ++r_row) {\n";
         {
             std::vector<std::string> ks;
             auto [kv, _] = emit_expr(ljs.build_keys[0], ks, "0", "st", "gk", "wr", nullptr, false, bslot, "r_row");
             for (const auto& s : ks) out_ << "                " << s << "\n";
             out_ << "                " << ktype << " _k = static_cast<" << ktype << ">(" << kv << ");\n"
-                 << "                uint64_t _h = warp_mix64(static_cast<uint64_t>(_k)); if (!_h) _h = 1ULL;\n"
+                 << "                uint64_t _h = warp_mix_i64(static_cast<uint64_t>(_k));\n"
                  << "                const auto& _pt = lht.parts[_h >> 58];\n"
                  << "                WARP_PREFETCH(&_pt.bloom[(_h >> 16) & _pt.bloom_mask]);\n"
                  << "                _br[_bn] = r_row; _bk[_bn] = _k; _bh[_bn] = _h; ++_bn;\n";
         }
         out_ << "            }\n"
-             << "            int _bm[16]; int _bmn = 0;\n"
+             << "            int _bm[64]; int _bmn = 0;\n"
              << "            for (int _q = 0; _q < _bn; ++_q) {\n"
              << "                const auto& _pt = lht.parts[_bh[_q] >> 58];\n"
              << "                if (!_pt.bloom_may_contain(_bh[_q])) continue;\n"
@@ -2689,8 +3044,9 @@ void Codegen::emit_morsel_scan(const std::vector<std::string>& body, bool bind_r
              << "                const auto& _pt = lht.parts[_bh[_q] >> 58];\n"
              << "                int32_t _head = _pt.find_head_no_bloom(_bk[_q], _bh[_q]);\n"
              << "                if (_head < 0) continue;\n"
-             << "                [[maybe_unused]] int64_t r_" << bslot << " = _br[_q];\n"
-             << "                for (int32_t _lc = _head; _lc >= 0; _lc = _pt.next_node[_lc]) {\n"
+             << "                [[maybe_unused]] int64_t r_" << bslot << " = _br[_q];\n";
+        for (const auto& hs : outer_hoist) out_ << "                " << hs << "\n";
+        out_ << "                for (int32_t _lc = _head; _lc >= 0; _lc = _pt.next_node[_lc]) {\n"
              << "                    const auto& _lt = _pt.tuples[_lc];\n";
         for (int32_t s : pslots) {
             if (s == 0) out_ << "                    [[maybe_unused]] int64_t i = _lt.r0;\n";
@@ -2717,21 +3073,23 @@ void Codegen::emit_morsel_scan(const std::vector<std::string>& body, bool bind_r
     out_ << "        for (;;) {\n"
          << "            if (WARP_CANCELLED()) break;\n"
          << "            size_t pos = next_rg.fetch_add(1, std::memory_order_relaxed);\n"
-         << "            if (pos >= active_rgs.size()) break;\n"
-         << "            int64_t lo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"
-         << "            int64_t hi = std::min(t_rows[0], lo + rg_size);\n";
+         << "            if (pos >= _ar_n) break;\n"
+         << "            int64_t lo = static_cast<int64_t>(_ar_p[pos]) * _rgsz;\n"
+         << "            int64_t hi = std::min(_tr0, lo + _rgsz);\n";
     emit_probe_lz4_decode("            ");
     if (bind_rg_out_vec) out_ << "            auto& out_vec = rg_rows[pos];\n";
+    for (const auto& s : morsel_init) out_ << "            " << s << "\n";
     if (can_use_prefetch_batch_probe()) {
         emit_prefetch_batch_rg_loop(body, "            ");
-        out_ << "        }\n";
     } else if (try_emit_swar_rg_loop(body, "            ")) {
-        out_ << "        }\n";
+        // emitted
     } else {
         out_ << "            for (int64_t i = lo; i < hi; ++i) {\n";
         emit_probe_pipeline(body, "                ");
-        out_ << "            }\n        }\n";
+        out_ << "            }\n";
     }
+    for (const auto& s : morsel_flush) out_ << "            " << s << "\n";
+    out_ << "        }\n";
 }
 
 }  // namespace warpdb::codegen_detail

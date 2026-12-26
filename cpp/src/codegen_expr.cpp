@@ -6,7 +6,26 @@ void Codegen::init_scaled_i128_aggs() {
     scaled_agg_scale_.assign(p_.aggregates.size(), -1);
     scaled_agg_wide_.assign(p_.aggregates.size(), 0);
     scaled_agg_fits_i64_.assign(p_.aggregates.size(), 0);
+    scaled_agg_morsel_i64_.assign(p_.aggregates.size(), 0);
     double probe_rows = (p_.probe_table && p_.probe_table->num_rows > 0) ? static_cast<double>(p_.probe_table->num_rows) : 1.0;
+    double morsel_rows = std::max<double>(65536.0, static_cast<double>(p_.probe_table && p_.probe_table->row_group_size > 0 ? p_.probe_table->row_group_size : 65536LL));
+    // Per-morsel int64_t accumulation is only certified when each 65,536-row probe morsel produces <= morsel_rows tuples
+    bool no_fanout_joins = true;
+    for (const auto& js : p_.joins) {
+        if (js.join_type == "SEMI" || js.join_type == "ANTI" || js.join_type == "ASOF" || js.join_type == "LEFT_ASOF") continue;
+        if ((js.join_type == "INNER" || js.join_type == "LEFT") &&
+            js.build_keys.size() == 1 && js.build_keys[0]->kind == ExprIR::Kind::ColRef && js.build_table) {
+            int32_t ci = js.build_keys[0]->col_index;
+            if (ci >= 0 && static_cast<size_t>(ci) < js.build_table->columns.size() &&
+                js.build_table->columns[static_cast<size_t>(ci)].is_unique) {
+                continue;
+            }
+        }
+        no_fanout_joins = false;
+        break;
+    }
+    bool morsel_loop_ok = no_fanout_joins && !has_late_build_inverted() && !p_.witness.enabled &&
+                          !is_inverted_semi() && !use_grace_spill_join();
     for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
         const auto& a = p_.aggregates[ai];
         if (a.filter != nullptr || (a.func != "SUM" && a.func != "AVG") || a.dtype != WarpType::FLOAT64 || !a.arg || is_decimal(a.arg->dtype)) {
@@ -18,10 +37,159 @@ void Codegen::init_scaled_i128_aggs() {
         if (analyze_scaled_i128(a.arg, sc, max_abs, uses_sc) && uses_sc && sc >= 0 && sc <= 9 && max_abs <= 1e27) {
             scaled_agg_scale_[ai] = sc;
             scaled_agg_wide_[ai] = (max_abs > 1e16) ? 1 : 0;
-            if (!scaled_agg_wide_[ai] && max_abs * probe_rows < 4.0e18) {
+            if (!scaled_agg_wide_[ai] && no_fanout_joins && max_abs * probe_rows < 4.0e18) {
                 scaled_agg_fits_i64_[ai] = 1;
             }
+            // Strictly certify 65,536 * max_abs_row <= INT64_MAX / 4 (2.305e18 -> use 2.0e18 conservative bound)
+            if (morsel_loop_ok && !scaled_agg_wide_[ai] && std::isfinite(max_abs) && max_abs >= 0.0 &&
+                (morsel_rows * max_abs <= 2.0e18)) {
+                scaled_agg_morsel_i64_[ai] = 1;
+            }
         }
+    }
+}
+
+std::string Codegen::scaled_expr_key(const ExprIRPtr& e) const {
+    if (!e) return "";
+    std::string k = std::to_string(static_cast<int>(e->kind)) + ":" + std::to_string(static_cast<int>(e->dtype)) + ":" + e->op + ":";
+    if (e->kind == ExprIR::Kind::ColRef) {
+        return k + std::to_string(e->table_slot) + "." + std::to_string(e->col_index);
+    }
+    if (e->kind == ExprIR::Kind::Lit) {
+        return k + (e->is_null ? "N" : (std::to_string(e->ival) + ":" + cpp_double_lit(e->dval) + ":" + e->sval));
+    }
+    if (e->kind == ExprIR::Kind::Param) return k + "P" + std::to_string(e->param_index);
+    if (e->kind == ExprIR::Kind::StageScalarRef) return k + "S" + std::to_string(e->ref_index);
+    if (e->kind == ExprIR::Kind::Unary || e->kind == ExprIR::Kind::Cast || e->kind == ExprIR::Kind::DateFunc) {
+        return k + "(" + scaled_expr_key(e->left) + ")";
+    }
+    if (e->kind == ExprIR::Kind::Binary) {
+        return k + "(" + scaled_expr_key(e->left) + "," + scaled_expr_key(e->right) + ")";
+    }
+    return "";
+}
+
+void Codegen::init_agg_cse() {
+    size_t na = p_.aggregates.size();
+    agg_sum_alias_.assign(na, -1);
+    agg_cnt_alias_.assign(na, -1);
+    agg_has_elided_cnt_.assign(na, -1);
+    if (!p_.is_aggregate || na == 0) return;
+
+    // 1. Find a canonical unfiltered non-null row counter (prefer COUNT_STAR, else non-null COUNT, else non-null AVG)
+    int32_t canon_cnt = -1;
+    for (size_t ai = 0; ai < na; ++ai) {
+        const auto& a = p_.aggregates[ai];
+        if (a.filter == nullptr && a.func == "COUNT_STAR") { canon_cnt = static_cast<int32_t>(ai); break; }
+    }
+    if (canon_cnt < 0) {
+        for (size_t ai = 0; ai < na; ++ai) {
+            const auto& a = p_.aggregates[ai];
+            if (a.filter == nullptr && a.func == "COUNT" && a.arg && !a.arg->nullable) {
+                canon_cnt = static_cast<int32_t>(ai);
+                break;
+            }
+        }
+    }
+    if (canon_cnt < 0) {
+        for (size_t ai = 0; ai < na; ++ai) {
+            const auto& a = p_.aggregates[ai];
+            if (a.filter == nullptr && a.func == "AVG" && a.arg && !a.arg->nullable) {
+                canon_cnt = static_cast<int32_t>(ai);
+                break;
+            }
+        }
+    }
+
+    // 2. Deduplicate unfiltered non-null COUNT_STAR / COUNT / AVG counters onto canon_cnt
+    if (canon_cnt >= 0) {
+        for (size_t ai = 0; ai < na; ++ai) {
+            if (static_cast<int32_t>(ai) == canon_cnt) continue;
+            const auto& a = p_.aggregates[ai];
+            if (a.filter != nullptr) continue;
+            if (a.func == "COUNT_STAR" || ((a.func == "COUNT" || a.func == "AVG") && a.arg && !a.arg->nullable)) {
+                agg_cnt_alias_[ai] = canon_cnt;
+            }
+        }
+    }
+
+    // 3. Deduplicate SUM/AVG numerators over identical unfiltered expressions (prefer SUM as canonical owner)
+    auto sum_sig = [&](size_t ai) -> std::string {
+        const auto& a = p_.aggregates[ai];
+        if (a.filter != nullptr || !a.arg || (a.func != "SUM" && a.func != "AVG")) return "";
+        std::string ek = scaled_expr_key(a.arg);
+        if (ek.empty()) return "";
+        if (is_scaled_i128_agg(ai)) {
+            return "SC:" + std::to_string(scaled_agg_scale_[ai]) + ":" + ek;
+        }
+        if (is_decimal(a.arg->dtype)) {
+            return "DEC:" + std::to_string(a.arg->decimal_scale) + ":" + ek;
+        }
+        if (a.func == "SUM") {
+            return "RAW:" + std::to_string(static_cast<int>(a.dtype)) + ":" + ek;
+        }
+        return "RAW:" + std::to_string(static_cast<int>(WarpType::FLOAT64)) + ":" + ek;
+    };
+    std::unordered_map<std::string, int32_t> sum_owners;
+    // Register SUM owners first so AVG always aliases to an existing SUM (even if AVG appears earlier in SELECT!)
+    for (size_t ai = 0; ai < na; ++ai) {
+        if (p_.aggregates[ai].func != "SUM") continue;
+        std::string sg = sum_sig(ai);
+        if (sg.empty()) continue;
+        auto it = sum_owners.find(sg);
+        if (it == sum_owners.end()) {
+            sum_owners[sg] = static_cast<int32_t>(ai);
+        } else {
+            agg_sum_alias_[ai] = it->second;
+        }
+    }
+    for (size_t ai = 0; ai < na; ++ai) {
+        if (p_.aggregates[ai].func != "AVG") continue;
+        std::string sg = sum_sig(ai);
+        if (sg.empty()) continue;
+        auto it = sum_owners.find(sg);
+        if (it == sum_owners.end()) {
+            sum_owners[sg] = static_cast<int32_t>(ai);
+        } else {
+            agg_sum_alias_[ai] = it->second;
+        }
+    }
+
+    // 4. Elide per-row `a*_has` writes on unfiltered non-nullable SUMs when canon_cnt tracks non-empty groups!
+    if (canon_cnt >= 0) {
+        for (size_t ai = 0; ai < na; ++ai) {
+            const auto& a = p_.aggregates[ai];
+            if (a.func == "SUM" && a.filter == nullptr && a.arg && !a.arg->nullable) {
+                agg_has_elided_cnt_[ai] = canon_cnt;
+            }
+        }
+    }
+}
+
+std::string Codegen::agg_cnt_field(size_t ai, const std::string& agg_var) const {
+    size_t owner = (ai < agg_cnt_alias_.size() && agg_cnt_alias_[ai] >= 0)
+                       ? static_cast<size_t>(agg_cnt_alias_[ai])
+                       : ai;
+    const auto& oa = p_.aggregates[owner];
+    if (oa.func == "AVG") return agg_var + ".a" + std::to_string(owner) + "_cnt";
+    return agg_var + ".a" + std::to_string(owner);
+}
+
+bool Codegen::is_bool_01_expr(const ExprIRPtr& e) const {
+    if (!e || e->nullable) return false;
+    switch (e->kind) {
+        case ExprIR::Kind::Binary:
+            return e->op == "=" || e->op == "!=" || e->op == "<" || e->op == "<=" ||
+                   e->op == ">" || e->op == ">=" || e->op == "AND" || e->op == "OR";
+        case ExprIR::Kind::Unary:
+            return e->op == "IS_NULL" || e->op == "IS_NOT_NULL" || e->op == "NOT";
+        case ExprIR::Kind::InList:
+        case ExprIR::Kind::Like:
+            return true;
+        case ExprIR::Kind::Lit:
+            return e->dtype == WarpType::BOOL && !e->is_null;
+        default:
+            return false;
     }
 }
 
@@ -52,7 +220,7 @@ bool Codegen::analyze_scaled_i128(const ExprIRPtr& e, int32_t& out_scale, double
             if (cm->dtype == WarpType::INT32 || cm->dtype == WarpType::INT64) {
                 out_scale = 0;
                 out_uses_scaled = false;
-                double mx = (cm->dtype == WarpType::INT32) ? 2147483648.0 : 1e18;
+                double mx = (cm->dtype == WarpType::INT32) ? 2147483648.0 : 9.23e18;
                 bool any_b = false, all_b = !cm->zone_maps.empty();
                 double zmx = 0.0;
                 for (const auto& z : cm->zone_maps) {
@@ -151,8 +319,18 @@ std::string Codegen::emit_scaled_i128_expr(
     int32_t target_scale,
     std::vector<std::string>& stmts,
     const std::string& row_var_0,
-    bool use_i128_arith) {
+    bool use_i128_arith,
+    std::unordered_map<std::string, std::string>* sc_cse) {
     std::string itype = use_i128_arith ? "__int128" : "int64_t";
+    std::string ckey;
+    if (sc_cse && (e->kind == ExprIR::Kind::ColRef || e->kind == ExprIR::Kind::Binary || e->kind == ExprIR::Kind::Unary)) {
+        std::string ek = scaled_expr_key(e);
+        if (!ek.empty()) {
+            ckey = itype + ":" + std::to_string(target_scale) + ":" + row_var_0 + ":" + ek;
+            auto it = sc_cse->find(ckey);
+            if (it != sc_cse->end()) return it->second;
+        }
+    }
     auto scale_up = [&](const std::string& v, int32_t diff) -> std::string {
         if (diff <= 0) return v;
         if (use_i128_arith) return "(" + v + " * " + cpp_pow10_i128_lit(diff) + ")";
@@ -185,21 +363,21 @@ std::string Codegen::emit_scaled_i128_expr(
             break;
         }
         case ExprIR::Kind::Unary: {
-            std::string sub = emit_scaled_i128_expr(e->left, cur_s, stmts, row_var_0, use_i128_arith);
+            std::string sub = emit_scaled_i128_expr(e->left, cur_s, stmts, row_var_0, use_i128_arith, sc_cse);
             raw = "(-(" + sub + "))";
             break;
         }
         case ExprIR::Kind::Binary: {
             if (e->op == "+" || e->op == "-") {
-                std::string lv = emit_scaled_i128_expr(e->left, cur_s, stmts, row_var_0, use_i128_arith);
-                std::string rv = emit_scaled_i128_expr(e->right, cur_s, stmts, row_var_0, use_i128_arith);
+                std::string lv = emit_scaled_i128_expr(e->left, cur_s, stmts, row_var_0, use_i128_arith, sc_cse);
+                std::string rv = emit_scaled_i128_expr(e->right, cur_s, stmts, row_var_0, use_i128_arith, sc_cse);
                 raw = "(" + lv + " " + e->op + " " + rv + ")";
             } else {
                 int32_t ls = 0, rs = 0; double lm = 0.0, rm = 0.0; bool lsc = false, rsc = false;
                 analyze_scaled_i128(e->left, ls, lm, lsc);
                 analyze_scaled_i128(e->right, rs, rm, rsc);
-                std::string lv = emit_scaled_i128_expr(e->left, ls, stmts, row_var_0, use_i128_arith);
-                std::string rv = emit_scaled_i128_expr(e->right, rs, stmts, row_var_0, use_i128_arith);
+                std::string lv = emit_scaled_i128_expr(e->left, ls, stmts, row_var_0, use_i128_arith, sc_cse);
+                std::string rv = emit_scaled_i128_expr(e->right, rs, stmts, row_var_0, use_i128_arith, sc_cse);
                 raw = "(" + lv + " * " + rv + ")";
             }
             break;
@@ -207,16 +385,16 @@ std::string Codegen::emit_scaled_i128_expr(
         case ExprIR::Kind::Case: {
             if (e->whens.size() == 1 && e->whens[0].first && !e->whens[0].first->nullable) {
                 auto [wv, _] = emit_expr(e->whens[0].first, stmts, row_var_0);
-                std::string tv = emit_scaled_i128_expr(e->whens[0].second, cur_s, stmts, row_var_0, use_i128_arith);
-                std::string ev = emit_scaled_i128_expr(e->left, cur_s, stmts, row_var_0, use_i128_arith);
-                raw = "(((" + wv + ") != 0) ? (" + tv + ") : (" + ev + "))";
+                std::string tv = emit_scaled_i128_expr(e->whens[0].second, cur_s, stmts, row_var_0, use_i128_arith, sc_cse);
+                std::string ev = emit_scaled_i128_expr(e->left, cur_s, stmts, row_var_0, use_i128_arith, sc_cse);
+                raw = "((" + wv + ") ? (" + tv + ") : (" + ev + "))";
             } else {
                 std::string rv = fresh("scase"), dn = fresh("scdn");
                 stmts.push_back(itype + " " + rv + " = 0; bool " + dn + " = false;");
                 for (const auto& wt : e->whens) {
                     std::vector<std::string> wsub, tsub;
                     auto [wv, wok] = emit_expr(wt.first, wsub, row_var_0);
-                    std::string tv = emit_scaled_i128_expr(wt.second, cur_s, tsub, row_var_0, use_i128_arith);
+                    std::string tv = emit_scaled_i128_expr(wt.second, cur_s, tsub, row_var_0, use_i128_arith, nullptr);
                     std::string blk = "if (!" + dn + ") {\n";
                     for (const auto& s : wsub) blk += "        " + s + "\n";
                     blk += "        if ((" + wok + ") && ((" + wv + ") != 0)) {\n";
@@ -225,7 +403,7 @@ std::string Codegen::emit_scaled_i128_expr(
                     stmts.push_back(blk);
                 }
                 std::vector<std::string> esub;
-                std::string ev = emit_scaled_i128_expr(e->left, cur_s, esub, row_var_0, use_i128_arith);
+                std::string ev = emit_scaled_i128_expr(e->left, cur_s, esub, row_var_0, use_i128_arith, nullptr);
                 std::string eblk = "if (!" + dn + ") {\n";
                 for (const auto& s : esub) eblk += "        " + s + "\n";
                 eblk += "        " + rv + " = " + ev + ";\n    }";
@@ -237,7 +415,14 @@ std::string Codegen::emit_scaled_i128_expr(
         default:
             throw std::runtime_error("Unexpected node in emit_scaled_i128_expr");
     }
-    return scale_up(raw, target_scale - cur_s);
+    std::string res = scale_up(raw, target_scale - cur_s);
+    if (!ckey.empty()) {
+        std::string tmp = fresh("sc");
+        stmts.push_back("const " + itype + " " + tmp + " = " + res + ";");
+        (*sc_cse)[ckey] = tmp;
+        return tmp;
+    }
+    return res;
 }
 
 std::string Codegen::emit_col_load_expr(int32_t slot, int32_t col_index, const std::string& idx) const {
@@ -319,32 +504,32 @@ bool Codegen::try_emit_compressed_cmp(
     auto fold_int_range = [&](int64_t lo_t, int64_t hi_t, int64_t target, const std::string& ctype) -> std::string {
         std::string raw = cname + "[" + idx + "]";
         if (op == "=") {
-            if (target < lo_t || target > hi_t) return "uint8_t(0)";
-            return "uint8_t(" + raw + " == " + ctype + "(" + std::to_string(target) + "LL))";
+            if (target < lo_t || target > hi_t) return "false";
+            return "(" + raw + " == " + ctype + "(" + std::to_string(target) + "LL))";
         }
         if (op == "!=") {
-            if (target < lo_t || target > hi_t) return "uint8_t(1)";
-            return "uint8_t(" + raw + " != " + ctype + "(" + std::to_string(target) + "LL))";
+            if (target < lo_t || target > hi_t) return "true";
+            return "(" + raw + " != " + ctype + "(" + std::to_string(target) + "LL))";
         }
         if (op == "<") {
-            if (target <= lo_t) return "uint8_t(0)";
-            if (target > hi_t) return "uint8_t(1)";
-            return "uint8_t(" + raw + " < " + ctype + "(" + std::to_string(target) + "LL))";
+            if (target <= lo_t) return "false";
+            if (target > hi_t) return "true";
+            return "(" + raw + " < " + ctype + "(" + std::to_string(target) + "LL))";
         }
         if (op == "<=") {
-            if (target < lo_t) return "uint8_t(0)";
-            if (target >= hi_t) return "uint8_t(1)";
-            return "uint8_t(" + raw + " <= " + ctype + "(" + std::to_string(target) + "LL))";
+            if (target < lo_t) return "false";
+            if (target >= hi_t) return "true";
+            return "(" + raw + " <= " + ctype + "(" + std::to_string(target) + "LL))";
         }
         if (op == ">") {
-            if (target < lo_t) return "uint8_t(1)";
-            if (target >= hi_t) return "uint8_t(0)";
-            return "uint8_t(" + raw + " > " + ctype + "(" + std::to_string(target) + "LL))";
+            if (target < lo_t) return "true";
+            if (target >= hi_t) return "false";
+            return "(" + raw + " > " + ctype + "(" + std::to_string(target) + "LL))";
         }
         if (op == ">=") {
-            if (target <= lo_t) return "uint8_t(1)";
-            if (target > hi_t) return "uint8_t(0)";
-            return "uint8_t(" + raw + " >= " + ctype + "(" + std::to_string(target) + "LL))";
+            if (target <= lo_t) return "true";
+            if (target > hi_t) return "false";
+            return "(" + raw + " >= " + ctype + "(" + std::to_string(target) + "LL))";
         }
         return "";
     };
@@ -377,11 +562,11 @@ bool Codegen::try_emit_compressed_cmp(
         // Find exact integer boundary matching IEEE-754 double evaluation of dec(r) op lv
         double approx = lv * p10;
         if (approx < static_cast<double>(lo_t) - 4.0) {
-            out_val = (op == ">" || op == ">=" || op == "!=") ? "uint8_t(1)" : "uint8_t(0)";
+            out_val = (op == ">" || op == ">=" || op == "!=") ? "true" : "false";
             return true;
         }
         if (approx > static_cast<double>(hi_t) + 4.0) {
-            out_val = (op == "<" || op == "<=" || op == "!=") ? "uint8_t(1)" : "uint8_t(0)";
+            out_val = (op == "<" || op == "<=" || op == "!=") ? "true" : "false";
             return true;
         }
         int64_t c0 = static_cast<int64_t>(std::llround(approx));
@@ -392,8 +577,8 @@ bool Codegen::try_emit_compressed_cmp(
             for (int64_t r = std::max(lo_t, c0 - 2); r <= std::min(hi_t, c0 + 2); ++r) {
                 if (dec(r) == lv) { match_r = r; found = true; break; }
             }
-            if (!found) { out_val = (op == "=") ? "uint8_t(0)" : "uint8_t(1)"; return true; }
-            out_val = "uint8_t(" + raw + (op == "=" ? " == " : " != ") + ct + "(" + std::to_string(match_r) + "LL))";
+            if (!found) { out_val = (op == "=") ? "false" : "true"; return true; }
+            out_val = "(" + raw + (op == "=" ? " == " : " != ") + ct + "(" + std::to_string(match_r) + "LL))";
             return true;
         }
         if (op == "<" || op == "<=") {
@@ -401,9 +586,9 @@ bool Codegen::try_emit_compressed_cmp(
             int64_t r = std::min(hi_t, c0 + 2);
             auto sat = [&](int64_t v) { return (op == "<") ? (dec(v) < lv) : (dec(v) <= lv); };
             while (r >= lo_t && !sat(r)) --r;
-            if (r < lo_t) { out_val = "uint8_t(0)"; return true; }
-            if (r >= hi_t) { out_val = "uint8_t(1)"; return true; }
-            out_val = "uint8_t(" + raw + " <= " + ct + "(" + std::to_string(r) + "LL))";
+            if (r < lo_t) { out_val = "false"; return true; }
+            if (r >= hi_t) { out_val = "true"; return true; }
+            out_val = "(" + raw + " <= " + ct + "(" + std::to_string(r) + "LL))";
             return true;
         }
         if (op == ">" || op == ">=") {
@@ -411,9 +596,9 @@ bool Codegen::try_emit_compressed_cmp(
             int64_t r = std::max(lo_t, c0 - 2);
             auto sat = [&](int64_t v) { return (op == ">") ? (dec(v) > lv) : (dec(v) >= lv); };
             while (r <= hi_t && !sat(r)) ++r;
-            if (r > hi_t) { out_val = "uint8_t(0)"; return true; }
-            if (r <= lo_t) { out_val = "uint8_t(1)"; return true; }
-            out_val = "uint8_t(" + raw + " >= " + ct + "(" + std::to_string(r) + "LL))";
+            if (r > hi_t) { out_val = "false"; return true; }
+            if (r <= lo_t) { out_val = "true"; return true; }
+            out_val = "(" + raw + " >= " + ct + "(" + std::to_string(r) + "LL))";
             return true;
         }
     }
@@ -489,6 +674,14 @@ std::pair<std::string, std::string> Codegen::emit_expr(
     bool branchless,
     int32_t build_override_slot,
     const std::string& build_override_idx) {
+
+    if (!hoisted_exprs_.empty() && build_override_slot < 0) {
+        std::string hk = scaled_expr_key(e);
+        if (!hk.empty()) {
+            auto hit = hoisted_exprs_.find(hk);
+            if (hit != hoisted_exprs_.end()) return hit->second;
+        }
+    }
 
     auto row_idx_for = [&](int32_t slot) -> std::string {
         if (slot == build_override_slot) return build_override_idx;
@@ -574,6 +767,15 @@ std::pair<std::string, std::string> Codegen::emit_expr(
                 stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + vv + " = " + okv + " ? " + load_val() + " : " + zero_v + ";");
                 return {vv, okv};
             }
+            if (cse && !e->col_has_nulls && e->dtype != WarpType::GERMAN_STRING) {
+                std::string ck = "C:" + std::to_string(e->table_slot) + "." + std::to_string(e->col_index) + "@" + idx;
+                auto it = cse->find(ck);
+                if (it != cse->end()) return it->second;
+                std::string lv = fresh("cv");
+                stmts.push_back("const " + std::string(cpp_type_name(e->dtype)) + " " + lv + " = " + load_val() + ";");
+                (*cse)[ck] = {lv, "true"};
+                return {lv, "true"};
+            }
             if (e->col_has_nulls) {
                 return {load_val(), "(" + cname + "_v[" + idx + "] != 0)"};
             }
@@ -587,22 +789,37 @@ std::pair<std::string, std::string> Codegen::emit_expr(
         }
 
         case ExprIR::Kind::AggRef: {
-            const auto& sp = p_.aggregates[static_cast<size_t>(e->ref_index)];
-            std::string ai = std::to_string(e->ref_index);
-            if (sp.func == "COUNT_STAR" || sp.func == "COUNT" || sp.func == "COUNT_DISTINCT") {
+            size_t ref_i = static_cast<size_t>(e->ref_index);
+            const auto& sp = p_.aggregates[ref_i];
+            std::string ai = std::to_string(ref_i);
+            if (sp.func == "COUNT_STAR" || sp.func == "COUNT") {
+                return {agg_cnt_field(ref_i, agg_var), "true"};
+            }
+            if (sp.func == "COUNT_DISTINCT") {
                 return {agg_var + ".a" + ai, "true"};
             }
             if (sp.func == "AVG") {
-                std::string ok = "(" + agg_var + ".a" + ai + "_cnt > 0)";
-                if (is_scaled_i128_agg(static_cast<size_t>(e->ref_index))) {
-                    double p10 = std::pow(10.0, static_cast<double>(scaled_agg_scale_[static_cast<size_t>(e->ref_index)]));
-                    return {"(" + ok + " ? (static_cast<double>(" + agg_var + ".a" + ai + "_isum) / (double(" + agg_var + ".a" + ai + "_cnt) * " + cpp_double_lit(p10) + ")) : 0.0)", ok};
+                std::string cfield = agg_cnt_field(ref_i, agg_var);
+                std::string ok = "(" + cfield + " > 0)";
+                size_t s_own = (ref_i < agg_sum_alias_.size() && agg_sum_alias_[ref_i] >= 0)
+                                   ? static_cast<size_t>(agg_sum_alias_[ref_i])
+                                   : ref_i;
+                const auto& ssp = p_.aggregates[s_own];
+                std::string sai = std::to_string(s_own);
+                std::string sum_field = (ssp.func == "SUM")
+                                            ? (agg_var + ".a" + sai)
+                                            : ((is_scaled_i128_agg(s_own) || (ssp.arg && is_decimal(ssp.arg->dtype)))
+                                                   ? (agg_var + ".a" + sai + "_isum")
+                                                   : (agg_var + ".a" + sai + "_sum"));
+                if (is_scaled_i128_agg(ref_i)) {
+                    double p10 = std::pow(10.0, static_cast<double>(scaled_agg_scale_[ref_i]));
+                    return {"(" + ok + " ? (static_cast<double>(" + sum_field + ") / (double(" + cfield + ") * " + cpp_double_lit(p10) + ")) : 0.0)", ok};
                 }
                 if (sp.arg && is_decimal(sp.arg->dtype)) {
                     double p10 = std::pow(10.0, static_cast<double>(sp.arg->decimal_scale));
-                    return {"(" + ok + " ? (static_cast<double>(" + agg_var + ".a" + ai + "_isum) / (double(" + agg_var + ".a" + ai + "_cnt) * " + cpp_double_lit(p10) + ")) : 0.0)", ok};
+                    return {"(" + ok + " ? (static_cast<double>(" + sum_field + ") / (double(" + cfield + ") * " + cpp_double_lit(p10) + ")) : 0.0)", ok};
                 }
-                return {"(" + ok + " ? (" + agg_var + ".a" + ai + "_sum / double(" + agg_var + ".a" + ai + "_cnt)) : 0.0)", ok};
+                return {"(" + ok + " ? (static_cast<double>(" + sum_field + ") / double(" + cfield + ")) : 0.0)", ok};
             }
             if (sp.func == "VAR_SAMP") {
                 std::string ok = "(" + agg_var + ".a" + ai + "_cnt > 1)";
@@ -620,11 +837,21 @@ std::pair<std::string, std::string> Codegen::emit_expr(
                 std::string ok = "(" + agg_var + ".a" + ai + "_cnt > 0)";
                 return {"(" + ok + " ? std::sqrt(" + agg_var + ".a" + ai + "_m2 / double(" + agg_var + ".a" + ai + "_cnt)) : 0.0)", ok};
             }
-            if (sp.func == "SUM" && is_scaled_i128_agg(static_cast<size_t>(e->ref_index))) {
-                int32_t sc = scaled_agg_scale_[static_cast<size_t>(e->ref_index)];
-                if (sc == 0) return {"static_cast<double>(" + agg_var + ".a" + ai + ")", "(" + agg_var + ".a" + ai + "_has != 0)"};
-                double p10 = std::pow(10.0, static_cast<double>(sc));
-                return {"(static_cast<double>(" + agg_var + ".a" + ai + ") / " + cpp_double_lit(p10) + ")", "(" + agg_var + ".a" + ai + "_has != 0)"};
+            if (sp.func == "SUM") {
+                size_t s_own = (ref_i < agg_sum_alias_.size() && agg_sum_alias_[ref_i] >= 0)
+                                   ? static_cast<size_t>(agg_sum_alias_[ref_i])
+                                   : ref_i;
+                std::string sai = std::to_string(s_own);
+                std::string ok = agg_elides_has(s_own)
+                                     ? ("(" + agg_cnt_field(static_cast<size_t>(agg_has_elided_cnt_[s_own]), agg_var) + " > 0)")
+                                     : ("(" + agg_var + ".a" + sai + "_has != 0)");
+                if (is_scaled_i128_agg(ref_i)) {
+                    int32_t sc = scaled_agg_scale_[ref_i];
+                    if (sc == 0) return {"static_cast<double>(" + agg_var + ".a" + sai + ")", ok};
+                    double p10 = std::pow(10.0, static_cast<double>(sc));
+                    return {"(static_cast<double>(" + agg_var + ".a" + sai + ") / " + cpp_double_lit(p10) + ")", ok};
+                }
+                return {agg_var + ".a" + sai, ok};
             }
             if (sp.func == "CPP_UDAF") {
                 std::string ok = "(" + agg_var + ".a" + ai + "_has != 0)";
@@ -949,9 +1176,13 @@ std::pair<std::string, std::string> Codegen::emit_expr(
             if (e->op == "AND") {
                 if (lok == "true" && rok == "true") {
                     if (branchless && is_branchless_safe(e->left) && is_branchless_safe(e->right)) {
-                        return {"uint8_t(int((" + lv + ") != 0) & int((" + rv + ") != 0))", "true"};
+                        std::string li = is_bool_01_expr(e->left) ? ("int(" + lv + ")") : ("int((" + lv + ") != 0)");
+                        std::string ri = is_bool_01_expr(e->right) ? ("int(" + rv + ")") : ("int((" + rv + ") != 0)");
+                        return {"(" + li + " & " + ri + ")", "true"};
                     }
-                    return {"uint8_t(((" + lv + ") != 0) && ((" + rv + ") != 0))", "true"};
+                    std::string lb = is_bool_01_expr(e->left) ? lv : ("((" + lv + ") != 0)");
+                    std::string rb = is_bool_01_expr(e->right) ? rv : ("((" + rv + ") != 0)");
+                    return {"(" + lb + " && " + rb + ")", "true"};
                 }
                 std::string vv = fresh("andv"), okv = fresh("andok");
                 stmts.push_back("bool " + vv + "_lf = (" + lok + ") && ((" + lv + ") == 0);");
@@ -963,9 +1194,13 @@ std::pair<std::string, std::string> Codegen::emit_expr(
             if (e->op == "OR") {
                 if (lok == "true" && rok == "true") {
                     if (branchless && is_branchless_safe(e->left) && is_branchless_safe(e->right)) {
-                        return {"uint8_t(int((" + lv + ") != 0) | int((" + rv + ") != 0))", "true"};
+                        std::string li = is_bool_01_expr(e->left) ? ("int(" + lv + ")") : ("int((" + lv + ") != 0)");
+                        std::string ri = is_bool_01_expr(e->right) ? ("int(" + rv + ")") : ("int((" + rv + ") != 0)");
+                        return {"(" + li + " | " + ri + ")", "true"};
                     }
-                    return {"uint8_t(((" + lv + ") != 0) || ((" + rv + ") != 0))", "true"};
+                    std::string lb = is_bool_01_expr(e->left) ? lv : ("((" + lv + ") != 0)");
+                    std::string rb = is_bool_01_expr(e->right) ? rv : ("((" + rv + ") != 0)");
+                    return {"(" + lb + " || " + rb + ")", "true"};
                 }
                 std::string vv = fresh("orv"), okv = fresh("orok");
                 stmts.push_back("bool " + vv + "_lt = (" + lok + ") && ((" + lv + ") != 0);");
@@ -982,35 +1217,35 @@ std::pair<std::string, std::string> Codegen::emit_expr(
                      !e->left->dict_values.empty() && !e->right->dict_values.empty() &&
                      e->left->dict_values != e->right->dict_values)) {
                     std::string gl = as_gs(e->left, lv), gr = as_gs(e->right, rv);
-                    if (e->op == "=") return {"uint8_t(gs_eq(" + gl + ", " + gr + "))", both_ok};
-                    if (e->op == "!=") return {"uint8_t(!gs_eq(" + gl + ", " + gr + "))", both_ok};
-                    return {"uint8_t(gs_cmp(" + gl + ", " + gr + ") " + e->op + " 0)", both_ok};
+                    if (e->op == "=") return {"gs_eq(" + gl + ", " + gr + ")", both_ok};
+                    if (e->op == "!=") return {"(!gs_eq(" + gl + ", " + gr + "))", both_ok};
+                    return {"(gs_cmp(" + gl + ", " + gr + ") " + e->op + " 0)", both_ok};
                 }
                 std::string cop = (e->op == "=") ? "==" : e->op;
                 if (is_float(e->left->dtype) || is_float(e->right->dtype)) {
-                    return {"uint8_t(" + to_double_expr(e->left, lv) + " " + cop + " " + to_double_expr(e->right, rv) + ")", both_ok};
+                    return {"(" + to_double_expr(e->left, lv) + " " + cop + " " + to_double_expr(e->right, rv) + ")", both_ok};
                 }
                 if (is_decimal(e->left->dtype) || is_decimal(e->right->dtype)) {
                     int32_t ls = is_decimal(e->left->dtype) ? e->left->decimal_scale : 0;
                     int32_t rs = is_decimal(e->right->dtype) ? e->right->decimal_scale : 0;
                     int32_t cs = std::max(ls, rs);
                     if (e->left->dtype == WarpType::DECIMAL64 && e->right->dtype == WarpType::DECIMAL64 && ls == rs) {
-                        return {"uint8_t(int64_t(" + lv + ") " + cop + " int64_t(" + rv + "))", both_ok};
+                        return {"(int64_t(" + lv + ") " + cop + " int64_t(" + rv + "))", both_ok};
                     }
                     std::string sl = rescale_to_dec(e->left, lv, WarpType::DECIMAL128, cs);
                     std::string sr = rescale_to_dec(e->right, rv, WarpType::DECIMAL128, cs);
-                    return {"uint8_t(" + sl + " " + cop + " " + sr + ")", both_ok};
+                    return {"(" + sl + " " + cop + " " + sr + ")", both_ok};
                 }
                 if ((is_timestamp(e->left->dtype) && e->right->dtype == WarpType::DATE32) ||
                     (is_timestamp(e->right->dtype) && e->left->dtype == WarpType::DATE32)) {
-                    return {"uint8_t(" + to_ts_us(e->left, lv) + " " + cop + " " + to_ts_us(e->right, rv) + ")", both_ok};
+                    return {"(" + to_ts_us(e->left, lv) + " " + cop + " " + to_ts_us(e->right, rv) + ")", both_ok};
                 }
                 if (e->left->dtype == WarpType::INT64 || e->right->dtype == WarpType::INT64 ||
                     is_timestamp(e->left->dtype) || is_timestamp(e->right->dtype) ||
                     e->left->dtype == WarpType::TIME || e->right->dtype == WarpType::TIME) {
-                    return {"uint8_t(int64_t(" + lv + ") " + cop + " int64_t(" + rv + "))", both_ok};
+                    return {"(int64_t(" + lv + ") " + cop + " int64_t(" + rv + "))", both_ok};
                 }
-                return {"uint8_t((" + lv + ") " + cop + " (" + rv + "))", both_ok};
+                return {"((" + lv + ") " + cop + " (" + rv + "))", both_ok};
             }
             if (e->op == "/") return {"(" + to_double_expr(e->left, lv) + " / " + to_double_expr(e->right, rv) + ")", both_ok};
             if (e->op == "POW") return {"std::pow(" + to_double_expr(e->left, lv) + ", " + to_double_expr(e->right, rv) + ")", both_ok};
@@ -1141,16 +1376,23 @@ std::pair<std::string, std::string> Codegen::emit_expr(
                         int32_t lci = e->left->col_index;
                         bool p_st = is_probe_stream_lz4(lslot, lci);
                         bool b_st = is_build_stream_lz4(lslot, lci);
-                        if ((p_st || b_st) && !slot_is_outer_nullable(lslot)) {
+                        bool outer_n = (lslot != build_override_slot) && slot_is_outer_nullable(lslot);
+                        if ((p_st || b_st) && !outer_n) {
                             std::string cname = "s" + std::to_string(lslot) + "_c" + std::to_string(lci);
                             std::string ridx = row_idx_for(lslot);
                             std::string base_var = p_st ? "lo" : "b_lo";
                             std::string loc = "static_cast<size_t>((" + ridx + ") - " + base_var + ")";
+                            std::string ok = e->left->col_has_nulls ? ("(" + cname + "_v[" + ridx + "] != 0)") : "true";
+                            std::string mkey = std::to_string(lslot) + ":" + std::to_string(lci) + ":" + segs[0] + "\x1f" + (segs.size() == 2 ? segs[1] : "");
+                            auto mit = rg_like_masks_.find(mkey);
+                            if (mit != rg_like_masks_.end()) {
+                                std::string mchk = "(" + mit->second + "[" + loc + "] " + (e->negated ? "== 0" : "!= 0") + ")";
+                                return {mchk, ok};
+                            }
                             std::string call = (segs.size() == 1)
                                 ? (cname + "_rg.contains1_cached(" + loc + ", \"" + cpp_escape(segs[0]) + "\", " + std::to_string(segs[0].size()) + "U)")
                                 : (cname + "_rg.contains2_cached(" + loc + ", \"" + cpp_escape(segs[0]) + "\", " + std::to_string(segs[0].size()) +
                                    "U, \"" + cpp_escape(segs[1]) + "\", " + std::to_string(segs[1].size()) + "U)");
-                            std::string ok = e->left->col_has_nulls ? ("(" + cname + "_v[" + ridx + "] != 0)") : "true";
                             return {e->negated ? ("uint8_t(!" + call + ")") : ("uint8_t(" + call + ")"), ok};
                         }
                     }

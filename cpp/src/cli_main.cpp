@@ -177,21 +177,21 @@ std::string trim_ws(std::string_view s) {
 
 void print_help() {
     std::puts(
-        "WarpDB Native C++23 Analytical SQL Engine (v1.0.0)\n"
+        "WarpDB Native C++23 Analytical SQL Engine (v1.1.0)\n"
         "Usage:\n"
         "  warpdb --version\n"
         "  warpdb [db_dir]                                                # Interactive SQL REPL\n"
-        "  warpdb serve [db_dir] [--host 127.0.0.1] [--port 5432] [--backend ftlc|clang|gcc] [--threads N] [--allow-cpp-udf]\n"
-        "  warpdb [query] [--db <dir>] [--table name=dir ...] -c \"SQL\" [--format box|table|csv|json] [--backend ftlc|clang|gcc]\n"
+        "  warpdb serve [db_dir] [--host 127.0.0.1] [--port 5432] [--backend ftlc|warpcc|clang|gcc] [--threads N] [--allow-cpp-udf]\n"
+        "  warpdb [query] [--db <dir>] [--table name=dir ...] -c \"SQL\" [--format box|table|csv|json] [--backend ftlc|warpcc|clang|gcc]\n"
         "  warpdb import <file.parquet|file.csv> --as <name> --db <dir> [--format parquet|csv]\n"
-        "  warpdb compile <query.sql | -c \"SQL\"> --table name=dir ... -o <out_bin> [--backend ftlc|clang|gcc]\n"
+        "  warpdb compile <query.sql | -c \"SQL\"> --table name=dir ... -o <out_bin> [--backend ftlc|warpcc|clang|gcc]\n"
         "  warpdb explain [--analyze] [--db <dir>] [--table name=dir ...] -c \"SQL\"\n"
         "  warpdb info --db <dir>\n"
         "\nREPL Dot-Commands:\n"
         "  .tables              List registered tables and views\n"
         "  .schema [table]      Show table column schemas\n"
         "  .timer on|off        Toggle per-query timing telemetry\n"
-        "  .backend <name>      Switch compiler backend (ftlc, clang, gcc)\n"
+        "  .backend <name>      Switch compiler backend (ftlc, warpcc, clang, gcc)\n"
         "  .mode <fmt>          Set output mode (box, table, csv, json)\n"
         "  .explain <SQL>       Print physical query plan\n"
         "  .quit / .exit        Exit REPL\n"
@@ -222,7 +222,7 @@ void print_schema(const warpdb::Session& sess, const std::string& filter_tbl) {
 
 int main(int argc, char** argv) {
     if (argc >= 2 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-V") == 0)) {
-        std::puts("warpdb 1.0.0 (native C++23)");
+        std::puts("warpdb 1.1.0 (native C++23)");
         return 0;
     }
     if (argc >= 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
@@ -433,7 +433,7 @@ int main(int argc, char** argv) {
         if (!format_explicit) format = "box";
         bool timer_on = false;
         if (!quiet) {
-            std::printf("WarpDB 1.0.0 interactive SQL shell (backend=%s, type .help or .quit)\n", sess.default_backend().c_str());
+            std::printf("WarpDB 1.1.0 interactive SQL shell (backend=%s, type .help or .quit)\n", sess.default_backend().c_str());
             std::fflush(stdout);
         }
         std::string buf;

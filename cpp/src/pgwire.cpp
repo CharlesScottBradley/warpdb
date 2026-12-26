@@ -534,7 +534,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     }
 
     if (low == "select version()" || low == "select pg_catalog.version()") {
-        return std::make_pair(make_single_text_table("version", "PostgreSQL 16.0 on WarpDB 1.0.0 (native C++23)"),
+        return std::make_pair(make_single_text_table("version", "PostgreSQL 16.0 on WarpDB 1.1.0 (native C++23)"),
                               std::string("SELECT 1"));
     }
     if (low == "select current_database()" || low == "select pg_catalog.current_database()") {
@@ -545,7 +545,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
         return std::make_pair(make_single_text_table("current_schema", "public"), std::string("SELECT 1"));
     }
     if (low == "show server_version") {
-        return std::make_pair(make_single_text_table("server_version", "16.0 (WarpDB 1.0.0)"), std::string("SHOW"));
+        return std::make_pair(make_single_text_table("server_version", "16.0 (WarpDB 1.1.0)"), std::string("SHOW"));
     }
     if (low == "show transaction_isolation" || low == "show default_transaction_isolation") {
         return std::make_pair(make_single_text_table("transaction_isolation", "read committed"), std::string("SHOW"));
@@ -867,7 +867,7 @@ void handle_client(int cfd, PgWireConfig cfg) {
         put_i32_be(ok, 0);
         if (!send_msg(cfd, 'R', ok)) return;
     }
-    send_param_status(cfd, "server_version", "16.0 (WarpDB 1.0.0)");
+    send_param_status(cfd, "server_version", "16.0 (WarpDB 1.1.0)");
     send_param_status(cfd, "server_encoding", "UTF8");
     send_param_status(cfd, "client_encoding", "UTF8");
     send_param_status(cfd, "DateStyle", "ISO, MDY");
@@ -1230,7 +1230,7 @@ int run_pgwire_server(const PgWireConfig& cfg) {
     }
 
     if (!cfg.quiet) {
-        std::printf("WarpDB 1.0.0 pgwire v3 server listening on %s:%d (db=%s)\n",
+        std::printf("WarpDB 1.1.0 pgwire v3 server listening on %s:%d (db=%s)\n",
                     cfg.host.c_str(), cfg.port, cfg.db_dir.empty() ? ":memory:" : cfg.db_dir.c_str());
         std::fflush(stdout);
     }

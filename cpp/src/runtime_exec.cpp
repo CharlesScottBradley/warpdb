@@ -514,12 +514,13 @@ Session::CompileArtifact Session::compile_cpp(
     std::string facts_path = cache_dir_ + "/q_" + key + "_" + b + ".facts.json";
 
     struct stat bst{};
+    bool is_ftl_family = (b == "ftlc" || b == "warpcc");
     if (use_cache && explicit_out_path.empty() && ::stat(bin_path.c_str(), &bst) == 0 && S_ISREG(bst.st_mode)) {
         std::string fjson;
-        if (emit_facts && b == "ftlc") {
+        if (emit_facts && is_ftl_family) {
             try { fjson = read_file_text(facts_path); } catch (...) {}
         }
-        if (!emit_facts || !fjson.empty() || b != "ftlc") {
+        if (!emit_facts || !fjson.empty() || !is_ftl_family) {
             CompileArtifact art;
             art.binary_path = bin_path;
             art.source_path = src_path;
@@ -545,7 +546,7 @@ Session::CompileArtifact Session::compile_cpp(
     }
 
     std::vector<std::string> cmd;
-    if (b == "ftlc") {
+    if (is_ftl_family) {
         cmd = {comp_bin, "-std=c++23", "-O3", "--cache=off", "--diagnostics-format=json"};
         if (emit_facts) cmd.push_back("--facts=" + tmp_facts);
         cmd.push_back(tmp_src);
@@ -564,7 +565,7 @@ Session::CompileArtifact Session::compile_cpp(
         ::unlink(tmp_bin.c_str());
         if (emit_facts) ::unlink(tmp_facts.c_str());
         std::string djson = "[";
-        if (b == "ftlc") {
+        if (is_ftl_family) {
             std::istringstream iss(sr.stderr_str);
             std::string ln;
             bool first = true;
@@ -583,7 +584,7 @@ Session::CompileArtifact Session::compile_cpp(
     }
 
     if (::rename(tmp_src.c_str(), src_path.c_str()) != 0) ::unlink(tmp_src.c_str());
-    if (emit_facts && b == "ftlc") {
+    if (emit_facts && is_ftl_family) {
         if (::rename(tmp_facts.c_str(), facts_path.c_str()) != 0) ::unlink(tmp_facts.c_str());
     }
     if (::rename(tmp_bin.c_str(), bin_path.c_str()) != 0) {
@@ -599,7 +600,7 @@ Session::CompileArtifact Session::compile_cpp(
     art.compile_ms = c_ms;
     art.cache_hit = false;
     art.binary_bytes = static_cast<int64_t>(bst.st_size);
-    if (emit_facts && b == "ftlc") {
+    if (emit_facts && is_ftl_family) {
         try { art.facts_json = read_file_text(facts_path); } catch (...) {}
     }
     return art;
@@ -3235,7 +3236,7 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             if (!arg.empty()) { temp_directory_ = arg; ensure_dir(temp_directory_); }
             er.table = make_status_table("temp_directory", temp_directory_);
         } else if (pn == "version") {
-            er.table = make_status_table("version", "1.0.0");
+            er.table = make_status_table("version", "1.1.0");
         } else if (pn == "secrets") {
             // Never return key_id, secret, or session_token values
             ResultTable rt;
