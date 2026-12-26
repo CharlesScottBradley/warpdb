@@ -11,6 +11,7 @@
 #include "warpdb/http_io.hpp"
 #include "warpdb/ir.hpp"
 #include "warpdb/storage.hpp"
+#include "warpdb/v4_storage.hpp"
 
 namespace warpdb {
 
@@ -127,6 +128,12 @@ public:
     void set_temp_directory(const std::string& dir) { temp_directory_ = dir; }
     int32_t threads() const { return threads_; }
     void set_threads(int32_t t) { threads_ = t; }
+    bool allow_cpp_udf() const { return allow_cpp_udf_; }
+    void set_allow_cpp_udf(bool allow) { allow_cpp_udf_ = allow; }
+    bool in_transaction() const { return in_tx_; }
+    void begin_transaction();
+    void commit_transaction();
+    void rollback_transaction();
 
 private:
     std::string db_dir_;
@@ -153,6 +160,24 @@ private:
         std::unique_ptr<PersistentWorker> worker;
     };
     std::list<WorkerEntry> workers_;
+    struct TxTableUndo {
+        std::string lower_name;
+        std::string orig_name;
+        std::string dir_path;
+        std::string trash_dir;
+        V4TxSnapshot snap;
+        bool existed = false;
+        bool has_v4_snap = false;
+    };
+    struct TxRenameRecord {
+        std::string old_lower;
+        std::string new_lower;
+        std::string old_dir;
+        std::string new_dir;
+    };
+    std::unordered_map<std::string, TxTableUndo> tx_undo_;
+    std::vector<TxRenameRecord> tx_renames_;
+    std::unordered_map<std::string, std::string> tx_saved_views_;
     int cancel_shm_fd_ = -1;
     int out_shm_fd_ = -1;
     int32_t threads_ = 0;
@@ -160,6 +185,9 @@ private:
     bool http_cache_ = true;
     bool persistent_workers_ = true;
     bool owns_tmp_db_ = false;
+    bool allow_cpp_udf_ = true;
+    bool in_tx_ = false;
+    bool tx_views_modified_ = false;
 
     std::string resolve_compiler(const std::string& backend) const;
     std::string pick_default_backend() const;
@@ -226,6 +254,11 @@ private:
         std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
         bool force_materialize_tombstones);
     void invalidate_v4_cache(const std::string& v4_root_dir);
+    void tx_snapshot_table_before_write(const std::string& lower_name);
+    void tx_record_new_table(const std::string& lower_name, const std::string& dir_path);
+    void tx_stash_dropped_table(const std::string& lower_name, const std::string& dir_path);
+    void tx_record_rename(const std::string& old_lower, const std::string& new_lower,
+                          const std::string& old_dir, const std::string& new_dir);
     void materialize_file_source(
         TableSourceAst& ts,
         std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,

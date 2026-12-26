@@ -1,0 +1,352 @@
+"""Comprehensive C++23 Sanitizer Audit Driver (macOS UBSan + Linux ASan/UBSan).
+
+Exercises CLI, storage v4 (WAL/tombstones/checkpoint/vacuum/transactions/DDL),
+native Parquet/CSV/JSON readers & writers, memory-limited spill, httpfs + SigV4 + CR/LF guards,
+multi-way joins/windows/CTEs/subqueries/ASOF/UDFs/UDAFs, and live pgwire (legitimate + hostile frames)
+under the sanitizer-instrumented `build/warpdb_{ubsan,asan}` binary.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.server
+import json
+import os
+import socket
+import socketserver
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SAN_MARKERS = (
+    "runtime error:",
+    "AddressSanitizer",
+    "UndefinedBehaviorSanitizer",
+    "LeakSanitizer",
+    "ERROR: AddressSanitizer",
+    "SUMMARY: AddressSanitizer",
+    "SUMMARY: UndefinedBehaviorSanitizer",
+)
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _wait_tcp(port: int, timeout_s: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise TimeoutError(f"Timed out waiting for sanitizer server on port {port}")
+
+
+def _check_san_output(label: str, stderr: str, rc: int, expect_zero: bool = True) -> None:
+    for m in SAN_MARKERS:
+        if m in stderr:
+            raise RuntimeError(f"Sanitizer error detected in [{label}]:\n{stderr}")
+    if expect_zero and rc != 0:
+        raise RuntimeError(f"Sanitizer check [{label}] exited with rc={rc}:\n{stderr}")
+
+
+def _run_cli(
+    bin_path: Path,
+    args: List[str],
+    env: Dict[str, str],
+    label: str,
+    expect_zero: bool = True,
+) -> Tuple[int, str, str]:
+    proc = subprocess.run(
+        [str(bin_path), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+    )
+    _check_san_output(label, proc.stderr, proc.returncode, expect_zero=expect_zero)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _start_http_range_server(blob: bytes) -> Tuple[socketserver.ThreadingTCPServer, int]:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def _serve(self, head_only: bool) -> None:
+            total = len(blob)
+            rng = self.headers.get("Range")
+            if rng and rng.startswith("bytes="):
+                spec = rng[6:].split(",")[0].strip()
+                a_s, b_s = spec.split("-", 1)
+                if a_s == "":
+                    start = max(0, total - int(b_s))
+                    end = total - 1
+                else:
+                    start = int(a_s)
+                    end = min(total - 1, int(b_s) if b_s else total - 1)
+                chunk = blob[start : end + 1]
+                self.send_response(206)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(chunk)
+            else:
+                self.send_response(200)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(total))
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(blob)
+
+        def do_HEAD(self) -> None:
+            self._serve(True)
+
+        def do_GET(self) -> None:
+            self._serve(False)
+
+    class Server(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    srv = Server(("127.0.0.1", 0), Handler)
+    port = int(srv.server_address[1])
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, port
+
+
+def run_audit(mode: str) -> Dict[str, Any]:
+    bin_path = REPO_ROOT / "build" / (f"warpdb_{mode}")
+    if not bin_path.is_file():
+        raise FileNotFoundError(f"Sanitizer binary not found: {bin_path} (run `make {mode}`)")
+
+    env = os.environ.copy()
+    env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+    if mode == "asan":
+        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=0:strict_string_checks=1"
+
+    checks_passed: List[str] = []
+    t0 = time.monotonic()
+
+    with tempfile.TemporaryDirectory(prefix=f"warpdb_san_{mode}_") as td:
+        tmp = Path(td)
+        db_dir = tmp / "db"
+        pq_path = tmp / "data.parquet"
+        csv_path = tmp / "data.csv"
+        json_path = tmp / "data.jsonl"
+        out_pq = tmp / "out.parquet"
+        out_csv = tmp / "out.csv"
+
+        # Prepare test files
+        n = 4096
+        tbl = pa.table(
+            {
+                "id": pa.array(list(range(n)), type=pa.int64()),
+                "grp": pa.array([i % 32 for i in range(n)], type=pa.int64()),
+                "val": pa.array([None if i % 17 == 0 else float(i % 100) * 1.25 for i in range(n)], type=pa.float64()),
+                "tag": pa.array(
+                    [None if i % 19 == 0 else (f"s{i%7}" if i % 2 == 0 else f"long_german_string_payload_{i%23:02d}") for i in range(n)],
+                    type=pa.string(),
+                ),
+            }
+        )
+        pq.write_table(tbl, pq_path, row_group_size=1024, compression="snappy")
+        csv_path.write_text("k,name,score\n1,alpha,10.5\n2,beta_long_string_val,20.25\n3,gamma,30.0\n", encoding="utf-8")
+        json_path.write_text(
+            '{"id":1,"grp":1,"meta":"hello"}\n{"id":2,"grp":2,"meta":"world_long_string_payload"}\n{"id":3,"grp":1,"meta":null}\n',
+            encoding="utf-8",
+        )
+
+        # Check 1: v4 DML, WAL, checkpoint, vacuum, multi-table transactions, DDL
+        sql_tx = (
+            "CREATE TABLE t_a (id BIGINT NOT NULL, g INT, v DOUBLE, s VARCHAR);"
+            "CREATE TABLE t_b (k BIGINT, lbl VARCHAR);"
+            "INSERT INTO t_a VALUES (1, 1, 10.5, 'short'), (2, 1, NULL, 'long_german_string_over_twelve'), (3, 2, 30.0, '');"
+            "INSERT INTO t_b VALUES (1, 'one'), (2, 'two');"
+            "BEGIN;"
+            "UPDATE t_a SET v = 99.0 WHERE id = 1;"
+            "DELETE FROM t_b WHERE k = 2;"
+            "CREATE TABLE t_tmp (z INT);"
+            "INSERT INTO t_tmp VALUES (7);"
+            "ALTER TABLE t_a ADD COLUMN extra INT DEFAULT 5;"
+            "ROLLBACK;"
+            "BEGIN;"
+            "UPDATE t_a SET v = 25.0 WHERE id = 1;"
+            "INSERT INTO t_b VALUES (3, 'three');"
+            "COMMIT;"
+            "CHECKPOINT;"
+            "VACUUM t_a ORDER BY id ASC;"
+            "SELECT a.id, a.v, a.s, b.lbl FROM t_a a LEFT JOIN t_b b ON a.id = b.k ORDER BY a.id;"
+        )
+        _, out1, _ = _run_cli(bin_path, ["--db", str(db_dir), "--format", "csv", "-c", sql_tx], env, "dml_tx_ddl_vacuum")
+        assert "1,25,short,one" in out1, f"Unexpected tx output: {out1!r}"
+        checks_passed.append("dml_tx_ddl_vacuum")
+
+        # Check 2: Parquet, CSV, JSON readers + COPY TO Parquet/CSV + analytics/windows/CTEs/setops/UDFs/UDAFs
+        sql_io = (
+            f"SELECT grp, COUNT(*), SUM(val), MEDIAN(val) FROM read_parquet('{pq_path}') WHERE grp < 8 GROUP BY grp ORDER BY grp;"
+            f"SELECT * FROM read_csv('{csv_path}') ORDER BY k;"
+            f"SELECT * FROM read_json('{json_path}') ORDER BY id;"
+            f"COPY (SELECT id, grp, val, tag FROM read_parquet('{pq_path}') WHERE id < 200) TO '{out_pq}' (FORMAT PARQUET);"
+            f"COPY (SELECT id, grp, val FROM read_parquet('{pq_path}') WHERE id < 50) TO '{out_csv}' (FORMAT CSV);"
+            f"SELECT COUNT(*) FROM read_parquet('{out_pq}');"
+            "WITH w AS (SELECT id, grp, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id DESC) AS rn FROM "
+            f"read_parquet('{pq_path}') WHERE id < 300) SELECT COUNT(*) FROM w WHERE rn <= 2;"
+            "CREATE FUNCTION san_udf(x DOUBLE) RETURNS DOUBLE LANGUAGE CPP AS $$ return x * 2.0 + 1.0; $$;"
+            "CREATE AGGREGATE san_udaf(x DOUBLE) RETURNS DOUBLE LANGUAGE CPP AS $$ "
+            "struct State { double s = 0.0; }; "
+            "static inline void update(State& st, double v) { st.s += v; } "
+            "static inline void merge(State& a, const State& b) { a.s += b.s; } "
+            "static inline double finalize(const State& st) { return st.s; } $$;"
+            f"SELECT grp, san_udaf(san_udf(val)) FROM read_parquet('{pq_path}') WHERE val IS NOT NULL AND grp < 4 GROUP BY grp ORDER BY grp;"
+        )
+        _run_cli(bin_path, ["--db", str(db_dir), "--format", "csv", "-c", sql_io], env, "io_analytics_udf_udaf")
+        checks_passed.append("io_analytics_udf_udaf")
+
+        # Check 3: Memory-limited spill + FULL/RIGHT/ASOF joins + set ops + Zstd Parquet
+        pq_zstd = tmp / "zstd.parquet"
+        pq.write_table(tbl, pq_zstd, row_group_size=1024, compression="zstd")
+        sql_spill = (
+            "SET memory_limit = '512KB';"
+            f"SELECT id, tag, SUM(val) FROM read_parquet('{pq_zstd}') GROUP BY id, tag ORDER BY id LIMIT 10;"
+            "CREATE TABLE j_l (k BIGINT, ts BIGINT, lv DOUBLE);"
+            "CREATE TABLE j_r (k BIGINT, ts BIGINT, rv DOUBLE);"
+            "INSERT INTO j_l VALUES (1, 10, 1.0), (1, 25, 2.0), (2, 15, 3.0), (3, 30, 4.0);"
+            "INSERT INTO j_r VALUES (1, 5, 10.0), (1, 20, 20.0), (2, 20, 30.0), (4, 10, 40.0);"
+            "SELECT l.k, r.k FROM j_l l FULL OUTER JOIN j_r r ON l.k = r.k ORDER BY l.k NULLS LAST, r.k NULLS LAST;"
+            "SELECT l.k, l.ts, r.rv FROM j_l l ASOF JOIN j_r r ON l.k = r.k AND l.ts >= r.ts ORDER BY l.k, l.ts;"
+            "SELECT k FROM j_l INTERSECT SELECT k FROM j_r ORDER BY k;"
+            "SELECT k FROM j_l EXCEPT SELECT k FROM j_r ORDER BY k;"
+        )
+        _run_cli(bin_path, ["--db", str(db_dir), "--format", "csv", "-c", sql_spill], env, "spill_zstd_joins_asof")
+        checks_passed.append("spill_zstd_joins_asof")
+
+        # Check 4: httpfs Range-request + AWS SigV4 + CR/LF rejection
+        srv, hport = _start_http_range_server(pq_path.read_bytes())
+        try:
+            sql_http = (
+                f"CREATE SECRET s_san (TYPE S3, KEY_ID 'AKIA_TEST', SECRET 'SECRET_TEST', REGION 'us-east-1', "
+                f"ENDPOINT '127.0.0.1:{hport}', URL_STYLE 'path', USE_SSL false);"
+                "PRAGMA secrets;"
+                "SELECT grp, COUNT(*) FROM read_parquet('s3://bkt/data.parquet') WHERE grp = 5 GROUP BY grp;"
+            )
+            _, out_h, _ = _run_cli(bin_path, ["--db", str(db_dir), "--format", "csv", "-c", sql_http], env, "httpfs_sigv4")
+            assert "5,128" in out_h, f"Unexpected httpfs output: {out_h!r}"
+            assert "SECRET_TEST" not in out_h and "AKIA_TEST" not in out_h
+            # CR/LF injection rejected cleanly without UB/ASan issue
+            _run_cli(
+                bin_path,
+                ["--db", str(db_dir), "-c", f"SELECT * FROM read_parquet('http://127.0.0.1:{hport}/a.parquet\r\nX-Bad: 1')"],
+                env,
+                "httpfs_crlf_reject",
+                expect_zero=False,
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        checks_passed.append("httpfs_sigv4_and_crlf")
+
+        # Check 5: Live pgwire server under sanitizer (legitimate + hostile/malformed TCP frames)
+        pport = _free_port()
+        pg_proc = subprocess.Popen(
+            [str(bin_path), "serve", str(tmp / "pg_san_db"), "--host", "127.0.0.1", "--port", str(pport), "--threads", "2"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            _wait_tcp(pport, timeout_s=15.0)
+            # Send hostile frames over raw socket
+            with socket.create_connection(("127.0.0.1", pport), timeout=5.0) as s:
+                raw_body = struct.pack("!I", 196608) + b"unterminated_startup_no_nul"
+                s.sendall(struct.pack("!I", len(raw_body) + 4) + raw_body)
+                s.recv(64)
+
+            with socket.create_connection(("127.0.0.1", pport), timeout=5.0) as s:
+                s.settimeout(5.0)
+                st_body = struct.pack("!I", 196608) + b"user\x00warpdb\x00database\x00warpdb\x00\x00"
+                s.sendall(struct.pack("!I", len(st_body) + 4) + st_body)
+                # Drain until ReadyForQuery 'Z'
+                buf = b""
+                while b"Z\x00\x00\x00\x05" not in buf:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                # Hostile Parse + Bind + Describe + Execute + Close + oversized frame
+                p_valid = b"s0\x00SELECT $1\x00" + struct.pack("!H", 0)
+                s.sendall(b"P" + struct.pack("!I", 4 + len(p_valid)) + p_valid)
+                s.sendall(b"B" + struct.pack("!I", 4 + 6) + b"\x00s0\x00" + struct.pack("!H", 5000))
+                s.sendall(b"S" + struct.pack("!I", 4))
+                s.sendall(b"D" + struct.pack("!I", 4 + 4) + b"Pbad")
+                s.sendall(b"S" + struct.pack("!I", 4))
+                s.sendall(b"E" + struct.pack("!I", 4 + 2) + b"p\x00")
+                s.sendall(b"S" + struct.pack("!I", 4))
+                s.sendall(b"Q" + struct.pack("!I", 32 * 1024 * 1024))
+                time.sleep(0.15)
+
+            # Legitimate psycopg client + transactions + default UDF block check
+            import psycopg
+
+            with psycopg.connect(host="127.0.0.1", port=pport, user="warpdb", dbname="warpdb", autocommit=False) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("CREATE TABLE pt (id INT, v DOUBLE, s VARCHAR)")
+                    cur.execute("INSERT INTO pt VALUES (1, 1.5, 'abc'), (2, 2.5, 'long_string_payload_here')")
+                conn.commit()
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE pt SET v = 999.0 WHERE id = 1")
+                conn.rollback()
+                with conn.cursor() as cur:
+                    cur.execute("SELECT id, v, s FROM pt WHERE id = %s", (1,))
+                    assert cur.fetchone() == (1, 1.5, "abc")
+                    try:
+                        cur.execute("CREATE FUNCTION bad(x INT) RETURNS INT LANGUAGE CPP AS $$ return x; $$")
+                        raise AssertionError("Expected InsufficientPrivilege")
+                    except psycopg.errors.InsufficientPrivilege:
+                        pass
+                conn.rollback()
+        finally:
+            pg_proc.terminate()
+            _, pg_err = pg_proc.communicate(timeout=15)
+            _check_san_output("pgwire_server", pg_err, 0, expect_zero=False)
+        checks_passed.append("pgwire_hostile_and_psycopg_tx")
+
+    return {
+        "mode": mode,
+        "status": "pass",
+        "checks_passed": checks_passed,
+        "findings": 0,
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["ubsan", "asan"], required=True)
+    ap.add_argument("--json-out", default="")
+    args = ap.parse_args()
+    res = run_audit(args.mode)
+    txt = json.dumps(res, indent=2)
+    print(txt)
+    if args.json_out:
+        Path(args.json_out).write_text(txt + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

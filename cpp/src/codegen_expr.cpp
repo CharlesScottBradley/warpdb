@@ -692,6 +692,9 @@ std::pair<std::string, std::string> Codegen::emit_expr(
             if (e->dtype == WarpType::TIME && is_timestamp(e->left->dtype)) {
                 return {"warp_ts_tod_us(" + av + ")", aok};
             }
+            if (is_float(e->left->dtype) && (e->dtype == WarpType::INT32 || e->dtype == WarpType::INT64)) {
+                return {"static_cast<" + std::string(cpp_type_name(e->dtype)) + ">(std::llrint(static_cast<double>(" + av + ")))", aok};
+            }
             return {"static_cast<" + std::string(cpp_type_name(e->dtype)) + ">(" + av + ")", aok};
         }
 

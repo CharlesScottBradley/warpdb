@@ -2,6 +2,27 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [1.0.0] - 2026-12-26
+
+### Added, Hardened, & Audited (Milestone 9: Release Security Hardening, Multi-Table Transactions, PEP 249 DB-API 2.0, Lazy `WarpRelation`, No-FTLC Fallback, Adversarial Audit, & Turnkey Packaging)
+- **Protocol & Network Security Hardening (`cpp/include/warpdb/pgwire.hpp`, `cpp/src/{pgwire,http_io,runtime_catalog,runtime_exec,cli_main}.cpp`):**
+  - Replaced all unbounded `std::strlen` reads in `pgwire` (`StartupMessage`, `Parse`, `Bind`, `Describe`, `Execute`, `Close`) with bounded `std::memchr` parsing, added strict bounds validation on `Parse` OID counts and `Bind` format/value lengths, capped client frames at `16 MB`, and switched `BackendKeyData` cancel keys to OS CSPRNG (`arc4random()` on macOS, `/dev/urandom` on Linux).
+  - Disabled network inline C++ UDF/UDAF compilation by default in `warpdb serve` (`SQLSTATE 42501` `insufficient_privilege`), adding explicit `--allow-cpp-udf` opt-in, and fixed `pgwire` `CommandComplete` tags to emit exact `INSERT`/`UPDATE`/`DELETE` affected row counts.
+  - Added CR/LF/NUL control-character injection checks across `httpfs` URLs, redirects, headers, `CREATE SECRET` options, and `SET http_ca_bundle`, added `curl` `--connect-timeout 15 --max-time 60 --` and `libcurl` timeouts, and redacted URL query/userinfo from network error messages.
+  - Removed three unreachable duplicate `if (mode == "serve")` blocks in `cli_main.cpp`.
+- **Real Multi-Statement & Multi-Table Transactions (`cpp/include/warpdb/{ast,v4_storage,runtime}.hpp`, `cpp/src/{parser,v4_storage,runtime_catalog,runtime_exec,pgwire}.cpp`):**
+  - Added native `BEGIN [TRANSACTION]` / `START TRANSACTION`, `COMMIT`, and `ROLLBACK` across embedded Python, CLI, and `pgwire` (replacing the prior `pgwire` transaction stub).
+  - Snapshots `manifest.json` and `wal.bin` under `flock` before first mutation to each touched `.warpdb` v4 table; atomically restores manifests and WAL on `ROLLBACK`, removes newly created tables, restores stashed `DROP TABLE` directories, undoes `ALTER TABLE RENAME TO` in LIFO order, restores `_views.json`, rejects `VACUUM` inside active transactions (`SQLSTATE 25001`), and automatically rolls back uncommitted transactions on session close or client disconnect.
+- **Python DB-API 2.0 (`PEP 249`), Lazy `WarpRelation`, & Automatic No-`ftlc` Fallback (`src/warpdb/{dbapi,relation,runtime,compiler,__init__}.py`, `Makefile`, `scripts/build_native.py`):**
+  - Implemented PEP 249 DB-API 2.0 (`apilevel = "2.0"`, `threadsafety = 1`, `paramstyle = "qmark"` with quote-aware `?`/`%s`/`$1` support, full exception hierarchy, `Cursor`, `con.cursor()`, `con.execute()`, `con.begin()`, `con.commit()`, `con.rollback()`).
+  - Added composable lazy `WarpRelation` (`con.table()`, `con.from_parquet()`, `con.from_csv()`, `con.from_json()`, `con.from_arrow()`, `.filter()`, `.project()`, `.aggregate()`, `.order()`, `.limit()`, `.distinct()`, `.join()`, `.union()`, `.sql_query()`, `.explain()`, `.count()`, `.to_parquet()`, `.to_csv()`, `.create()`).
+  - Updated `Makefile`, `scripts/build_native.py`, and compiler discovery so `make all` automatically falls back to `clang++` (macOS) or `g++` (Linux) with `-std=c++23 -O3 -pthread` when `ftlc` is absent, and added `make asan` and `make ubsan` targets.
+- **Adversarial Audit, Bug Fixes, & Packaging (`cpp/src/codegen_expr.cpp`, `src/warpdb/{native,cli}.py`, `setup.py`, `scripts/{build_wheel,run_sanitizer_audit}.py`, `Formula/warpdb.rb`, `.github/workflows/ci.yml`, `bench/reproduce_all.sh`, `tests/{test_m9_security_tx_dbapi_audit,test_sqllogictest,test_fuzz_differential}.py`):**
+  - Fixed `CAST(FLOAT32|FLOAT64 AS INT32|INT64)` in `codegen_expr.cpp` to use IEEE-754 round-half-to-even (`std::llrint`, matching `DuckDB` and `PostgreSQL`), discovered by `sqllogictest` case 105.
+  - Added `200`-case `sqllogictest` suite, `1,050`-query seeded differential SQL fuzzer (`seed=20260101`) + `20` `ftlc --diff-opt` checks, and `scripts/run_sanitizer_audit.py`: **`654 / 654` PASS** on macOS and **`653 / 653` applicable PASS** (`1` skipped for absent `psql`) on ARM64 Linux, with **`0` findings** under ARM64 Linux `ASan + UBSan + LSan` and macOS `UBSan`.
+  - Built and verified self-contained `py3-none-<platform>` wheels (`2.22 MB` macOS `arm64`, `2.21 MB` Linux `aarch64`) bundling `libwarpdb` and the native `warpdb` CLI, added Homebrew `Formula/warpdb.rb`, multi-arch CI workflow (`.github/workflows/ci.yml`), and `bench/reproduce_all.sh`.
+  - Locked clean idle `v1.0.0` benchmarks in `results/v1_*.json` and [V1_AUDIT_AND_VERDICT.md](V1_AUDIT_AND_VERDICT.md): ARM64 Linux FTLC **`3.391x`** SF1 (`128.50 ms` warm / `131.98 ms` wall) and **`2.486x`** SF10 (**`22/22` clean sweep**, `615.10 ms` warm / `619.39 ms` wall vs. DuckDB `1,372.60 ms`); Apple Silicon macOS FTLC **`2.415x`** SF1 (`98.97 ms` warm / `100.58 ms` wall; Clang `3.279x`) and **`1.827x`** SF10 (`538.34 ms` warm / `540.82 ms` wall; Clang `2.271x`, **`22/22` clean sweep**).
+
 ## [0.7.0] - 2026-12-26
 
 ### Added & Optimized (Milestone 8: Remote `httpfs`/S3 SigV4 Parquet, `pgwire` v3 Server Mode, Inline C++23 UDAFs & Standalone ETL, & Performance Hunt #3)

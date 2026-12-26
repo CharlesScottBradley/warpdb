@@ -1,5 +1,5 @@
 UNAME_S := $(shell uname -s)
-FTLC ?= $(HOME)/.ftlc/bin/ftlc
+FTLC ?= $(shell if [ -x "$(HOME)/.ftlc/bin/ftlc" ]; then echo "$(HOME)/.ftlc/bin/ftlc"; elif command -v ftlc >/dev/null 2>&1; then command -v ftlc; fi)
 ifeq ($(UNAME_S),Darwin)
   CXX_SHARED ?= clang++
   LIB_EXT := dylib
@@ -19,7 +19,7 @@ LIB_SRCS := $(CORE_SRCS) cpp/src/capi.cpp
 INC_FLAGS := -Icpp/include
 WARN_FLAGS := -Wall -Wextra -Werror
 
-.PHONY: all cli lib perf-audit clean
+.PHONY: all cli lib asan ubsan perf-audit clean
 
 all: cli lib
 
@@ -27,13 +27,27 @@ build:
 	mkdir -p build
 
 cli: build
-	$(FTLC) -std=c++23 -O3 $(WARN_FLAGS) $(INC_FLAGS) $(CLI_SRCS) -o build/warpdb
+	@if [ -n "$(FTLC)" ] && [ -x "$(FTLC)" ]; then \
+		echo "$(FTLC) -std=c++23 -O3 $(WARN_FLAGS) $(INC_FLAGS) $(CLI_SRCS) -o build/warpdb"; \
+		$(FTLC) -std=c++23 -O3 $(WARN_FLAGS) $(INC_FLAGS) $(CLI_SRCS) -o build/warpdb; \
+	else \
+		echo "info: ftlc not found; building build/warpdb with $(CXX_SHARED) -std=c++23 -O3"; \
+		$(CXX_SHARED) -std=c++23 -O3 $(WARN_FLAGS) $(INC_FLAGS) $(CLI_SRCS) -o build/warpdb -pthread; \
+	fi
 
 perf-audit: build
 	$(FTLC) -std=c++23 -O3 -Wperf $(INC_FLAGS) $(CLI_SRCS) -o build/warpdb.perf_tmp && rm -f build/warpdb.perf_tmp
 
 lib: build
 	$(CXX_SHARED) -std=c++23 -O3 -fPIC $(WARN_FLAGS) $(INC_FLAGS) $(SHARED_FLAGS) $(LIB_SRCS) -o build/libwarpdb.$(LIB_EXT) -pthread
+
+asan: build
+	$(CXX_SHARED) -std=c++23 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined $(WARN_FLAGS) $(INC_FLAGS) $(CLI_SRCS) -o build/warpdb_asan -pthread
+	$(CXX_SHARED) -std=c++23 -O1 -g -fPIC -fno-omit-frame-pointer -fsanitize=address,undefined $(WARN_FLAGS) $(INC_FLAGS) $(SHARED_FLAGS) $(LIB_SRCS) -o build/libwarpdb_asan.$(LIB_EXT) -pthread
+
+ubsan: build
+	$(CXX_SHARED) -std=c++23 -O1 -g -fno-omit-frame-pointer -fsanitize=undefined -fno-sanitize-recover=all $(WARN_FLAGS) $(INC_FLAGS) $(CLI_SRCS) -o build/warpdb_ubsan -pthread
+	$(CXX_SHARED) -std=c++23 -O1 -g -fPIC -fno-omit-frame-pointer -fsanitize=undefined -fno-sanitize-recover=all $(WARN_FLAGS) $(INC_FLAGS) $(SHARED_FLAGS) $(LIB_SRCS) -o build/libwarpdb_ubsan.$(LIB_EXT) -pthread
 
 clean:
 	rm -rf build

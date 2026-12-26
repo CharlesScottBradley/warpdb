@@ -10,3 +10,5 @@ data/
 .warpdb_cache/
 *.tmp
 .DS_Store
+src/warpdb/_bin/
+results_repro/

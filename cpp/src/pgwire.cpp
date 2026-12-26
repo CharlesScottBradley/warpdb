@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -17,6 +18,7 @@
 #include <netinet/tcp.h>
 #include <optional>
 #include <poll.h>
+#include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -134,6 +136,46 @@ int64_t get_i64_be(const uint8_t* p) {
     uint64_t u = 0;
     for (int i = 0; i < 8; ++i) u = (u << 8) | static_cast<uint64_t>(p[i]);
     return static_cast<int64_t>(u);
+}
+
+bool read_cstr_bounded(const uint8_t* buf, size_t len, size_t& pos, std::string& out) {
+    if (pos >= len) return false;
+    const void* nul = std::memchr(buf + pos, 0, len - pos);
+    if (!nul) return false;
+    size_t slen = static_cast<size_t>(static_cast<const uint8_t*>(nul) - (buf + pos));
+    out.assign(reinterpret_cast<const char*>(buf + pos), slen);
+    pos += slen + 1;
+    return true;
+}
+
+int32_t generate_csprng_key() {
+    uint32_t v = 0;
+#if defined(__APPLE__)
+    v = ::arc4random();
+#else
+    int fd = ::open("/dev/urandom", O_RDONLY);
+    bool got = false;
+    if (fd >= 0) {
+        got = (::read(fd, &v, sizeof(v)) == static_cast<ssize_t>(sizeof(v)));
+        ::close(fd);
+    }
+    if (!got) {
+        std::random_device rd;
+        v = rd();
+    }
+#endif
+    return static_cast<int32_t>(v);
+}
+
+std::string sqlstate_for_error(const std::string& em) {
+    std::string low = to_lower(em);
+    if (low.contains("cancelled")) return "57014";
+    if (low.contains("insufficient_privilege")) return "42501";
+    if (low.contains("not null constraint")) return "23502";
+    if (low.contains("vacuum cannot run inside a transaction")) return "25001";
+    if (low.contains("transaction already active")) return "25001";
+    if (low.contains("syntax error") || low.contains("parse error") || low.contains("expected ")) return "42601";
+    return "42000";
 }
 
 bool sock_read_exact(int fd, void* dst, size_t len) {
@@ -420,14 +462,26 @@ std::string first_sql_keyword(std::string_view s) {
     return to_upper(s.substr(st, i - st));
 }
 
-std::string make_command_tag(const std::string& sql, int64_t nrows) {
+std::string make_command_tag(const std::string& sql, const ResultTable& tbl) {
     std::string kw = first_sql_keyword(sql);
     if (kw == "SELECT" || kw == "WITH" || kw == "SHOW" || kw == "PRAGMA" || kw == "DESCRIBE" || kw == "EXPLAIN") {
-        return "SELECT " + std::to_string(nrows);
+        return "SELECT " + std::to_string(tbl.num_rows);
     }
-    if (kw == "INSERT") return "INSERT 0 " + std::to_string(std::max<int64_t>(0, nrows));
-    if (kw == "UPDATE") return "UPDATE " + std::to_string(std::max<int64_t>(0, nrows));
-    if (kw == "DELETE") return "DELETE " + std::to_string(std::max<int64_t>(0, nrows));
+    auto dml_count = [&]() -> int64_t {
+        if (tbl.num_rows == 1 && !tbl.columns.empty() && tbl.columns[0].dtype == WarpType::GERMAN_STRING) {
+            std::string s = format_cell_pg_text(tbl.columns[0], 0);
+            char* ep = nullptr;
+            long long v = std::strtoll(s.c_str(), &ep, 10);
+            if (ep && *ep == '\0' && ep != s.c_str()) return std::max<int64_t>(0, static_cast<int64_t>(v));
+        }
+        return std::max<int64_t>(0, tbl.num_rows);
+    };
+    if (kw == "INSERT") return "INSERT 0 " + std::to_string(dml_count());
+    if (kw == "UPDATE") return "UPDATE " + std::to_string(dml_count());
+    if (kw == "DELETE") return "DELETE " + std::to_string(dml_count());
+    if (kw == "BEGIN" || kw == "START") return "BEGIN";
+    if (kw == "COMMIT" || kw == "END") return "COMMIT";
+    if (kw == "ROLLBACK" || kw == "ABORT") return "ROLLBACK";
     if (kw == "CREATE") return "CREATE";
     if (kw == "DROP") return "DROP";
     if (kw == "ALTER") return "ALTER TABLE";
@@ -436,7 +490,7 @@ std::string make_command_tag(const std::string& sql, int64_t nrows) {
     if (kw == "COPY") return "COPY";
     if (kw == "VACUUM") return "VACUUM";
     if (kw == "CHECKPOINT") return "CHECKPOINT";
-    return "SELECT " + std::to_string(nrows);
+    return "SELECT " + std::to_string(tbl.num_rows);
 }
 
 bool is_row_returning_sql(const std::string& sql) {
@@ -465,23 +519,10 @@ ResultTable make_single_text_table(const std::string& col_name, const std::strin
 std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     const std::string& sql,
     const Session& sess,
-    const std::string& db_name,
-    char& tx_state) {
+    const std::string& db_name) {
     std::string low = to_lower(trim_sql(sql));
     std::string kw = first_sql_keyword(sql);
 
-    if (kw == "BEGIN" || kw == "START") {
-        tx_state = 'T';
-        return std::make_pair(ResultTable{}, std::string("BEGIN"));
-    }
-    if (kw == "COMMIT" || kw == "END") {
-        tx_state = 'I';
-        return std::make_pair(ResultTable{}, std::string("COMMIT"));
-    }
-    if (kw == "ROLLBACK" || kw == "ABORT") {
-        tx_state = 'I';
-        return std::make_pair(ResultTable{}, std::string("ROLLBACK"));
-    }
     if (kw == "DEALLOCATE") {
         return std::make_pair(ResultTable{}, std::string("DEALLOCATE"));
     }
@@ -493,7 +534,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     }
 
     if (low == "select version()" || low == "select pg_catalog.version()") {
-        return std::make_pair(make_single_text_table("version", "PostgreSQL 16.0 on WarpDB 0.7.0 (native C++23)"),
+        return std::make_pair(make_single_text_table("version", "PostgreSQL 16.0 on WarpDB 1.0.0 (native C++23)"),
                               std::string("SELECT 1"));
     }
     if (low == "select current_database()" || low == "select pg_catalog.current_database()") {
@@ -504,7 +545,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
         return std::make_pair(make_single_text_table("current_schema", "public"), std::string("SELECT 1"));
     }
     if (low == "show server_version") {
-        return std::make_pair(make_single_text_table("server_version", "16.0 (WarpDB 0.7.0)"), std::string("SHOW"));
+        return std::make_pair(make_single_text_table("server_version", "16.0 (WarpDB 1.0.0)"), std::string("SHOW"));
     }
     if (low == "show transaction_isolation" || low == "show default_transaction_isolation") {
         return std::make_pair(make_single_text_table("transaction_isolation", "read committed"), std::string("SHOW"));
@@ -770,13 +811,14 @@ void handle_client(int cfd, PgWireConfig cfg) {
 
         if (code == 80877103 || code == 80877104) {
             // SSLRequest / GSSENCRequest -> reject cleanly ('N') so client proceeds in cleartext
+            if (msg_len != 8) return;
             uint8_t no = 'N';
             if (!sock_write_all(cfd, &no, 1)) return;
             continue;
         }
         if (code == 80877102) {
-            // CancelRequest: 4-byte pid + 4-byte secret_key
-            if (msg_len >= 16) {
+            // CancelRequest: exact 16-byte message (4 len + 4 code + 4 pid + 4 secret_key)
+            if (msg_len == 16) {
                 uint8_t cbuf[8];
                 if (sock_read_exact(cfd, cbuf, 8)) {
                     cancel_conn(get_i32_be(cbuf), get_i32_be(cbuf + 4));
@@ -791,14 +833,10 @@ void handle_client(int cfd, PgWireConfig cfg) {
             if (rem > 0 && !sock_read_exact(cfd, body.data(), rem)) return;
             size_t pos = 0;
             while (pos < rem && body[pos] != 0) {
-                const char* kp = reinterpret_cast<const char*>(body.data() + pos);
-                size_t kl = std::strlen(kp);
-                pos += kl + 1;
-                if (pos >= rem) break;
-                const char* vp = reinterpret_cast<const char*>(body.data() + pos);
-                size_t vl = std::strlen(vp);
-                pos += vl + 1;
-                if (std::string_view(kp) == "database" && vl > 0) db_name.assign(vp, vl);
+                std::string k, v;
+                if (!read_cstr_bounded(body.data(), rem, pos, k)) return;
+                if (!read_cstr_bounded(body.data(), rem, pos, v)) return;
+                if (k == "database" && !v.empty()) db_name = std::move(v);
             }
             break;
         }
@@ -806,11 +844,12 @@ void handle_client(int cfd, PgWireConfig cfg) {
     }
 
     int32_t conn_pid = g_next_conn_pid.fetch_add(1, std::memory_order_relaxed);
-    int32_t conn_key = static_cast<int32_t>((conn_pid * 2654435761U) ^ 0x5A17BEEFU);
+    int32_t conn_key = generate_csprng_key();
 
     std::unique_ptr<Session> sess;
     try {
         sess = std::make_unique<Session>(cfg.db_dir, cfg.backend, "", cfg.threads, true);
+        sess->set_allow_cpp_udf(cfg.allow_cpp_udf);
     } catch (const std::exception& ex) {
         send_error(cfd, "08006", ex.what());
         return;
@@ -828,7 +867,7 @@ void handle_client(int cfd, PgWireConfig cfg) {
         put_i32_be(ok, 0);
         if (!send_msg(cfd, 'R', ok)) return;
     }
-    send_param_status(cfd, "server_version", "16.0 (WarpDB 0.7.0)");
+    send_param_status(cfd, "server_version", "16.0 (WarpDB 1.0.0)");
     send_param_status(cfd, "server_encoding", "UTF8");
     send_param_status(cfd, "client_encoding", "UTF8");
     send_param_status(cfd, "DateStyle", "ISO, MDY");
@@ -854,7 +893,7 @@ void handle_client(int cfd, PgWireConfig cfg) {
         auto sit = stmts.find(portal.stmt_name);
         if (sit == stmts.end()) throw std::runtime_error("Unknown prepared statement: " + portal.stmt_name);
         const std::string& qsql = sit->second.sql;
-        if (auto bi = try_handle_pg_builtin(qsql, *sess, db_name, tx_state)) {
+        if (auto bi = try_handle_pg_builtin(qsql, *sess, db_name)) {
             portal.cached_builtin = std::move(*bi);
             portal.executed = true;
             return;
@@ -862,15 +901,17 @@ void handle_client(int cfd, PgWireConfig cfg) {
         ExecOptions eopts;
         eopts.params = portal.params;
         portal.cached_exec = sess->execute(qsql, eopts);
+        tx_state = sess->in_transaction() ? 'T' : 'I';
         portal.executed = true;
     };
 
+    constexpr int32_t kMaxPgFrameBytes = 16 * 1024 * 1024;
     for (;;) {
         uint8_t hdr[5];
         if (!sock_read_exact(cfd, hdr, 5)) break;
         char mtype = static_cast<char>(hdr[0]);
         int32_t mlen = get_i32_be(hdr + 1);
-        if (mlen < 4 || mlen > 64 * 1024 * 1024) break;
+        if (mlen < 4 || mlen > kMaxPgFrameBytes) break;
         size_t body_len = static_cast<size_t>(mlen - 4);
         std::vector<uint8_t> body(body_len);
         if (body_len > 0 && !sock_read_exact(cfd, body.data(), body_len)) break;
@@ -880,6 +921,7 @@ void handle_client(int cfd, PgWireConfig cfg) {
         if (skip_until_sync) {
             if (mtype == 'S') {
                 skip_until_sync = false;
+                tx_state = sess->in_transaction() ? 'T' : 'I';
                 send_ready(cfd, tx_state);
             }
             continue;
@@ -889,8 +931,8 @@ void handle_client(int cfd, PgWireConfig cfg) {
             // Simple Query
             std::string qstr;
             if (body_len > 0) {
-                size_t slen = body_len;
-                if (body[slen - 1] == 0) --slen;
+                const void* nul = std::memchr(body.data(), 0, body_len);
+                size_t slen = nul ? static_cast<size_t>(static_cast<const uint8_t*>(nul) - body.data()) : body_len;
                 qstr.assign(reinterpret_cast<const char*>(body.data()), slen);
             }
             auto parts = split_sql_statements(qstr);
@@ -901,7 +943,7 @@ void handle_client(int cfd, PgWireConfig cfg) {
             }
             for (const auto& s : parts) {
                 try {
-                    if (auto bi = try_handle_pg_builtin(s, *sess, db_name, tx_state)) {
+                    if (auto bi = try_handle_pg_builtin(s, *sess, db_name)) {
                         if (!bi->first.columns.empty()) {
                             send_row_description(cfd, bi->first, {});
                             send_data_rows(cfd, bi->first, {});
@@ -909,16 +951,17 @@ void handle_client(int cfd, PgWireConfig cfg) {
                         send_command_complete(cfd, bi->second);
                     } else {
                         ExecResult er = sess->execute(s);
+                        tx_state = sess->in_transaction() ? 'T' : 'I';
                         if (is_row_returning_sql(s) && !er.table.columns.empty()) {
                             send_row_description(cfd, er.table, {});
                             send_data_rows(cfd, er.table, {});
                         }
-                        send_command_complete(cfd, make_command_tag(s, er.table.num_rows));
+                        send_command_complete(cfd, make_command_tag(s, er.table));
                     }
                 } catch (const std::exception& ex) {
                     std::string em = ex.what();
-                    std::string code = (to_lower(em).contains("cancelled")) ? "57014" : "42000";
-                    send_error(cfd, code, em);
+                    tx_state = sess->in_transaction() ? 'T' : 'I';
+                    send_error(cfd, sqlstate_for_error(em), em);
                     break;
                 }
             }
@@ -930,18 +973,23 @@ void handle_client(int cfd, PgWireConfig cfg) {
             // Parse: stmt_name\0 query\0 int16 n_param_oids int32[n]
             try {
                 size_t pos = 0;
-                const char* p = reinterpret_cast<const char*>(body.data());
-                std::string sname(p);
-                pos += sname.size() + 1;
-                if (pos > body_len) throw std::runtime_error("Malformed Parse message");
-                std::string qsql(p + pos);
-                pos += qsql.size() + 1;
+                std::string sname, qsql;
+                if (!read_cstr_bounded(body.data(), body_len, pos, sname)) {
+                    throw std::runtime_error("Malformed Parse message (statement name)");
+                }
+                if (!read_cstr_bounded(body.data(), body_len, pos, qsql)) {
+                    throw std::runtime_error("Malformed Parse message (query string)");
+                }
                 PreparedStmt ps;
                 ps.sql = trim_sql(qsql);
                 if (pos + 2 <= body_len) {
                     uint16_t n_oids = get_u16_be(body.data() + pos);
                     pos += 2;
-                    for (uint16_t k = 0; k < n_oids && pos + 4 <= body_len; ++k) {
+                    if (static_cast<size_t>(n_oids) * 4 > body_len - pos) {
+                        throw std::runtime_error("Malformed Parse message (param OIDs truncated)");
+                    }
+                    ps.param_oids.reserve(n_oids);
+                    for (uint16_t k = 0; k < n_oids; ++k) {
                         ps.param_oids.push_back(get_i32_be(body.data() + pos));
                         pos += 4;
                     }
@@ -949,7 +997,7 @@ void handle_client(int cfd, PgWireConfig cfg) {
                 stmts[sname] = std::move(ps);
                 send_msg(cfd, '1', {}); // ParseComplete
             } catch (const std::exception& ex) {
-                send_error(cfd, "42601", ex.what());
+                send_error(cfd, "08P01", ex.what());
                 skip_until_sync = true;
             }
             continue;
@@ -959,11 +1007,13 @@ void handle_client(int cfd, PgWireConfig cfg) {
             // Bind: portal\0 stmt\0 int16 n_pfmts int16[n] int16 n_pvals (int32 len + bytes)... int16 n_rfmts int16[n]
             try {
                 size_t pos = 0;
-                const char* p = reinterpret_cast<const char*>(body.data());
-                std::string pname(p);
-                pos += pname.size() + 1;
-                std::string sname(p + pos);
-                pos += sname.size() + 1;
+                std::string pname, sname;
+                if (!read_cstr_bounded(body.data(), body_len, pos, pname)) {
+                    throw std::runtime_error("Malformed Bind (portal name)");
+                }
+                if (!read_cstr_bounded(body.data(), body_len, pos, sname)) {
+                    throw std::runtime_error("Malformed Bind (statement name)");
+                }
                 auto sit = stmts.find(sname);
                 if (sit == stmts.end()) throw std::runtime_error("Unknown prepared statement: " + sname);
 
@@ -972,6 +1022,9 @@ void handle_client(int cfd, PgWireConfig cfg) {
 
                 if (pos + 2 > body_len) throw std::runtime_error("Malformed Bind (param formats)");
                 uint16_t n_pf = get_u16_be(body.data() + pos); pos += 2;
+                if (static_cast<size_t>(n_pf) * 2 > body_len - pos) {
+                    throw std::runtime_error("Malformed Bind (param formats truncated)");
+                }
                 std::vector<int16_t> pfmts(n_pf);
                 for (uint16_t k = 0; k < n_pf; ++k) {
                     pfmts[k] = static_cast<int16_t>(get_u16_be(body.data() + pos)); pos += 2;
@@ -980,7 +1033,12 @@ void handle_client(int cfd, PgWireConfig cfg) {
                 if (pos + 2 > body_len) throw std::runtime_error("Malformed Bind (param values)");
                 uint16_t n_pv = get_u16_be(body.data() + pos); pos += 2;
                 for (uint16_t k = 0; k < n_pv; ++k) {
+                    if (pos + 4 > body_len) throw std::runtime_error("Malformed Bind (param length truncated)");
                     int32_t vlen = get_i32_be(body.data() + pos); pos += 4;
+                    if (vlen < -1) throw std::runtime_error("Malformed Bind (invalid param length)");
+                    if (vlen > 0 && static_cast<size_t>(vlen) > body_len - pos) {
+                        throw std::runtime_error("Malformed Bind (param value truncated)");
+                    }
                     int16_t fmt = (n_pf == 0) ? 0 : (n_pf == 1 ? pfmts[0] : (k < n_pf ? pfmts[k] : 0));
                     int32_t oid = (k < sit->second.param_oids.size()) ? sit->second.param_oids[k] : 0;
                     const uint8_t* vptr = (vlen > 0) ? (body.data() + pos) : nullptr;
@@ -990,8 +1048,11 @@ void handle_client(int cfd, PgWireConfig cfg) {
 
                 if (pos + 2 <= body_len) {
                     uint16_t n_rf = get_u16_be(body.data() + pos); pos += 2;
+                    if (static_cast<size_t>(n_rf) * 2 > body_len - pos) {
+                        throw std::runtime_error("Malformed Bind (result formats truncated)");
+                    }
                     ps.res_formats.resize(n_rf);
-                    for (uint16_t k = 0; k < n_rf && pos + 2 <= body_len; ++k) {
+                    for (uint16_t k = 0; k < n_rf; ++k) {
                         ps.res_formats[k] = static_cast<int16_t>(get_u16_be(body.data() + pos)); pos += 2;
                     }
                 }
@@ -1009,7 +1070,12 @@ void handle_client(int cfd, PgWireConfig cfg) {
             try {
                 if (body_len < 2) throw std::runtime_error("Malformed Describe");
                 char dkind = static_cast<char>(body[0]);
-                std::string dname(reinterpret_cast<const char*>(body.data() + 1));
+                if (dkind != 'S' && dkind != 'P') throw std::runtime_error("Malformed Describe kind");
+                size_t pos = 1;
+                std::string dname;
+                if (!read_cstr_bounded(body.data(), body_len, pos, dname)) {
+                    throw std::runtime_error("Malformed Describe (unterminated name)");
+                }
                 if (dkind == 'S') {
                     auto sit = stmts.find(dname);
                     if (sit == stmts.end()) throw std::runtime_error("Unknown statement: " + dname);
@@ -1039,7 +1105,8 @@ void handle_client(int cfd, PgWireConfig cfg) {
                 }
             } catch (const std::exception& ex) {
                 std::string em = ex.what();
-                send_error(cfd, to_lower(em).contains("cancelled") ? "57014" : "42000", em);
+                tx_state = sess->in_transaction() ? 'T' : 'I';
+                send_error(cfd, sqlstate_for_error(em), em);
                 skip_until_sync = true;
             }
             continue;
@@ -1048,7 +1115,11 @@ void handle_client(int cfd, PgWireConfig cfg) {
         if (mtype == 'E') {
             // Execute: portal\0 int32 max_rows
             try {
-                std::string pname(reinterpret_cast<const char*>(body.data()));
+                size_t pos = 0;
+                std::string pname;
+                if (!read_cstr_bounded(body.data(), body_len, pos, pname) || pos + 4 > body_len) {
+                    throw std::runtime_error("Malformed Execute message");
+                }
                 auto pit = portals.find(pname);
                 if (pit == portals.end()) throw std::runtime_error("Unknown portal: " + pname);
                 PortalState& ps = pit->second;
@@ -1069,11 +1140,12 @@ void handle_client(int cfd, PgWireConfig cfg) {
                         if (!ps.described) send_row_description(cfd, ps.cached_exec->table, ps.res_formats);
                         send_data_rows(cfd, ps.cached_exec->table, ps.res_formats);
                     }
-                    send_command_complete(cfd, make_command_tag(qsql, ps.cached_exec->table.num_rows));
+                    send_command_complete(cfd, make_command_tag(qsql, ps.cached_exec->table));
                 }
             } catch (const std::exception& ex) {
                 std::string em = ex.what();
-                send_error(cfd, to_lower(em).contains("cancelled") ? "57014" : "42000", em);
+                tx_state = sess->in_transaction() ? 'T' : 'I';
+                send_error(cfd, sqlstate_for_error(em), em);
                 skip_until_sync = true;
             }
             continue;
@@ -1081,12 +1153,21 @@ void handle_client(int cfd, PgWireConfig cfg) {
 
         if (mtype == 'C') {
             // Close: 'S' or 'P' + name\0
-            if (body_len >= 2) {
-                char ckind = static_cast<char>(body[0]);
-                std::string cname(reinterpret_cast<const char*>(body.data() + 1));
-                if (ckind == 'S') stmts.erase(cname);
-                else portals.erase(cname);
+            if (body_len < 2) {
+                send_error(cfd, "08P01", "Malformed Close message");
+                skip_until_sync = true;
+                continue;
             }
+            char ckind = static_cast<char>(body[0]);
+            size_t pos = 1;
+            std::string cname;
+            if ((ckind != 'S' && ckind != 'P') || !read_cstr_bounded(body.data(), body_len, pos, cname)) {
+                send_error(cfd, "08P01", "Malformed Close message");
+                skip_until_sync = true;
+                continue;
+            }
+            if (ckind == 'S') stmts.erase(cname);
+            else portals.erase(cname);
             send_msg(cfd, '3', {}); // CloseComplete
             continue;
         }
@@ -1149,7 +1230,7 @@ int run_pgwire_server(const PgWireConfig& cfg) {
     }
 
     if (!cfg.quiet) {
-        std::printf("WarpDB 0.7.0 pgwire v3 server listening on %s:%d (db=%s)\n",
+        std::printf("WarpDB 1.0.0 pgwire v3 server listening on %s:%d (db=%s)\n",
                     cfg.host.c_str(), cfg.port, cfg.db_dir.empty() ? ":memory:" : cfg.db_dir.c_str());
         std::fflush(stdout);
     }

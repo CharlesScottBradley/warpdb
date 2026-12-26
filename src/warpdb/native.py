@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import platform
 import subprocess
 from pathlib import Path
@@ -49,12 +50,32 @@ def repo_root() -> Path:
     return Path(__file__).resolve().parent.parent.parent
 
 
+def _bundled_bin_dir() -> Path:
+    return Path(__file__).resolve().parent / "_bin"
+
+
 def native_lib_path() -> Path:
+    env_p = os.environ.get("WARPDB_LIB_PATH")
+    if env_p:
+        p = Path(env_p)
+        if p.is_file():
+            return p
     ext = "dylib" if platform.system() == "Darwin" else "so"
+    bundled = _bundled_bin_dir() / f"libwarpdb.{ext}"
+    if bundled.is_file():
+        return bundled
     return repo_root() / "build" / f"libwarpdb.{ext}"
 
 
 def native_cli_path() -> Path:
+    env_p = os.environ.get("WARPDB_CLI_PATH")
+    if env_p:
+        p = Path(env_p)
+        if p.is_file():
+            return p
+    bundled = _bundled_bin_dir() / "warpdb"
+    if bundled.is_file():
+        return bundled
     return repo_root() / "build" / "warpdb"
 
 
@@ -64,7 +85,7 @@ def get_lib() -> ctypes.CDLL:
         return _LIB
 
     lib_p = native_lib_path()
-    if not lib_p.is_file():
+    if not lib_p.is_file() and (repo_root() / "Makefile").is_file():
         subprocess.run(["make", "lib"], cwd=str(repo_root()), check=True)
     if not lib_p.is_file():
         raise FileNotFoundError(f"Native libwarpdb not found at {lib_p}")

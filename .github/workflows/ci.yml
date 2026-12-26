@@ -1,0 +1,85 @@
+name: WarpDB CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+            cxx: g++
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            cxx: g++
+          - os: macos-15
+            arch: arm64
+            cxx: clang++
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install numpy pyarrow duckdb polars pytest "psycopg[binary]"
+
+      - name: Build native C++23 CLI and libwarpdb (fallback compiler verification)
+        run: |
+          make clean
+          make all FTLC= CXX_SHARED=${{ matrix.cxx }}
+          ./build/warpdb --version
+          ./build/warpdb --format csv -c "SELECT 20 + 22 AS ans"
+
+      - name: Build and verify self-contained platform wheel
+        run: |
+          python scripts/build_wheel.py --verify
+
+      - name: Install editable package and run test suite
+        run: |
+          python -m pip install --no-deps --no-build-isolation -e .
+          pytest -q tests/test_parity_duckdb.py tests/test_m2_german_strings.py tests/test_m2_joins_windows_asof.py tests/test_m2_native_cli_and_capi.py tests/test_m6a_types_shm_perf.py tests/test_m7_dml_wal_spill_cancel.py tests/test_m9_security_tx_dbapi_audit.py tests/test_sqllogictest.py
+
+  sanitizers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            mode: asan
+            cxx: g++
+          - os: ubuntu-24.04-arm
+            mode: asan
+            cxx: g++
+          - os: macos-15
+            mode: ubsan
+            cxx: clang++
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python audit dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy pyarrow "psycopg[binary]"
+
+      - name: Build and run sanitizer audit (${{ matrix.mode }})
+        run: |
+          make ${{ matrix.mode }} CXX_SHARED=${{ matrix.cxx }}
+          python scripts/run_sanitizer_audit.py --mode ${{ matrix.mode }}

@@ -3074,6 +3074,36 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
     ParsedStmt parsed = parse_sql(sql);
     double parse_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_parse0).count();
 
+    if (parsed.kind == ParsedStmt::Kind::BeginTx) {
+        begin_transaction();
+        ExecResult er;
+        er.table = make_status_table("status", "begin");
+        er.stats.backend = "fastpath";
+        er.stats.num_compiles = 0;
+        er.stats.rows_returned = 1;
+        return er;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::CommitTx) {
+        commit_transaction();
+        ExecResult er;
+        er.table = make_status_table("status", "commit");
+        er.stats.backend = "fastpath";
+        er.stats.num_compiles = 0;
+        er.stats.rows_returned = 1;
+        return er;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::RollbackTx) {
+        rollback_transaction();
+        ExecResult er;
+        er.table = make_status_table("status", "rollback");
+        er.stats.backend = "fastpath";
+        er.stats.num_compiles = 0;
+        er.stats.rows_returned = 1;
+        return er;
+    }
+
     if (parsed.kind == ParsedStmt::Kind::SetVar) {
         const std::string& k = parsed.set_stmt.key;
         const std::string& v = parsed.set_stmt.value;
@@ -3093,6 +3123,11 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
         } else if (k == "http_verify_ssl") {
             http_verify_ssl_ = (vl == "true" || vl == "1" || vl == "on");
         } else if (k == "http_ca_bundle") {
+            for (unsigned char ch : v) {
+                if (ch == '\r' || ch == '\n' || ch == '\0' || ch < 0x20U || ch == 0x7FU) {
+                    throw std::runtime_error("Invalid http_ca_bundle: control or newline characters are not permitted");
+                }
+            }
             http_ca_bundle_ = v;
         } else if (k == "http_cache") {
             http_cache_ = (vl == "true" || vl == "1" || vl == "on");
@@ -3120,6 +3155,11 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
         for (const auto& kv : parsed.secret_stmt.options) {
             const std::string& ok = kv.first;
             const std::string& ov = kv.second;
+            for (unsigned char ch : ov) {
+                if (ch == '\r' || ch == '\n' || ch == '\0' || ch < 0x20U || ch == 0x7FU) {
+                    throw std::runtime_error("Invalid CREATE SECRET option '" + ok + "': control or newline characters are not permitted");
+                }
+            }
             if (ok == "type") sec.type = to_upper(ov);
             else if (ok == "key_id" || ok == "access_key_id") sec.key_id = ov;
             else if (ok == "secret" || ok == "secret_access_key" || ok == "token") sec.secret = ov;
@@ -3195,7 +3235,7 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             if (!arg.empty()) { temp_directory_ = arg; ensure_dir(temp_directory_); }
             er.table = make_status_table("temp_directory", temp_directory_);
         } else if (pn == "version") {
-            er.table = make_status_table("version", "0.7.0");
+            er.table = make_status_table("version", "1.0.0");
         } else if (pn == "secrets") {
             // Never return key_id, secret, or session_token values
             ResultTable rt;
@@ -3313,14 +3353,20 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             if (!parsed.replace) throw std::runtime_error("Table already exists: " + parsed.target_name);
             close_workers();
             auto old = tables_[lname];
-            if (!old->v4_root_dir.empty()) { invalidate_v4_cache(old->v4_root_dir); remove_dir_quiet(old->v4_root_dir); }
-            else remove_dir_quiet(db_dir_ + "/" + lname);
+            std::string old_dir = !old->v4_root_dir.empty() ? old->v4_root_dir : (db_dir_ + "/" + lname);
+            if (!old->v4_root_dir.empty()) invalidate_v4_cache(old->v4_root_dir);
+            if (in_tx_) {
+                tx_stash_dropped_table(lname, old_dir);
+            } else {
+                remove_dir_quiet(old_dir);
+            }
             tables_.erase(lname);
         }
         std::vector<V4ColSchema> schema;
         schema.reserve(parsed.table_cols.size());
         for (const auto& cd : parsed.table_cols) schema.push_back(col_def_to_v4(cd));
         std::string tdir = db_dir_ + "/" + lname;
+        tx_record_new_table(lname, tdir);
         tables_[lname] = v4_create_table(tdir, lname, schema);
         ExecResult er;
         er.table = make_status_table("status", "created_table:" + lname + ":0");
@@ -3339,8 +3385,13 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             if (!parsed.replace) throw std::runtime_error("Table already exists: " + parsed.target_name);
             close_workers();
             auto old = tables_[lname];
-            if (!old->v4_root_dir.empty()) { invalidate_v4_cache(old->v4_root_dir); remove_dir_quiet(old->v4_root_dir); }
-            else remove_dir_quiet(db_dir_ + "/" + lname);
+            std::string old_dir = !old->v4_root_dir.empty() ? old->v4_root_dir : (db_dir_ + "/" + lname);
+            if (!old->v4_root_dir.empty()) invalidate_v4_cache(old->v4_root_dir);
+            if (in_tx_) {
+                tx_stash_dropped_table(lname, old_dir);
+            } else {
+                remove_dir_quiet(old_dir);
+            }
             tables_.erase(lname);
         }
         auto local_tables = tables_;
@@ -3348,6 +3399,7 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
         qopts.use_worker = 0;
         auto qr = execute_query_stmt(*parsed.query, qopts, local_tables);
         std::string tdir = db_dir_ + "/" + lname;
+        tx_record_new_table(lname, tdir);
         tables_[lname] = v4_create_table_from_result(tdir, lname, qr.table);
         ExecResult er;
         er.table = make_status_table("status", "created_table:" + lname + ":" + std::to_string(qr.table.num_rows));
@@ -3364,6 +3416,7 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
         if (tm->is_inmem_shm) throw std::runtime_error("Cannot INSERT into read-only in-memory Arrow table: " + parsed.insert_stmt.table_name);
         std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
         v4_ensure_upgraded(root_dir);
+        tx_snapshot_table_before_write(lname);
         tm = open_v4_table_meta(root_dir, tm->name);
 
         ResultTable batch;
@@ -3442,6 +3495,7 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
         if (tm->is_inmem_shm) throw std::runtime_error("Cannot DELETE from read-only in-memory Arrow table");
         std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
         v4_ensure_upgraded(root_dir);
+        tx_snapshot_table_before_write(lname);
         close_workers();
         invalidate_v4_cache(root_dir);
 
@@ -3503,6 +3557,7 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
         if (tm->is_inmem_shm) throw std::runtime_error("Cannot UPDATE read-only in-memory Arrow table");
         std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
         v4_ensure_upgraded(root_dir);
+        tx_snapshot_table_before_write(lname);
         close_workers();
         invalidate_v4_cache(root_dir);
         v4_checkpoint(root_dir);
@@ -3584,6 +3639,7 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
         if (tm->is_inmem_shm) throw std::runtime_error("Cannot ALTER read-only in-memory Arrow table");
         std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
         v4_ensure_upgraded(root_dir);
+        tx_snapshot_table_before_write(lname);
         close_workers();
         invalidate_v4_cache(root_dir);
 
@@ -3606,6 +3662,7 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             if (::rename(root_dir.c_str(), new_dir.c_str()) != 0) {
                 throw std::runtime_error("Failed to rename table directory");
             }
+            tx_record_rename(lname, new_l, root_dir, new_dir);
             tables_.erase(lname);
             tables_[new_l] = open_v4_table_meta(new_dir, new_l);
         }
@@ -3625,6 +3682,7 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
         if (tm->is_inmem_shm) throw std::runtime_error("Cannot TRUNCATE read-only in-memory Arrow table");
         std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
         v4_ensure_upgraded(root_dir);
+        tx_snapshot_table_before_write(lname);
         close_workers();
         invalidate_v4_cache(root_dir);
         tables_[lname] = v4_truncate(root_dir);
@@ -3637,6 +3695,9 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
     }
 
     if (parsed.kind == ParsedStmt::Kind::Vacuum) {
+        if (in_tx_) {
+            throw std::runtime_error("VACUUM cannot run inside a transaction block");
+        }
         close_workers();
         if (!parsed.vacuum_stmt.table_name.empty()) {
             std::string lname = to_lower(parsed.vacuum_stmt.table_name);
@@ -3687,6 +3748,7 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             if (!parsed.replace) throw std::runtime_error("View already exists: " + parsed.target_name);
         }
         views_[lname] = parsed.view_sql;
+        if (in_tx_) tx_views_modified_ = true;
         if (!parsed.temporary) save_views_catalog();
         ExecResult er;
         er.table = make_status_table("status", "created_view:" + lname);
@@ -3707,9 +3769,14 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
         auto old_tm = tables_[lname];
         std::string p = !old_tm->v4_root_dir.empty() ? old_tm->v4_root_dir : old_tm->path;
         if (!old_tm->v4_root_dir.empty()) invalidate_v4_cache(old_tm->v4_root_dir);
-        tables_.erase(lname);
-        if (old_tm->is_inmem_shm) unlink_table_shm(*old_tm);
-        else if (p.rfind(db_dir_ + "/", 0) == 0) remove_dir_quiet(p);
+        if (in_tx_ && !old_tm->is_inmem_shm) {
+            tx_stash_dropped_table(lname, p);
+            tables_.erase(lname);
+        } else {
+            tables_.erase(lname);
+            if (old_tm->is_inmem_shm) unlink_table_shm(*old_tm);
+            else if (p.rfind(db_dir_ + "/", 0) == 0) remove_dir_quiet(p);
+        }
         ExecResult er;
         er.table = make_status_table("status", "dropped_table:" + lname);
         er.stats.rows_returned = 1;
@@ -3725,6 +3792,7 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             throw std::runtime_error("View does not exist: " + parsed.target_name);
         }
         views_.erase(lname);
+        if (in_tx_) tx_views_modified_ = true;
         save_views_catalog();
         ExecResult er;
         er.table = make_status_table("status", "dropped_view:" + lname);

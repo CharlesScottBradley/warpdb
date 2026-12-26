@@ -560,6 +560,41 @@ def pgwire_server(tmp_path: Path):
             proc.wait(timeout=2.0)
 
 
+@pytest.fixture()
+def pgwire_server_cpp_udf(tmp_path: Path):
+    port = _free_port()
+    db_dir = tmp_path / "pgdb_udf"
+    proc = subprocess.Popen(
+        [
+            str(CLI_BIN),
+            "serve",
+            str(db_dir),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--backend",
+            "ftlc",
+            "--threads",
+            "4",
+            "--allow-cpp-udf",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _wait_tcp(port, timeout_s=10.0)
+        yield port, db_dir, proc
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2.0)
+
+
 def test_pgwire_psycopg_simple_and_ddl_dml(pgwire_server) -> None:
     psycopg = pytest.importorskip("psycopg")
     port, _, _ = pgwire_server
@@ -651,9 +686,9 @@ def test_pgwire_pg_catalog_and_introspection(pgwire_server) -> None:
             assert types.get(20) == "int8" and types.get(25) == "text"
 
 
-def test_pgwire_cpp_udf_udaf_and_multistage_cte(pgwire_server) -> None:
+def test_pgwire_cpp_udf_udaf_and_multistage_cte(pgwire_server_cpp_udf) -> None:
     psycopg = pytest.importorskip("psycopg")
-    port, _, _ = pgwire_server
+    port, _, _ = pgwire_server_cpp_udf
     with psycopg.connect(host="127.0.0.1", port=port, user="warpdb", dbname="warpdb", autocommit=True) as conn:
         with conn.cursor() as cur:
             cur.execute("CREATE TABLE sales (grp BIGINT, amt DOUBLE, wt DOUBLE)")
@@ -713,9 +748,9 @@ def test_pgwire_error_recovery_and_concurrent_clients(pgwire_server) -> None:
     assert len(results) == 15
 
 
-def test_pgwire_cancel_request(pgwire_server) -> None:
+def test_pgwire_cancel_request(pgwire_server_cpp_udf) -> None:
     psycopg = pytest.importorskip("psycopg")
-    port, db_dir, _ = pgwire_server
+    port, db_dir, _ = pgwire_server_cpp_udf
     # Pre-populate a moderately large table in db_dir via WarpDB Python API or pgwire
     with psycopg.connect(host="127.0.0.1", port=port, user="warpdb", dbname="warpdb", autocommit=True) as setup_c:
         with setup_c.cursor() as cur:
@@ -1488,10 +1523,11 @@ def test_ftlc_diff_opt_radix_topk_zero_ub(tmp_path: Path) -> None:
 
 
 def test_version_bump_0_7_0_everywhere(tmp_path: Path) -> None:
-    assert warpdb.__version__ == "0.7.0"
+    ver = warpdb.__version__
+    assert tuple(int(x) for x in ver.split(".")) >= (0, 7, 0)
     con = warpdb.connect(db_dir=tmp_path / "db")
-    assert con.sql("PRAGMA version").fetchall() == [("0.7.0",)]
+    assert con.sql("PRAGMA version").fetchall() == [(ver,)]
     con.close()
     p = subprocess.run([str(CLI_BIN), "--version"], capture_output=True, text=True, check=True)
-    assert "0.7.0" in p.stdout
+    assert ver in p.stdout
 

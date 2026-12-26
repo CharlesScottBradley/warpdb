@@ -1,0 +1,94 @@
+{
+  "warpdb_version": "1.0.0",
+  "platform": {
+    "system": "Darwin",
+    "machine": "arm64",
+    "cpu_count": 18,
+    "python": "3.12.12",
+    "duckdb": "2.0.1",
+    "psycopg": "3.3.11",
+    "ftlc": "ftlc 0.4.24 (a64-macos, experimental)"
+  },
+  "g8_1_httpfs_s3": {
+    "num_rows": 524288,
+    "num_row_groups": 64,
+    "file_bytes": 23181704,
+    "footer_count_star": {
+      "bytes_transferred": 52599,
+      "transfer_ratio_pct": 0.227,
+      "http_requests": 3,
+      "compile_ms": 0.0,
+      "wall_ms": 4.357,
+      "parity_ok": true
+    },
+    "http_selective_range": {
+      "bytes_transferred": 131676,
+      "transfer_ratio_pct": 0.568,
+      "http_requests": 5,
+      "wall_ms": 163.671,
+      "lru_cached_wall_ms": 0.274,
+      "lru_cached_http_requests": 0,
+      "lru_cached_bytes": 0,
+      "parity_ok": true
+    },
+    "s3_sigv4_selective_range": {
+      "bytes_transferred": 131676,
+      "transfer_ratio_pct": 0.568,
+      "http_requests": 5,
+      "sigv4_verified_requests": 5,
+      "wall_ms": 6.52,
+      "parity_ok": true
+    },
+    "standalone_cli_s3_sigv4": {
+      "transfer_ratio_pct": 0.227,
+      "sigv4_verified_requests": 4,
+      "parity_ok": true
+    }
+  },
+  "g8_2_pgwire_v3": {
+    "table_rows": 1000000,
+    "protocol_errors": 0,
+    "simple_query_50x": {
+      "p50_ms": 0.998,
+      "p95_ms": 33.229,
+      "qps": 1002.4
+    },
+    "extended_param_100x": {
+      "p50_ms": 0.705,
+      "p95_ms": 0.84,
+      "qps": 1418.5
+    },
+    "psql_verified": true
+  },
+  "g8_3_udaf_20m": {
+    "num_rows": 20000000,
+    "num_groups": 64,
+    "warpdb_ftlc_compile_ms": 21.412,
+    "warpdb_exec_ms": 4.858,
+    "warpdb_wall_ms": 5.099,
+    "warpdb_rows_per_sec": 4116920543,
+    "duckdb_native_sql_ms": 19.239,
+    "duckdb_python_udf_ms": 1429.78,
+    "speedup_vs_duckdb_python_udf_x": 280.4,
+    "speedup_vs_duckdb_native_sql_x": 3.77,
+    "max_abs_diff": 2.046e-12,
+    "parity_ok": true,
+    "ftlc_diff_opt_ok": true
+  },
+  "perf_hunt_3_shm_topk": {
+    "shm_slab_ipc": {
+      "shm_wall_ms": 0.609,
+      "shm_exec_ms": 0.47,
+      "shm_ipc_overhead_ms": 0.139,
+      "oneshot_disk_wall_ms": 4.437,
+      "wall_speedup_vs_oneshot_x": 7.28,
+      "disk_fallback_files": 0
+    },
+    "radix_topk_100k_groups": {
+      "warpdb_wall_ms": 3.058,
+      "warpdb_exec_ms": 2.157,
+      "duckdb_wall_ms": 6.205,
+      "speedup_vs_duckdb_x": 2.03
+    }
+  }
+}

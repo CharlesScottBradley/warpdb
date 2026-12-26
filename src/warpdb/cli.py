@@ -1,12 +1,15 @@
-"""Command-line interface for WarpDB (`warpdb run`, `warpdb compile`, `warpdb explain`)."""
+"""Command-line entry point for WarpDB (delegates to bundled native C++23 CLI when available)."""
 
 from __future__ import annotations
 
 import argparse
+import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import List, Optional
 
+from .native import native_cli_path
 from .runtime import connect
 
 
@@ -21,6 +24,14 @@ def _parse_table_args(pairs: List[str]) -> List[tuple[str, str]]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    cli_bin = native_cli_path()
+
+    # Delegate directly to the native C++23 binary unless invoking the Python `run` subcommand
+    if cli_bin.is_file() and (not raw_args or raw_args[0] != "run"):
+        proc = subprocess.run([str(cli_bin), *raw_args], env=os.environ.copy())
+        return int(proc.returncode)
+
     parser = argparse.ArgumentParser(prog="warpdb", description="FTLC-powered compiled analytical SQL engine.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -35,7 +46,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if name == "explain":
             sp.add_argument("--analyze", action="store_true", help="Run EXPLAIN ANALYZE with FTLC --facts")
 
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_args)
     q_raw = args.sql_or_file
     if Path(q_raw).is_file():
         sql_text = Path(q_raw).read_text(encoding="utf-8")

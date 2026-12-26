@@ -107,4 +107,14 @@ uint32_t warp_crc32(const void* data, size_t len);
 void atomic_write_text_durable(const std::string& path, const std::string& content, bool check_crash_hook = false);
 void atomic_write_bytes_durable(const std::string& path, const void* data, size_t len);
 
+// Multi-table transaction rollback snapshot (captures durable manifest.json + wal.bin)
+struct V4TxSnapshot {
+    std::string manifest_json;
+    std::vector<uint8_t> wal_bytes;
+    bool had_wal = false;
+};
+
+V4TxSnapshot v4_capture_snapshot(const std::string& dir_path);
+void v4_restore_snapshot(const std::string& dir_path, const V4TxSnapshot& snap);
+
 }  // namespace warpdb

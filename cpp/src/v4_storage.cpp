@@ -1728,4 +1728,34 @@ std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::str
     return open_v4_table_meta(dir_path);
 }
 
+V4TxSnapshot v4_capture_snapshot(const std::string& dir_path) {
+    v4_ensure_upgraded(dir_path);
+    V4TxSnapshot snap;
+    DirFileLock lk(dir_path, /*shared=*/true);
+    snap.manifest_json = read_file_text(dir_path + "/manifest.json");
+    std::string wpath = dir_path + "/wal.bin";
+    struct stat st{};
+    if (::stat(wpath.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        snap.had_wal = true;
+        read_all_bytes(wpath, snap.wal_bytes);
+    }
+    return snap;
+}
+
+void v4_restore_snapshot(const std::string& dir_path, const V4TxSnapshot& snap) {
+    DirFileLock lk(dir_path, /*shared=*/false);
+    atomic_write_text_durable(dir_path + "/manifest.json", snap.manifest_json, false);
+    std::string wpath = dir_path + "/wal.bin";
+    if (snap.had_wal) {
+        if (!snap.wal_bytes.empty()) {
+            atomic_write_bytes_durable(wpath, snap.wal_bytes.data(), snap.wal_bytes.size());
+        } else {
+            truncate_wal_durable(dir_path);
+        }
+    } else {
+        ::unlink(wpath.c_str());
+        fsync_parent_dir(wpath);
+    }
+}
+
 }  // namespace warpdb

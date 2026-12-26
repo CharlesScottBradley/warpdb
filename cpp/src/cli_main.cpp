@@ -177,11 +177,11 @@ std::string trim_ws(std::string_view s) {
 
 void print_help() {
     std::puts(
-        "WarpDB Native C++23 Analytical SQL Engine (v0.7.0)\n"
+        "WarpDB Native C++23 Analytical SQL Engine (v1.0.0)\n"
         "Usage:\n"
         "  warpdb --version\n"
         "  warpdb [db_dir]                                                # Interactive SQL REPL\n"
-        "  warpdb serve [db_dir] [--host 127.0.0.1] [--port 5432] [--backend ftlc|clang|gcc] [--threads N]\n"
+        "  warpdb serve [db_dir] [--host 127.0.0.1] [--port 5432] [--backend ftlc|clang|gcc] [--threads N] [--allow-cpp-udf]\n"
         "  warpdb [query] [--db <dir>] [--table name=dir ...] -c \"SQL\" [--format box|table|csv|json] [--backend ftlc|clang|gcc]\n"
         "  warpdb import <file.parquet|file.csv> --as <name> --db <dir> [--format parquet|csv]\n"
         "  warpdb compile <query.sql | -c \"SQL\"> --table name=dir ... -o <out_bin> [--backend ftlc|clang|gcc]\n"
@@ -222,7 +222,7 @@ void print_schema(const warpdb::Session& sess, const std::string& filter_tbl) {
 
 int main(int argc, char** argv) {
     if (argc >= 2 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-V") == 0)) {
-        std::puts("warpdb 0.7.0 (native C++23)");
+        std::puts("warpdb 1.0.0 (native C++23)");
         return 0;
     }
     if (argc >= 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
@@ -253,6 +253,7 @@ int main(int argc, char** argv) {
     std::string import_fmt;
     bool analyze = false;
     bool quiet = false;
+    bool allow_cpp_udf = false;
     std::vector<std::pair<std::string, std::string>> tables;
 
     for (int i = start_i; i < argc; ++i) {
@@ -268,6 +269,7 @@ int main(int argc, char** argv) {
         else if (a == "--as" && i + 1 < argc) import_as = argv[++i];
         else if (a == "--analyze") analyze = true;
         else if (a == "--quiet") quiet = true;
+        else if (a == "--allow-cpp-udf") allow_cpp_udf = true;
         else if (a == "--table" && i + 1 < argc) {
             std::string spec = argv[++i];
             size_t eq = spec.find('=');
@@ -302,6 +304,7 @@ int main(int argc, char** argv) {
         pcfg.backend = backend;
         pcfg.threads = serve_threads;
         pcfg.quiet = quiet;
+        pcfg.allow_cpp_udf = allow_cpp_udf;
         return warpdb::run_pgwire_server(pcfg);
     }
 
@@ -430,7 +433,7 @@ int main(int argc, char** argv) {
         if (!format_explicit) format = "box";
         bool timer_on = false;
         if (!quiet) {
-            std::printf("WarpDB 0.7.0 interactive SQL shell (backend=%s, type .help or .quit)\n", sess.default_backend().c_str());
+            std::printf("WarpDB 1.0.0 interactive SQL shell (backend=%s, type .help or .quit)\n", sess.default_backend().c_str());
             std::fflush(stdout);
         }
         std::string buf;
@@ -483,18 +486,7 @@ int main(int argc, char** argv) {
                 }
                 if (t.rfind(".explain ", 0) == 0) {
                     std::string eq = trim_ws(t.substr(9));
-                    if (mode == "serve") {
-        warpdb::PgWireConfig pcfg;
-        pcfg.db_dir = db_dir;
-        pcfg.host = serve_host;
-        pcfg.port = serve_port;
-        pcfg.backend = backend;
-        pcfg.threads = serve_threads;
-        pcfg.quiet = quiet;
-        return warpdb::run_pgwire_server(pcfg);
-    }
-
-    try {
+                    try {
                         auto res = sess.execute("EXPLAIN " + eq);
                         if (res.table.num_rows > 0 && !res.table.columns.empty()) {
                             std::puts(format_cell(res.table.columns[0], 0).c_str());
@@ -513,18 +505,7 @@ int main(int argc, char** argv) {
             buf += line;
             std::string trimmed = trim_ws(buf);
             if (!trimmed.empty() && trimmed.back() == ';') {
-                if (mode == "serve") {
-        warpdb::PgWireConfig pcfg;
-        pcfg.db_dir = db_dir;
-        pcfg.host = serve_host;
-        pcfg.port = serve_port;
-        pcfg.backend = backend;
-        pcfg.threads = serve_threads;
-        pcfg.quiet = quiet;
-        return warpdb::run_pgwire_server(pcfg);
-    }
-
-    try {
+                try {
                     auto res = sess.execute(trimmed);
                     print_result(res, format);
                     if (timer_on) {
@@ -541,18 +522,7 @@ int main(int argc, char** argv) {
         // Execute any trailing non-semicolon-terminated statement on EOF
         std::string rem = trim_ws(buf);
         if (!rem.empty()) {
-            if (mode == "serve") {
-        warpdb::PgWireConfig pcfg;
-        pcfg.db_dir = db_dir;
-        pcfg.host = serve_host;
-        pcfg.port = serve_port;
-        pcfg.backend = backend;
-        pcfg.threads = serve_threads;
-        pcfg.quiet = quiet;
-        return warpdb::run_pgwire_server(pcfg);
-    }
-
-    try {
+            try {
                 auto res = sess.execute(rem);
                 print_result(res, format);
             } catch (const std::exception& ex) {

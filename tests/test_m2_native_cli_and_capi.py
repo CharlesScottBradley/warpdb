@@ -28,7 +28,7 @@ def test_native_cli_exists_and_fast_startup() -> None:
         t0 = time.perf_counter()
         p = subprocess.run([str(cli), "--version"], capture_output=True, text=True, check=True)
         times.append((time.perf_counter() - t0) * 1000.0)
-        assert "warpdb 0." in p.stdout
+        assert f"warpdb {warpdb.__version__}" in p.stdout
     med_ms = float(np.median(times))
     assert med_ms < 10.0, f"Native CLI startup too slow: {med_ms:.2f} ms"
 

@@ -135,6 +135,35 @@ std::string trim_http_ws(std::string_view s) {
     return std::string(s.substr(a, b - a));
 }
 
+bool has_http_ctl_chars(std::string_view s) {
+    for (unsigned char c : s) {
+        if (c == '\r' || c == '\n' || c == '\0' || c < 0x20U || c == 0x7FU) return true;
+    }
+    return false;
+}
+
+void reject_http_ctl(std::string_view s, const char* label) {
+    if (has_http_ctl_chars(s)) {
+        throw std::runtime_error(std::string("Invalid ") + label + ": control or newline characters are not permitted");
+    }
+}
+
+std::string redact_url_for_error(std::string_view url) {
+    // Strip query parameters and userinfo so credentials/tokens never leak in error strings
+    size_t qm = url.find('?');
+    std::string_view base = (qm == std::string_view::npos) ? url : url.substr(0, qm);
+    size_t sc = base.find("://");
+    if (sc != std::string_view::npos) {
+        size_t auth_start = sc + 3;
+        size_t slash = base.find('/', auth_start);
+        size_t at = base.find('@', auth_start);
+        if (at != std::string_view::npos && (slash == std::string_view::npos || at < slash)) {
+            return std::string(base.substr(0, auth_start)) + "***@" + std::string(base.substr(at + 1));
+        }
+    }
+    return std::string(base);
+}
+
 bool parse_http_url_parts(
     const std::string& url,
     std::string& scheme,
@@ -559,6 +588,15 @@ void http_clear_global_cache() {
 ResolvedRemoteTarget resolve_remote_target(
     const std::string& raw_url,
     const HttpSessionContext& ctx) {
+    reject_http_ctl(raw_url, "remote URL");
+    for (const auto& s : ctx.secrets) {
+        reject_http_ctl(s.key_id, "secret key_id");
+        reject_http_ctl(s.secret, "secret value");
+        reject_http_ctl(s.session_token, "secret session_token");
+        reject_http_ctl(s.region, "secret region");
+        reject_http_ctl(s.endpoint, "secret endpoint");
+    }
+    if (!ctx.ca_bundle.empty()) reject_http_ctl(ctx.ca_bundle, "http_ca_bundle");
     ResolvedRemoteTarget tgt;
     std::string low = to_lower(raw_url);
 
@@ -746,6 +784,11 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_http_raw(
     const ResolvedRemoteTarget& tgt,
     const std::string& method,
     const std::string& range_hdr) {
+    reject_http_ctl(tgt.host_header, "HTTP Host header");
+    reject_http_ctl(tgt.path, "HTTP request path");
+    reject_http_ctl(tgt.query, "HTTP request query");
+    reject_http_ctl(range_hdr, "HTTP Range header");
+    reject_http_ctl(tgt.bearer_token, "HTTP bearer token");
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!ensure_http_socket(tgt.host, tgt.port)) {
             throw std::runtime_error("HTTP connect failed to " + tgt.host + ":" + std::to_string(tgt.port));
@@ -755,7 +798,7 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_http_raw(
         if (!tgt.query.empty()) req_target += "?" + tgt.query;
         req << method << " " << req_target << " HTTP/1.1\r\n"
             << "Host: " << tgt.host_header << "\r\n"
-            << "User-Agent: WarpDB/0.7.0\r\n"
+            << "User-Agent: WarpDB/1.0.0\r\n"
             << "Connection: keep-alive\r\n";
         if (!range_hdr.empty()) req << "Range: " << range_hdr << "\r\n";
         if (!tgt.bearer_token.empty()) req << "Authorization: Bearer " << tgt.bearer_token << "\r\n";
@@ -771,7 +814,7 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_http_raw(
         if (!send_all(sock_fd_, req_str.data(), req_str.size())) {
             close_http_socket();
             if (attempt == 0) continue;
-            throw std::runtime_error("HTTP send failed: " + tgt.url);
+            throw std::runtime_error("HTTP send failed: " + redact_url_for_error(tgt.url));
         }
 
         // Read header block up to \r\n\r\n
@@ -792,7 +835,7 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_http_raw(
         if (hdr_end == std::string::npos) {
             close_http_socket();
             if (attempt == 0) continue;
-            throw std::runtime_error("HTTP truncated response headers: " + tgt.url);
+            throw std::runtime_error("HTTP truncated response headers: " + redact_url_for_error(tgt.url));
         }
 
         HttpReply rep;
@@ -898,6 +941,8 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
             constexpr int kOptCaInfo = 10065;
             constexpr int kOptHttpVersion = 84;
             constexpr int kOptNoSignal = 99;
+            constexpr int kOptTimeout = 13;
+            constexpr int kOptConnectTimeout = 78;
             constexpr int kInfoResponseCode = 0x200002;
 
             HttpReply rep;
@@ -917,6 +962,8 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
             curl.easy_setopt(ch, kOptFollowLocation, 1L);
             curl.easy_setopt(ch, kOptHttpVersion, 2L); // HTTP/1.1
             curl.easy_setopt(ch, kOptNoSignal, 1L);
+            curl.easy_setopt(ch, kOptConnectTimeout, 15L);
+            curl.easy_setopt(ch, kOptTimeout, 60L);
             if (method == "HEAD") curl.easy_setopt(ch, kOptNobody, 1L);
             if (!ctx_.verify_ssl) {
                 curl.easy_setopt(ch, kOptSslVerifyPeer, 0L);
@@ -931,7 +978,7 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
             if (slist) curl.slist_free_all(slist);
             curl.easy_cleanup(ch);
             if (rc != 0) {
-                throw std::runtime_error("libcurl HTTPS request failed (code " + std::to_string(rc) + "): " + tgt.url);
+                throw std::runtime_error("libcurl HTTPS request failed (code " + std::to_string(rc) + "): " + redact_url_for_error(tgt.url));
             }
             // Parse last header block (after any redirects)
             size_t last_blk = hdr_acc.rfind("\r\n\r\n");
@@ -954,15 +1001,19 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
 #endif
 
     // Zero-link-dependency posix_spawn /usr/bin/curl transport (always used in standalone FTLC CLI)
+    reject_http_ctl(tgt.url, "HTTPS URL");
     const char* curl_bin = (::access("/usr/bin/curl", X_OK) == 0) ? "/usr/bin/curl" : "curl";
-    std::vector<std::string> cmd = {curl_bin, "--http1.1", "-sS", "-L", "-i"};
+    std::vector<std::string> cmd = {curl_bin, "--http1.1", "-sS", "-L", "-i", "--connect-timeout", "15", "--max-time", "60"};
     if (method == "HEAD") cmd.push_back("-I");
     if (!ctx_.verify_ssl) cmd.push_back("-k");
     else if (!ctx_.ca_bundle.empty()) { cmd.push_back("--cacert"); cmd.push_back(ctx_.ca_bundle); }
     for (const auto& kv : headers) {
+        reject_http_ctl(kv.first, "HTTP header name");
+        reject_http_ctl(kv.second, "HTTP header value");
         cmd.push_back("-H");
         cmd.push_back(kv.first + ": " + kv.second);
     }
+    cmd.push_back("--");
     cmd.push_back(tgt.url);
 
     int p_out[2];
@@ -999,7 +1050,7 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
     int st = 0;
     ::waitpid(pid, &st, 0);
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
-        throw std::runtime_error("curl HTTPS fetch failed for: " + tgt.url);
+        throw std::runtime_error("curl HTTPS fetch failed for: " + redact_url_for_error(tgt.url));
     }
 
     // Skip any 1xx/3xx header blocks emitted by -L -i and find final header/body separator
@@ -1044,6 +1095,7 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_request(
             ctx_.stats->bytes_read += static_cast<int64_t>(rep.body.size());
         }
         if ((rep.status == 301 || rep.status == 302 || rep.status == 307 || rep.status == 308) && !rep.location.empty()) {
+            reject_http_ctl(rep.location, "HTTP redirect Location");
             ResolvedRemoteTarget next_t = cur;
             next_t.use_sigv4 = false; // never leak SigV4 across third-party redirect
             if (rep.location.rfind("http://", 0) == 0 || rep.location.rfind("https://", 0) == 0) {

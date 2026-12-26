@@ -1,0 +1,63 @@
+{
+  "warpdb_version": "1.0.0",
+  "platform": {
+    "system": "Linux",
+    "machine": "aarch64",
+    "cpu_count": 20,
+    "python": "3.12.3",
+    "duckdb": "2.0.1",
+    "psycopg": "3.3.11",
+    "ftlc": "ftlc 0.4.24 (a64-linux, experimental)",
+    "fallback_compiler": "g++"
+  },
+  "build_checks": {
+    "ftlc_cli_warnings": 0,
+    "shared_lib_warnings": 0,
+    "no_ftlc_fallback_build_ok": true,
+    "no_ftlc_fallback_runtime_ok": true,
+    "external_network_link_flags": []
+  },
+  "test_suite": {
+    "total_collected": 654,
+    "passed": 653,
+    "failed": 0,
+    "skipped": 1,
+    "skip_reason": "psql CLI binary not installed on host",
+    "sqllogictest_cases": 200,
+    "sqllogictest_passed": 200,
+    "differential_fuzzer_seed": 20260101,
+    "differential_fuzzer_queries": 1050,
+    "differential_fuzzer_passed": 1050,
+    "ftlc_diff_opt_queries": 20,
+    "ftlc_diff_opt_passed": 20
+  },
+  "sanitizers": {
+    "mode": "asan+ubsan+lsan",
+    "flags": "-std=c++23 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined",
+    "cli_checks_passed": [
+      "dml_tx_ddl_vacuum",
+      "io_analytics_udf_udaf",
+      "spill_zstd_joins_asof",
+      "httpfs_sigv4_and_crlf",
+      "pgwire_hostile_and_psycopg_tx"
+    ],
+    "findings": 0
+  },
+  "wheel_packaging": {
+    "wheel_name": "warpdb-1.0.0-py3-none-linux_aarch64.whl",
+    "size_bytes": 2210457,
+    "sha256": "8e9a76212fb32256dc8b5cee0f60b1a738d9d1d3ddb465f95089384e88d8e67f",
+    "isolated_venv_verified": true
+  },
+  "security_and_bug_fixes_applied": [
+    "pgwire bounded std::memchr C-string reader replacing unbounded std::strlen in StartupMessage/Parse/Bind/Describe/Execute/Close",
+    "pgwire strict bounds validation on Parse OID counts and Bind format/value lengths before indexing or advancing buffer offsets",
+    "pgwire 16 MB client frame cap and OS CSPRNG BackendKeyData generation (arc4random on macOS, /dev/urandom on Linux)",
+    "pgwire default disablement of inline C++ UDF/UDAF compilation over network (SQLSTATE 42501; opt-in --allow-cpp-udf)",
+    "pgwire exact affected row counts in INSERT/UPDATE/DELETE CommandComplete tags",
+    "httpfs CR/LF/NUL control-character rejection on URLs, redirects, headers, CREATE SECRET, and http_ca_bundle, curl -- separator and timeouts, and URL redaction in errors",
+    "Real multi-table BEGIN/COMMIT/ROLLBACK transactions backed by atomic v4 manifest.json + wal.bin snapshot restore, deferred DROP trash, LIFO RENAME undo, view catalog restore, VACUUM block, and auto-rollback on disconnect",
+    "SQL-standard FLOAT-to-INT CAST rounding (std::llrint round-half-to-even matching DuckDB and PostgreSQL) caught by sqllogictest case 105",
+    "Removed three dead copy-pasted serve blocks in cli_main.cpp REPL loop"
+  ]
+}

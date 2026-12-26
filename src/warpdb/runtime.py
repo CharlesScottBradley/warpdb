@@ -15,7 +15,9 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import pyarrow as pa
 
 from .compiler import CompileArtifact, CompileError
+from .dbapi import Cursor
 from .native import export_result_to_arrow, get_lib, last_error, register_arrow_native
+from .relation import WarpRelation
 from .storage import TableHandle, ingest_object, open_table
 from .types import WarpType
 
@@ -192,6 +194,7 @@ class Connection:
         self.backend = (self._lib.warpdb_default_backend(self._sess) or b"ftlc").decode("utf-8")
         self.tables: Dict[str, TableHandle] = _TableRegistry(self)
         self._shm_registry: Dict[str, Tuple[int, int]] = {}
+        self._rel_seq: int = 0
         self.udfs: Dict[str, Any] = {}
 
         # Populate Python table handles for persisted directories
@@ -207,6 +210,64 @@ class Connection:
         if rc != 0:
             msg, _ = last_error(self._lib)
             raise RuntimeError(f"Failed to register table {name!r}: {msg}")
+
+    def cursor(self) -> Cursor:
+        """Create a PEP 249 DB-API 2.0 Cursor bound to this connection."""
+        return Cursor(self)
+
+    def execute(
+        self,
+        query: str,
+        parameters: Optional[Union[Sequence[Any], Mapping[int, Any]]] = None,
+    ) -> Cursor:
+        """Execute a SQL statement with optional DB-API parameters and return a Cursor."""
+        cur = self.cursor()
+        return cur.execute(query, parameters)
+
+    def begin(self) -> None:
+        """Begin an explicit multi-statement, multi-table transaction."""
+        self.sql("BEGIN")
+
+    def commit(self) -> None:
+        """Commit the active transaction (safe no-op if no transaction is active)."""
+        self.sql("COMMIT")
+
+    def rollback(self) -> None:
+        """Roll back the active transaction (safe no-op if no transaction is active)."""
+        self.sql("ROLLBACK")
+
+    def table(self, name: str) -> WarpRelation:
+        """Return a lazy `WarpRelation` scanning a registered catalog table or view."""
+        return WarpRelation(self, f"SELECT * FROM {name}")
+
+    def from_query(self, query: str) -> WarpRelation:
+        """Wrap an arbitrary SQL query in a composable lazy `WarpRelation`."""
+        return WarpRelation(self, query)
+
+    def from_parquet(self, path: Union[str, Path]) -> WarpRelation:
+        """Return a lazy `WarpRelation` over one or more local/remote Parquet files."""
+        p_esc = str(path).replace("'", "''")
+        return WarpRelation(self, f"SELECT * FROM read_parquet('{p_esc}')")
+
+    def from_csv(self, path: Union[str, Path]) -> WarpRelation:
+        """Return a lazy `WarpRelation` over a local/remote CSV file."""
+        p_esc = str(path).replace("'", "''")
+        return WarpRelation(self, f"SELECT * FROM read_csv('{p_esc}')")
+
+    def from_json(self, path: Union[str, Path]) -> WarpRelation:
+        """Return a lazy `WarpRelation` over one or more local/remote JSON/NDJSON files."""
+        p_esc = str(path).replace("'", "''")
+        return WarpRelation(self, f"SELECT * FROM read_json('{p_esc}')")
+
+    def from_arrow(self, obj: Any, name: Optional[str] = None) -> WarpRelation:
+        """Register an Arrow/Polars/Pandas/NumPy object zero-disk via SHM and return a lazy `WarpRelation`."""
+        if name is None:
+            self._rel_seq += 1
+            tname = f"_rel_arrow_{self._rel_seq}"
+        else:
+            tname = name
+        self.register_arrow(tname, obj)
+        return WarpRelation(self, f"SELECT * FROM {tname}")
 
     def cancel(self) -> None:
         """Cooperatively cancel any in-flight query on this connection (thread-safe)."""
@@ -553,6 +614,46 @@ def read_json(path: Union[str, Path], **kwargs: Any) -> QueryResult:
         _DEFAULT_CON = Connection()
     p_esc = str(path).replace("'", "''")
     return _DEFAULT_CON.sql(f"SELECT * FROM read_json('{p_esc}')", **kwargs)
+
+
+def from_parquet(path: Union[str, Path]) -> WarpRelation:
+    """Return a lazy `WarpRelation` over one or more Parquet files using the default session."""
+    global _DEFAULT_CON
+    if _DEFAULT_CON is None:
+        _DEFAULT_CON = Connection()
+    return _DEFAULT_CON.from_parquet(path)
+
+
+def from_csv(path: Union[str, Path]) -> WarpRelation:
+    """Return a lazy `WarpRelation` over a CSV file using the default session."""
+    global _DEFAULT_CON
+    if _DEFAULT_CON is None:
+        _DEFAULT_CON = Connection()
+    return _DEFAULT_CON.from_csv(path)
+
+
+def from_json(path: Union[str, Path]) -> WarpRelation:
+    """Return a lazy `WarpRelation` over one or more JSON/NDJSON files using the default session."""
+    global _DEFAULT_CON
+    if _DEFAULT_CON is None:
+        _DEFAULT_CON = Connection()
+    return _DEFAULT_CON.from_json(path)
+
+
+def from_arrow(obj: Any, name: Optional[str] = None) -> WarpRelation:
+    """Return a lazy `WarpRelation` over an in-memory Arrow/Polars/Pandas object."""
+    global _DEFAULT_CON
+    if _DEFAULT_CON is None:
+        _DEFAULT_CON = Connection()
+    return _DEFAULT_CON.from_arrow(obj, name=name)
+
+
+def table(name: str) -> WarpRelation:
+    """Return a lazy `WarpRelation` over a table in the default session."""
+    global _DEFAULT_CON
+    if _DEFAULT_CON is None:
+        _DEFAULT_CON = Connection()
+    return _DEFAULT_CON.table(name)
 
 
 def format_explain(plan: Any, stats: Optional[ExecutionStats] = None) -> str:

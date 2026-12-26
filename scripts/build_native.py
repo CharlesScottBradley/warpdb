@@ -2,14 +2,26 @@
 
 from __future__ import annotations
 
+import argparse
+import os
 import subprocess
-import sys
 from pathlib import Path
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Build WarpDB native C++23 CLI and shared library.")
+    parser.add_argument("target", nargs="?", default="all", choices=["all", "cli", "lib", "asan", "ubsan", "clean"])
+    parser.add_argument("--ftlc", default=None, help="Explicit path to ftlc binary (or empty/nonexistent for C++ fallback)")
+    parser.add_argument("--cxx", default=None, help="Override C++23 compiler (clang++ or g++)")
+    args = parser.parse_args()
+
     root = Path(__file__).resolve().parent.parent
-    subprocess.run(["make", "all"], cwd=str(root), check=True)
+    cmd = ["make", args.target]
+    if args.ftlc is not None:
+        cmd.append(f"FTLC={args.ftlc}")
+    if args.cxx is not None:
+        cmd.append(f"CXX_SHARED={args.cxx}")
+    subprocess.run(cmd, cwd=str(root), env=os.environ.copy(), check=True)
     return 0
 
 

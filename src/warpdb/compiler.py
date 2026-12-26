@@ -76,8 +76,13 @@ def resolve_compiler_binary(backend: str) -> str:
     b = backend.strip().lower()
     if b == "ftlc":
         env_bin = os.environ.get("WARPDB_FTLC_BIN") or os.environ.get("FTLC")
-        if env_bin and Path(env_bin).is_file():
-            return env_bin
+        if env_bin is not None:
+            if env_bin and Path(env_bin).is_file() and os.access(env_bin, os.X_OK):
+                return env_bin
+            raise FileNotFoundError(
+                f"Configured FTLC binary not executable ({env_bin!r}). "
+                "Unset WARPDB_FTLC_BIN/FTLC or pass backend='clang' or backend='gcc'."
+            )
         home_bin = Path.home() / ".ftlc" / "bin" / "ftlc"
         if home_bin.is_file():
             return str(home_bin)

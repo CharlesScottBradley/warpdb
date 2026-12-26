@@ -12,6 +12,7 @@ struct PgWireConfig {
     int32_t port = 5432;
     int32_t threads = 0;
     bool quiet = false;
+    bool allow_cpp_udf = false;
 };
 
 // Runs a multi-client zero-dependency PostgreSQL v3 wire-protocol TCP server.

@@ -343,6 +343,9 @@ void Session::materialize_file_source(
 }
 
 Session::~Session() {
+    if (in_tx_) {
+        try { rollback_transaction(); } catch (...) {}
+    }
     close_workers();
     for (const auto& kv : tables_) {
         if (kv.second && kv.second->is_inmem_shm) unlink_table_shm(*kv.second);
@@ -394,6 +397,137 @@ void Session::invalidate_v4_cache(const std::string& v4_root_dir) {
         }
         v4_shm_cache_.erase(it);
     }
+}
+
+void Session::begin_transaction() {
+    if (in_tx_) {
+        throw std::runtime_error("Transaction already active");
+    }
+    in_tx_ = true;
+    tx_undo_.clear();
+    tx_renames_.clear();
+    tx_saved_views_ = views_;
+    tx_views_modified_ = false;
+}
+
+void Session::tx_snapshot_table_before_write(const std::string& lower_name) {
+    if (!in_tx_) return;
+    if (tx_undo_.contains(lower_name)) return;
+    // Check if this name was introduced by a rename inside the current tx (original table already tracked)
+    for (const auto& r : tx_renames_) {
+        if (r.new_lower == lower_name) return;
+    }
+    auto it = tables_.find(lower_name);
+    if (it == tables_.end() || !it->second || it->second->is_inmem_shm) return;
+    std::string root_dir = it->second->v4_root_dir.empty() ? it->second->path : it->second->v4_root_dir;
+    TxTableUndo u;
+    u.lower_name = lower_name;
+    u.orig_name = it->second->name;
+    u.dir_path = root_dir;
+    u.existed = true;
+    u.snap = v4_capture_snapshot(root_dir);
+    u.has_v4_snap = true;
+    tx_undo_[lower_name] = std::move(u);
+}
+
+void Session::tx_record_new_table(const std::string& lower_name, const std::string& dir_path) {
+    if (!in_tx_) return;
+    if (tx_undo_.contains(lower_name)) return;
+    TxTableUndo u;
+    u.lower_name = lower_name;
+    u.orig_name = lower_name;
+    u.dir_path = dir_path;
+    u.existed = false;
+    u.has_v4_snap = false;
+    tx_undo_[lower_name] = std::move(u);
+}
+
+void Session::tx_stash_dropped_table(const std::string& lower_name, const std::string& dir_path) {
+    if (!in_tx_) return;
+    tx_snapshot_table_before_write(lower_name);
+    auto it = tx_undo_.find(lower_name);
+    if (it != tx_undo_.end() && it->second.existed && it->second.trash_dir.empty()) {
+        std::string trash = db_dir_ + "/_tx_trash_" + std::to_string(++tmp_seq_) + "_" + lower_name;
+        remove_dir_quiet(trash);
+        if (::rename(dir_path.c_str(), trash.c_str()) == 0) {
+            it->second.trash_dir = trash;
+        }
+    } else if (dir_path.rfind(db_dir_ + "/", 0) == 0) {
+        remove_dir_quiet(dir_path);
+    }
+}
+
+void Session::tx_record_rename(
+    const std::string& old_lower,
+    const std::string& new_lower,
+    const std::string& old_dir,
+    const std::string& new_dir) {
+    if (!in_tx_) return;
+    tx_renames_.push_back(TxRenameRecord{old_lower, new_lower, old_dir, new_dir});
+}
+
+void Session::commit_transaction() {
+    if (!in_tx_) return;
+    for (const auto& kv : tx_undo_) {
+        if (!kv.second.trash_dir.empty()) {
+            remove_dir_quiet(kv.second.trash_dir);
+        }
+    }
+    tx_undo_.clear();
+    tx_renames_.clear();
+    tx_saved_views_.clear();
+    tx_views_modified_ = false;
+    in_tx_ = false;
+}
+
+void Session::rollback_transaction() {
+    if (!in_tx_) return;
+    close_workers();
+
+    // 1. Undo table renames in reverse LIFO order
+    for (auto rit = tx_renames_.rbegin(); rit != tx_renames_.rend(); ++rit) {
+        invalidate_v4_cache(rit->new_dir);
+        invalidate_v4_cache(rit->old_dir);
+        std::error_code ec;
+        if (std::filesystem::exists(rit->new_dir, ec)) {
+            remove_dir_quiet(rit->old_dir);
+            ::rename(rit->new_dir.c_str(), rit->old_dir.c_str());
+        }
+        tables_.erase(rit->new_lower);
+    }
+    tx_renames_.clear();
+
+    // 2. Restore modified/dropped tables and remove newly created tables
+    for (const auto& kv : tx_undo_) {
+        const auto& u = kv.second;
+        invalidate_v4_cache(u.dir_path);
+        if (!u.existed) {
+            tables_.erase(u.lower_name);
+            if (!u.dir_path.empty() && u.dir_path.rfind(db_dir_ + "/", 0) == 0) {
+                remove_dir_quiet(u.dir_path);
+            }
+        } else {
+            if (!u.trash_dir.empty()) {
+                // Remove any replacement table created under the same name, then move original back
+                remove_dir_quiet(u.dir_path);
+                ::rename(u.trash_dir.c_str(), u.dir_path.c_str());
+            }
+            if (u.has_v4_snap) {
+                v4_restore_snapshot(u.dir_path, u.snap);
+            }
+            tables_[u.lower_name] = open_table_meta(u.dir_path, u.orig_name);
+        }
+    }
+    tx_undo_.clear();
+
+    // 3. Restore views catalog if modified inside tx
+    if (tx_views_modified_) {
+        views_ = tx_saved_views_;
+        save_views_catalog();
+    }
+    tx_saved_views_.clear();
+    tx_views_modified_ = false;
+    in_tx_ = false;
 }
 
 void Session::prepare_v4_scope_tables(
@@ -448,10 +582,12 @@ std::string Session::resolve_compiler(const std::string& backend) const {
     std::string b = to_lower(backend);
     if (b == "ftlc") {
         if (const char* e = std::getenv("WARPDB_FTLC_BIN")) {
-            if (::access(e, X_OK) == 0) return e;
+            if (*e != '\0' && ::access(e, X_OK) == 0) return e;
+            throw std::runtime_error("Configured WARPDB_FTLC_BIN is not executable");
         }
         if (const char* e = std::getenv("FTLC")) {
-            if (::access(e, X_OK) == 0) return e;
+            if (*e != '\0' && ::access(e, X_OK) == 0) return e;
+            throw std::runtime_error("Configured FTLC is not executable");
         }
         if (const char* h = std::getenv("HOME")) {
             std::string hb = std::string(h) + "/.ftlc/bin/ftlc";
@@ -657,6 +793,9 @@ void Session::register_cpp_udf(
     WarpType ret_type,
     const std::string& body,
     const std::string& helpers) {
+    if (!allow_cpp_udf_) {
+        throw std::runtime_error("insufficient_privilege: inline C++ UDF compilation is disabled on this server (start with --allow-cpp-udf to enable)");
+    }
     auto spec = std::make_shared<UdfSpec>();
     spec->name = to_lower(name);
     spec->cpp_fn_name = "warp_udf_" + spec->name;
@@ -674,6 +813,9 @@ void Session::register_cpp_udaf(
     WarpType ret_type,
     const std::string& body,
     const std::string& helpers) {
+    if (!allow_cpp_udf_) {
+        throw std::runtime_error("insufficient_privilege: inline C++ UDAF compilation is disabled on this server (start with --allow-cpp-udf to enable)");
+    }
     auto spec = std::make_shared<UdfSpec>();
     spec->name = to_lower(name);
     spec->cpp_fn_name = "warp_udaf_" + spec->name;

@@ -382,6 +382,38 @@ public:
             expect(TokKind::Eof);
             return out;
         }
+        if (check_kw("BEGIN")) {
+            next();
+            if (!match_kw("TRANSACTION")) match_kw("WORK");
+            out.kind = ParsedStmt::Kind::BeginTx;
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
+        if (check_kw("START")) {
+            next();
+            expect_kw("TRANSACTION");
+            out.kind = ParsedStmt::Kind::BeginTx;
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
+        if (check_kw("COMMIT") || check_kw("END")) {
+            next();
+            if (!match_kw("TRANSACTION")) match_kw("WORK");
+            out.kind = ParsedStmt::Kind::CommitTx;
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
+        if (check_kw("ROLLBACK") || check_kw("ABORT")) {
+            next();
+            if (!match_kw("TRANSACTION")) match_kw("WORK");
+            out.kind = ParsedStmt::Kind::RollbackTx;
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
         if (check_kw("SET")) {
             next();
             out.kind = ParsedStmt::Kind::SetVar;
