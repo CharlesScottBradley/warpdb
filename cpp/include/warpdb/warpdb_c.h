@@ -55,6 +55,12 @@ const char* warpdb_default_backend(warpdb_session_t* sess);
 
 int32_t warpdb_register_table(warpdb_session_t* sess, const char* name, const char* dir_path);
 
+int32_t warpdb_register_arrow(
+    warpdb_session_t* sess,
+    const char* name,
+    struct ArrowSchema* schema,
+    struct ArrowArray* array);
+
 int32_t warpdb_register_udf(
     warpdb_session_t* sess,
     const char* name,

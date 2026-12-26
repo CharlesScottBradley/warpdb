@@ -1,34 +1,8 @@
-#include "warpdb/runtime.hpp"
-
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <fcntl.h>
-#include <filesystem>
-#include <fstream>
-#include <functional>
-#include <set>
-#include <signal.h>
-#include <spawn.h>
-#include <sstream>
-#include <stdexcept>
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-#include "warpdb/codegen.hpp"
-#include "warpdb/csv_io.hpp"
-#include "warpdb/json_mini.hpp"
-#include "warpdb/parquet_io.hpp"
-#include "warpdb/parser.hpp"
-#include "warpdb/planner.hpp"
-
-extern char** environ;
+#include "warpdb/runtime_internal.hpp"
 
 namespace warpdb {
 
-namespace {
+namespace runtime_detail {
 
 std::string find_in_path(const std::string& exe) {
     if (exe.contains('/')) {
@@ -179,6 +153,8 @@ ResultTable read_result_dir(const std::string& out_dir, const QueryPlan& plan, d
         ResultColumn rc;
         rc.name = oc.name;
         rc.dtype = oc.expr->dtype;
+        rc.decimal_precision = oc.decimal_precision > 0 ? oc.decimal_precision : oc.expr->decimal_precision;
+        rc.decimal_scale = oc.decimal_scale > 0 ? oc.decimal_scale : oc.expr->decimal_scale;
         rc.nullable = oc.expr->nullable;
         rc.dict_values = oc.dict_values;
         if (n_rows > 0) {
@@ -200,6 +176,12 @@ ResultTable read_result_dir(const std::string& out_dir, const QueryPlan& plan, d
 std::string format_param_str_msp(const ParamValue& pv, WarpType expected_t, const MultiStagePlan& msp) {
     if (expected_t == WarpType::DATE32 && !pv.sval.empty()) {
         return std::to_string(parse_date_literal(pv.sval));
+    }
+    if ((expected_t == WarpType::TIMESTAMP || expected_t == WarpType::TIMESTAMPTZ) && !pv.sval.empty()) {
+        return std::to_string(parse_timestamp_literal(pv.sval));
+    }
+    if (expected_t == WarpType::TIME && !pv.sval.empty()) {
+        return std::to_string(parse_time_literal(pv.sval));
     }
     if (expected_t == WarpType::DICT_STRING && !pv.sval.empty()) {
         int32_t code = -1;
@@ -268,6 +250,8 @@ std::shared_ptr<TableMeta> make_virtual_stage_meta(
             cm.name = oc.name;
         }
         cm.dtype = oc.expr->dtype;
+        cm.decimal_precision = oc.decimal_precision > 0 ? oc.decimal_precision : oc.expr->decimal_precision;
+        cm.decimal_scale = oc.decimal_scale > 0 ? oc.decimal_scale : oc.expr->decimal_scale;
         cm.phys_encoding = PhysEncoding::RAW;
         cm.has_nulls = oc.expr->nullable;
         cm.dict_values = oc.dict_values;
@@ -319,6 +303,12 @@ bool expr_col_might_be_null(
 std::string format_param_str(const ParamValue& pv, WarpType expected_t, const QueryPlan& plan) {
     if (expected_t == WarpType::DATE32 && !pv.sval.empty()) {
         return std::to_string(parse_date_literal(pv.sval));
+    }
+    if ((expected_t == WarpType::TIMESTAMP || expected_t == WarpType::TIMESTAMPTZ) && !pv.sval.empty()) {
+        return std::to_string(parse_timestamp_literal(pv.sval));
+    }
+    if (expected_t == WarpType::TIME && !pv.sval.empty()) {
+        return std::to_string(parse_time_literal(pv.sval));
     }
     if (expected_t == WarpType::DICT_STRING && !pv.sval.empty()) {
         int32_t code = -1;
@@ -383,6 +373,46 @@ ExprAstPtr result_cell_to_lit(const ResultColumn& col, int64_t row) {
             n->sval = format_date_literal(static_cast<int32_t>(n->ival));
             return n;
         }
+        case WarpType::TIMESTAMP: {
+            n->kind = ExprAst::Kind::LitTimestamp;
+            n->ival = reinterpret_cast<const int64_t*>(col.data.data())[row];
+            n->sval = format_timestamp_literal(n->ival, false);
+            return n;
+        }
+        case WarpType::TIMESTAMPTZ: {
+            n->kind = ExprAst::Kind::LitTimestamptz;
+            n->ival = reinterpret_cast<const int64_t*>(col.data.data())[row];
+            n->sval = format_timestamp_literal(n->ival, true);
+            return n;
+        }
+        case WarpType::TIME: {
+            n->kind = ExprAst::Kind::LitTime;
+            n->ival = reinterpret_cast<const int64_t*>(col.data.data())[row];
+            n->sval = format_time_literal(n->ival);
+            return n;
+        }
+        case WarpType::DECIMAL64: {
+            auto s = std::make_shared<ExprAst>();
+            s->kind = ExprAst::Kind::LitString;
+            s->sval = format_decimal_i128(static_cast<__int128>(reinterpret_cast<const int64_t*>(col.data.data())[row]), col.decimal_scale);
+            n->kind = ExprAst::Kind::Cast;
+            n->left = s;
+            n->sval = "DECIMAL";
+            n->cast_precision = col.decimal_precision > 0 ? col.decimal_precision : 18;
+            n->cast_scale = col.decimal_scale;
+            return n;
+        }
+        case WarpType::DECIMAL128: {
+            auto s = std::make_shared<ExprAst>();
+            s->kind = ExprAst::Kind::LitString;
+            s->sval = format_decimal_i128(reinterpret_cast<const __int128*>(col.data.data())[row], col.decimal_scale);
+            n->kind = ExprAst::Kind::Cast;
+            n->left = s;
+            n->sval = "DECIMAL";
+            n->cast_precision = col.decimal_precision > 0 ? col.decimal_precision : 38;
+            n->cast_scale = col.decimal_scale;
+            return n;
+        }
         case WarpType::DICT_STRING: {
             n->kind = ExprAst::Kind::LitString;
             int32_t code = reinterpret_cast<const int32_t*>(col.data.data())[row];
@@ -399,259 +429,9 @@ ExprAstPtr result_cell_to_lit(const ResultColumn& col, int64_t row) {
     return n;
 }
 
-}  // namespace
+}  // namespace runtime_detail
 
-class PersistentWorker {
-public:
-    explicit PersistentWorker(const std::vector<std::string>& cmd) {
-        int p_in[2], p_out[2];
-        if (::pipe(p_in) != 0) throw std::runtime_error("pipe(in) failed");
-        if (::pipe(p_out) != 0) { ::close(p_in[0]); ::close(p_in[1]); throw std::runtime_error("pipe(out) failed"); }
-
-        posix_spawn_file_actions_t actions;
-        posix_spawn_file_actions_init(&actions);
-        posix_spawn_file_actions_adddup2(&actions, p_in[0], 0);
-        posix_spawn_file_actions_adddup2(&actions, p_out[1], 1);
-        posix_spawn_file_actions_addclose(&actions, p_in[0]);
-        posix_spawn_file_actions_addclose(&actions, p_in[1]);
-        posix_spawn_file_actions_addclose(&actions, p_out[0]);
-        posix_spawn_file_actions_addclose(&actions, p_out[1]);
-
-        std::vector<char*> argv;
-        argv.reserve(cmd.size() + 1);
-        for (const auto& a : cmd) argv.push_back(const_cast<char*>(a.c_str()));
-        argv.push_back(nullptr);
-
-        int rc = ::posix_spawn(&pid_, cmd[0].c_str(), &actions, nullptr, argv.data(), environ);
-        posix_spawn_file_actions_destroy(&actions);
-        ::close(p_in[0]);
-        ::close(p_out[1]);
-
-        if (rc != 0) {
-            ::close(p_in[1]);
-            ::close(p_out[0]);
-            throw std::runtime_error(std::string("posix_spawn persistent worker failed: ") + std::strerror(rc));
-        }
-        in_f_ = ::fdopen(p_in[1], "w");
-        out_f_ = ::fdopen(p_out[0], "r");
-    }
-
-    ~PersistentWorker() { close(); }
-
-    void request(const std::string& line) {
-        std::fputs(line.c_str(), in_f_);
-        std::fputc('\n', in_f_);
-        std::fflush(in_f_);
-        char resp[64] = {};
-        if (!std::fgets(resp, sizeof(resp), out_f_) || std::strncmp(resp, "OK", 2) != 0) {
-            throw std::runtime_error("WarpDB persistent worker returned error");
-        }
-    }
-
-    void close() {
-        if (in_f_) {
-            std::fputs("QUIT\n", in_f_);
-            std::fflush(in_f_);
-            std::fclose(in_f_);
-            in_f_ = nullptr;
-        }
-        if (out_f_) {
-            std::fclose(out_f_);
-            out_f_ = nullptr;
-        }
-        if (pid_ > 0) {
-            int st = 0;
-            ::waitpid(pid_, &st, 0);
-            pid_ = -1;
-        }
-    }
-
-private:
-    pid_t pid_ = -1;
-    FILE* in_f_ = nullptr;
-    FILE* out_f_ = nullptr;
-};
-
-Session::Session(
-    const std::string& db_dir,
-    const std::string& backend,
-    const std::string& cache_dir,
-    int32_t threads,
-    bool persistent_workers,
-    size_t max_workers)
-    : max_workers_(max_workers > 0 ? max_workers : 1), threads_(threads), persistent_workers_(persistent_workers) {
-    if (db_dir.empty()) {
-        db_dir_ = make_temp_dir("warpdb_db_");
-        owns_tmp_db_ = true;
-    } else {
-        db_dir_ = db_dir;
-        ensure_dir(db_dir_);
-    }
-    cache_dir_ = cache_dir.empty() ? (db_dir_ + "/_cache") : cache_dir;
-    ensure_dir(cache_dir_);
-    backend_ = backend.empty() ? pick_default_backend() : to_lower(backend);
-
-    // Auto-discover existing tables and views inside db_dir
-    std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(db_dir_, ec)) {
-        if (!entry.is_directory()) continue;
-        std::string nm = entry.path().filename().string();
-        if (nm.empty() || nm[0] == '_') continue;
-        std::string mpath = entry.path().string() + "/table.meta.json";
-        if (std::filesystem::exists(mpath, ec)) {
-            auto tm = open_table_meta(entry.path().string());
-            tables_[to_lower(tm->name)] = tm;
-        }
-    }
-    load_views_catalog();
-}
-
-void Session::save_views_catalog() const {
-    std::string vpath = db_dir_ + "/_views.json";
-    std::ostringstream oss;
-    oss << "{\n";
-    bool first = true;
-    for (const auto& kv : views_) {
-        if (!first) oss << ",\n";
-        first = false;
-        oss << "  " << json_escape(kv.first) << ": " << json_escape(kv.second);
-    }
-    oss << "\n}\n";
-    std::ofstream ofs(vpath, std::ios::binary);
-    ofs << oss.str();
-}
-
-void Session::load_views_catalog() {
-    std::string vpath = db_dir_ + "/_views.json";
-    struct stat st{};
-    if (::stat(vpath.c_str(), &st) != 0) return;
-    try {
-        JsonValue j = parse_json(read_file_text(vpath));
-        if (j.is_object()) {
-            for (const auto& kv : j.obj) {
-                if (kv.second.is_string()) views_[to_lower(kv.first)] = kv.second.sval;
-            }
-        }
-    } catch (...) {}
-}
-
-void Session::import_file_as_table(const std::string& file_path, const std::string& table_name, const std::string& format) {
-    std::string fmt = to_lower(format);
-    if (fmt.empty()) {
-        std::string lp = to_lower(file_path);
-        if ((lp.size() >= 8 && lp.substr(lp.size() - 8) == ".parquet") ||
-            (lp.size() >= 3 && lp.substr(lp.size() - 3) == ".pq")) {
-            fmt = "parquet";
-        } else {
-            fmt = "csv";
-        }
-    }
-    std::string lname = to_lower(table_name);
-    std::string dest = db_dir_ + "/" + lname;
-    close_workers();
-    remove_dir_quiet(dest);
-    if (fmt == "parquet") {
-        tables_[lname] = import_parquet_to_warpdb(file_path, dest, lname);
-    } else if (fmt == "csv") {
-        tables_[lname] = import_csv_to_warpdb(file_path, dest, lname);
-    } else {
-        throw std::runtime_error("Unsupported import format: " + fmt);
-    }
-}
-
-void Session::materialize_file_source(
-    TableSourceAst& ts,
-    std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
-    std::vector<std::string>&) {
-    struct stat st{};
-    if (::stat(ts.file_path.c_str(), &st) != 0) {
-        throw std::runtime_error("File not found: " + ts.file_path);
-    }
-    std::string ckey = ts.file_format + "|" + ts.file_path + "|" + std::to_string(st.st_mtime) + "|" + std::to_string(st.st_size);
-    std::string tname = "_file_" + hash_hex_128(ckey);
-    auto it = file_cache_.find(ckey);
-    if (it == file_cache_.end()) {
-        std::string tdir = db_dir_ + "/" + tname;
-        std::shared_ptr<TableMeta> tm;
-        if (ts.file_format == "parquet") {
-            tm = import_parquet_to_warpdb(ts.file_path, tdir, tname);
-        } else {
-            tm = import_csv_to_warpdb(ts.file_path, tdir, tname);
-        }
-        file_cache_[ckey] = tm;
-        it = file_cache_.find(ckey);
-    }
-    scope_tables[tname] = it->second;
-    ts.table_name = tname;
-    ts.file_path.clear();
-}
-
-Session::~Session() {
-    close_workers();
-    if (owns_tmp_db_) remove_dir_quiet(db_dir_);
-}
-
-void Session::close_workers() {
-    workers_.clear();
-}
-
-std::string Session::resolve_compiler(const std::string& backend) const {
-    std::string b = to_lower(backend);
-    if (b == "ftlc") {
-        if (const char* e = std::getenv("WARPDB_FTLC_BIN")) {
-            if (::access(e, X_OK) == 0) return e;
-        }
-        if (const char* e = std::getenv("FTLC")) {
-            if (::access(e, X_OK) == 0) return e;
-        }
-        if (const char* h = std::getenv("HOME")) {
-            std::string hb = std::string(h) + "/.ftlc/bin/ftlc";
-            if (::access(hb.c_str(), X_OK) == 0) return hb;
-        }
-        std::string f = find_in_path("ftlc");
-        if (!f.empty()) return f;
-        throw std::runtime_error("FTLC binary not found in $WARPDB_FTLC_BIN, ~/.ftlc/bin/ftlc, or PATH");
-    }
-    if (b == "clang" || b == "clang++") {
-        std::string f = find_in_path("clang++");
-        if (!f.empty()) return f;
-        throw std::runtime_error("clang++ not found in PATH");
-    }
-    if (b == "gcc" || b == "g++") {
-        std::string f = find_in_path("g++");
-        if (!f.empty()) return f;
-        throw std::runtime_error("g++ not found in PATH");
-    }
-    throw std::runtime_error("Unsupported compiler backend: " + backend);
-}
-
-std::string Session::pick_default_backend() const {
-    for (const char* b : {"ftlc", "clang", "gcc"}) {
-        try { resolve_compiler(b); return b; } catch (...) {}
-    }
-    throw std::runtime_error("No supported C++ compiler found (ftlc, clang++, g++)");
-}
-
-void Session::register_table_dir(const std::string& name, const std::string& dir_path) {
-    auto tm = open_table_meta(dir_path, name);
-    tables_[to_lower(name)] = tm;
-}
-
-void Session::register_cpp_udf(
-    const std::string& name,
-    const std::vector<std::pair<std::string, WarpType>>& args,
-    WarpType ret_type,
-    const std::string& body,
-    const std::string& helpers) {
-    auto spec = std::make_shared<UdfSpec>();
-    spec->name = to_lower(name);
-    spec->cpp_fn_name = "warp_udf_" + spec->name;
-    spec->args = args;
-    spec->ret_type = ret_type;
-    spec->body = body;
-    spec->helpers = helpers;
-    udfs_[spec->name] = spec;
-}
+using namespace runtime_detail;
 
 Session::CompileArtifact Session::compile_cpp(
     const std::string& cpp_src,
@@ -1598,6 +1378,8 @@ bool Session::try_build_multistage_plan(
             for (const auto& oc : plan.outputs) {
                 if (oc.hidden_order_col) continue;
                 st.scalar_type = oc.expr->dtype;
+                st.scalar_precision = oc.decimal_precision > 0 ? oc.decimal_precision : oc.expr->decimal_precision;
+                st.scalar_scale = oc.decimal_scale > 0 ? oc.decimal_scale : oc.expr->decimal_scale;
                 found_vis = true;
                 break;
             }
@@ -1846,6 +1628,8 @@ bool Session::try_build_multistage_plan(
             sc->kind = ExprAst::Kind::StageScalar;
             sc->ival = s_sid;
             sc->sval = warp_type_name(out_msp.stages[static_cast<size_t>(s_sid)].scalar_type);
+            sc->cast_precision = out_msp.stages[static_cast<size_t>(s_sid)].scalar_precision;
+            sc->cast_scale = out_msp.stages[static_cast<size_t>(s_sid)].scalar_scale;
             sc->bval = true; // scalar subquery may return 0 rows or NULL
             out_expr = sc;
             return true;
@@ -2199,10 +1983,18 @@ static ResultTable concat_results(const std::vector<ResultTable>& parts) {
     for (size_t c = 0; c < ncols; ++c) {
         out.columns[c].name = parts[0].columns[c].name;
         out.columns[c].dtype = parts[0].columns[c].dtype;
+        out.columns[c].decimal_precision = parts[0].columns[c].decimal_precision;
+        out.columns[c].decimal_scale = parts[0].columns[c].decimal_scale;
         // Promote dtype across branches if needed (e.g. DICT_STRING + GERMAN_STRING -> GERMAN_STRING, INT32 + INT64 -> INT64)
         for (size_t p = 1; p < parts.size(); ++p) {
             if (parts[p].columns[c].dtype != out.columns[c].dtype) {
                 out.columns[c].dtype = promote_numeric(out.columns[c].dtype, parts[p].columns[c].dtype);
+            }
+            if (parts[p].columns[c].decimal_precision > out.columns[c].decimal_precision) {
+                out.columns[c].decimal_precision = parts[p].columns[c].decimal_precision;
+            }
+            if (parts[p].columns[c].decimal_scale > out.columns[c].decimal_scale) {
+                out.columns[c].decimal_scale = parts[p].columns[c].decimal_scale;
             }
             if (parts[p].columns[c].nullable) out.columns[c].nullable = true;
         }
@@ -2234,23 +2026,29 @@ static ResultTable concat_results(const std::vector<ResultTable>& parts) {
                     const uint8_t* gp = reinterpret_cast<const uint8_t*>(&gs);
                     dc.data.insert(dc.data.end(), gp, gp + sizeof(GermanString));
                 }
-            } else if (sc.dtype == dc.dtype) {
+            } else if (sc.dtype == dc.dtype && sc.decimal_scale == dc.decimal_scale) {
                 dc.data.insert(dc.data.end(), sc.data.begin(), sc.data.end());
             } else {
-                // Numeric upcast
+                // Numeric/decimal/temporal upcast
                 size_t dst_sz = warp_type_itemsize(dc.dtype);
                 size_t old_sz = dc.data.size();
                 dc.data.resize(old_sz + static_cast<size_t>(pt.num_rows) * dst_sz);
                 for (int64_t r = 0; r < pt.num_rows; ++r) {
                     double dv = 0.0;
                     int64_t iv = 0;
-                    if (sc.dtype == WarpType::INT32) { iv = reinterpret_cast<const int32_t*>(sc.data.data())[r]; dv = static_cast<double>(iv); }
-                    else if (sc.dtype == WarpType::INT64) { iv = reinterpret_cast<const int64_t*>(sc.data.data())[r]; dv = static_cast<double>(iv); }
-                    else if (sc.dtype == WarpType::FLOAT32) { dv = reinterpret_cast<const float*>(sc.data.data())[r]; iv = static_cast<int64_t>(dv); }
-                    else if (sc.dtype == WarpType::FLOAT64) { dv = reinterpret_cast<const double*>(sc.data.data())[r]; iv = static_cast<int64_t>(dv); }
-                    else if (sc.dtype == WarpType::BOOL) { iv = sc.data[static_cast<size_t>(r)]; dv = static_cast<double>(iv); }
+                    __int128 i128 = 0;
+                    if (sc.dtype == WarpType::INT32) { iv = reinterpret_cast<const int32_t*>(sc.data.data())[r]; dv = static_cast<double>(iv); i128 = iv; }
+                    else if (sc.dtype == WarpType::INT64 || sc.dtype == WarpType::TIMESTAMP || sc.dtype == WarpType::TIMESTAMPTZ || sc.dtype == WarpType::TIME) { iv = reinterpret_cast<const int64_t*>(sc.data.data())[r]; dv = static_cast<double>(iv); i128 = iv; }
+                    else if (sc.dtype == WarpType::DATE32) { iv = reinterpret_cast<const int32_t*>(sc.data.data())[r]; if (is_timestamp(dc.dtype)) iv *= 86400000000LL; dv = static_cast<double>(iv); i128 = iv; }
+                    else if (sc.dtype == WarpType::DECIMAL64) { iv = reinterpret_cast<const int64_t*>(sc.data.data())[r]; i128 = iv; dv = static_cast<double>(iv) / static_cast<double>(pow10_i64(sc.decimal_scale)); }
+                    else if (sc.dtype == WarpType::DECIMAL128) { i128 = reinterpret_cast<const __int128*>(sc.data.data())[r]; iv = static_cast<int64_t>(i128); dv = static_cast<double>(i128) / static_cast<double>(pow10_i128(sc.decimal_scale)); }
+                    else if (sc.dtype == WarpType::FLOAT32) { dv = reinterpret_cast<const float*>(sc.data.data())[r]; iv = static_cast<int64_t>(dv); i128 = iv; }
+                    else if (sc.dtype == WarpType::FLOAT64) { dv = reinterpret_cast<const double*>(sc.data.data())[r]; iv = static_cast<int64_t>(dv); i128 = iv; }
+                    else if (sc.dtype == WarpType::BOOL) { iv = sc.data[static_cast<size_t>(r)]; dv = static_cast<double>(iv); i128 = iv; }
                     uint8_t* dst = dc.data.data() + old_sz + static_cast<size_t>(r) * dst_sz;
-                    if (dc.dtype == WarpType::INT64) std::memcpy(dst, &iv, 8);
+                    if (dc.dtype == WarpType::INT64 || dc.dtype == WarpType::TIMESTAMP || dc.dtype == WarpType::TIMESTAMPTZ || dc.dtype == WarpType::TIME) std::memcpy(dst, &iv, 8);
+                    else if (dc.dtype == WarpType::DECIMAL64) { int64_t v = static_cast<int64_t>(i128 * pow10_i128(dc.decimal_scale - sc.decimal_scale)); std::memcpy(dst, &v, 8); }
+                    else if (dc.dtype == WarpType::DECIMAL128) { __int128 v = i128 * pow10_i128(dc.decimal_scale - sc.decimal_scale); std::memcpy(dst, &v, 16); }
                     else if (dc.dtype == WarpType::FLOAT64) std::memcpy(dst, &dv, 8);
                     else if (dc.dtype == WarpType::FLOAT32) { float fv = static_cast<float>(dv); std::memcpy(dst, &fv, 4); }
                 }
@@ -2281,6 +2079,13 @@ static std::string row_key_string(const ResultTable& rt, int64_t r) {
             }
             case WarpType::BOOL: k.push_back(col.data[static_cast<size_t>(r)] ? '1' : '0'); break;
             case WarpType::DATE32: k += std::to_string(reinterpret_cast<const int32_t*>(col.data.data())[r]); break;
+            case WarpType::TIMESTAMP:
+            case WarpType::TIMESTAMPTZ:
+            case WarpType::TIME:
+            case WarpType::DECIMAL64:
+                k += std::to_string(reinterpret_cast<const int64_t*>(col.data.data())[r]); break;
+            case WarpType::DECIMAL128:
+                k += i128_to_string(reinterpret_cast<const __int128*>(col.data.data())[r]); break;
             case WarpType::DICT_STRING: {
                 int32_t cd = reinterpret_cast<const int32_t*>(col.data.data())[r];
                 if (cd >= 0 && static_cast<size_t>(cd) < col.dict_values.size()) k += col.dict_values[static_cast<size_t>(cd)];
@@ -2304,6 +2109,8 @@ static ResultTable filter_rows_by_indices(const ResultTable& src, const std::vec
         auto& dc = out.columns[c];
         dc.name = sc.name;
         dc.dtype = sc.dtype;
+        dc.decimal_precision = sc.decimal_precision;
+        dc.decimal_scale = sc.decimal_scale;
         dc.nullable = sc.nullable;
         dc.dict_values = sc.dict_values;
         if (dc.nullable) dc.valid.reserve(keep.size());
@@ -2548,9 +2355,11 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             throw std::runtime_error("Table does not exist: " + parsed.target_name);
         }
         close_workers();
-        std::string p = tables_[lname]->path;
+        auto old_tm = tables_[lname];
+        std::string p = old_tm->path;
         tables_.erase(lname);
-        if (p.rfind(db_dir_ + "/", 0) == 0) remove_dir_quiet(p);
+        if (old_tm->is_inmem_shm) unlink_table_shm(*old_tm);
+        else if (p.rfind(db_dir_ + "/", 0) == 0) remove_dir_quiet(p);
         ExecResult er;
         er.table = make_status_table("status", "dropped_table:" + lname);
         er.stats.rows_returned = 1;

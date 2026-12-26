@@ -360,13 +360,35 @@ private:
         return "";
     }
 
-    std::string parse_type_name() {
+    std::string parse_type_name(int32_t* out_prec = nullptr, int32_t* out_scale = nullptr) {
         std::string t = parse_ident_name();
         std::string u = to_upper(t);
         if (u == "DOUBLE" && match_kw("PRECISION")) return "DOUBLE";
+        if (u == "TIMESTAMP") {
+            if (check_kw("WITH") && check_kw("TIME", 1) && check_kw("ZONE", 2)) {
+                next(); next(); next();
+                return "TIMESTAMPTZ";
+            }
+            if (check_kw("WITHOUT") && check_kw("TIME", 1) && check_kw("ZONE", 2)) {
+                next(); next(); next();
+                return "TIMESTAMP";
+            }
+        }
         if (match(TokKind::LParen)) {
+            if ((u == "DECIMAL" || u == "NUMERIC") && check(TokKind::IntLit)) {
+                int32_t p = static_cast<int32_t>(std::strtol(next().text.c_str(), nullptr, 10));
+                int32_t s = 0;
+                if (match(TokKind::Comma) && check(TokKind::IntLit)) {
+                    s = static_cast<int32_t>(std::strtol(next().text.c_str(), nullptr, 10));
+                }
+                if (out_prec) *out_prec = p;
+                if (out_scale) *out_scale = s;
+            }
             while (!check(TokKind::RParen) && !check(TokKind::Eof)) next();
             expect(TokKind::RParen, "')'");
+        } else if (u == "DECIMAL" || u == "NUMERIC") {
+            if (out_prec) *out_prec = 18;
+            if (out_scale) *out_scale = 3;
         }
         return t;
     }
@@ -863,7 +885,11 @@ private:
         if (match(TokKind::Minus)) {
             auto inner = parse_unary();
             if (inner->kind == ExprAst::Kind::LitInt) { inner->ival = -inner->ival; return inner; }
-            if (inner->kind == ExprAst::Kind::LitFloat) { inner->dval = -inner->dval; return inner; }
+            if (inner->kind == ExprAst::Kind::LitFloat) {
+                inner->dval = -inner->dval;
+                if (!inner->sval.empty()) inner->sval = (inner->sval[0] == '-') ? inner->sval.substr(1) : ("-" + inner->sval);
+                return inner;
+            }
             auto n = std::make_shared<ExprAst>();
             n->kind = ExprAst::Kind::Unary;
             n->sval = "NEG";
@@ -880,7 +906,7 @@ private:
             auto c = std::make_shared<ExprAst>();
             c->kind = ExprAst::Kind::Cast;
             c->left = e;
-            c->sval = parse_type_name();
+            c->sval = parse_type_name(&c->cast_precision, &c->cast_scale);
             e = c;
         }
         return e;
@@ -950,7 +976,9 @@ private:
         if (check(TokKind::FloatLit)) {
             auto n = std::make_shared<ExprAst>();
             n->kind = ExprAst::Kind::LitFloat;
-            n->dval = std::strtod(next().text.c_str(), nullptr);
+            std::string raw = next().text;
+            n->sval = raw;
+            n->dval = std::strtod(raw.c_str(), nullptr);
             return n;
         }
         if (check(TokKind::StrLit)) {
@@ -990,12 +1018,46 @@ private:
             n->ival = parse_date_literal(n->sval);
             return n;
         }
+        if (check_kw("TIMESTAMP") && cur(1).kind == TokKind::StrLit) {
+            next();
+            auto n = std::make_shared<ExprAst>();
+            n->kind = ExprAst::Kind::LitTimestamp;
+            n->sval = next().text;
+            n->ival = parse_timestamp_literal(n->sval);
+            return n;
+        }
+        if (check_kw("TIMESTAMP") && check_kw("WITH", 1) && check_kw("TIME", 2) && check_kw("ZONE", 3) && cur(4).kind == TokKind::StrLit) {
+            next(); next(); next(); next();
+            auto n = std::make_shared<ExprAst>();
+            n->kind = ExprAst::Kind::LitTimestamptz;
+            n->sval = next().text;
+            n->ival = parse_timestamp_literal(n->sval);
+            return n;
+        }
+        if (check_kw("TIMESTAMPTZ") && cur(1).kind == TokKind::StrLit) {
+            next();
+            auto n = std::make_shared<ExprAst>();
+            n->kind = ExprAst::Kind::LitTimestamptz;
+            n->sval = next().text;
+            n->ival = parse_timestamp_literal(n->sval);
+            return n;
+        }
+        if (check_kw("TIME") && cur(1).kind == TokKind::StrLit) {
+            next();
+            auto n = std::make_shared<ExprAst>();
+            n->kind = ExprAst::Kind::LitTime;
+            n->sval = next().text;
+            n->ival = parse_time_literal(n->sval);
+            return n;
+        }
         if (match_kw("INTERVAL")) {
             int64_t val = 0;
             if (check(TokKind::StrLit)) {
                 val = std::strtoll(next().text.c_str(), nullptr, 10);
             } else if (check(TokKind::IntLit)) {
                 val = std::strtoll(next().text.c_str(), nullptr, 10);
+            } else if (match(TokKind::Minus) && check(TokKind::IntLit)) {
+                val = -std::strtoll(next().text.c_str(), nullptr, 10);
             } else {
                 err("Expected interval value");
             }
@@ -1004,19 +1066,22 @@ private:
             auto n = std::make_shared<ExprAst>();
             n->kind = ExprAst::Kind::LitInterval;
             n->ival = val;
-            n->sval = unit; // DAY, MONTH, YEAR
+            n->sval = unit; // MICROSECOND, MILLISECOND, SECOND, MINUTE, HOUR, DAY, WEEK, MONTH, YEAR
             return n;
         }
         if (match_kw("CAST")) {
             expect(TokKind::LParen, "'('");
             auto arg = parse_expr();
             expect_kw("AS");
-            std::string tname = parse_type_name();
+            int32_t prec = 0, scale = 0;
+            std::string tname = parse_type_name(&prec, &scale);
             expect(TokKind::RParen, "')'");
             auto n = std::make_shared<ExprAst>();
             n->kind = ExprAst::Kind::Cast;
             n->left = arg;
             n->sval = tname;
+            n->cast_precision = prec;
+            n->cast_scale = scale;
             return n;
         }
         if (match_kw("EXTRACT")) {

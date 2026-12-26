@@ -75,6 +75,9 @@ public:
     Session& operator=(const Session&) = delete;
 
     void register_table_dir(const std::string& name, const std::string& dir_path);
+    void register_arrow_table(
+        const std::string& name,
+        const ResultTable& rt);
     void register_cpp_udf(
         const std::string& name,
         const std::vector<std::pair<std::string, WarpType>>& args,
@@ -182,10 +185,15 @@ private:
 
     void save_views_catalog() const;
     void load_views_catalog();
+    void unlink_table_shm(TableMeta& tm);
     void materialize_file_source(
         TableSourceAst& ts,
         std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
         std::vector<std::string>& temp_dirs);
+    std::optional<ExecResult> try_execute_fastpath(
+        const SelectStmt& stmt,
+        const ExecOptions& opts,
+        const std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables);
 };
 
 }  // namespace warpdb

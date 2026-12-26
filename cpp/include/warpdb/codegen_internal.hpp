@@ -1,0 +1,407 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <map>
+#include <numeric>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "warpdb/codegen.hpp"
+#include "warpdb/german_string.hpp"
+
+namespace warpdb::codegen_detail {
+
+inline std::string cpp_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"': out += "\\\""; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\x%02x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+inline std::string cpp_double_lit(double d) {
+    if (!std::isfinite(d)) return "0.0";
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.17g", d);
+    std::string s(buf);
+    if (!s.contains('.') && !s.contains('e') && !s.contains('E')) {
+        s += ".0";
+    }
+    return "double(" + s + ")";
+}
+
+inline std::string cpp_lit(const ExprIR& e) {
+    if (e.is_null) {
+        if (e.dtype == WarpType::GERMAN_STRING) return "GSView{}";
+        return std::string(cpp_type_name(e.dtype)) + "(0)";
+    }
+    switch (e.dtype) {
+        case WarpType::BOOL: return e.bval ? "uint8_t(1)" : "uint8_t(0)";
+        case WarpType::INT32:
+        case WarpType::DATE32:
+        case WarpType::DICT_STRING:
+            return "int32_t(" + std::to_string(e.ival) + ")";
+        case WarpType::INT64:
+        case WarpType::TIMESTAMP:
+        case WarpType::TIMESTAMPTZ:
+        case WarpType::TIME:
+        case WarpType::DECIMAL64:
+            return "int64_t(" + std::to_string(e.ival) + "LL)";
+        case WarpType::DECIMAL128: {
+            __int128 v = e.i128val;
+            if (v >= INT64_MIN && v <= INT64_MAX) {
+                return "static_cast<__int128>(" + std::to_string(static_cast<int64_t>(v)) + "LL)";
+            }
+            int64_t hi = static_cast<int64_t>(v >> 64);
+            uint64_t lo = static_cast<uint64_t>(v);
+            return "((static_cast<__int128>(" + std::to_string(hi) + "LL) << 64) | static_cast<__int128>(" + std::to_string(lo) + "ULL))";
+        }
+        case WarpType::FLOAT32:
+            return "static_cast<float>(" + cpp_double_lit(e.dval) + ")";
+        case WarpType::FLOAT64:
+            return cpp_double_lit(e.dval);
+        case WarpType::GERMAN_STRING:
+            return "gs_lit(\"" + cpp_escape(e.sval) + "\", " + std::to_string(e.sval.size()) + "U)";
+    }
+    return "0";
+}
+
+inline std::string init_min_val(WarpType dt) {
+    switch (dt) {
+        case WarpType::INT32:
+        case WarpType::DATE32:
+        case WarpType::DICT_STRING: return "INT32_MAX";
+        case WarpType::INT64:
+        case WarpType::TIMESTAMP:
+        case WarpType::TIMESTAMPTZ:
+        case WarpType::TIME:
+        case WarpType::DECIMAL64: return "INT64_MAX";
+        case WarpType::DECIMAL128: return "((static_cast<__int128>(0x7FFFFFFFFFFFFFFFLL) << 64) | static_cast<__int128>(0xFFFFFFFFFFFFFFFFULL))";
+        case WarpType::FLOAT32: return "std::numeric_limits<float>::infinity()";
+        case WarpType::FLOAT64: return "std::numeric_limits<double>::infinity()";
+        case WarpType::BOOL: return "uint8_t(1)";
+        case WarpType::GERMAN_STRING: return "GSView{}";
+    }
+    return "0";
+}
+
+inline std::string init_max_val(WarpType dt) {
+    switch (dt) {
+        case WarpType::INT32:
+        case WarpType::DATE32:
+        case WarpType::DICT_STRING: return "INT32_MIN";
+        case WarpType::INT64:
+        case WarpType::TIMESTAMP:
+        case WarpType::TIMESTAMPTZ:
+        case WarpType::TIME:
+        case WarpType::DECIMAL64: return "INT64_MIN";
+        case WarpType::DECIMAL128: return "(-((static_cast<__int128>(0x7FFFFFFFFFFFFFFFLL) << 64) | static_cast<__int128>(0xFFFFFFFFFFFFFFFFULL)) - 1)";
+        case WarpType::FLOAT32: return "-std::numeric_limits<float>::infinity()";
+        case WarpType::FLOAT64: return "-std::numeric_limits<double>::infinity()";
+        case WarpType::BOOL: return "uint8_t(0)";
+        case WarpType::GERMAN_STRING: return "GSView{}";
+    }
+    return "0";
+}
+
+inline bool expr_uses_german_or_strfunc(const ExprIRPtr& e) {
+    if (!e) return false;
+    if (e->dtype == WarpType::GERMAN_STRING || e->kind == ExprIR::Kind::StringFunc) return true;
+    if (e->kind == ExprIR::Kind::Binary && e->left && e->right &&
+        e->left->dtype == WarpType::DICT_STRING && e->right->dtype == WarpType::DICT_STRING &&
+        !e->left->dict_values.empty() && !e->right->dict_values.empty() &&
+        e->left->dict_values != e->right->dict_values) return true;
+    if (e->kind == ExprIR::Kind::Like && e->left && e->left->dtype == WarpType::GERMAN_STRING) return true;
+    if (expr_uses_german_or_strfunc(e->left) || expr_uses_german_or_strfunc(e->right)) return true;
+    for (const auto& a : e->args) if (expr_uses_german_or_strfunc(a)) return true;
+    for (const auto& w : e->whens) if (expr_uses_german_or_strfunc(w.first) || expr_uses_german_or_strfunc(w.second)) return true;
+    return false;
+}
+
+inline bool plan_uses_german_strings(const QueryPlan& p) {
+    for (const auto& sc : p.cols_used_per_slot) {
+        for (const auto& cm : sc) if (cm.dtype == WarpType::GERMAN_STRING) return true;
+    }
+    if (expr_uses_german_or_strfunc(p.probe_filter) || expr_uses_german_or_strfunc(p.post_join_filter) || expr_uses_german_or_strfunc(p.having)) return true;
+    for (const auto& j : p.joins) {
+        for (WarpType kt : j.key_types) if (kt == WarpType::GERMAN_STRING) return true;
+        for (const auto& k : j.probe_keys) if (expr_uses_german_or_strfunc(k)) return true;
+        for (const auto& k : j.build_keys) if (expr_uses_german_or_strfunc(k)) return true;
+        if (expr_uses_german_or_strfunc(j.build_filter) || expr_uses_german_or_strfunc(j.post_filter)) return true;
+    }
+    for (const auto& gk : p.group_keys) if (expr_uses_german_or_strfunc(std::get<1>(gk))) return true;
+    for (const auto& ag : p.aggregates) if (expr_uses_german_or_strfunc(ag.arg)) return true;
+    for (const auto& ws : p.windows) {
+        if (expr_uses_german_or_strfunc(ws.arg) || expr_uses_german_or_strfunc(ws.default_expr)) return true;
+        for (const auto& pe : ws.partition_by) if (expr_uses_german_or_strfunc(pe)) return true;
+        for (const auto& oe : ws.order_by) if (expr_uses_german_or_strfunc(oe.expr)) return true;
+    }
+    for (const auto& oc : p.outputs) if (expr_uses_german_or_strfunc(oc.expr)) return true;
+    return false;
+}
+
+inline bool expr_uses_date_func(const ExprIRPtr& e) {
+    if (!e) return false;
+    if (e->kind == ExprIR::Kind::DateFunc || is_temporal(e->dtype)) return true;
+    if (expr_uses_date_func(e->left) || expr_uses_date_func(e->right)) return true;
+    for (const auto& a : e->args) if (expr_uses_date_func(a)) return true;
+    for (const auto& w : e->whens) if (expr_uses_date_func(w.first) || expr_uses_date_func(w.second)) return true;
+    return false;
+}
+
+inline bool plan_uses_date_funcs(const QueryPlan& p) {
+    if (expr_uses_date_func(p.probe_filter) || expr_uses_date_func(p.post_join_filter) || expr_uses_date_func(p.having)) return true;
+    for (const auto& j : p.joins) {
+        if (expr_uses_date_func(j.build_filter) || expr_uses_date_func(j.post_filter)) return true;
+    }
+    for (const auto& gk : p.group_keys) if (expr_uses_date_func(std::get<1>(gk))) return true;
+    for (const auto& ag : p.aggregates) if (expr_uses_date_func(ag.arg)) return true;
+    for (const auto& oc : p.outputs) if (expr_uses_date_func(oc.expr)) return true;
+    return false;
+}
+
+inline bool plan_uses_str_lz4(const QueryPlan& p) {
+    for (const auto& sc : p.cols_used_per_slot) {
+        for (const auto& cm : sc) if (cm.phys_encoding == PhysEncoding::STR_LZ4) return true;
+    }
+    return false;
+}
+
+inline std::string cpp_pow10_i128_lit(int32_t s) {
+    if (s <= 0) return "static_cast<__int128>(1)";
+    if (s <= 18) return "static_cast<__int128>(" + std::to_string(pow10_i64(s)) + "LL)";
+    __int128 v = pow10_i128(s);
+    int64_t hi = static_cast<int64_t>(v >> 64);
+    uint64_t lo = static_cast<uint64_t>(v);
+    return "((static_cast<__int128>(" + std::to_string(hi) + "LL) << 64) | static_cast<__int128>(" + std::to_string(lo) + "ULL))";
+}
+
+class Codegen {
+public:
+    Codegen(const QueryPlan& plan, bool bake_paths, bool bake_static_rgs = true)
+        : p_(plan),
+          bake_paths_(bake_paths),
+          bake_static_rgs_(bake_static_rgs),
+          uses_gs_(plan_uses_german_strings(plan)),
+          uses_date_(plan_uses_date_funcs(plan)),
+          uses_str_lz4_(plan_uses_str_lz4(plan)) {
+        for (size_t i = 0; i < p_.outputs.size(); ++i) {
+            if (!p_.outputs[i].hidden_order_col) visible_out_indices_.push_back(i);
+        }
+        init_streaming_lz4_cols();
+        init_scaled_i128_aggs();
+    }
+    std::string generate();
+    std::string generate_preamble_only(bool u_gs, bool u_date, bool u_lz4);
+    static void collect_stage_scalar_ids(const ExprIRPtr& e, std::set<int32_t>& ids) {
+        if (!e) return;
+        if (e->kind == ExprIR::Kind::StageScalarRef) { ids.insert(e->ref_index); return; }
+        collect_stage_scalar_ids(e->left, ids);
+        collect_stage_scalar_ids(e->right, ids);
+        for (const auto& a : e->args) collect_stage_scalar_ids(a, ids);
+        for (const auto& w : e->whens) { collect_stage_scalar_ids(w.first, ids); collect_stage_scalar_ids(w.second, ids); }
+    }
+    static std::string phys_cpp_type(const ColumnMeta& cm) {
+        if (cm.phys_encoding == PhysEncoding::DICT_U8 || cm.phys_encoding == PhysEncoding::FOR_U8 || cm.phys_encoding == PhysEncoding::SCALED_U8) return "uint8_t";
+        if (cm.phys_encoding == PhysEncoding::DICT_U16 || cm.phys_encoding == PhysEncoding::FOR_U16) return "uint16_t";
+        if (cm.phys_encoding == PhysEncoding::FOR_U32) return "uint32_t";
+        if (cm.phys_encoding == PhysEncoding::SCALED_I16) return "int16_t";
+        if (cm.phys_encoding == PhysEncoding::SCALED_I32) return "int32_t";
+        return cpp_type_name(cm.dtype);
+    }
+    std::string generate_stage_namespace(const StageSpec& st, const MultiStagePlan& msp, bool is_final, bool global_gs);
+    const ColumnMeta* col_meta_for(int32_t slot, int32_t col_index) const {
+        const auto& tbl = (slot == 0) ? p_.probe_table : p_.joins[static_cast<size_t>(slot - 1)].build_table;
+        if (!tbl || col_index < 0 || static_cast<size_t>(col_index) >= tbl->columns.size()) return nullptr;
+        return &tbl->columns[static_cast<size_t>(col_index)];
+    }
+    static bool expr_refs_col(const ExprIRPtr& e, int32_t slot, int32_t col_index) {
+        if (!e) return false;
+        if (e->kind == ExprIR::Kind::ColRef && e->table_slot == slot && e->col_index == col_index) return true;
+        if (expr_refs_col(e->left, slot, col_index) || expr_refs_col(e->right, slot, col_index)) return true;
+        for (const auto& a : e->args) if (expr_refs_col(a, slot, col_index)) return true;
+        for (const auto& w : e->whens) if (expr_refs_col(w.first, slot, col_index) || expr_refs_col(w.second, slot, col_index)) return true;
+        return false;
+    }
+    bool is_probe_stream_lz4(int32_t slot, int32_t col_index) const {
+        if (slot != 0) return false;
+        for (int32_t ci : probe_stream_lz4_cols_) if (ci == col_index) return true;
+        return false;
+    }
+    bool is_build_stream_lz4(int32_t slot, int32_t col_index) const {
+        if (slot <= 0) return false;
+        auto it = build_stream_lz4_cols_.find(slot);
+        if (it == build_stream_lz4_cols_.end()) return false;
+        for (int32_t ci : it->second) if (ci == col_index) return true;
+        return false;
+    }
+    bool is_lazy_out_lz4(int32_t slot, int32_t col_index) const {
+        return lazy_out_lz4_cols_.contains({slot, col_index});
+    }
+    bool is_streaming_or_lazy_lz4(int32_t slot, int32_t col_index) const {
+        return is_probe_stream_lz4(slot, col_index) || is_build_stream_lz4(slot, col_index) || is_lazy_out_lz4(slot, col_index);
+    }
+    void init_streaming_lz4_cols();
+    void init_scaled_i128_aggs();
+    bool analyze_scaled_i128(const ExprIRPtr& e, int32_t& out_scale, double& out_max_abs, bool& out_uses_scaled) const;
+    std::string emit_scaled_i128_expr(
+        const ExprIRPtr& e,
+        int32_t target_scale,
+        std::vector<std::string>& stmts,
+        const std::string& row_var_0 = "i",
+        bool use_i128_arith = false);
+    bool is_scaled_i128_agg(size_t ai) const {
+        return ai < scaled_agg_scale_.size() && scaled_agg_scale_[ai] >= 0;
+    }
+    bool has_late_build_inverted() const {
+        return !p_.joins.empty() && p_.joins.back().late_build_inverted;
+    }
+    std::string emit_col_load_expr(int32_t slot, int32_t col_index, const std::string& idx) const;
+    bool try_emit_compressed_cmp(
+        const ExprIRPtr& lhs,
+        const ExprIRPtr& rhs,
+        const std::string& orig_op,
+        const std::string& row_var_0,
+        int32_t build_override_slot,
+        const std::string& build_override_idx,
+        std::string& out_val,
+        std::string& out_ok) const;
+    std::string fresh(const char* pfx = "t") {
+        ++tmp_id_;
+        return std::string("_") + pfx + std::to_string(tmp_id_);
+    }
+    bool slot_is_outer_nullable(int32_t slot) const;
+    bool is_branchless_safe(const ExprIRPtr& e) const;
+    std::string cse_key(const ExprIRPtr& e) const;
+    std::pair<std::string, std::string> emit_expr(
+        const ExprIRPtr& e,
+        std::vector<std::string>& stmts,
+        const std::string& row_var_0 = "i",
+        const std::string& agg_var = "st",
+        const std::string& key_var = "gk",
+        const std::string& win_var = "wr",
+        std::unordered_map<std::string, std::pair<std::string, std::string>>* cse = nullptr,
+        bool branchless = false,
+        int32_t build_override_slot = -1,
+        const std::string& build_override_idx = "r_row");
+    bool can_use_fast_4way_global_agg() const;
+    void emit_headers_and_runtime();
+    void emit_udfs_and_dicts(bool emit_udfs = true);
+    static std::string eq_expr(const std::string& a, const std::string& b, WarpType dt) {
+        if (dt == WarpType::GERMAN_STRING) return "gs_eq(" + a + ", " + b + ")";
+        return "(" + a + " == " + b + ")";
+    }
+    static std::string lt_expr(const std::string& a, const std::string& b, WarpType dt) {
+        if (dt == WarpType::GERMAN_STRING) return "(gs_cmp(" + a + ", " + b + ") < 0)";
+        return "(" + a + " < " + b + ")";
+    }
+    static std::string gt_expr(const std::string& a, const std::string& b, WarpType dt) {
+        if (dt == WarpType::GERMAN_STRING) return "(gs_cmp(" + a + ", " + b + ") > 0)";
+        return "(" + a + " > " + b + ")";
+    }
+    static void emit_hash_field(std::ostringstream& os, const std::string& expr, WarpType dt, const std::string& tag) {
+        if (dt == WarpType::GERMAN_STRING) {
+            os << "    h = warp_mix64(h ^ gs_hash(" << expr << "));\n";
+        } else if (dt == WarpType::DECIMAL128) {
+            os << "    { unsigned __int128 u" << tag << " = static_cast<unsigned __int128>(" << expr << "); h = warp_mix64(h ^ static_cast<uint64_t>(u" << tag << ")); h = warp_mix64(h ^ static_cast<uint64_t>(u" << tag << " >> 64)); }\n";
+        } else if (is_float(dt)) {
+            os << "    uint64_t b" << tag << " = 0; double d" << tag << " = double(" << expr << "); std::memcpy(&b" << tag << ", &d" << tag << ", 8);\n";
+            os << "    h = warp_mix64(h ^ b" << tag << ");\n";
+        } else {
+            os << "    h = warp_mix64(h ^ static_cast<uint64_t>(" << expr << "));\n";
+        }
+    }
+    void emit_agg_structs();
+    static bool is_dense_asof(const JoinStep& js, int64_t& alo, int64_t& ahi);
+    bool use_radix_rle() const;
+    bool is_inverted_semi() const;
+    bool is_parallel_join_build(const JoinStep& js) const;
+    bool join_handled_by_witness(size_t j) const;
+    std::vector<int32_t> witness_active_inners() const;
+    std::vector<int32_t> late_payload_slots() const;
+    int32_t prefetch_target_join() const;
+    bool can_use_prefetch_batch_probe() const;
+    bool unique_pj_uses_bits(const JoinStep& js) const;
+    bool is_semi_anti_dedup(const JoinStep& js) const;
+    bool is_bitset_only_pj(const JoinStep& js) const;
+    bool is_unique_pj(const JoinStep& js) const;
+    bool is_identity_pj(const JoinStep& js) const;
+    bool is_unfiltered_identity_pj(const JoinStep& js) const;
+    void emit_witness_structs();
+    void emit_late_build_structs();
+    void emit_join_structs();
+    void emit_window_structs();
+    void emit_output_row_struct();
+    void emit_agg_update_lines(std::vector<std::string>& stmts, const std::string& target_var, const std::string& ind);
+    void emit_build_semi_checks(const JoinStep& js, int32_t slot, const std::string& ind);
+    void emit_join_builds();
+    void emit_witness_pipeline_build();
+    void emit_late_build_probe_collect();
+    void emit_probe_pipeline(const std::vector<std::string>& leaf_body, const std::string& ind);
+    void emit_join_level(size_t j, const std::vector<std::string>& leaf_body, const std::string& ind, bool fused_j0);
+    void emit_thread_launch();
+    void emit_fast_4way_global_agg();
+    void emit_probe_lz4_decls(const std::string& ind);
+    void emit_probe_lz4_decode(const std::string& ind);
+    bool try_emit_swar_rg_loop(const std::vector<std::string>& body, const std::string& ind);
+    void emit_prefetch_batch_rg_loop(const std::vector<std::string>& body, const std::string& ind);
+    void emit_morsel_scan(const std::vector<std::string>& body, bool bind_rg_out_vec = false);
+    void emit_general_global_agg();
+    void emit_global_agg_to_rows();
+    void emit_group_entry_to_row(const std::string& ind);
+    void emit_dense_array_group_agg();
+    void emit_group_key_extract(std::vector<std::string>& stmts);
+    void emit_thread_local_group_agg();
+    void emit_sorted_streaming_agg();
+    void emit_radix_group_agg();
+    void emit_window_pipeline();
+    void emit_unaggregated_scan();
+    void emit_post_sort_limit();
+    void emit_output_writer_fn(bool emit_writer = true);
+    void emit_main();
+
+private:
+    const QueryPlan& p_;
+    std::ostringstream out_;
+    std::vector<size_t> visible_out_indices_;
+    std::unordered_map<std::string, int32_t> col_dict_table_id_;
+    std::vector<int32_t> probe_stream_lz4_cols_;
+    std::map<int32_t, std::vector<int32_t>> build_stream_lz4_cols_;
+    std::set<std::pair<int32_t, int32_t>> lazy_out_lz4_cols_;
+    std::map<size_t, std::pair<int32_t, int32_t>> lazy_out_col_;
+    std::vector<int32_t> scaled_agg_scale_;
+    std::vector<uint8_t> scaled_agg_wide_;
+    int tmp_id_ = 0;
+    bool bake_paths_;
+    bool bake_static_rgs_;
+    bool uses_gs_;
+    bool uses_date_;
+    bool uses_str_lz4_;
+    bool witness_collecting_ = false;
+    bool late_collecting_ = false;
+};
+
+}  // namespace warpdb::codegen_detail

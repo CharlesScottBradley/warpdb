@@ -1,0 +1,116 @@
+#pragma once
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <optional>
+#include <set>
+#include <signal.h>
+#include <spawn.h>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+
+#include "warpdb/codegen.hpp"
+#include "warpdb/csv_io.hpp"
+#include "warpdb/json_mini.hpp"
+#include "warpdb/parquet_io.hpp"
+#include "warpdb/parser.hpp"
+#include "warpdb/planner.hpp"
+#include "warpdb/runtime.hpp"
+
+extern char** environ;
+
+namespace warpdb {
+
+class PersistentWorker {
+public:
+    explicit PersistentWorker(const std::vector<std::string>& cmd) {
+        int p_in[2], p_out[2];
+        if (::pipe(p_in) != 0) throw std::runtime_error("pipe(in) failed");
+        if (::pipe(p_out) != 0) { ::close(p_in[0]); ::close(p_in[1]); throw std::runtime_error("pipe(out) failed"); }
+
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, p_in[0], 0);
+        posix_spawn_file_actions_adddup2(&actions, p_out[1], 1);
+        posix_spawn_file_actions_addclose(&actions, p_in[0]);
+        posix_spawn_file_actions_addclose(&actions, p_in[1]);
+        posix_spawn_file_actions_addclose(&actions, p_out[0]);
+        posix_spawn_file_actions_addclose(&actions, p_out[1]);
+
+        std::vector<char*> argv;
+        argv.reserve(cmd.size() + 1);
+        for (const auto& a : cmd) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+
+        int rc = ::posix_spawn(&pid_, cmd[0].c_str(), &actions, nullptr, argv.data(), environ);
+        posix_spawn_file_actions_destroy(&actions);
+        ::close(p_in[0]);
+        ::close(p_out[1]);
+
+        if (rc != 0) {
+            ::close(p_in[1]);
+            ::close(p_out[0]);
+            throw std::runtime_error(std::string("posix_spawn persistent worker failed: ") + std::strerror(rc));
+        }
+        in_f_ = ::fdopen(p_in[1], "w");
+        out_f_ = ::fdopen(p_out[0], "r");
+    }
+
+    ~PersistentWorker() { close(); }
+
+    void request(const std::string& line) {
+        std::fputs(line.c_str(), in_f_);
+        std::fputc('\n', in_f_);
+        std::fflush(in_f_);
+        char resp[64] = {};
+        if (!std::fgets(resp, sizeof(resp), out_f_) || std::strncmp(resp, "OK", 2) != 0) {
+            throw std::runtime_error("WarpDB persistent worker returned error");
+        }
+    }
+
+    void close() {
+        if (in_f_) {
+            std::fputs("QUIT\n", in_f_);
+            std::fflush(in_f_);
+            std::fclose(in_f_);
+            in_f_ = nullptr;
+        }
+        if (out_f_) {
+            std::fclose(out_f_);
+            out_f_ = nullptr;
+        }
+        if (pid_ > 0) {
+            int st = 0;
+            ::waitpid(pid_, &st, 0);
+            pid_ = -1;
+        }
+    }
+
+private:
+    pid_t pid_ = -1;
+    FILE* in_f_ = nullptr;
+    FILE* out_f_ = nullptr;
+};
+
+namespace runtime_detail {
+
+std::string find_in_path(const std::string& exe);
+std::string hash_hex_128(std::string_view s);
+std::string make_temp_dir(const char* prefix);
+void remove_dir_quiet(const std::string& p);
+
+}  // namespace runtime_detail
+
+}  // namespace warpdb

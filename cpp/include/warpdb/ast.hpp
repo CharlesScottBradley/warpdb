@@ -46,6 +46,9 @@ struct ExprAst {
         LitFloat,
         LitString,
         LitDate,
+        LitTimestamp,
+        LitTimestamptz,
+        LitTime,
         LitInterval,
         Param,
         Column,
@@ -77,6 +80,8 @@ struct ExprAst {
     QueryStmtPtr subquery;
     std::optional<WindowSpecAst> window;
     Kind kind = Kind::LitNull;
+    int32_t cast_precision = 0;
+    int32_t cast_scale = 0;
     bool bval = false;
     bool negated = false;
     bool case_insensitive = false;

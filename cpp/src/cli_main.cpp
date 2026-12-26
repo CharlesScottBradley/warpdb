@@ -38,6 +38,16 @@ std::string format_cell(const warpdb::ResultColumn& col, int64_t row) {
             return col.data[static_cast<size_t>(row)] ? "true" : "false";
         case warpdb::WarpType::DATE32:
             return warpdb::format_date_literal(reinterpret_cast<const int32_t*>(col.data.data())[row]);
+        case warpdb::WarpType::TIMESTAMP:
+            return warpdb::format_timestamp_literal(reinterpret_cast<const int64_t*>(col.data.data())[row], false);
+        case warpdb::WarpType::TIMESTAMPTZ:
+            return warpdb::format_timestamp_literal(reinterpret_cast<const int64_t*>(col.data.data())[row], true);
+        case warpdb::WarpType::TIME:
+            return warpdb::format_time_literal(reinterpret_cast<const int64_t*>(col.data.data())[row]);
+        case warpdb::WarpType::DECIMAL64:
+            return warpdb::format_decimal_i128(static_cast<__int128>(reinterpret_cast<const int64_t*>(col.data.data())[row]), col.decimal_scale);
+        case warpdb::WarpType::DECIMAL128:
+            return warpdb::format_decimal_i128(reinterpret_cast<const __int128*>(col.data.data())[row], col.decimal_scale);
         case warpdb::WarpType::DICT_STRING: {
             int32_t code = reinterpret_cast<const int32_t*>(col.data.data())[row];
             if (code >= 0 && static_cast<size_t>(code) < col.dict_values.size()) return col.dict_values[static_cast<size_t>(code)];
@@ -87,7 +97,7 @@ void print_result(const warpdb::ExecResult& res, const std::string& fmt) {
                 const auto& col = tbl.columns[c];
                 if (col.nullable && static_cast<size_t>(r) < col.valid.size() && col.valid[static_cast<size_t>(r)] == 0) {
                     std::fputs("null", stdout);
-                } else if (warpdb::is_string(col.dtype) || col.dtype == warpdb::WarpType::DATE32) {
+                } else if (warpdb::is_string(col.dtype) || warpdb::is_temporal(col.dtype)) {
                     std::fputs(warpdb::json_escape(format_cell(col, r)).c_str(), stdout);
                 } else {
                     std::fputs(format_cell(col, r).c_str(), stdout);
@@ -160,7 +170,7 @@ std::string trim_ws(std::string_view s) {
 
 void print_help() {
     std::puts(
-        "WarpDB Native C++23 Analytical SQL Engine (v0.4.0)\n"
+        "WarpDB Native C++23 Analytical SQL Engine (v0.5.0a0)\n"
         "Usage:\n"
         "  warpdb --version\n"
         "  warpdb [db_dir]                                                # Interactive SQL REPL\n"
@@ -204,7 +214,7 @@ void print_schema(const warpdb::Session& sess, const std::string& filter_tbl) {
 
 int main(int argc, char** argv) {
     if (argc >= 2 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-V") == 0)) {
-        std::puts("warpdb 0.4.0 (native C++23)");
+        std::puts("warpdb 0.5.0a0 (native C++23)");
         return 0;
     }
     if (argc >= 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {

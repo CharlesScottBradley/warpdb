@@ -2,6 +2,28 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [0.5.0-a] - 2026-12-26
+
+### Added & Optimized (Milestone 6a: Rich Types, Zero-Disk SHM Replacement Scans, & Performance Hunt #1)
+- **Modular C++23 Engine Refactor (`cpp/include/warpdb/{codegen,runtime}_internal.hpp`, `cpp/src/codegen_{core,expr,join,agg,stage}.cpp`, `cpp/src/runtime_{catalog,exec,fastpath}.cpp`):**
+  - Split monolithic `codegen.cpp` into 5 compilation units (`core`, `expr`, `join`, `agg`, `stage`) and `runtime.cpp` into 3 units (`catalog`, `exec`, `fastpath`) while keeping zero-warning `ftlc -std=c++23 -O3 -Wall -Wextra -Werror` CLI builds under `320 ms` (`239.6 ms` macOS, `310.4 ms` ARM64 Linux).
+- **Rich Analytical Types (`TIMESTAMP`, `TIMESTAMPTZ`, `TIME`, `DECIMAL64`, `DECIMAL128`):**
+  - Added end-to-end support across `.warpdb` v3 storage, zone-map pruning, native Parquet v1/v2 and CSV readers/writers, SQL lexer/parser/planner, C++23 Neumann codegen, Arrow C Data Interface export/import, standalone CLI formatting, and Python client.
+  - Supports microsecond `TIMESTAMP`/`TIMESTAMPTZ`/`TIME` literals, `CAST`, `INTERVAL` arithmetic (microsecond through year), `EXTRACT` (`YEAR`, `MONTH`, `DAY`, `HOUR`, `MINUTE`, `SECOND`, `DOW`, `EPOCH`), `DATE_TRUNC` (`second` through `year`), `DATE_DIFF`, and `ASOF JOIN` on `TIMESTAMP`.
+  - Supports exact fixed-point `DECIMAL(p, s)` (`DECIMAL64` for `p <= 18` with `FOR_U8`/`U16`/`U32` compression; `DECIMAL128` for `19 <= p <= 38`), exact base-10 scale-aligned arithmetic (`+`, `-`, `*`, `/`), `SUM -> DECIMAL128(38, s)`, `AVG -> FLOAT64`, `MIN`/`MAX`, `CASE`/`COALESCE`/`IN`, and exact Python `Decimal` Arrow round-tripping.
+- **Zero-Disk Packed Kernel SHM FD & Python Replacement Scans (`cpp/include/warpdb/warpdb_c.h`, `cpp/src/{capi,runtime_catalog,codegen_core}.cpp`, `src/warpdb/{native,runtime,__init__}.py`):**
+  - Added `warpdb_register_arrow` (`con.register_arrow(...)`) packing Arrow C Data Interface tables (including NULL validity bitmaps and Umbra German string blobs) into a single immediately-unlinked 64-byte-aligned kernel SHM FD (`@shmfd:<fd>/<col><d|v|b>`) inherited across `posix_spawn` with zero files written to disk, automatic OS reclamation on close/exit, and `0.0 ms` compiled-binary cache reuse across tables sharing a schema.
+  - Added DuckDB-style caller-frame replacement scans (`con.sql("SELECT ... FROM my_df ...")` and module-level `warpdb.sql(...)`) over PyArrow `Table`/`RecordBatch`, Polars `DataFrame`, Pandas `DataFrame`, and NumPy column dicts.
+- **Performance Hunt #1 (`cpp/src/{planner,codegen_core,codegen_expr,codegen_join,codegen_agg}.cpp`):**
+  - **Scaled `__int128` Accumulation:** Evaluates `SUM`/`AVG` (and `CASE` branches) over `SCALED_U8`/`I16`/`I32` `FLOAT64` columns in exact scaled integer registers, dividing once at query finalization.
+  - **64-Bit SWAR Compressed Predicates:** Evaluates `FOR_U8`/`DICT_U8`/`SCALED_U8` (8 lanes per `uint64_t`) and `FOR_U16` (4 lanes per `uint64_t`) range/equality conjuncts branchlessly via zero-carry SWAR masks and `__builtin_ctz` dispatch (`Q06` SF10 macOS `4.28 ms -> 3.06 ms` / `3.98x` vs. DuckDB; ARM64 Linux `4.90 ms -> 3.94 ms` / `3.92x`).
+  - **Late-Build Bushy Join Inversion:** Materializes compact surviving probe tuples (pruned to live downstream slots) into a 64-partition `LateProbeHashTable` and streams huge unfiltered trailing build tables once with 16-row `WARP_PREFETCH` (`Q09` SF10 macOS `99.96 ms -> 66.83 ms` / `1.58x` vs. DuckDB; ARM64 Linux `137.04 ms -> 86.64 ms` / `2.21x`).
+  - **Parallel Partial-Prefix `STR_LZ4` Output Decode:** Decompresses only up to `max_local` row per distinct row group in parallel across threads in `write_output_rows` (`Q10` SF10 wall time macOS `63.11 ms -> 30.22 ms`; ARM64 Linux `78.72 ms -> 32.54 ms`).
+  - **Wild-Copy LZ4 Decompression & SWAR 2-Byte `warp_memmem` + 4-Slot RG `LikeCache`:** Eliminates per-token `memcpy` calls and replaces `memchr`/`memcmp` substring scanning with zero-carry 64-bit SWAR first+last byte matching (`Q13` SF10 macOS `85.92 ms -> 67.95 ms` / `1.59x` vs. DuckDB; ARM64 Linux `90.82 ms -> 65.67 ms` / `1.87x`).
+- **Bug Fixes & Cross-Platform Verification (`tests/test_m6a_types_shm_perf.py`, `results/m6a_tpch_*.json`):**
+  - Fixed heterogeneous `DICT_STRING = DICT_STRING` join key casting to `GERMAN_STRING` in `planner.cpp` and guarded `maybe_match_group_key` behind `allow_agg` so group-key references inside aggregate `CASE` arguments bind cleanly as row columns.
+  - Expanded suite to `301/301` passing tests on both Apple Silicon macOS and ARM64 Linux (`0` compiler warnings, `0` `ftlc --diff-opt` UB diffs). Locked TPC-H vs. warm in-memory `DuckDB 2.0.1`: ARM64 Linux FTLC **`3.282x`** SF1 (`139.85 ms` vs. `326.80 ms`) and **`2.400x`** SF10 (`637.06 ms` vs. `1,374.62 ms`, `21/22` wins, beating GCC `710.87 ms` / `2.333x`); Apple Silicon macOS FTLC **`2.145x`** SF1 (`3.097x` Clang) and **`1.700x`** SF10 (`19/22` wins, `599.59 ms` wall vs. `899.49 ms`; Clang **`2.201x`**, `21/22` wins, `459.36 ms`).
+
 ## [0.4.0] - 2026-12-26
 
 ### Added & Optimized (Milestone 4 + Milestone 5: Track A Complete)

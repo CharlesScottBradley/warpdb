@@ -19,6 +19,11 @@ enum class WarpType : int32_t {
     DATE32 = 5,
     DICT_STRING = 6,
     GERMAN_STRING = 7,
+    TIMESTAMP = 8,
+    TIMESTAMPTZ = 9,
+    TIME = 10,
+    DECIMAL64 = 11,
+    DECIMAL128 = 12,
 };
 
 inline std::string to_lower(std::string_view s) {
@@ -47,6 +52,11 @@ inline const char* warp_type_name(WarpType t) {
         case WarpType::DATE32: return "date32";
         case WarpType::DICT_STRING: return "dict_string";
         case WarpType::GERMAN_STRING: return "string";
+        case WarpType::TIMESTAMP: return "timestamp";
+        case WarpType::TIMESTAMPTZ: return "timestamptz";
+        case WarpType::TIME: return "time";
+        case WarpType::DECIMAL64: return "decimal64";
+        case WarpType::DECIMAL128: return "decimal128";
     }
     return "int64";
 }
@@ -61,6 +71,11 @@ inline WarpType parse_warp_type(std::string_view name) {
     if (lo == "date32") return WarpType::DATE32;
     if (lo == "dict_string") return WarpType::DICT_STRING;
     if (lo == "string" || lo == "german_string" || lo == "varchar" || lo == "text") return WarpType::GERMAN_STRING;
+    if (lo == "timestamp" || lo == "timestamp_us" || lo == "datetime") return WarpType::TIMESTAMP;
+    if (lo == "timestamptz" || lo == "timestamp_tz") return WarpType::TIMESTAMPTZ;
+    if (lo == "time" || lo == "time64") return WarpType::TIME;
+    if (lo == "decimal64") return WarpType::DECIMAL64;
+    if (lo == "decimal128") return WarpType::DECIMAL128;
     throw std::runtime_error("Unsupported WarpType: " + std::string(name));
 }
 
@@ -69,9 +84,14 @@ inline WarpType sql_type_to_warp(std::string_view name) {
     if (u == "INT" || u == "INTEGER" || u == "INT4" || u == "INT32" || u == "SMALLINT" || u == "TINYINT") return WarpType::INT32;
     if (u == "BIGINT" || u == "INT8" || u == "INT64" || u == "LONG") return WarpType::INT64;
     if (u == "FLOAT" || u == "REAL" || u == "FLOAT4" || u == "FLOAT32") return WarpType::FLOAT32;
-    if (u == "DOUBLE" || u == "DOUBLE PRECISION" || u == "FLOAT8" || u == "FLOAT64" || u == "DECIMAL" || u == "NUMERIC") return WarpType::FLOAT64;
+    if (u == "DOUBLE" || u == "DOUBLE PRECISION" || u == "FLOAT8" || u == "FLOAT64") return WarpType::FLOAT64;
+    if (u == "DECIMAL" || u == "NUMERIC" || u == "DECIMAL64") return WarpType::DECIMAL64;
+    if (u == "DECIMAL128") return WarpType::DECIMAL128;
     if (u == "BOOL" || u == "BOOLEAN") return WarpType::BOOL;
     if (u == "DATE" || u == "DATE32") return WarpType::DATE32;
+    if (u == "TIMESTAMP" || u == "DATETIME" || u == "TIMESTAMP_US") return WarpType::TIMESTAMP;
+    if (u == "TIMESTAMPTZ" || u == "TIMESTAMP WITH TIME ZONE") return WarpType::TIMESTAMPTZ;
+    if (u == "TIME" || u == "TIME64") return WarpType::TIME;
     if (u == "VARCHAR" || u == "TEXT" || u == "STRING" || u == "CHAR") return WarpType::GERMAN_STRING;
     throw std::runtime_error("Unsupported SQL type: " + std::string(name));
 }
@@ -86,6 +106,11 @@ inline const char* cpp_type_name(WarpType t) {
         case WarpType::DATE32: return "int32_t";
         case WarpType::DICT_STRING: return "int32_t";
         case WarpType::GERMAN_STRING: return "GSView";
+        case WarpType::TIMESTAMP: return "int64_t";
+        case WarpType::TIMESTAMPTZ: return "int64_t";
+        case WarpType::TIME: return "int64_t";
+        case WarpType::DECIMAL64: return "int64_t";
+        case WarpType::DECIMAL128: return "__int128";
     }
     return "int64_t";
 }
@@ -100,12 +125,30 @@ inline size_t warp_type_itemsize(WarpType t) {
         case WarpType::DATE32: return 4;
         case WarpType::DICT_STRING: return 4;
         case WarpType::GERMAN_STRING: return 16;
+        case WarpType::TIMESTAMP: return 8;
+        case WarpType::TIMESTAMPTZ: return 8;
+        case WarpType::TIME: return 8;
+        case WarpType::DECIMAL64: return 8;
+        case WarpType::DECIMAL128: return 16;
     }
     return 8;
 }
 
+inline bool is_timestamp(WarpType t) {
+    return t == WarpType::TIMESTAMP || t == WarpType::TIMESTAMPTZ;
+}
+
+inline bool is_temporal(WarpType t) {
+    return t == WarpType::DATE32 || t == WarpType::TIMESTAMP || t == WarpType::TIMESTAMPTZ || t == WarpType::TIME;
+}
+
+inline bool is_decimal(WarpType t) {
+    return t == WarpType::DECIMAL64 || t == WarpType::DECIMAL128;
+}
+
 inline bool is_integer(WarpType t) {
-    return t == WarpType::INT32 || t == WarpType::INT64 || t == WarpType::DATE32;
+    return t == WarpType::INT32 || t == WarpType::INT64 || t == WarpType::DATE32 ||
+           t == WarpType::TIMESTAMP || t == WarpType::TIMESTAMPTZ || t == WarpType::TIME;
 }
 
 inline bool is_float(WarpType t) {
@@ -113,22 +156,47 @@ inline bool is_float(WarpType t) {
 }
 
 inline bool is_numeric(WarpType t) {
-    return t == WarpType::INT32 || t == WarpType::INT64 || t == WarpType::FLOAT32 || t == WarpType::FLOAT64 || t == WarpType::BOOL;
+    return t == WarpType::INT32 || t == WarpType::INT64 || t == WarpType::FLOAT32 ||
+           t == WarpType::FLOAT64 || t == WarpType::BOOL ||
+           t == WarpType::DECIMAL64 || t == WarpType::DECIMAL128;
 }
 
 inline bool is_string(WarpType t) {
     return t == WarpType::DICT_STRING || t == WarpType::GERMAN_STRING;
 }
 
+inline int64_t pow10_i64(int32_t s) {
+    static constexpr int64_t kP10[19] = {
+        1LL, 10LL, 100LL, 1000LL, 10000LL, 100000LL, 1000000LL, 10000000LL, 100000000LL,
+        1000000000LL, 10000000000LL, 100000000000LL, 1000000000000LL, 10000000000000LL,
+        100000000000000LL, 1000000000000000LL, 10000000000000000LL, 100000000000000000LL,
+        1000000000000000000LL
+    };
+    if (s <= 0) return 1LL;
+    if (s >= 18) return kP10[18];
+    return kP10[s];
+}
+
+inline __int128 pow10_i128(int32_t s) {
+    __int128 v = 1;
+    for (int32_t i = 0; i < s && i < 38; ++i) v *= 10;
+    return v;
+}
+
 inline WarpType promote_numeric(WarpType a, WarpType b) {
     if (a == b) return a;
     if (a == WarpType::GERMAN_STRING || b == WarpType::GERMAN_STRING) return WarpType::GERMAN_STRING;
     if (a == WarpType::DICT_STRING || b == WarpType::DICT_STRING) return WarpType::GERMAN_STRING;
+    if (is_timestamp(a) && (is_timestamp(b) || b == WarpType::DATE32)) return (a == WarpType::TIMESTAMPTZ || b == WarpType::TIMESTAMPTZ) ? WarpType::TIMESTAMPTZ : WarpType::TIMESTAMP;
+    if (is_timestamp(b) && a == WarpType::DATE32) return b;
+    if (a == WarpType::TIME && b == WarpType::TIME) return WarpType::TIME;
     if (a == WarpType::FLOAT64 || b == WarpType::FLOAT64) return WarpType::FLOAT64;
     if (a == WarpType::FLOAT32 || b == WarpType::FLOAT32) {
-        if (a == WarpType::INT64 || b == WarpType::INT64) return WarpType::FLOAT64;
+        if (a == WarpType::INT64 || b == WarpType::INT64 || is_decimal(a) || is_decimal(b)) return WarpType::FLOAT64;
         return WarpType::FLOAT32;
     }
+    if (a == WarpType::DECIMAL128 || b == WarpType::DECIMAL128) return WarpType::DECIMAL128;
+    if (a == WarpType::DECIMAL64 || b == WarpType::DECIMAL64) return WarpType::DECIMAL64;
     if (a == WarpType::INT64 || b == WarpType::INT64) return WarpType::INT64;
     if (a == WarpType::INT32 || b == WarpType::INT32) return WarpType::INT32;
     if (a == WarpType::DATE32 && b == WarpType::DATE32) return WarpType::DATE32;
@@ -190,6 +258,184 @@ inline int32_t add_months_date(int32_t days, int32_t delta_months) {
     uint32_t max_d = mdays[nm - 1] + ((nm == 2 && leap) ? 1U : 0U);
     if (d > max_d) d = max_d;
     return days_from_civil(ny, nm, d);
+}
+
+inline int64_t parse_time_literal(std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    int hh = 0, mm = 0, ss = 0;
+    size_t pos = 0;
+    auto read_int = [&](int& out, int max_d) -> bool {
+        int val = 0, cnt = 0;
+        while (pos < s.size() && cnt < max_d && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+            val = val * 10 + (s[pos++] - '0');
+            ++cnt;
+        }
+        if (cnt == 0) return false;
+        out = val;
+        return true;
+    };
+    if (!read_int(hh, 2) || pos >= s.size() || s[pos++] != ':' || !read_int(mm, 2)) {
+        throw std::runtime_error("Invalid TIME literal: " + std::string(s));
+    }
+    if (pos < s.size() && s[pos] == ':') {
+        ++pos;
+        if (!read_int(ss, 2)) throw std::runtime_error("Invalid TIME literal: " + std::string(s));
+    }
+    int64_t frac_us = 0;
+    if (pos < s.size() && s[pos] == '.') {
+        ++pos;
+        int64_t mul = 100000;
+        while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+            if (mul > 0) { frac_us += static_cast<int64_t>(s[pos] - '0') * mul; mul /= 10; }
+            ++pos;
+        }
+    }
+    return ((static_cast<int64_t>(hh) * 3600LL + static_cast<int64_t>(mm) * 60LL + static_cast<int64_t>(ss)) * 1000000LL) + frac_us;
+}
+
+inline std::string format_time_literal(int64_t us) {
+    if (us < 0) us = 0;
+    int64_t tot_s = us / 1000000LL;
+    int64_t frac = us % 1000000LL;
+    int64_t hh = tot_s / 3600LL;
+    int64_t mm = (tot_s % 3600LL) / 60LL;
+    int64_t ss = tot_s % 60LL;
+    char buf[48];
+    if (frac == 0) {
+        std::snprintf(buf, sizeof(buf), "%02lld:%02lld:%02lld", static_cast<long long>(hh), static_cast<long long>(mm), static_cast<long long>(ss));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%02lld:%02lld:%02lld.%06lld", static_cast<long long>(hh), static_cast<long long>(mm), static_cast<long long>(ss), static_cast<long long>(frac));
+        std::string out(buf);
+        while (out.size() > 9 && out.back() == '0') out.pop_back();
+        return out;
+    }
+    return std::string(buf);
+}
+
+inline int64_t parse_timestamp_literal(std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    size_t sep = s.find(' ');
+    if (sep == std::string_view::npos) sep = s.find('T');
+    if (sep == std::string_view::npos) sep = s.find('t');
+    int32_t days = parse_date_literal(sep == std::string_view::npos ? s : s.substr(0, sep));
+    if (sep == std::string_view::npos) {
+        return static_cast<int64_t>(days) * 86400000000LL;
+    }
+    std::string_view rest = s.substr(sep + 1);
+    while (!rest.empty() && std::isspace(static_cast<unsigned char>(rest.front()))) rest.remove_prefix(1);
+    // Optional timezone suffix Z or +/-HH[:MM]
+    int64_t tz_offset_us = 0;
+    if (!rest.empty() && (rest.back() == 'Z' || rest.back() == 'z')) {
+        rest.remove_suffix(1);
+    } else {
+        size_t tzp = rest.find_last_of("+-");
+        if (tzp != std::string_view::npos && tzp >= 5) {
+            int sign = (rest[tzp] == '-') ? -1 : 1;
+            std::string_view tzs = rest.substr(tzp + 1);
+            int tzh = 0, tzm = 0;
+            std::string tztmp(tzs);
+            if (std::sscanf(tztmp.c_str(), "%d:%d", &tzh, &tzm) >= 1) {
+                tz_offset_us = static_cast<int64_t>(sign) * (static_cast<int64_t>(tzh) * 3600LL + static_cast<int64_t>(tzm) * 60LL) * 1000000LL;
+                rest = rest.substr(0, tzp);
+            }
+        }
+    }
+    int64_t time_us = parse_time_literal(rest);
+    return static_cast<int64_t>(days) * 86400000000LL + time_us - tz_offset_us;
+}
+
+inline std::string format_timestamp_literal(int64_t us, bool with_tz = false) {
+    int64_t days = us / 86400000000LL;
+    int64_t rem = us % 86400000000LL;
+    if (rem < 0) { rem += 86400000000LL; --days; }
+    std::string out = format_date_literal(static_cast<int32_t>(days)) + " " + format_time_literal(rem);
+    if (with_tz) out += "+00";
+    return out;
+}
+
+inline int64_t add_months_timestamp(int64_t us, int32_t delta_months) {
+    int64_t days = us / 86400000000LL;
+    int64_t rem = us % 86400000000LL;
+    if (rem < 0) { rem += 86400000000LL; --days; }
+    int32_t nd = add_months_date(static_cast<int32_t>(days), delta_months);
+    return static_cast<int64_t>(nd) * 86400000000LL + rem;
+}
+
+inline std::string i128_to_string(__int128 v) {
+    if (v == 0) return "0";
+    bool neg = v < 0;
+    unsigned __int128 u = neg ? (static_cast<unsigned __int128>(-(v + 1)) + 1) : static_cast<unsigned __int128>(v);
+    std::string s;
+    while (u > 0) {
+        s.push_back(static_cast<char>('0' + static_cast<int>(u % 10)));
+        u /= 10;
+    }
+    if (neg) s.push_back('-');
+    std::reverse(s.begin(), s.end());
+    return s;
+}
+
+inline std::string format_decimal_i128(__int128 v, int32_t scale) {
+    if (scale <= 0) return i128_to_string(v);
+    bool neg = v < 0;
+    unsigned __int128 u = neg ? (static_cast<unsigned __int128>(-(v + 1)) + 1) : static_cast<unsigned __int128>(v);
+    std::string digits;
+    while (u > 0) {
+        digits.push_back(static_cast<char>('0' + static_cast<int>(u % 10)));
+        u /= 10;
+    }
+    while (static_cast<int32_t>(digits.size()) <= scale) digits.push_back('0');
+    std::reverse(digits.begin(), digits.end());
+    size_t dot = digits.size() - static_cast<size_t>(scale);
+    std::string out;
+    if (neg) out.push_back('-');
+    out.append(digits, 0, dot);
+    out.push_back('.');
+    out.append(digits, dot, static_cast<size_t>(scale));
+    return out;
+}
+
+inline __int128 parse_decimal_i128(std::string_view s, int32_t target_scale) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    bool neg = false;
+    if (!s.empty() && (s[0] == '-' || s[0] == '+')) {
+        neg = (s[0] == '-');
+        s.remove_prefix(1);
+    }
+    unsigned __int128 acc = 0;
+    bool seen_dot = false;
+    int32_t frac_digits = 0;
+    bool round_up = false;
+    bool saw_digit = false;
+    for (char ch : s) {
+        if (ch == '.') {
+            if (seen_dot) break;
+            seen_dot = true;
+            continue;
+        }
+        if (!std::isdigit(static_cast<unsigned char>(ch))) break;
+        saw_digit = true;
+        int d = ch - '0';
+        if (!seen_dot) {
+            acc = acc * 10 + static_cast<unsigned __int128>(d);
+        } else if (frac_digits < target_scale) {
+            acc = acc * 10 + static_cast<unsigned __int128>(d);
+            ++frac_digits;
+        } else if (frac_digits == target_scale) {
+            if (d >= 5) round_up = true;
+            ++frac_digits;
+        }
+    }
+    if (!saw_digit) throw std::runtime_error("Invalid DECIMAL literal: " + std::string(s));
+    while (frac_digits < target_scale) {
+        acc *= 10;
+        ++frac_digits;
+    }
+    if (round_up) acc += 1;
+    return neg ? -static_cast<__int128>(acc) : static_cast<__int128>(acc);
 }
 
 }  // namespace warpdb

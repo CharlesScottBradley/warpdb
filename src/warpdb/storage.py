@@ -61,7 +61,7 @@ class TableHandle:
         for c in self.columns:
             names.append(c.name)
             if self.num_rows == 0:
-                arrays.append(pa.array([], type=warp_to_arrow(c.dtype)))
+                arrays.append(pa.array([], type=warp_to_arrow(c.dtype, c.decimal_precision, c.decimal_scale)))
                 continue
             valid: Optional[np.ndarray] = None
             mask: Optional[np.ndarray] = None
@@ -126,6 +126,47 @@ class TableHandle:
                 arrays.append(pa.array(raw.astype(np.bool_), mask=mask, type=pa.bool_()))
             elif c.dtype is WarpType.DATE32:
                 arrays.append(pa.array(raw, mask=mask, type=pa.int32()).cast(pa.date32()))
+            elif c.dtype is WarpType.TIMESTAMP:
+                arrays.append(pa.array(raw, mask=mask, type=pa.int64()).cast(pa.timestamp("us")))
+            elif c.dtype is WarpType.TIMESTAMPTZ:
+                arrays.append(pa.array(raw, mask=mask, type=pa.int64()).cast(pa.timestamp("us", tz="UTC")))
+            elif c.dtype is WarpType.TIME:
+                arrays.append(pa.array(raw, mask=mask, type=pa.int64()).cast(pa.time64("us")))
+            elif c.dtype is WarpType.DECIMAL64:
+                raw_i64 = np.asarray(raw, dtype=np.dtype("<i8"))
+                out16 = np.empty((self.num_rows, 2), dtype=np.dtype("<i8"))
+                out16[:, 0] = raw_i64
+                out16[:, 1] = raw_i64 >> 63
+                null_buf = None
+                null_cnt = 0
+                if valid is not None:
+                    null_cnt = int(self.num_rows - int(np.count_nonzero(valid)))
+                    if null_cnt > 0:
+                        null_buf = pa.py_buffer(np.packbits(valid.astype(np.uint8), bitorder="little").tobytes())
+                arrays.append(
+                    pa.Array.from_buffers(
+                        pa.decimal128(c.decimal_precision or 18, c.decimal_scale),
+                        self.num_rows,
+                        [null_buf, pa.py_buffer(out16.tobytes())],
+                        null_count=null_cnt,
+                    )
+                )
+            elif c.dtype is WarpType.DECIMAL128:
+                raw_b = np.fromfile(self.data_path(c), dtype=np.uint8, count=self.num_rows * 16)
+                null_buf = None
+                null_cnt = 0
+                if valid is not None:
+                    null_cnt = int(self.num_rows - int(np.count_nonzero(valid)))
+                    if null_cnt > 0:
+                        null_buf = pa.py_buffer(np.packbits(valid.astype(np.uint8), bitorder="little").tobytes())
+                arrays.append(
+                    pa.Array.from_buffers(
+                        pa.decimal128(c.decimal_precision or 38, c.decimal_scale),
+                        self.num_rows,
+                        [null_buf, pa.py_buffer(raw_b.tobytes())],
+                        null_count=null_cnt,
+                    )
+                )
             else:
                 arrays.append(pa.array(raw, mask=mask))
         return pa.Table.from_arrays(arrays, names=names)
@@ -247,7 +288,7 @@ def _write_compressed_numeric(
         _write_aligned_array(path, data_np)
         return "RAW", 0, 0.0, 0
 
-    if wt in (WarpType.INT32, WarpType.INT64, WarpType.DATE32):
+    if wt in (WarpType.INT32, WarpType.INT64, WarpType.DATE32, WarpType.TIMESTAMP, WarpType.TIMESTAMPTZ, WarpType.TIME, WarpType.DECIMAL64):
         gmin = int(min(b[0] for b in bounds))
         gmax = int(max(b[1] for b in bounds))
         if not has_nulls and gmin == gmax:
@@ -415,6 +456,8 @@ def write_arrow_table(
         phys_base = 0
         phys_base_d = 0.0
         phys_scale = 0
+        decimal_precision = 0
+        decimal_scale = 0
         is_sorted = False
         is_unique = False
 
@@ -481,9 +524,68 @@ def write_arrow_table(
             phys_encoding, phys_base, phys_base_d, phys_scale = _write_compressed_numeric(
                 data_np, valid_np, wt, dict_values, zones, has_nulls, dest_dir / data_file, compress
             )
+        elif wt in (WarpType.TIMESTAMP, WarpType.TIMESTAMPTZ):
+            target_pa = pa.timestamp("us", tz="UTC") if wt is WarpType.TIMESTAMPTZ else pa.timestamp("us")
+            if arr.type != target_pa:
+                arr = arr.cast(target_pa)
+            raw_i64 = arr.cast(pa.int64())
+            if has_nulls:
+                raw_i64 = raw_i64.fill_null(0)
+            data_np = raw_i64.to_numpy(zero_copy_only=False).astype(wt.np_dtype, copy=False)
+            zones = _compute_zone_maps(data_np, valid_np, row_group_size, is_float=False)
+            is_sorted, is_unique = _check_is_sorted_unique(data_np, has_nulls, is_float=False)
+            phys_encoding, phys_base, phys_base_d, phys_scale = _write_compressed_numeric(
+                data_np, valid_np, wt, dict_values, zones, has_nulls, dest_dir / data_file, compress
+            )
+        elif wt is WarpType.TIME:
+            if arr.type != pa.time64("us"):
+                arr = arr.cast(pa.time64("us"))
+            raw_i64 = arr.cast(pa.int64())
+            if has_nulls:
+                raw_i64 = raw_i64.fill_null(0)
+            data_np = raw_i64.to_numpy(zero_copy_only=False).astype(wt.np_dtype, copy=False)
+            zones = _compute_zone_maps(data_np, valid_np, row_group_size, is_float=False)
+            is_sorted, is_unique = _check_is_sorted_unique(data_np, has_nulls, is_float=False)
+            phys_encoding, phys_base, phys_base_d, phys_scale = _write_compressed_numeric(
+                data_np, valid_np, wt, dict_values, zones, has_nulls, dest_dir / data_file, compress
+            )
+        elif wt is WarpType.DECIMAL64:
+            decimal_precision = int(field.type.precision)
+            decimal_scale = int(field.type.scale)
+            if not pa.types.is_decimal128(arr.type):
+                arr = arr.cast(pa.decimal128(decimal_precision, decimal_scale))
+            if num_rows == 0:
+                data_np = np.empty(0, dtype=np.dtype("<i8"))
+            else:
+                buf = arr.buffers()[1]
+                raw_pair = np.frombuffer(buf, dtype=np.dtype("<i8"), offset=arr.offset * 16, count=num_rows * 2).reshape(num_rows, 2)
+                data_np = np.ascontiguousarray(raw_pair[:, 0])
+                if valid_np is not None:
+                    data_np = np.where(valid_np != 0, data_np, 0)
+            zones = _compute_zone_maps(data_np, valid_np, row_group_size, is_float=False)
+            is_sorted, is_unique = _check_is_sorted_unique(data_np, has_nulls, is_float=False)
+            phys_encoding, phys_base, phys_base_d, phys_scale = _write_compressed_numeric(
+                data_np, valid_np, wt, dict_values, zones, has_nulls, dest_dir / data_file, compress
+            )
+        elif wt is WarpType.DECIMAL128:
+            decimal_precision = int(field.type.precision)
+            decimal_scale = int(field.type.scale)
+            if not pa.types.is_decimal128(arr.type):
+                arr = arr.cast(pa.decimal128(decimal_precision, decimal_scale))
+            if num_rows == 0:
+                raw_b = np.empty(0, dtype=np.uint8)
+            else:
+                buf = arr.buffers()[1]
+                raw_b = np.frombuffer(buf, dtype=np.uint8, offset=arr.offset * 16, count=num_rows * 16)
+            _write_aligned_array(dest_dir / data_file, raw_b)
+            n_rg = (num_rows + row_group_size - 1) // row_group_size if num_rows > 0 else 0
+            zones = []
+            for g in range(n_rg):
+                lo = g * row_group_size
+                hi = min(num_rows, lo + row_group_size)
+                nc = int((hi - lo) - int(np.count_nonzero(valid_np[lo:hi]))) if valid_np is not None else 0
+                zones.append([None, None, nc])
         else:
-            if pa.types.is_decimal(arr.type):
-                arr = arr.cast(pa.float64())
             if has_nulls:
                 fill_val = 0.0 if wt.is_float else 0
                 arr = arr.fill_null(fill_val)
@@ -504,6 +606,8 @@ def write_arrow_table(
                 "phys_base": phys_base,
                 "phys_base_d": phys_base_d,
                 "phys_scale": phys_scale,
+                "decimal_precision": decimal_precision,
+                "decimal_scale": decimal_scale,
                 "is_sorted": is_sorted,
                 "is_unique": is_unique,
                 "data_file": data_file,
@@ -528,6 +632,8 @@ def write_arrow_table(
                 phys_base=phys_base,
                 phys_base_d=phys_base_d,
                 phys_scale=phys_scale,
+                decimal_precision=decimal_precision,
+                decimal_scale=decimal_scale,
                 is_sorted=is_sorted,
                 is_unique=is_unique,
             )
@@ -710,6 +816,8 @@ def open_table(table_dir: Union[str, Path], name: Optional[str] = None) -> Table
                 phys_base=int(c.get("phys_base", 0) or 0),
                 phys_base_d=float(c.get("phys_base_d", 0.0) or 0.0),
                 phys_scale=int(c.get("phys_scale", 0) or 0),
+                decimal_precision=int(c.get("decimal_precision", 0) or 0),
+                decimal_scale=int(c.get("decimal_scale", 0) or 0),
                 is_sorted=bool(c.get("is_sorted", False)),
                 is_unique=bool(c.get("is_unique", False)),
             )

@@ -1,0 +1,1098 @@
+#include "warpdb/codegen_internal.hpp"
+
+namespace warpdb::codegen_detail {
+
+void Codegen::init_scaled_i128_aggs() {
+    scaled_agg_scale_.assign(p_.aggregates.size(), -1);
+    scaled_agg_wide_.assign(p_.aggregates.size(), 0);
+    for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
+        const auto& a = p_.aggregates[ai];
+        if ((a.func != "SUM" && a.func != "AVG") || a.dtype != WarpType::FLOAT64 || !a.arg || is_decimal(a.arg->dtype)) {
+            continue;
+        }
+        int32_t sc = 0;
+        double max_abs = 0.0;
+        bool uses_sc = false;
+        if (analyze_scaled_i128(a.arg, sc, max_abs, uses_sc) && uses_sc && sc >= 0 && sc <= 9 && max_abs <= 1e27) {
+            scaled_agg_scale_[ai] = sc;
+            scaled_agg_wide_[ai] = (max_abs > 1e16) ? 1 : 0;
+        }
+    }
+}
+
+bool Codegen::analyze_scaled_i128(const ExprIRPtr& e, int32_t& out_scale, double& out_max_abs, bool& out_uses_scaled) const {
+    if (!e || e->nullable || e->dtype == WarpType::GERMAN_STRING || e->dtype == WarpType::DICT_STRING) return false;
+    switch (e->kind) {
+        case ExprIR::Kind::ColRef: {
+            if (slot_is_outer_nullable(e->table_slot)) return false;
+            const ColumnMeta* cm = col_meta_for(e->table_slot, e->col_index);
+            if (!cm) return false;
+            if (cm->phys_encoding == PhysEncoding::SCALED_U8 || cm->phys_encoding == PhysEncoding::SCALED_I16 || cm->phys_encoding == PhysEncoding::SCALED_I32) {
+                if (cm->phys_scale < 0 || cm->phys_scale > 4) return false;
+                out_scale = cm->phys_scale;
+                out_uses_scaled = true;
+                double p10 = std::pow(10.0, static_cast<double>(cm->phys_scale));
+                double mx = (cm->phys_encoding == PhysEncoding::SCALED_U8) ? 255.0 : (cm->phys_encoding == PhysEncoding::SCALED_I16 ? 32768.0 : 2147483648.0);
+                bool any_b = false, all_b = !cm->zone_maps.empty();
+                double zmx = 0.0;
+                for (const auto& z : cm->zone_maps) {
+                    if (!z.has_bounds) { all_b = false; break; }
+                    any_b = true;
+                    zmx = std::max(zmx, std::max(std::fabs(z.min_d), std::fabs(z.max_d)));
+                }
+                if (all_b && any_b && std::isfinite(zmx)) mx = std::ceil(zmx * p10) + 1.0;
+                out_max_abs = mx;
+                return true;
+            }
+            if (cm->dtype == WarpType::INT32 || cm->dtype == WarpType::INT64) {
+                out_scale = 0;
+                out_uses_scaled = false;
+                double mx = (cm->dtype == WarpType::INT32) ? 2147483648.0 : 1e18;
+                bool any_b = false, all_b = !cm->zone_maps.empty();
+                double zmx = 0.0;
+                for (const auto& z : cm->zone_maps) {
+                    if (!z.has_bounds || z.is_float) { all_b = false; break; }
+                    any_b = true;
+                    zmx = std::max(zmx, std::max(std::fabs(static_cast<double>(z.min_i)), std::fabs(static_cast<double>(z.max_i))));
+                }
+                if (all_b && any_b) mx = zmx + 1.0;
+                out_max_abs = mx;
+                return true;
+            }
+            return false;
+        }
+        case ExprIR::Kind::Lit: {
+            if (e->is_null) return false;
+            out_uses_scaled = false;
+            if (e->dtype == WarpType::INT32 || e->dtype == WarpType::INT64) {
+                out_scale = 0;
+                out_max_abs = std::fabs(static_cast<double>(e->ival));
+                return true;
+            }
+            if (e->dtype == WarpType::FLOAT64 || e->dtype == WarpType::FLOAT32) {
+                if (!std::isfinite(e->dval)) return false;
+                for (int32_t s = 0; s <= 4; ++s) {
+                    double p10 = std::pow(10.0, static_cast<double>(s));
+                    double sv = e->dval * p10;
+                    if (std::fabs(sv) > 1e12) continue;
+                    int64_t r = static_cast<int64_t>(std::llround(sv));
+                    if (std::fabs(static_cast<double>(r) / p10 - e->dval) <= 1e-12 * std::max(1.0, std::fabs(e->dval))) {
+                        out_scale = s;
+                        out_max_abs = std::fabs(static_cast<double>(r));
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        case ExprIR::Kind::Unary:
+            if (e->op == "NEG") return analyze_scaled_i128(e->left, out_scale, out_max_abs, out_uses_scaled);
+            return false;
+        case ExprIR::Kind::Binary: {
+            if (e->op != "+" && e->op != "-" && e->op != "*") return false;
+            int32_t ls = 0, rs = 0;
+            double lm = 0.0, rm = 0.0;
+            bool lsc = false, rsc = false;
+            if (!analyze_scaled_i128(e->left, ls, lm, lsc) || !analyze_scaled_i128(e->right, rs, rm, rsc)) return false;
+            out_uses_scaled = lsc || rsc;
+            if (e->op == "+" || e->op == "-") {
+                out_scale = std::max(ls, rs);
+                if (out_scale > 9) return false;
+                out_max_abs = lm * std::pow(10.0, static_cast<double>(out_scale - ls)) +
+                              rm * std::pow(10.0, static_cast<double>(out_scale - rs));
+                return std::isfinite(out_max_abs) && out_max_abs <= 1e27;
+            }
+            out_scale = ls + rs;
+            if (out_scale > 9) return false;
+            out_max_abs = lm * rm;
+            return std::isfinite(out_max_abs) && out_max_abs <= 1e27;
+        }
+        case ExprIR::Kind::Case: {
+            if (e->whens.empty() || !e->left) return false;
+            int32_t max_s = 0;
+            bool any_sc = false;
+            std::vector<std::pair<int32_t, double>> binfo;
+            for (const auto& wt : e->whens) {
+                int32_t bs = 0; double bm = 0.0; bool bsc = false;
+                if (!analyze_scaled_i128(wt.second, bs, bm, bsc)) return false;
+                if (bs > max_s) max_s = bs;
+                any_sc = any_sc || bsc;
+                binfo.emplace_back(bs, bm);
+            }
+            {
+                int32_t bs = 0; double bm = 0.0; bool bsc = false;
+                if (!analyze_scaled_i128(e->left, bs, bm, bsc)) return false;
+                if (bs > max_s) max_s = bs;
+                any_sc = any_sc || bsc;
+                binfo.emplace_back(bs, bm);
+            }
+            if (max_s > 9) return false;
+            double mx = 0.0;
+            for (const auto& pr : binfo) {
+                mx = std::max(mx, pr.second * std::pow(10.0, static_cast<double>(max_s - pr.first)));
+            }
+            out_scale = max_s;
+            out_max_abs = mx;
+            out_uses_scaled = any_sc;
+            return std::isfinite(mx) && mx <= 1e27;
+        }
+        default:
+            return false;
+    }
+}
+
+std::string Codegen::emit_scaled_i128_expr(
+    const ExprIRPtr& e,
+    int32_t target_scale,
+    std::vector<std::string>& stmts,
+    const std::string& row_var_0,
+    bool use_i128_arith) {
+    std::string itype = use_i128_arith ? "__int128" : "int64_t";
+    auto scale_up = [&](const std::string& v, int32_t diff) -> std::string {
+        if (diff <= 0) return v;
+        if (use_i128_arith) return "(" + v + " * " + cpp_pow10_i128_lit(diff) + ")";
+        return "(" + v + " * " + std::to_string(pow10_i64(diff)) + "LL)";
+    };
+    int32_t cur_s = 0;
+    double cur_m = 0.0;
+    bool cur_u = false;
+    analyze_scaled_i128(e, cur_s, cur_m, cur_u);
+    std::string raw;
+    switch (e->kind) {
+        case ExprIR::Kind::ColRef: {
+            std::string cname = "s" + std::to_string(e->table_slot) + "_c" + std::to_string(e->col_index);
+            std::string idx = (e->table_slot == 0) ? row_var_0 : ("r_" + std::to_string(e->table_slot));
+            const ColumnMeta* cm = col_meta_for(e->table_slot, e->col_index);
+            if (cm && (cm->phys_encoding == PhysEncoding::SCALED_U8 || cm->phys_encoding == PhysEncoding::SCALED_I16 || cm->phys_encoding == PhysEncoding::SCALED_I32)) {
+                raw = "static_cast<" + itype + ">(" + cname + "[" + idx + "])";
+            } else {
+                raw = "static_cast<" + itype + ">(" + emit_col_load_expr(e->table_slot, e->col_index, idx) + ")";
+            }
+            break;
+        }
+        case ExprIR::Kind::Lit: {
+            if (e->dtype == WarpType::INT32 || e->dtype == WarpType::INT64) {
+                raw = "static_cast<" + itype + ">(" + std::to_string(e->ival) + "LL)";
+            } else {
+                int64_t r = static_cast<int64_t>(std::llround(e->dval * std::pow(10.0, static_cast<double>(cur_s))));
+                raw = "static_cast<" + itype + ">(" + std::to_string(r) + "LL)";
+            }
+            break;
+        }
+        case ExprIR::Kind::Unary: {
+            std::string sub = emit_scaled_i128_expr(e->left, cur_s, stmts, row_var_0, use_i128_arith);
+            raw = "(-(" + sub + "))";
+            break;
+        }
+        case ExprIR::Kind::Binary: {
+            if (e->op == "+" || e->op == "-") {
+                std::string lv = emit_scaled_i128_expr(e->left, cur_s, stmts, row_var_0, use_i128_arith);
+                std::string rv = emit_scaled_i128_expr(e->right, cur_s, stmts, row_var_0, use_i128_arith);
+                raw = "(" + lv + " " + e->op + " " + rv + ")";
+            } else {
+                int32_t ls = 0, rs = 0; double lm = 0.0, rm = 0.0; bool lsc = false, rsc = false;
+                analyze_scaled_i128(e->left, ls, lm, lsc);
+                analyze_scaled_i128(e->right, rs, rm, rsc);
+                std::string lv = emit_scaled_i128_expr(e->left, ls, stmts, row_var_0, use_i128_arith);
+                std::string rv = emit_scaled_i128_expr(e->right, rs, stmts, row_var_0, use_i128_arith);
+                raw = "(" + lv + " * " + rv + ")";
+            }
+            break;
+        }
+        case ExprIR::Kind::Case: {
+            if (e->whens.size() == 1 && e->whens[0].first && !e->whens[0].first->nullable) {
+                auto [wv, _] = emit_expr(e->whens[0].first, stmts, row_var_0);
+                std::string tv = emit_scaled_i128_expr(e->whens[0].second, cur_s, stmts, row_var_0, use_i128_arith);
+                std::string ev = emit_scaled_i128_expr(e->left, cur_s, stmts, row_var_0, use_i128_arith);
+                raw = "(((" + wv + ") != 0) ? (" + tv + ") : (" + ev + "))";
+            } else {
+                std::string rv = fresh("scase"), dn = fresh("scdn");
+                stmts.push_back(itype + " " + rv + " = 0; bool " + dn + " = false;");
+                for (const auto& wt : e->whens) {
+                    std::vector<std::string> wsub, tsub;
+                    auto [wv, wok] = emit_expr(wt.first, wsub, row_var_0);
+                    std::string tv = emit_scaled_i128_expr(wt.second, cur_s, tsub, row_var_0, use_i128_arith);
+                    std::string blk = "if (!" + dn + ") {\n";
+                    for (const auto& s : wsub) blk += "        " + s + "\n";
+                    blk += "        if ((" + wok + ") && ((" + wv + ") != 0)) {\n";
+                    for (const auto& s : tsub) blk += "            " + s + "\n";
+                    blk += "            " + rv + " = " + tv + "; " + dn + " = true;\n        }\n    }";
+                    stmts.push_back(blk);
+                }
+                std::vector<std::string> esub;
+                std::string ev = emit_scaled_i128_expr(e->left, cur_s, esub, row_var_0, use_i128_arith);
+                std::string eblk = "if (!" + dn + ") {\n";
+                for (const auto& s : esub) eblk += "        " + s + "\n";
+                eblk += "        " + rv + " = " + ev + ";\n    }";
+                stmts.push_back(eblk);
+                raw = rv;
+            }
+            break;
+        }
+        default:
+            throw std::runtime_error("Unexpected node in emit_scaled_i128_expr");
+    }
+    return scale_up(raw, target_scale - cur_s);
+}
+
+std::string Codegen::emit_col_load_expr(int32_t slot, int32_t col_index, const std::string& idx) const {
+    std::string cname = "s" + std::to_string(slot) + "_c" + std::to_string(col_index);
+    const ColumnMeta* cm = col_meta_for(slot, col_index);
+    if (!cm) return cname + "[" + idx + "]";
+    if (cm->phys_encoding == PhysEncoding::CONSTANT) {
+        if (cm->dtype == WarpType::FLOAT32) return "static_cast<float>(" + cpp_double_lit(cm->phys_base_d) + ")";
+        if (cm->dtype == WarpType::FLOAT64) return cpp_double_lit(cm->phys_base_d);
+        return std::string(cpp_type_name(cm->dtype)) + "(" + std::to_string(cm->phys_base) + "LL)";
+    }
+    if (cm->dtype == WarpType::GERMAN_STRING) {
+        if (is_probe_stream_lz4(slot, col_index)) {
+            return cname + "_rg.view(static_cast<size_t>((" + idx + ") - lo))";
+        }
+        if (is_build_stream_lz4(slot, col_index)) {
+            return cname + "_rg.view(static_cast<size_t>((" + idx + ") - b_lo))";
+        }
+        return "gs_from_disk(" + cname + "[" + idx + "], " + cname + "_b)";
+    }
+    switch (cm->phys_encoding) {
+        case PhysEncoding::DICT_U8:
+        case PhysEncoding::DICT_U16:
+            return "static_cast<int32_t>(" + cname + "[" + idx + "])";
+        case PhysEncoding::FOR_U8:
+        case PhysEncoding::FOR_U16:
+        case PhysEncoding::FOR_U32: {
+            std::string ct = cpp_type_name(cm->dtype);
+            if (cm->phys_base == 0) return "static_cast<" + ct + ">(" + cname + "[" + idx + "])";
+            return "static_cast<" + ct + ">(static_cast<int64_t>(" + cname + "[" + idx + "]) + " + std::to_string(cm->phys_base) + "LL)";
+        }
+        case PhysEncoding::SCALED_U8:
+        case PhysEncoding::SCALED_I16:
+        case PhysEncoding::SCALED_I32: {
+            if (cm->phys_scale == 0) return "static_cast<double>(" + cname + "[" + idx + "])";
+            static constexpr double kPow10[5] = {1.0, 10.0, 100.0, 1000.0, 10000.0};
+            double p10 = (cm->phys_scale >= 0 && cm->phys_scale <= 4) ? kPow10[cm->phys_scale] : std::pow(10.0, cm->phys_scale);
+            return "(static_cast<double>(" + cname + "[" + idx + "]) / " + cpp_double_lit(p10) + ")";
+        }
+        default:
+            return cname + "[" + idx + "]";
+    }
+}
+
+bool Codegen::try_emit_compressed_cmp(
+    const ExprIRPtr& lhs,
+    const ExprIRPtr& rhs,
+    const std::string& orig_op,
+    const std::string& row_var_0,
+    int32_t build_override_slot,
+    const std::string& build_override_idx,
+    std::string& out_val,
+    std::string& out_ok) const {
+    const ExprIRPtr* col_p = nullptr;
+    const ExprIRPtr* lit_p = nullptr;
+    std::string op = orig_op;
+    if (lhs->kind == ExprIR::Kind::ColRef && rhs->kind == ExprIR::Kind::Lit && !rhs->is_null) {
+        col_p = &lhs; lit_p = &rhs;
+    } else if (rhs->kind == ExprIR::Kind::ColRef && lhs->kind == ExprIR::Kind::Lit && !lhs->is_null) {
+        col_p = &rhs; lit_p = &lhs;
+        if (op == "<") op = ">";
+        else if (op == "<=") op = ">=";
+        else if (op == ">") op = "<";
+        else if (op == ">=") op = "<=";
+    } else {
+        return false;
+    }
+    const ExprIRPtr& ce = *col_p;
+    const ExprIRPtr& le = *lit_p;
+    if (ce->dtype == WarpType::GERMAN_STRING || le->dtype == WarpType::GERMAN_STRING) return false;
+    bool outer_n = (ce->table_slot != build_override_slot) && slot_is_outer_nullable(ce->table_slot);
+    if (outer_n) return false;
+    const ColumnMeta* cm = col_meta_for(ce->table_slot, ce->col_index);
+    if (!cm) return false;
+    std::string cname = "s" + std::to_string(ce->table_slot) + "_c" + std::to_string(ce->col_index);
+    std::string idx = (ce->table_slot == build_override_slot) ? build_override_idx : ((ce->table_slot == 0) ? row_var_0 : ("r_" + std::to_string(ce->table_slot)));
+    out_ok = ce->col_has_nulls ? ("(" + cname + "_v[" + idx + "] != 0)") : "true";
+
+    auto fold_int_range = [&](int64_t lo_t, int64_t hi_t, int64_t target, const std::string& ctype) -> std::string {
+        std::string raw = cname + "[" + idx + "]";
+        if (op == "=") {
+            if (target < lo_t || target > hi_t) return "uint8_t(0)";
+            return "uint8_t(" + raw + " == " + ctype + "(" + std::to_string(target) + "LL))";
+        }
+        if (op == "!=") {
+            if (target < lo_t || target > hi_t) return "uint8_t(1)";
+            return "uint8_t(" + raw + " != " + ctype + "(" + std::to_string(target) + "LL))";
+        }
+        if (op == "<") {
+            if (target <= lo_t) return "uint8_t(0)";
+            if (target > hi_t) return "uint8_t(1)";
+            return "uint8_t(" + raw + " < " + ctype + "(" + std::to_string(target) + "LL))";
+        }
+        if (op == "<=") {
+            if (target < lo_t) return "uint8_t(0)";
+            if (target >= hi_t) return "uint8_t(1)";
+            return "uint8_t(" + raw + " <= " + ctype + "(" + std::to_string(target) + "LL))";
+        }
+        if (op == ">") {
+            if (target < lo_t) return "uint8_t(1)";
+            if (target >= hi_t) return "uint8_t(0)";
+            return "uint8_t(" + raw + " > " + ctype + "(" + std::to_string(target) + "LL))";
+        }
+        if (op == ">=") {
+            if (target <= lo_t) return "uint8_t(1)";
+            if (target > hi_t) return "uint8_t(0)";
+            return "uint8_t(" + raw + " >= " + ctype + "(" + std::to_string(target) + "LL))";
+        }
+        return "";
+    };
+
+    if (cm->phys_encoding == PhysEncoding::FOR_U8 || cm->phys_encoding == PhysEncoding::FOR_U16 || cm->phys_encoding == PhysEncoding::FOR_U32) {
+        if (is_float(le->dtype) || le->dtype == WarpType::DECIMAL128) return false;
+        if (is_decimal(ce->dtype) && (!is_decimal(le->dtype) || le->decimal_scale != ce->decimal_scale)) return false;
+        int64_t hi_t = (cm->phys_encoding == PhysEncoding::FOR_U8) ? 255LL : (cm->phys_encoding == PhysEncoding::FOR_U16 ? 65535LL : 4294967295LL);
+        std::string ct = (cm->phys_encoding == PhysEncoding::FOR_U8) ? "uint8_t" : (cm->phys_encoding == PhysEncoding::FOR_U16 ? "uint16_t" : "uint32_t");
+        int64_t diff = le->ival - cm->phys_base;
+        out_val = fold_int_range(0, hi_t, diff, ct);
+        return !out_val.empty();
+    }
+    if (cm->phys_encoding == PhysEncoding::DICT_U8 || cm->phys_encoding == PhysEncoding::DICT_U16) {
+        if (is_float(le->dtype)) return false;
+        int64_t hi_t = (cm->phys_encoding == PhysEncoding::DICT_U8) ? 255LL : 65535LL;
+        std::string ct = (cm->phys_encoding == PhysEncoding::DICT_U8) ? "uint8_t" : "uint16_t";
+        out_val = fold_int_range(0, hi_t, le->ival, ct);
+        return !out_val.empty();
+    }
+    if (cm->phys_encoding == PhysEncoding::SCALED_U8 || cm->phys_encoding == PhysEncoding::SCALED_I16 || cm->phys_encoding == PhysEncoding::SCALED_I32) {
+        double lv = is_float(le->dtype) ? le->dval : static_cast<double>(le->ival);
+        if (!std::isfinite(lv)) return false;
+        static constexpr double kPow10[5] = {1.0, 10.0, 100.0, 1000.0, 10000.0};
+        double p10 = (cm->phys_scale >= 0 && cm->phys_scale <= 4) ? kPow10[cm->phys_scale] : std::pow(10.0, cm->phys_scale);
+        int64_t lo_t = (cm->phys_encoding == PhysEncoding::SCALED_U8) ? 0LL : (cm->phys_encoding == PhysEncoding::SCALED_I16 ? -32768LL : -2147483648LL);
+        int64_t hi_t = (cm->phys_encoding == PhysEncoding::SCALED_U8) ? 255LL : (cm->phys_encoding == PhysEncoding::SCALED_I16 ? 32767LL : 2147483647LL);
+        std::string ct = (cm->phys_encoding == PhysEncoding::SCALED_U8) ? "uint8_t" : (cm->phys_encoding == PhysEncoding::SCALED_I16 ? "int16_t" : "int32_t");
+        auto dec = [&](int64_t r) -> double { return (cm->phys_scale == 0) ? static_cast<double>(r) : (static_cast<double>(r) / p10); };
+        // Find exact integer boundary matching IEEE-754 double evaluation of dec(r) op lv
+        double approx = lv * p10;
+        if (approx < static_cast<double>(lo_t) - 4.0) {
+            out_val = (op == ">" || op == ">=" || op == "!=") ? "uint8_t(1)" : "uint8_t(0)";
+            return true;
+        }
+        if (approx > static_cast<double>(hi_t) + 4.0) {
+            out_val = (op == "<" || op == "<=" || op == "!=") ? "uint8_t(1)" : "uint8_t(0)";
+            return true;
+        }
+        int64_t c0 = static_cast<int64_t>(std::llround(approx));
+        std::string raw = cname + "[" + idx + "]";
+        if (op == "=" || op == "!=") {
+            int64_t match_r = c0;
+            bool found = false;
+            for (int64_t r = std::max(lo_t, c0 - 2); r <= std::min(hi_t, c0 + 2); ++r) {
+                if (dec(r) == lv) { match_r = r; found = true; break; }
+            }
+            if (!found) { out_val = (op == "=") ? "uint8_t(0)" : "uint8_t(1)"; return true; }
+            out_val = "uint8_t(" + raw + (op == "=" ? " == " : " != ") + ct + "(" + std::to_string(match_r) + "LL))";
+            return true;
+        }
+        if (op == "<" || op == "<=") {
+            // Find largest r in [lo_t, hi_t] satisfying dec(r) < lv (or <= lv)
+            int64_t r = std::min(hi_t, c0 + 2);
+            auto sat = [&](int64_t v) { return (op == "<") ? (dec(v) < lv) : (dec(v) <= lv); };
+            while (r >= lo_t && !sat(r)) --r;
+            if (r < lo_t) { out_val = "uint8_t(0)"; return true; }
+            if (r >= hi_t) { out_val = "uint8_t(1)"; return true; }
+            out_val = "uint8_t(" + raw + " <= " + ct + "(" + std::to_string(r) + "LL))";
+            return true;
+        }
+        if (op == ">" || op == ">=") {
+            // Find smallest r in [lo_t, hi_t] satisfying dec(r) > lv (or >= lv)
+            int64_t r = std::max(lo_t, c0 - 2);
+            auto sat = [&](int64_t v) { return (op == ">") ? (dec(v) > lv) : (dec(v) >= lv); };
+            while (r <= hi_t && !sat(r)) ++r;
+            if (r > hi_t) { out_val = "uint8_t(0)"; return true; }
+            if (r <= lo_t) { out_val = "uint8_t(1)"; return true; }
+            out_val = "uint8_t(" + raw + " >= " + ct + "(" + std::to_string(r) + "LL))";
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Codegen::slot_is_outer_nullable(int32_t slot) const {
+    if (slot == 0) {
+        for (const auto& j : p_.joins) if (j.join_type == "FULL") return true;
+        return false;
+    }
+    const auto& jt = p_.joins[static_cast<size_t>(slot - 1)].join_type;
+    return jt == "LEFT" || jt == "FULL" || jt == "LEFT_ASOF";
+}
+
+bool Codegen::is_branchless_safe(const ExprIRPtr& e) const {
+    if (!e || e->nullable || e->dtype == WarpType::GERMAN_STRING) return false;
+    switch (e->kind) {
+        case ExprIR::Kind::Lit:
+        case ExprIR::Kind::Param:
+        case ExprIR::Kind::ColRef:
+        case ExprIR::Kind::GroupKeyRef:
+        case ExprIR::Kind::AggRef:
+        case ExprIR::Kind::WinRef:
+        case ExprIR::Kind::StageScalarRef:
+            return true;
+        case ExprIR::Kind::Cast:
+            return is_branchless_safe(e->left);
+        case ExprIR::Kind::Unary:
+            if (e->op == "IS_NULL" || e->op == "IS_NOT_NULL" || e->op == "NOT" || e->op == "NEG" || e->op == "ABS" || e->op == "FLOOR" || e->op == "CEIL" || e->op == "ROUND") {
+                return is_branchless_safe(e->left);
+            }
+            return false;
+        case ExprIR::Kind::Binary:
+            if (e->op == "AND" || e->op == "OR" || e->op == "=" || e->op == "!=" || e->op == "<" || e->op == "<=" || e->op == ">" || e->op == ">=" || e->op == "+" || e->op == "-" || e->op == "*") {
+                return is_branchless_safe(e->left) && is_branchless_safe(e->right);
+            }
+            return false;
+        case ExprIR::Kind::InList:
+        case ExprIR::Kind::Like:
+            return is_branchless_safe(e->left);
+        default:
+            return false;
+    }
+}
+
+std::string Codegen::cse_key(const ExprIRPtr& e) const {
+    if (!e) return "";
+    if (e->kind == ExprIR::Kind::ColRef) return "C:" + std::to_string(e->table_slot) + "." + std::to_string(e->col_index);
+    if (e->kind == ExprIR::Kind::Lit) return "L:" + std::to_string(static_cast<int>(e->dtype)) + ":" + std::to_string(e->ival) + ":" + std::to_string(e->dval) + ":" + e->sval;
+    if (e->kind == ExprIR::Kind::Param) return "P:" + std::to_string(e->param_index);
+    if (e->kind == ExprIR::Kind::UdfCall && e->udf) {
+        std::string s = "UDF:" + e->udf->cpp_fn_name + "(";
+        for (size_t i = 0; i < e->args.size(); ++i) {
+            std::string ak = cse_key(e->args[i]);
+            if (ak.empty()) return "";
+            if (i > 0) s += ",";
+            s += ak;
+        }
+        return s + ")";
+    }
+    return "";
+}
+
+std::pair<std::string, std::string> Codegen::emit_expr(
+    const ExprIRPtr& e,
+    std::vector<std::string>& stmts,
+    const std::string& row_var_0,
+    const std::string& agg_var,
+    const std::string& key_var,
+    const std::string& win_var,
+    std::unordered_map<std::string, std::pair<std::string, std::string>>* cse,
+    bool branchless,
+    int32_t build_override_slot,
+    const std::string& build_override_idx) {
+
+    auto row_idx_for = [&](int32_t slot) -> std::string {
+        if (slot == build_override_slot) return build_override_idx;
+        if (slot == 0) return row_var_0;
+        return "r_" + std::to_string(slot);
+    };
+
+    auto as_gs = [&](const ExprIRPtr& child, const std::string& cv) -> std::string {
+        if (child->dtype == WarpType::GERMAN_STRING) return cv;
+        if (child->dtype == WarpType::DICT_STRING) {
+            std::string k = std::to_string(child->table_slot) + "." + std::to_string(child->col_index);
+            auto it = col_dict_table_id_.find(k);
+            if (it != col_dict_table_id_.end()) {
+                return "gs_from_cstr(kColDictStr_" + std::to_string(it->second) + "[" + cv + "])";
+            }
+        }
+        return cv;
+    };
+
+    auto to_double_expr = [&](const ExprIRPtr& child, const std::string& cv) -> std::string {
+        if (is_decimal(child->dtype) && child->decimal_scale > 0) {
+            double p10 = std::pow(10.0, static_cast<double>(child->decimal_scale));
+            return "(static_cast<double>(" + cv + ") / " + cpp_double_lit(p10) + ")";
+        }
+        return "static_cast<double>(" + cv + ")";
+    };
+
+    auto rescale_to_dec = [&](const ExprIRPtr& child, const std::string& cv, WarpType target_dt, int32_t target_s) -> std::string {
+        std::string ct = cpp_type_name(target_dt);
+        int32_t src_s = is_decimal(child->dtype) ? child->decimal_scale : 0;
+        if (is_float(child->dtype)) {
+            double p10 = std::pow(10.0, static_cast<double>(target_s));
+            return "static_cast<" + ct + ">(std::round(static_cast<double>(" + cv + ") * " + cpp_double_lit(p10) + "))";
+        }
+        if (target_s == src_s) return "static_cast<" + ct + ">(" + cv + ")";
+        if (target_s > src_s) {
+            int32_t diff = target_s - src_s;
+            if (target_dt == WarpType::DECIMAL64 && diff <= 18) {
+                return "(static_cast<int64_t>(" + cv + ") * " + std::to_string(pow10_i64(diff)) + "LL)";
+            }
+            return "(static_cast<__int128>(" + cv + ") * " + cpp_pow10_i128_lit(diff) + ")";
+        }
+        int32_t diff = src_s - target_s;
+        return "static_cast<" + ct + ">(warp_round_div_i128(static_cast<__int128>(" + cv + "), " + cpp_pow10_i128_lit(diff) + "))";
+    };
+
+    auto to_ts_us = [&](const ExprIRPtr& child, const std::string& cv) -> std::string {
+        if (child->dtype == WarpType::DATE32) return "(static_cast<int64_t>(" + cv + ") * 86400000000LL)";
+        return "static_cast<int64_t>(" + cv + ")";
+    };
+
+    switch (e->kind) {
+        case ExprIR::Kind::Lit:
+            if (e->is_null) return {cpp_lit(*e), "false"};
+            return {cpp_lit(*e), "true"};
+
+        case ExprIR::Kind::Param:
+            return {"param_" + std::to_string(e->param_index), "true"};
+
+        case ExprIR::Kind::StageScalarRef: {
+            std::string sv = "sc_" + std::to_string(e->ref_index);
+            if (e->nullable) return {sv, "(" + sv + "_ok != 0)"};
+            return {sv, "true"};
+        }
+
+        case ExprIR::Kind::ColRef: {
+            std::string cname = "s" + std::to_string(e->table_slot) + "_c" + std::to_string(e->col_index);
+            std::string idx = row_idx_for(e->table_slot);
+            bool outer_n = (e->table_slot != build_override_slot) && slot_is_outer_nullable(e->table_slot);
+            auto load_val = [&]() -> std::string {
+                return emit_col_load_expr(e->table_slot, e->col_index, idx);
+            };
+            if (outer_n) {
+                std::string vv = fresh("v");
+                std::string okv = fresh("ok");
+                if (e->col_has_nulls) {
+                    stmts.push_back("bool " + okv + " = (" + idx + " >= 0) && (" + cname + "_v[" + idx + "] != 0);");
+                } else {
+                    stmts.push_back("bool " + okv + " = (" + idx + " >= 0);");
+                }
+                std::string zero_v = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (std::string(cpp_type_name(e->dtype)) + "(0)");
+                stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + vv + " = " + okv + " ? " + load_val() + " : " + zero_v + ";");
+                return {vv, okv};
+            }
+            if (e->col_has_nulls) {
+                return {load_val(), "(" + cname + "_v[" + idx + "] != 0)"};
+            }
+            return {load_val(), "true"};
+        }
+
+        case ExprIR::Kind::GroupKeyRef: {
+            std::string val = key_var + ".k" + std::to_string(e->ref_index);
+            if (e->nullable) return {val, "(" + key_var + ".kv" + std::to_string(e->ref_index) + " != 0)"};
+            return {val, "true"};
+        }
+
+        case ExprIR::Kind::AggRef: {
+            const auto& sp = p_.aggregates[static_cast<size_t>(e->ref_index)];
+            std::string ai = std::to_string(e->ref_index);
+            if (sp.func == "COUNT_STAR" || sp.func == "COUNT" || sp.func == "COUNT_DISTINCT") {
+                return {agg_var + ".a" + ai, "true"};
+            }
+            if (sp.func == "AVG") {
+                std::string ok = "(" + agg_var + ".a" + ai + "_cnt > 0)";
+                if (is_scaled_i128_agg(static_cast<size_t>(e->ref_index))) {
+                    double p10 = std::pow(10.0, static_cast<double>(scaled_agg_scale_[static_cast<size_t>(e->ref_index)]));
+                    return {"(" + ok + " ? (static_cast<double>(" + agg_var + ".a" + ai + "_isum) / (double(" + agg_var + ".a" + ai + "_cnt) * " + cpp_double_lit(p10) + ")) : 0.0)", ok};
+                }
+                if (sp.arg && is_decimal(sp.arg->dtype)) {
+                    double p10 = std::pow(10.0, static_cast<double>(sp.arg->decimal_scale));
+                    return {"(" + ok + " ? (static_cast<double>(" + agg_var + ".a" + ai + "_isum) / (double(" + agg_var + ".a" + ai + "_cnt) * " + cpp_double_lit(p10) + ")) : 0.0)", ok};
+                }
+                return {"(" + ok + " ? (" + agg_var + ".a" + ai + "_sum / double(" + agg_var + ".a" + ai + "_cnt)) : 0.0)", ok};
+            }
+            if (sp.func == "SUM" && is_scaled_i128_agg(static_cast<size_t>(e->ref_index))) {
+                int32_t sc = scaled_agg_scale_[static_cast<size_t>(e->ref_index)];
+                if (sc == 0) return {"static_cast<double>(" + agg_var + ".a" + ai + ")", "(" + agg_var + ".a" + ai + "_has != 0)"};
+                double p10 = std::pow(10.0, static_cast<double>(sc));
+                return {"(static_cast<double>(" + agg_var + ".a" + ai + ") / " + cpp_double_lit(p10) + ")", "(" + agg_var + ".a" + ai + "_has != 0)"};
+            }
+            return {agg_var + ".a" + ai, "(" + agg_var + ".a" + ai + "_has != 0)"};
+        }
+
+        case ExprIR::Kind::WinRef: {
+            std::string wi = std::to_string(e->ref_index);
+            const auto& ws = p_.windows[static_cast<size_t>(e->ref_index)];
+            if (ws.nullable) return {win_var + ".w" + wi, "(" + win_var + ".wv" + wi + " != 0)"};
+            return {win_var + ".w" + wi, "true"};
+        }
+
+        case ExprIR::Kind::Cast: {
+            auto [av, aok] = emit_expr(e->left, stmts, row_var_0, agg_var, key_var, win_var, cse, branchless, build_override_slot, build_override_idx);
+            if (e->dtype == WarpType::BOOL) return {"uint8_t((" + av + ") != 0)", aok};
+            if (e->dtype == WarpType::GERMAN_STRING) {
+                if (e->left->dtype == WarpType::GERMAN_STRING || e->left->dtype == WarpType::DICT_STRING) return {as_gs(e->left, av), aok};
+                return {"gs_from_num(" + to_double_expr(e->left, av) + ")", aok};
+            }
+            if (is_decimal(e->dtype)) {
+                return {rescale_to_dec(e->left, av, e->dtype, e->decimal_scale), aok};
+            }
+            if (is_decimal(e->left->dtype)) {
+                if (is_float(e->dtype)) {
+                    return {"static_cast<" + std::string(cpp_type_name(e->dtype)) + ">(" + to_double_expr(e->left, av) + ")", aok};
+                }
+                if (e->left->decimal_scale > 0) {
+                    return {"static_cast<" + std::string(cpp_type_name(e->dtype)) + ">(warp_round_div_i128(static_cast<__int128>(" + av + "), " + cpp_pow10_i128_lit(e->left->decimal_scale) + "))", aok};
+                }
+                return {"static_cast<" + std::string(cpp_type_name(e->dtype)) + ">(" + av + ")", aok};
+            }
+            if (is_timestamp(e->dtype) && e->left->dtype == WarpType::DATE32) {
+                return {"(static_cast<int64_t>(" + av + ") * 86400000000LL)", aok};
+            }
+            if (e->dtype == WarpType::DATE32 && is_timestamp(e->left->dtype)) {
+                return {"warp_ts_days(" + av + ")", aok};
+            }
+            if (e->dtype == WarpType::TIME && is_timestamp(e->left->dtype)) {
+                return {"warp_ts_tod_us(" + av + ")", aok};
+            }
+            return {"static_cast<" + std::string(cpp_type_name(e->dtype)) + ">(" + av + ")", aok};
+        }
+
+        case ExprIR::Kind::DateFunc: {
+            auto [av, aok] = emit_expr(e->left, stmts, row_var_0, agg_var, key_var, win_var, cse, branchless, build_override_slot, build_override_idx);
+            if (e->op.rfind("DATE_DIFF_", 0) == 0 && e->right) {
+                auto [bv, bok] = emit_expr(e->right, stmts, row_var_0, agg_var, key_var, win_var, cse, branchless, build_override_slot, build_override_idx);
+                std::string both_ok = (aok == "true" && bok == "true") ? "true" : "((" + aok + ") && (" + bok + "))";
+                std::string u = e->op.substr(10);
+                std::string aus = to_ts_us(e->left, av);
+                std::string bus = to_ts_us(e->right, bv);
+                if (u == "MICROSECOND") return {"(" + bus + " - " + aus + ")", both_ok};
+                if (u == "MILLISECOND") return {"(warp_floor_div(" + bus + ", 1000LL) - warp_floor_div(" + aus + ", 1000LL))", both_ok};
+                if (u == "SECOND") return {"(warp_floor_div(" + bus + ", 1000000LL) - warp_floor_div(" + aus + ", 1000000LL))", both_ok};
+                if (u == "MINUTE") return {"(warp_floor_div(" + bus + ", 60000000LL) - warp_floor_div(" + aus + ", 60000000LL))", both_ok};
+                if (u == "HOUR") return {"(warp_floor_div(" + bus + ", 3600000000LL) - warp_floor_div(" + aus + ", 3600000000LL))", both_ok};
+                std::string ad = (e->left->dtype == WarpType::DATE32) ? ("static_cast<int32_t>(" + av + ")") : ("warp_ts_days(" + av + ")");
+                std::string bd = (e->right->dtype == WarpType::DATE32) ? ("static_cast<int32_t>(" + bv + ")") : ("warp_ts_days(" + bv + ")");
+                if (u == "DAY") return {"(static_cast<int64_t>(" + bd + ") - static_cast<int64_t>(" + ad + "))", both_ok};
+                if (u == "YEAR") return {"(static_cast<int64_t>(warp_date_year(" + bd + ")) - static_cast<int64_t>(warp_date_year(" + ad + ")))", both_ok};
+                if (u == "MONTH") return {"((static_cast<int64_t>(warp_date_year(" + bd + ")) * 12LL + static_cast<int64_t>(warp_date_month(" + bd + "))) - (static_cast<int64_t>(warp_date_year(" + ad + ")) * 12LL + static_cast<int64_t>(warp_date_month(" + ad + "))))", both_ok};
+                throw std::runtime_error("Unsupported DATE_DIFF unit: " + u);
+            }
+            if (is_timestamp(e->left->dtype)) {
+                if (e->op == "EXTRACT_YEAR") return {"warp_date_year(warp_ts_days(" + av + "))", aok};
+                if (e->op == "EXTRACT_MONTH") return {"warp_date_month(warp_ts_days(" + av + "))", aok};
+                if (e->op == "EXTRACT_DAY") return {"warp_date_day(warp_ts_days(" + av + "))", aok};
+                if (e->op == "EXTRACT_DOW") return {"warp_date_dow(warp_ts_days(" + av + "))", aok};
+                if (e->op == "EXTRACT_HOUR") return {"warp_ts_hour(" + av + ")", aok};
+                if (e->op == "EXTRACT_MINUTE") return {"warp_ts_minute(" + av + ")", aok};
+                if (e->op == "EXTRACT_SECOND") return {"warp_ts_second(" + av + ")", aok};
+                if (e->op == "EXTRACT_MILLISECOND") return {"warp_ts_millisecond(" + av + ")", aok};
+                if (e->op == "EXTRACT_MICROSECOND") return {"warp_ts_microsecond(" + av + ")", aok};
+                if (e->op == "EXTRACT_EPOCH") return {"(static_cast<double>(" + av + ") / 1000000.0)", aok};
+                if (e->op == "DATE_TRUNC_YEAR") return {"(static_cast<int64_t>(warp_date_trunc_year(warp_ts_days(" + av + "))) * 86400000000LL)", aok};
+                if (e->op == "DATE_TRUNC_MONTH") return {"(static_cast<int64_t>(warp_date_trunc_month(warp_ts_days(" + av + "))) * 86400000000LL)", aok};
+                if (e->op == "DATE_TRUNC_DAY") return {"warp_ts_trunc(" + av + ", 86400000000LL)", aok};
+                if (e->op == "DATE_TRUNC_HOUR") return {"warp_ts_trunc(" + av + ", 3600000000LL)", aok};
+                if (e->op == "DATE_TRUNC_MINUTE") return {"warp_ts_trunc(" + av + ", 60000000LL)", aok};
+                if (e->op == "DATE_TRUNC_SECOND") return {"warp_ts_trunc(" + av + ", 1000000LL)", aok};
+                if (e->op == "TS_ADD_US") return {"(static_cast<int64_t>(" + av + ") + " + std::to_string(e->ival) + "LL)", aok};
+                if (e->op == "TS_ADD_MONTHS") return {"warp_ts_add_months(" + av + ", " + std::to_string(e->ival) + "LL)", aok};
+            }
+            if (e->left->dtype == WarpType::TIME) {
+                if (e->op == "EXTRACT_HOUR") return {"warp_ts_hour(" + av + ")", aok};
+                if (e->op == "EXTRACT_MINUTE") return {"warp_ts_minute(" + av + ")", aok};
+                if (e->op == "EXTRACT_SECOND") return {"warp_ts_second(" + av + ")", aok};
+                if (e->op == "EXTRACT_MILLISECOND") return {"warp_ts_millisecond(" + av + ")", aok};
+                if (e->op == "EXTRACT_MICROSECOND") return {"warp_ts_microsecond(" + av + ")", aok};
+                if (e->op == "EXTRACT_EPOCH") return {"(static_cast<double>(" + av + ") / 1000000.0)", aok};
+                if (e->op == "TS_ADD_US") return {"(static_cast<int64_t>(" + av + ") + " + std::to_string(e->ival) + "LL)", aok};
+            }
+            if (e->op == "EXTRACT_YEAR") return {"warp_date_year(" + av + ")", aok};
+            if (e->op == "EXTRACT_MONTH") return {"warp_date_month(" + av + ")", aok};
+            if (e->op == "EXTRACT_DAY") return {"warp_date_day(" + av + ")", aok};
+            if (e->op == "EXTRACT_DOW") return {"warp_date_dow(" + av + ")", aok};
+            if (e->op == "EXTRACT_EPOCH") return {"(static_cast<double>(" + av + ") * 86400.0)", aok};
+            if (e->op == "DATE_TRUNC_YEAR") return {"warp_date_trunc_year(" + av + ")", aok};
+            if (e->op == "DATE_TRUNC_MONTH") return {"warp_date_trunc_month(" + av + ")", aok};
+            if (e->op == "DATE_TRUNC_DAY") return {av, aok};
+            if (e->op == "ADD_DAYS") return {"(int32_t(" + av + ") + int32_t(" + std::to_string(e->ival) + "))", aok};
+            if (e->op == "ADD_MONTHS") return {"warp_add_months(" + av + ", " + std::to_string(e->ival) + ")", aok};
+            if (e->op == "ADD_YEARS") return {"warp_add_months(" + av + ", " + std::to_string(e->ival * 12) + ")", aok};
+            throw std::runtime_error("Unsupported DateFunc: " + e->op);
+        }
+
+        case ExprIR::Kind::StringFunc: {
+            if (e->op == "LENGTH") {
+                auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                return {"gs_utf8_len(" + as_gs(e->args[0], av) + ")", aok};
+            }
+            if (e->op == "LOWER" || e->op == "UPPER" || e->op == "TRIM") {
+                auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                std::string fn = (e->op == "LOWER") ? "gs_lower" : (e->op == "UPPER" ? "gs_upper" : "gs_trim");
+                return {fn + "(" + as_gs(e->args[0], av) + ")", aok};
+            }
+            if (e->op == "SUBSTRING") {
+                auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                std::string lv = "INT32_MAX";
+                std::string lok = "true";
+                if (e->args.size() >= 3) {
+                    auto p3 = emit_expr(e->args[2], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                    lv = p3.first; lok = p3.second;
+                }
+                std::string ok = (sok == "true" && pok == "true" && lok == "true") ? "true" : ("((" + sok + ") && (" + pok + ") && (" + lok + "))");
+                return {"gs_substr(" + as_gs(e->args[0], sv) + ", int32_t(" + pv + "), int32_t(" + lv + "))", ok};
+            }
+            if (e->op == "CONCAT") {
+                std::string res = fresh("cat");
+                stmts.push_back("GSView " + res + " = GSView{};");
+                for (size_t ai = 0; ai < e->args.size(); ++ai) {
+                    auto [av, aok] = emit_expr(e->args[ai], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                    if (aok == "true") {
+                        stmts.push_back(res + " = gs_concat(" + res + ", " + as_gs(e->args[ai], av) + ");");
+                    } else {
+                        stmts.push_back("if (" + aok + ") " + res + " = gs_concat(" + res + ", " + as_gs(e->args[ai], av) + ");");
+                    }
+                }
+                return {res, "true"};
+            }
+            throw std::runtime_error("Unsupported StringFunc: " + e->op);
+        }
+
+        case ExprIR::Kind::Unary: {
+            auto [av, aok] = emit_expr(e->left, stmts, row_var_0, agg_var, key_var, win_var, cse, branchless, build_override_slot, build_override_idx);
+            if (e->op == "IS_NULL") {
+                if (aok == "true") return {"uint8_t(0)", "true"};
+                if (aok == "false") return {"uint8_t(1)", "true"};
+                return {"uint8_t(!(" + aok + "))", "true"};
+            }
+            if (e->op == "IS_NOT_NULL") {
+                if (aok == "true") return {"uint8_t(1)", "true"};
+                if (aok == "false") return {"uint8_t(0)", "true"};
+                return {"uint8_t(" + aok + ")", "true"};
+            }
+            if (e->op == "NOT") return {"uint8_t(!(" + av + "))", aok};
+            if (e->op == "NEG") return {"(-(" + av + "))", aok};
+            if (e->op == "ABS") {
+                if (is_float(e->dtype)) return {"std::fabs(double(" + av + "))", aok};
+                return {"((" + av + ") < 0 ? -(" + av + ") : (" + av + "))", aok};
+            }
+            if (e->op == "SQRT") return {"std::sqrt(" + to_double_expr(e->left, av) + ")", aok};
+            if (e->op == "EXP") return {"std::exp(" + to_double_expr(e->left, av) + ")", aok};
+            if (e->op == "LOG") return {"std::log(" + to_double_expr(e->left, av) + ")", aok};
+            if (e->op == "ROUND") return {"std::round(" + to_double_expr(e->left, av) + ")", aok};
+            if (e->op == "FLOOR") return {"std::floor(" + to_double_expr(e->left, av) + ")", aok};
+            if (e->op == "CEIL") return {"std::ceil(" + to_double_expr(e->left, av) + ")", aok};
+            if (e->op == "ERF") return {"std::erf(" + to_double_expr(e->left, av) + ")", aok};
+            throw std::runtime_error("Unsupported unary op: " + e->op);
+        }
+
+        case ExprIR::Kind::Binary: {
+            if (e->op == "=" || e->op == "!=" || e->op == "<" || e->op == "<=" || e->op == ">" || e->op == ">=") {
+                std::string cv, cok;
+                if (try_emit_compressed_cmp(e->left, e->right, e->op, row_var_0, build_override_slot, build_override_idx, cv, cok)) {
+                    return {cv, cok};
+                }
+            }
+            auto [lv, lok] = emit_expr(e->left, stmts, row_var_0, agg_var, key_var, win_var, cse, branchless, build_override_slot, build_override_idx);
+            auto [rv, rok] = emit_expr(e->right, stmts, row_var_0, agg_var, key_var, win_var, cse, branchless, build_override_slot, build_override_idx);
+            if (e->op == "AND") {
+                if (lok == "true" && rok == "true") {
+                    if (branchless && is_branchless_safe(e->left) && is_branchless_safe(e->right)) {
+                        return {"uint8_t(int((" + lv + ") != 0) & int((" + rv + ") != 0))", "true"};
+                    }
+                    return {"uint8_t(((" + lv + ") != 0) && ((" + rv + ") != 0))", "true"};
+                }
+                std::string vv = fresh("andv"), okv = fresh("andok");
+                stmts.push_back("bool " + vv + "_lf = (" + lok + ") && ((" + lv + ") == 0);");
+                stmts.push_back("bool " + vv + "_rf = (" + rok + ") && ((" + rv + ") == 0);");
+                stmts.push_back("bool " + okv + " = (" + vv + "_lf || " + vv + "_rf || ((" + lok + ") && (" + rok + ")));");
+                stmts.push_back("uint8_t " + vv + " = uint8_t(((" + lok + ") && ((" + lv + ") != 0)) && ((" + rok + ") && ((" + rv + ") != 0)));");
+                return {vv, okv};
+            }
+            if (e->op == "OR") {
+                if (lok == "true" && rok == "true") {
+                    if (branchless && is_branchless_safe(e->left) && is_branchless_safe(e->right)) {
+                        return {"uint8_t(int((" + lv + ") != 0) | int((" + rv + ") != 0))", "true"};
+                    }
+                    return {"uint8_t(((" + lv + ") != 0) || ((" + rv + ") != 0))", "true"};
+                }
+                std::string vv = fresh("orv"), okv = fresh("orok");
+                stmts.push_back("bool " + vv + "_lt = (" + lok + ") && ((" + lv + ") != 0);");
+                stmts.push_back("bool " + vv + "_rt = (" + rok + ") && ((" + rv + ") != 0);");
+                stmts.push_back("bool " + okv + " = (" + vv + "_lt || " + vv + "_rt || ((" + lok + ") && (" + rok + ")));");
+                stmts.push_back("uint8_t " + vv + " = uint8_t(" + vv + "_lt || " + vv + "_rt);");
+                return {vv, okv};
+            }
+            std::string both_ok = (lok == "true" && rok == "true") ? "true" :
+                                  ((lok == "false" || rok == "false") ? "false" : "((" + lok + ") && (" + rok + "))");
+            if (e->op == "=" || e->op == "!=" || e->op == "<" || e->op == "<=" || e->op == ">" || e->op == ">=") {
+                if (e->left->dtype == WarpType::GERMAN_STRING || e->right->dtype == WarpType::GERMAN_STRING ||
+                    (e->left->dtype == WarpType::DICT_STRING && e->right->dtype == WarpType::DICT_STRING &&
+                     !e->left->dict_values.empty() && !e->right->dict_values.empty() &&
+                     e->left->dict_values != e->right->dict_values)) {
+                    std::string gl = as_gs(e->left, lv), gr = as_gs(e->right, rv);
+                    if (e->op == "=") return {"uint8_t(gs_eq(" + gl + ", " + gr + "))", both_ok};
+                    if (e->op == "!=") return {"uint8_t(!gs_eq(" + gl + ", " + gr + "))", both_ok};
+                    return {"uint8_t(gs_cmp(" + gl + ", " + gr + ") " + e->op + " 0)", both_ok};
+                }
+                std::string cop = (e->op == "=") ? "==" : e->op;
+                if (is_float(e->left->dtype) || is_float(e->right->dtype)) {
+                    return {"uint8_t(" + to_double_expr(e->left, lv) + " " + cop + " " + to_double_expr(e->right, rv) + ")", both_ok};
+                }
+                if (is_decimal(e->left->dtype) || is_decimal(e->right->dtype)) {
+                    int32_t ls = is_decimal(e->left->dtype) ? e->left->decimal_scale : 0;
+                    int32_t rs = is_decimal(e->right->dtype) ? e->right->decimal_scale : 0;
+                    int32_t cs = std::max(ls, rs);
+                    if (e->left->dtype == WarpType::DECIMAL64 && e->right->dtype == WarpType::DECIMAL64 && ls == rs) {
+                        return {"uint8_t(int64_t(" + lv + ") " + cop + " int64_t(" + rv + "))", both_ok};
+                    }
+                    std::string sl = rescale_to_dec(e->left, lv, WarpType::DECIMAL128, cs);
+                    std::string sr = rescale_to_dec(e->right, rv, WarpType::DECIMAL128, cs);
+                    return {"uint8_t(" + sl + " " + cop + " " + sr + ")", both_ok};
+                }
+                if ((is_timestamp(e->left->dtype) && e->right->dtype == WarpType::DATE32) ||
+                    (is_timestamp(e->right->dtype) && e->left->dtype == WarpType::DATE32)) {
+                    return {"uint8_t(" + to_ts_us(e->left, lv) + " " + cop + " " + to_ts_us(e->right, rv) + ")", both_ok};
+                }
+                if (e->left->dtype == WarpType::INT64 || e->right->dtype == WarpType::INT64 ||
+                    is_timestamp(e->left->dtype) || is_timestamp(e->right->dtype) ||
+                    e->left->dtype == WarpType::TIME || e->right->dtype == WarpType::TIME) {
+                    return {"uint8_t(int64_t(" + lv + ") " + cop + " int64_t(" + rv + "))", both_ok};
+                }
+                return {"uint8_t((" + lv + ") " + cop + " (" + rv + "))", both_ok};
+            }
+            if (e->op == "/") return {"(" + to_double_expr(e->left, lv) + " / " + to_double_expr(e->right, rv) + ")", both_ok};
+            if (e->op == "POW") return {"std::pow(" + to_double_expr(e->left, lv) + ", " + to_double_expr(e->right, rv) + ")", both_ok};
+            if (e->op == "%") return {"(int64_t(" + lv + ") % int64_t(" + rv + "))", both_ok};
+            if (is_decimal(e->dtype)) {
+                if (e->op == "+" || e->op == "-") {
+                    std::string sl = rescale_to_dec(e->left, lv, e->dtype, e->decimal_scale);
+                    std::string sr = rescale_to_dec(e->right, rv, e->dtype, e->decimal_scale);
+                    return {"(" + sl + " " + e->op + " " + sr + ")", both_ok};
+                }
+                std::string ct = cpp_type_name(e->dtype);
+                return {"(static_cast<" + ct + ">(" + lv + ") " + e->op + " static_cast<" + ct + ">(" + rv + "))", both_ok};
+            }
+            if (is_float(e->dtype) && (is_decimal(e->left->dtype) || is_decimal(e->right->dtype))) {
+                return {"(" + to_double_expr(e->left, lv) + " " + e->op + " " + to_double_expr(e->right, rv) + ")", both_ok};
+            }
+            std::string ct = cpp_type_name(e->dtype);
+            return {"(" + ct + "(" + lv + ") " + e->op + " " + ct + "(" + rv + "))", both_ok};
+        }
+
+        case ExprIR::Kind::InList: {
+            auto [av, aok] = emit_expr(e->left, stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+            if (e->args.empty()) return {e->negated ? "uint8_t(1)" : "uint8_t(0)", "true"};
+            std::string vv = fresh("inv");
+            stmts.push_back("auto " + vv + " = (" + av + ");");
+            std::vector<std::string> checks;
+            bool has_null_in = false;
+            for (const auto& lit : e->args) {
+                if (lit->is_null) { has_null_in = true; continue; }
+                if (e->left->dtype == WarpType::GERMAN_STRING) {
+                    checks.push_back("gs_eq(" + vv + ", " + cpp_lit(*lit) + ")");
+                } else {
+                    checks.push_back("(" + vv + " == " + cpp_lit(*lit) + ")");
+                }
+            }
+            std::string cond = checks.empty() ? "false" : "";
+            for (size_t ci = 0; ci < checks.size(); ++ci) {
+                if (ci > 0) cond += " || ";
+                cond += checks[ci];
+            }
+            if (!e->negated) {
+                if (has_null_in) {
+                    std::string rv = fresh("inres"), okv = fresh("inok");
+                    stmts.push_back("bool " + rv + " = (" + aok + ") && (" + cond + ");");
+                    stmts.push_back("bool " + okv + " = " + rv + ";");
+                    return {"uint8_t(" + rv + ")", okv};
+                }
+                return {"uint8_t(" + cond + ")", aok};
+            } else {
+                if (has_null_in) {
+                    std::string rv = fresh("ninres"), okv = fresh("ninok");
+                    stmts.push_back("bool " + rv + " = (" + aok + ") && (" + cond + ");");
+                    stmts.push_back("bool " + okv + " = " + rv + ";");
+                    return {"uint8_t(0)", okv};
+                }
+                return {"uint8_t(!(" + cond + "))", aok};
+            }
+        }
+
+        case ExprIR::Kind::Like: {
+            // Fast zero-copy direct DiskGS prefix check when left is a German string ColRef and pattern is "prefix%"
+            std::string pat = e->sval;
+            bool is_simple_prefix = (!e->case_insensitive && pat.size() >= 2 && pat.back() == '%' &&
+                                     pat.find('%') == pat.size() - 1 && !pat.contains('_'));
+            const ColumnMeta* lcm = (e->left->kind == ExprIR::Kind::ColRef) ? col_meta_for(e->left->table_slot, e->left->col_index) : nullptr;
+            bool l_is_raw_disk_gs = lcm && lcm->dtype == WarpType::GERMAN_STRING && !is_probe_stream_lz4(e->left->table_slot, e->left->col_index);
+            if (l_is_raw_disk_gs && is_simple_prefix) {
+                std::string pfx = pat.substr(0, pat.size() - 1);
+                uint32_t pword = gs_pack_prefix(pfx.data(), pfx.size());
+                uint32_t pmask = (pfx.size() >= 4) ? 0xFFFFFFFFU : (0xFFFFFFFFU << ((4 - pfx.size()) * 8));
+                std::string ridx = row_idx_for(e->left->table_slot);
+                std::string cname = "s" + std::to_string(e->left->table_slot) + "_c" + std::to_string(e->left->col_index);
+                bool outer_n = (e->left->table_slot != build_override_slot) && slot_is_outer_nullable(e->left->table_slot);
+                std::string ok = "true";
+                if (e->left->col_has_nulls) {
+                    ok = "(" + cname + "_v[" + ridx + "] != 0)";
+                }
+                if (outer_n) {
+                    std::string guard = "(" + ridx + " >= 0)";
+                    ok = (ok == "true") ? guard : (guard + " && " + ok);
+                }
+                std::string call = "gs_disk_starts_with(" + cname + "[" + ridx + "], " + cname + "_b, \"" + cpp_escape(pfx) + "\", " +
+                                   std::to_string(pfx.size()) + "U, " + std::to_string(pword) + "U, " + std::to_string(pmask) + "U)";
+                if (ok != "true") {
+                    call = "((" + ok + ") && " + call + ")";
+                }
+                return {e->negated ? ("uint8_t(!" + call + ")") : ("uint8_t(" + call + ")"), ok};
+            }
+            auto [av, aok] = emit_expr(e->left, stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+            if (e->left->dtype == WarpType::DICT_STRING) {
+                if (e->matched_dict_codes.empty()) return {e->negated ? "uint8_t(1)" : "uint8_t(0)", aok};
+                std::string vv = fresh("lkv");
+                stmts.push_back("int32_t " + vv + " = int32_t(" + av + ");");
+                std::string checks;
+                for (size_t ci = 0; ci < e->matched_dict_codes.size(); ++ci) {
+                    if (ci > 0) checks += " || ";
+                    checks += "(" + vv + " == " + std::to_string(e->matched_dict_codes[ci]) + ")";
+                }
+                return {e->negated ? ("uint8_t(!(" + checks + "))") : ("uint8_t(" + checks + ")"), aok};
+            }
+            if (is_simple_prefix) {
+                std::string pfx = pat.substr(0, pat.size() - 1);
+                uint32_t pword = gs_pack_prefix(pfx.data(), pfx.size());
+                uint32_t pmask = (pfx.size() >= 4) ? 0xFFFFFFFFU : (0xFFFFFFFFU << ((4 - pfx.size()) * 8));
+                std::string call = "gs_starts_with(" + av + ", \"" + cpp_escape(pfx) + "\", " + std::to_string(pfx.size()) + "U, " +
+                                   std::to_string(pword) + "U, " + std::to_string(pmask) + "U)";
+                return {e->negated ? ("uint8_t(!" + call + ")") : ("uint8_t(" + call + ")"), aok};
+            }
+            if (!e->case_insensitive && !pat.contains('_') &&
+                pat.size() >= 3 && pat.front() == '%' && pat.back() == '%') {
+                std::vector<std::string> segs;
+                size_t sp = 0;
+                while (sp < pat.size()) {
+                    while (sp < pat.size() && pat[sp] == '%') ++sp;
+                    size_t st = sp;
+                    while (sp < pat.size() && pat[sp] != '%') ++sp;
+                    if (sp > st) segs.push_back(pat.substr(st, sp - st));
+                }
+                if (segs.size() == 1 || segs.size() == 2) {
+                    // Contiguous RG buffer memmem prefilter when left is a streaming STR_LZ4 column!
+                    if (e->left->kind == ExprIR::Kind::ColRef) {
+                        int32_t lslot = e->left->table_slot;
+                        int32_t lci = e->left->col_index;
+                        bool p_st = is_probe_stream_lz4(lslot, lci);
+                        bool b_st = is_build_stream_lz4(lslot, lci);
+                        if ((p_st || b_st) && !slot_is_outer_nullable(lslot)) {
+                            std::string cname = "s" + std::to_string(lslot) + "_c" + std::to_string(lci);
+                            std::string ridx = row_idx_for(lslot);
+                            std::string base_var = p_st ? "lo" : "b_lo";
+                            std::string loc = "static_cast<size_t>((" + ridx + ") - " + base_var + ")";
+                            std::string call = (segs.size() == 1)
+                                ? (cname + "_rg.contains1_cached(" + loc + ", \"" + cpp_escape(segs[0]) + "\", " + std::to_string(segs[0].size()) + "U)")
+                                : (cname + "_rg.contains2_cached(" + loc + ", \"" + cpp_escape(segs[0]) + "\", " + std::to_string(segs[0].size()) +
+                                   "U, \"" + cpp_escape(segs[1]) + "\", " + std::to_string(segs[1].size()) + "U)");
+                            std::string ok = e->left->col_has_nulls ? ("(" + cname + "_v[" + ridx + "] != 0)") : "true";
+                            return {e->negated ? ("uint8_t(!" + call + ")") : ("uint8_t(" + call + ")"), ok};
+                        }
+                    }
+                }
+                if (segs.size() == 1) {
+                    std::string call = "gs_contains_1(" + av + ", \"" + cpp_escape(segs[0]) + "\", " + std::to_string(segs[0].size()) + "U)";
+                    return {e->negated ? ("uint8_t(!" + call + ")") : ("uint8_t(" + call + ")"), aok};
+                }
+                if (segs.size() == 2) {
+                    std::string call = "gs_contains_2(" + av + ", \"" + cpp_escape(segs[0]) + "\", " + std::to_string(segs[0].size()) +
+                                       "U, \"" + cpp_escape(segs[1]) + "\", " + std::to_string(segs[1].size()) + "U)";
+                    return {e->negated ? ("uint8_t(!" + call + ")") : ("uint8_t(" + call + ")"), aok};
+                }
+            }
+            std::string call = "gs_like(" + av + ", \"" + cpp_escape(pat) + "\", " + std::to_string(pat.size()) + "U, " + (e->case_insensitive ? "true" : "false") + ")";
+            return {e->negated ? ("uint8_t(!" + call + ")") : ("uint8_t(" + call + ")"), aok};
+        }
+
+        case ExprIR::Kind::Coalesce: {
+            std::string rv = fresh("coalv"), ro = fresh("coalok");
+            std::string ct = cpp_type_name(e->dtype);
+            std::string z = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (ct + "(0)");
+            stmts.push_back(ct + " " + rv + " = " + z + ";");
+            stmts.push_back("bool " + ro + " = false;");
+            for (const auto& arg : e->args) {
+                std::vector<std::string> sub;
+                auto [av, aok] = emit_expr(arg, sub, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                std::string blk = "if (!" + ro + ") {\n";
+                for (const auto& s : sub) blk += "        " + s + "\n";
+                std::string conv;
+                if (e->dtype == WarpType::GERMAN_STRING) conv = as_gs(arg, av);
+                else if (is_decimal(e->dtype)) conv = rescale_to_dec(arg, av, e->dtype, e->decimal_scale);
+                else if (is_float(e->dtype) && is_decimal(arg->dtype)) conv = "static_cast<" + ct + ">(" + to_double_expr(arg, av) + ")";
+                else conv = "static_cast<" + ct + ">(" + av + ")";
+                blk += "        if (" + aok + ") { " + rv + " = " + conv + "; " + ro + " = true; }\n    }";
+                stmts.push_back(blk);
+            }
+            return {rv, ro};
+        }
+
+        case ExprIR::Kind::Case: {
+            std::string rv = fresh("casev"), ro = fresh("caseok"), dn = fresh("casedn");
+            std::string ct = cpp_type_name(e->dtype);
+            std::string z = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (ct + "(0)");
+            stmts.push_back(ct + " " + rv + " = " + z + ";");
+            stmts.push_back("bool " + ro + " = false;");
+            stmts.push_back("bool " + dn + " = false;");
+            for (const auto& wt : e->whens) {
+                std::vector<std::string> wsub, tsub;
+                auto [wv, wok] = emit_expr(wt.first, wsub, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                auto [tv, tok] = emit_expr(wt.second, tsub, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                std::string conv;
+                if (e->dtype == WarpType::GERMAN_STRING) conv = as_gs(wt.second, tv);
+                else if (is_decimal(e->dtype)) conv = rescale_to_dec(wt.second, tv, e->dtype, e->decimal_scale);
+                else if (is_float(e->dtype) && is_decimal(wt.second->dtype)) conv = "static_cast<" + ct + ">(" + to_double_expr(wt.second, tv) + ")";
+                else conv = "static_cast<" + ct + ">(" + tv + ")";
+                std::string blk = "if (!" + dn + ") {\n";
+                for (const auto& s : wsub) blk += "        " + s + "\n";
+                blk += "        if ((" + wok + ") && ((" + wv + ") != 0)) {\n";
+                for (const auto& s : tsub) blk += "            " + s + "\n";
+                blk += "            " + rv + " = " + conv + "; " + ro + " = (" + tok + "); " + dn + " = true;\n        }\n    }";
+                stmts.push_back(blk);
+            }
+            std::vector<std::string> esub;
+            auto [ev, eok] = emit_expr(e->left, esub, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+            std::string econv;
+            if (e->dtype == WarpType::GERMAN_STRING) econv = as_gs(e->left, ev);
+            else if (is_decimal(e->dtype)) econv = rescale_to_dec(e->left, ev, e->dtype, e->decimal_scale);
+            else if (is_float(e->dtype) && is_decimal(e->left->dtype)) econv = "static_cast<" + ct + ">(" + to_double_expr(e->left, ev) + ")";
+            else econv = "static_cast<" + ct + ">(" + ev + ")";
+            std::string eblk = "if (!" + dn + ") {\n";
+            for (const auto& s : esub) eblk += "        " + s + "\n";
+            eblk += "        " + rv + " = " + econv + "; " + ro + " = (" + eok + ");\n    }";
+            stmts.push_back(eblk);
+            return {rv, ro};
+        }
+
+        case ExprIR::Kind::UdfCall: {
+            std::string ck = cse ? cse_key(e) : "";
+            if (!ck.empty()) {
+                auto it = cse->find(ck);
+                if (it != cse->end()) return it->second;
+            }
+            std::vector<std::string> avals, aoks;
+            for (size_t ai = 0; ai < e->args.size(); ++ai) {
+                auto [av, aok] = emit_expr(e->args[ai], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                avals.push_back("static_cast<" + std::string(cpp_type_name(e->udf->args[ai].second)) + ">(" + av + ")");
+                if (aok != "true") aoks.push_back("(" + aok + ")");
+            }
+            std::string call = e->udf->cpp_fn_name + "(";
+            for (size_t ai = 0; ai < avals.size(); ++ai) { if (ai > 0) call += ", "; call += avals[ai]; }
+            call += ")";
+            std::string rv = fresh("udfv");
+            std::pair<std::string, std::string> res;
+            if (aoks.empty()) {
+                stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = " + call + ";");
+                res = {rv, "true"};
+            } else {
+                std::string okv = fresh("udfok");
+                std::string all_ok;
+                for (size_t ai = 0; ai < aoks.size(); ++ai) { if (ai > 0) all_ok += " && "; all_ok += aoks[ai]; }
+                stmts.push_back("bool " + okv + " = (" + all_ok + ");");
+                stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = " + okv + " ? " + call + " : " + std::string(cpp_type_name(e->dtype)) + "(0);");
+                res = {rv, okv};
+            }
+            if (!ck.empty()) (*cse)[ck] = res;
+            return res;
+        }
+    }
+    throw std::runtime_error("Unhandled ExprIR kind");
+}
+
+}  // namespace warpdb::codegen_detail

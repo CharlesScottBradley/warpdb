@@ -322,6 +322,12 @@ std::shared_ptr<TableMeta> open_table_meta(const std::string& dir_path, const st
         if (cj.has("phys_scale") && !cj.at("phys_scale").is_null()) {
             cm.phys_scale = static_cast<int32_t>(cj.at("phys_scale").as_int());
         }
+        if (cj.has("decimal_precision") && !cj.at("decimal_precision").is_null()) {
+            cm.decimal_precision = static_cast<int32_t>(cj.at("decimal_precision").as_int());
+        }
+        if (cj.has("decimal_scale") && !cj.at("decimal_scale").is_null()) {
+            cm.decimal_scale = static_cast<int32_t>(cj.at("decimal_scale").as_int());
+        }
         if (cj.has("is_sorted") && !cj.at("is_sorted").is_null()) {
             cm.is_sorted = cj.at("is_sorted").bval;
         }
@@ -594,6 +600,8 @@ std::shared_ptr<TableMeta> write_result_as_table(
         cm.index = static_cast<int32_t>(ci);
         cm.name = rc.name;
         cm.dtype = rc.dtype;
+        cm.decimal_precision = rc.decimal_precision;
+        cm.decimal_scale = rc.decimal_scale;
         cm.data_file = "col_" + std::to_string(ci) + ".data.bin";
         std::string full_data_path = dest_dir + "/" + cm.data_file;
 
@@ -648,8 +656,30 @@ std::shared_ptr<TableMeta> write_result_as_table(
                     cm.zone_maps = compute_numeric_zones(reinterpret_cast<const int32_t*>(rc.data.data()), vptr, res.num_rows, row_group_size, false, cm.is_sorted, cm.is_unique);
                     break;
                 case WarpType::INT64:
+                case WarpType::TIMESTAMP:
+                case WarpType::TIMESTAMPTZ:
+                case WarpType::TIME:
+                case WarpType::DECIMAL64:
                     cm.zone_maps = compute_numeric_zones(reinterpret_cast<const int64_t*>(rc.data.data()), vptr, res.num_rows, row_group_size, false, cm.is_sorted, cm.is_unique);
                     break;
+                case WarpType::DECIMAL128: {
+                    int64_t n_rg = (res.num_rows > 0) ? ((res.num_rows + row_group_size - 1) / row_group_size) : 0;
+                    cm.zone_maps.resize(static_cast<size_t>(n_rg));
+                    const auto* d128 = reinterpret_cast<const __int128*>(rc.data.data());
+                    bool sorted = (vptr == nullptr);
+                    for (int64_t g = 0; g < n_rg; ++g) {
+                        int64_t lo = g * row_group_size;
+                        int64_t hi = std::min(res.num_rows, lo + row_group_size);
+                        ZoneMap zm;
+                        for (int64_t i = lo; i < hi; ++i) {
+                            if (vptr && vptr[i] == 0) { ++zm.null_count; sorted = false; continue; }
+                            if (sorted && i > 0 && d128[i] < d128[i - 1]) sorted = false;
+                        }
+                        cm.zone_maps[static_cast<size_t>(g)] = zm;
+                    }
+                    cm.is_sorted = sorted;
+                    break;
+                }
                 case WarpType::FLOAT32:
                     cm.zone_maps = compute_numeric_zones(reinterpret_cast<const float*>(rc.data.data()), vptr, res.num_rows, row_group_size, true, cm.is_sorted, cm.is_unique);
                     break;
@@ -704,7 +734,9 @@ std::shared_ptr<TableMeta> write_result_as_table(
                         }
                     } else if (rc.dtype == WarpType::INT32 || rc.dtype == WarpType::DATE32) {
                         wrote_compressed = try_write_for_int(reinterpret_cast<const int32_t*>(rc.data.data()), vptr, res.num_rows, gmin_i, gmax_i, cm.has_nulls, full_data_path, cm);
-                    } else if (rc.dtype == WarpType::INT64) {
+                    } else if (rc.dtype == WarpType::INT64 || rc.dtype == WarpType::TIMESTAMP ||
+                               rc.dtype == WarpType::TIMESTAMPTZ || rc.dtype == WarpType::TIME ||
+                               rc.dtype == WarpType::DECIMAL64) {
                         wrote_compressed = try_write_for_int(reinterpret_cast<const int64_t*>(rc.data.data()), vptr, res.num_rows, gmin_i, gmax_i, cm.has_nulls, full_data_path, cm);
                     } else if (rc.dtype == WarpType::BOOL && !cm.has_nulls && gmin_i == gmax_i) {
                         cm.phys_encoding = PhysEncoding::CONSTANT;
@@ -739,6 +771,8 @@ std::shared_ptr<TableMeta> write_result_as_table(
             meta_json << ",\"phys_base_d\":" << bd;
         }
         meta_json << ",\"phys_scale\":" << cm.phys_scale
+                  << ",\"decimal_precision\":" << cm.decimal_precision
+                  << ",\"decimal_scale\":" << cm.decimal_scale
                   << ",\"is_sorted\":" << (cm.is_sorted ? "true" : "false")
                   << ",\"is_unique\":" << (cm.is_unique ? "true" : "false")
                   << ",\"data_file\":" << json_escape(cm.data_file)

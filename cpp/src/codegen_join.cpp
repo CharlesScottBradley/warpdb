@@ -1,0 +1,2481 @@
+#include "warpdb/codegen_internal.hpp"
+
+namespace warpdb::codegen_detail {
+
+bool Codegen::is_dense_asof(const JoinStep& js, int64_t& alo, int64_t& ahi) {
+    if (js.build_keys.size() != 1 || !is_integer(js.key_types[0]) || js.build_keys[0]->kind != ExprIR::Kind::ColRef) return false;
+    const auto& bcm = js.build_table->columns[static_cast<size_t>(js.build_keys[0]->col_index)];
+    bool any = false;
+    for (const auto& z : bcm.zone_maps) {
+        if (z.has_bounds && !z.is_float) {
+            if (!any) { alo = z.min_i; ahi = z.max_i; any = true; }
+            else { if (z.min_i < alo) alo = z.min_i; if (z.max_i > ahi) ahi = z.max_i; }
+        }
+    }
+    return any && ahi >= alo && (ahi - alo + 1) <= 262144;
+}
+
+bool Codegen::is_inverted_semi() const {
+    if (p_.joins.size() != 1 || p_.has_windows || p_.post_join_filter || !p_.probe_filter) return false;
+    const auto& j0 = p_.joins[0];
+    return j0.join_type == "SEMI" && !j0.post_filter && !j0.perfect_join_range.has_value()
+        && j0.build_table && p_.probe_table
+        && p_.probe_table->num_rows >= 65536
+        && j0.build_table->num_rows > p_.probe_table->num_rows * 2;
+}
+
+bool Codegen::is_parallel_join_build(const JoinStep& js) const {
+    return !js.perfect_join_range.has_value()
+        && js.join_type != "CROSS"
+        && js.join_type != "ASOF"
+        && js.join_type != "LEFT_ASOF"
+        && js.build_table
+        && js.build_table->num_rows >= 65536;
+}
+
+bool Codegen::join_handled_by_witness(size_t j) const {
+    if (!p_.witness.enabled) return false;
+    if (static_cast<int32_t>(j) >= p_.witness.first_witness_join) return true;
+    for (int32_t cj : p_.witness.count_inner_joins) {
+        if (cj == static_cast<int32_t>(j)) return true;
+    }
+    return false;
+}
+
+std::vector<int32_t> Codegen::witness_active_inners() const {
+    std::vector<int32_t> out;
+    if (!p_.witness.enabled) return out;
+    for (int32_t j = 0; j < p_.witness.first_witness_join; ++j) {
+        if (!join_handled_by_witness(static_cast<size_t>(j))) out.push_back(j);
+    }
+    return out;
+}
+
+int32_t Codegen::prefetch_target_join() const {
+    if (p_.joins.empty() || p_.witness.enabled || is_inverted_semi() || !probe_stream_lz4_cols_.empty()) return -1;
+    size_t limit = has_late_build_inverted() ? (p_.joins.size() - 1) : p_.joins.size();
+    for (size_t j = 0; j < limit; ++j) {
+        const auto& js = p_.joins[j];
+        if (is_parallel_join_build(js) && (js.join_type == "INNER" || js.join_type == "SEMI") && js.use_bloom_filter) {
+            return static_cast<int32_t>(j);
+        }
+        if (js.join_type == "INNER" && is_unique_pj(js)) {
+            continue;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+bool Codegen::can_use_prefetch_batch_probe() const {
+    return prefetch_target_join() >= 0;
+}
+
+bool Codegen::unique_pj_uses_bits(const JoinStep& js) const {
+    if (!is_unique_pj(js)) return false;
+    uint64_t jspan = static_cast<uint64_t>(js.perfect_join_range->second - js.perfect_join_range->first + 1);
+    return jspan > 4096ULL;
+}
+
+bool Codegen::is_semi_anti_dedup(const JoinStep& js) const {
+    if (is_inverted_semi()) return false;
+    return (js.join_type == "SEMI" || js.join_type == "ANTI") && !js.post_filter;
+}
+
+bool Codegen::is_bitset_only_pj(const JoinStep& js) const {
+    return js.perfect_join_range.has_value() && is_semi_anti_dedup(js);
+}
+
+bool Codegen::is_unique_pj(const JoinStep& js) const {
+    if (!js.perfect_join_range.has_value() || is_semi_anti_dedup(js)) return false;
+    if (js.build_keys.size() != 1 || js.build_keys[0]->kind != ExprIR::Kind::ColRef || !js.build_table) return false;
+    int32_t ci = js.build_keys[0]->col_index;
+    return ci >= 0 && static_cast<size_t>(ci) < js.build_table->columns.size() && js.build_table->columns[static_cast<size_t>(ci)].is_unique;
+}
+
+bool Codegen::is_identity_pj(const JoinStep& js) const {
+    if (!is_unique_pj(js) || !js.build_table || js.build_table->is_virtual || !js.perfect_join_range.has_value()) return false;
+    if (js.build_table->row_group_size <= 0 || (js.build_table->row_group_size % 64LL) != 0LL) return false;
+    int32_t ci = js.build_keys[0]->col_index;
+    const auto& cm = js.build_table->columns[static_cast<size_t>(ci)];
+    if (!cm.is_sorted || !cm.is_unique || cm.has_nulls || !is_integer(cm.dtype)) return false;
+    uint64_t jspan = static_cast<uint64_t>(js.perfect_join_range->second - js.perfect_join_range->first + 1);
+    return jspan == static_cast<uint64_t>(js.build_table->num_rows);
+}
+
+bool Codegen::is_unfiltered_identity_pj(const JoinStep& js) const {
+    return is_identity_pj(js) && !js.build_filter && js.build_semi_checks.empty();
+}
+
+void Codegen::emit_witness_structs() {
+    if (!p_.witness.enabled) return;
+    auto active_in = witness_active_inners();
+    size_t nc = p_.witness.count_inner_joins.size();
+    size_t nw = p_.witness.checks.size();
+    out_ << "struct WitnessCandRow {\n"
+         << "    int64_t ckey = 0;\n";
+    for (size_t w = 0; w < nw; ++w) {
+        out_ << "    int64_t pv_" << w << " = 0;\n";
+    }
+    out_ << "    int32_t r0 = 0;\n";
+    for (int32_t ij : active_in) {
+        out_ << "    int32_t r_" << (ij + 1) << " = -1;\n";
+    }
+    out_ << "};\n"
+         << "struct WitnessCandMap {\n"
+         << "    static constexpr size_t kParts = 64;\n"
+         << "    struct Entry {\n"
+         << "        uint64_t hash = 0;\n"
+         << "        int64_t key = 0;\n";
+    for (size_t ci = 0; ci < nc; ++ci) {
+        out_ << "        std::atomic<uint32_t> icnt_" << ci << "{0};\n";
+    }
+    for (size_t w = 0; w < nw; ++w) {
+        out_ << "        std::atomic<int64_t> wmin_" << w << "{INT64_MAX};\n"
+             << "        std::atomic<int64_t> wmax_" << w << "{INT64_MIN};\n"
+             << "        std::atomic<uint32_t> wseen_" << w << "{0};\n";
+    }
+    out_ << "    };\n"
+         << "    struct Part {\n"
+         << "        Entry* entries = nullptr;\n"
+         << "        size_t mask = 0, bloom_mask = 0;\n"
+         << "        std::vector<uint64_t> bloom;\n"
+         << "        ~Part() { delete[] entries; }\n"
+         << "        void init(size_t est) {\n"
+         << "            delete[] entries; entries = nullptr;\n"
+         << "            if (est == 0) { entries = new Entry[1](); mask = 0; bloom.assign(1, 0ULL); bloom_mask = 0; return; }\n"
+         << "            size_t cap = 64; while (cap < est * 2 + 64) cap <<= 1;\n"
+         << "            entries = new Entry[cap](); mask = cap - 1;\n"
+         << "            size_t bw = 64; while (bw * 64 < est * 12 + 1024) bw <<= 1;\n"
+         << "            bloom.assign(bw, 0ULL); bloom_mask = bw - 1;\n"
+         << "        }\n"
+         << "        inline void insert_key(int64_t k, uint64_t h) {\n"
+         << "            uint64_t w = (h >> 16) & bloom_mask; uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63));\n"
+         << "            bloom[w] |= m;\n"
+         << "            size_t idx = h & mask;\n"
+         << "            while (true) {\n"
+         << "                if (!entries[idx].hash) { entries[idx].hash = h; entries[idx].key = k; return; }\n"
+         << "                if (entries[idx].hash == h && entries[idx].key == k) return;\n"
+         << "                idx = (idx + 1) & mask;\n"
+         << "            }\n"
+         << "        }\n"
+         << "        inline int bloom_may(uint64_t h) const {\n"
+         << "            uint64_t w = (h >> 16) & bloom_mask; uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63));\n"
+         << "            return ((bloom[w] & m) == m) ? 1 : 0;\n"
+         << "        }\n"
+         << "        inline Entry* find_no_bloom(int64_t k, uint64_t h) const {\n"
+         << "            size_t idx = h & mask;\n"
+         << "            while (entries[idx].hash) {\n"
+         << "                if (entries[idx].hash == h && entries[idx].key == k) return &entries[idx];\n"
+         << "                idx = (idx + 1) & mask;\n"
+         << "            }\n"
+         << "            return nullptr;\n"
+         << "        }\n"
+         << "    };\n"
+         << "    Part parts[kParts];\n"
+         << "    static inline void atomic_min(std::atomic<int64_t>& a, int64_t v) {\n"
+         << "        int64_t c = a.load(std::memory_order_relaxed);\n"
+         << "        while (v < c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}\n"
+         << "    }\n"
+         << "    static inline void atomic_max(std::atomic<int64_t>& a, int64_t v) {\n"
+         << "        int64_t c = a.load(std::memory_order_relaxed);\n"
+         << "        while (v > c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}\n"
+         << "    }\n"
+         << "};\n\n";
+}
+
+std::vector<int32_t> Codegen::late_payload_slots() const {
+    std::vector<int32_t> out;
+    if (!has_late_build_inverted()) return out;
+    size_t lj = p_.joins.size() - 1;
+    const auto& ljs = p_.joins[lj];
+    std::set<int32_t> used;
+    auto scan = [&](auto&& self, const ExprIRPtr& e) -> void {
+        if (!e) return;
+        if (e->kind == ExprIR::Kind::ColRef) {
+            if (e->table_slot >= 0 && e->table_slot <= static_cast<int32_t>(lj)) used.insert(e->table_slot);
+            return;
+        }
+        self(self, e->left);
+        self(self, e->right);
+        for (const auto& a : e->args) self(self, a);
+        for (const auto& w : e->whens) { self(self, w.first); self(self, w.second); }
+    };
+    scan(scan, ljs.post_filter);
+    scan(scan, p_.post_join_filter);
+    for (const auto& gk : p_.group_keys) scan(scan, std::get<1>(gk));
+    for (const auto& ag : p_.aggregates) scan(scan, ag.arg);
+    for (const auto& oc : p_.outputs) scan(scan, oc.expr);
+    for (int32_t fds : p_.fd_tracked_slots) {
+        if (fds >= 0 && fds <= static_cast<int32_t>(lj)) used.insert(fds);
+    }
+    out.assign(used.begin(), used.end());
+    return out;
+}
+
+void Codegen::emit_late_build_structs() {
+    if (!has_late_build_inverted()) return;
+    size_t lj = p_.joins.size() - 1;
+    std::string ktype = cpp_type_name(p_.joins[lj].key_types[0]);
+    auto pslots = late_payload_slots();
+    out_ << "struct LateProbeTuple {\n"
+         << "    " << ktype << " jkey = 0;\n";
+    for (int32_t s : pslots) {
+        if (s == 0) out_ << "    int32_t r0 = 0;\n";
+        else out_ << "    int32_t r_" << s << " = -1;\n";
+    }
+    out_ << "};\n"
+         << "struct LateProbeHashTable {\n"
+         << "    static constexpr size_t kJParts = 64;\n"
+         << "    struct Bucket { " << ktype << " key = 0; int32_t head = -1; };\n"
+         << "    struct Part {\n"
+         << "        std::vector<Bucket> buckets;\n"
+         << "        std::vector<LateProbeTuple> tuples;\n"
+         << "        std::vector<int32_t> next_node;\n"
+         << "        std::vector<uint64_t> bloom;\n"
+         << "        size_t mask = 0, bloom_mask = 0;\n"
+         << "        void init(size_t est_rows) {\n"
+         << "            if (est_rows == 0) { buckets.resize(1); mask = 0; bloom.assign(1, 0ULL); bloom_mask = 0; return; }\n"
+         << "            size_t cap = 64; while (cap < est_rows + (est_rows >> 1) + 64) cap <<= 1;\n"
+         << "            buckets.resize(cap); mask = cap - 1; tuples.reserve(est_rows); next_node.reserve(est_rows);\n"
+         << "            size_t bw = 64; while (bw * 64 < est_rows * 12 + 1024) bw <<= 1;\n"
+         << "            bloom.assign(bw, 0ULL); bloom_mask = bw - 1;\n"
+         << "        }\n"
+         << "        inline void insert(const LateProbeTuple& t, uint64_t h) {\n"
+         << "            uint64_t w = (h >> 16) & bloom_mask; uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63));\n"
+         << "            bloom[w] |= m;\n"
+         << "            size_t idx = h & mask;\n"
+         << "            while (true) {\n"
+         << "                if (buckets[idx].head < 0) {\n"
+         << "                    int32_t node = static_cast<int32_t>(tuples.size());\n"
+         << "                    tuples.push_back(t); next_node.push_back(-1);\n"
+         << "                    buckets[idx].key = t.jkey; buckets[idx].head = node;\n"
+         << "                    return;\n"
+         << "                }\n"
+         << "                if (buckets[idx].key == t.jkey) {\n"
+         << "                    int32_t node = static_cast<int32_t>(tuples.size());\n"
+         << "                    tuples.push_back(t); next_node.push_back(buckets[idx].head);\n"
+         << "                    buckets[idx].head = node;\n"
+         << "                    return;\n"
+         << "                }\n"
+         << "                idx = (idx + 1) & mask;\n"
+         << "            }\n"
+         << "        }\n"
+         << "        inline int bloom_may_contain(uint64_t h) const {\n"
+         << "            uint64_t w = (h >> 16) & bloom_mask; uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63));\n"
+         << "            return ((bloom[w] & m) == m) ? 1 : 0;\n"
+         << "        }\n"
+         << "        inline int32_t find_head_no_bloom(" << ktype << " k, uint64_t h) const {\n"
+         << "            size_t idx = h & mask;\n"
+         << "            while (buckets[idx].head >= 0) {\n"
+         << "                if (buckets[idx].key == k) return buckets[idx].head;\n"
+         << "                idx = (idx + 1) & mask;\n"
+         << "            }\n"
+         << "            return -1;\n"
+         << "        }\n"
+         << "    };\n"
+         << "    Part parts[kJParts];\n"
+         << "};\n\n";
+}
+
+void Codegen::emit_join_structs() {
+    emit_witness_structs();
+    emit_late_build_structs();
+    for (size_t j = 0; j < p_.joins.size(); ++j) {
+        if (join_handled_by_witness(j)) continue;
+        const auto& js = p_.joins[j];
+        if (js.late_build_inverted) continue;
+        std::string jid = std::to_string(j);
+        if (js.join_type == "CROSS") continue;
+
+        if (js.join_type == "ASOF" || js.join_type == "LEFT_ASOF") {
+            std::string asof_ct = cpp_type_name(js.asof_type);
+            out_ << "struct AsofEntry_" << jid << " { " << asof_ct << " ts; int32_t row_id; };\n";
+            int64_t alo = 0, ahi = 0;
+            bool dense_asof = is_dense_asof(js, alo, ahi);
+            if (!js.key_types.empty() && !dense_asof) {
+                out_ << "struct JoinKey_" << jid << " {\n";
+                for (size_t ki = 0; ki < js.key_types.size(); ++ki) {
+                    out_ << "    " << cpp_type_name(js.key_types[ki]) << " k" << ki << "{};\n";
+                }
+                out_ << "    bool operator==(const JoinKey_" << jid << "& o) const { return ";
+                for (size_t ki = 0; ki < js.key_types.size(); ++ki) {
+                    if (ki) out_ << " && ";
+                    out_ << eq_expr("k" + std::to_string(ki), "o.k" + std::to_string(ki), js.key_types[ki]);
+                }
+                out_ << "; }\n};\n";
+                out_ << "static inline uint64_t hash_join_key_" << jid << "(const JoinKey_" << jid << "& g) {\n    uint64_t h = 0x9e3779b97f4a7c15ULL;\n";
+                for (size_t ki = 0; ki < js.key_types.size(); ++ki) emit_hash_field(out_, "g.k" + std::to_string(ki), js.key_types[ki], jid + "_" + std::to_string(ki));
+                out_ << "    return h ? h : 1ULL;\n}\n";
+            }
+            if (dense_asof) {
+                out_ << "static constexpr int64_t kAsofLo_" << jid << " = " << alo << "LL;\n";
+                out_ << "static constexpr uint64_t kAsofSpan_" << jid << " = " << (ahi - alo + 1) << "ULL;\n";
+                out_ << "struct AsofTable_" << jid << " {\n"
+                     << "    static constexpr bool kDense = true;\n"
+                     << "    std::vector<uint32_t> offsets;\n"
+                     << "    std::vector<AsofEntry_" << jid << "> entries;\n"
+                     << "    void finalize(unsigned nthreads) {\n"
+                     << "        std::atomic<size_t> next_b{0};\n"
+                     << "        auto sw = [&](unsigned) {\n"
+                     << "            for (;;) {\n"
+                     << "                size_t b = next_b.fetch_add(1, std::memory_order_relaxed);\n"
+                     << "                if (b >= kAsofSpan_" << jid << ") break;\n"
+                     << "                uint32_t lo = offsets[b], hi = offsets[b + 1];\n"
+                     << "                if (hi - lo > 1) {\n"
+                     << "                    auto* p0 = entries.data() + lo;\n"
+                     << "                    auto* p1 = entries.data() + hi;\n"
+                     << "                    auto cmp = [](const AsofEntry_" << jid << "& a, const AsofEntry_" << jid << "& b){ return a.ts < b.ts; };\n"
+                     << "                    if (!std::is_sorted(p0, p1, cmp)) std::sort(p0, p1, cmp);\n"
+                     << "                }\n"
+                     << "            }\n"
+                     << "        };\n"
+                     << "        warp_parallel(nthreads, sw);\n"
+                     << "    }\n"
+                     << "    inline int32_t find_match(int64_t key, " << asof_ct << " pts) const {\n"
+                     << "        uint64_t u = static_cast<uint64_t>(key - kAsofLo_" << jid << ");\n"
+                     << "        if (u >= kAsofSpan_" << jid << ") return -1;\n"
+                     << "        uint32_t lo = offsets[u], hi = offsets[u + 1];\n"
+                     << "        if (lo == hi) return -1;\n"
+                     << "        return bsearch_slice(entries.data() + lo, hi - lo, pts);\n"
+                     << "    }\n";
+            } else if (js.key_types.empty()) {
+                out_ << "struct AsofTable_" << jid << " {\n"
+                     << "    static constexpr bool kDense = false;\n"
+                     << "    static constexpr bool kNoKey = true;\n"
+                     << "    std::vector<AsofEntry_" << jid << "> all;\n"
+                     << "    void init(size_t est) { all.reserve(est); }\n"
+                     << "    inline void insert(" << asof_ct << " ts, int32_t row_id) { all.push_back({ts, row_id}); }\n"
+                     << "    void finalize(unsigned) {\n"
+                     << "        auto cmp = [](const AsofEntry_" << jid << "& a, const AsofEntry_" << jid << "& b){ return a.ts < b.ts; };\n"
+                     << "        if (!std::is_sorted(all.begin(), all.end(), cmp)) std::sort(all.begin(), all.end(), cmp);\n"
+                     << "    }\n"
+                     << "    inline int32_t find_match(" << asof_ct << " pts) const {\n"
+                     << "        if (all.empty()) return -1;\n"
+                     << "        return bsearch_slice(all.data(), all.size(), pts);\n"
+                     << "    }\n";
+            } else {
+                out_ << "struct AsofTable_" << jid << " {\n"
+                     << "    static constexpr bool kDense = false;\n"
+                     << "    struct Slot { uint64_t hash = 0; JoinKey_" << jid << " key{}; int32_t bid = -1; };\n"
+                     << "    std::vector<Slot> slots;\n"
+                     << "    std::vector<std::vector<AsofEntry_" << jid << ">> buckets;\n"
+                     << "    size_t mask = 0, count = 0;\n"
+                     << "    void init(size_t est) { size_t c = 64; while (c < est + 64) c <<= 1; slots.resize(c); mask = c - 1; }\n"
+                     << "    __attribute__((noinline)) void grow() {\n"
+                     << "        size_t nc = slots.size() * 2; std::vector<Slot> ns(nc); size_t nm = nc - 1;\n"
+                     << "        for (auto& s : slots) { if (!s.hash) continue; size_t i = s.hash & nm; while (ns[i].hash) i = (i + 1) & nm; ns[i] = s; }\n"
+                     << "        slots.swap(ns); mask = nm;\n"
+                     << "    }\n"
+                     << "    inline void insert(const JoinKey_" << jid << "& k, uint64_t h, " << asof_ct << " ts, int32_t row_id) {\n"
+                     << "        if ((count + 1) * 10 >= slots.size() * 7) grow();\n"
+                     << "        size_t idx = h & mask;\n"
+                     << "        while (true) {\n"
+                     << "            if (!slots[idx].hash) {\n"
+                     << "                slots[idx].hash = h; slots[idx].key = k; slots[idx].bid = static_cast<int32_t>(buckets.size()); ++count;\n"
+                     << "                buckets.emplace_back(); buckets.back().push_back({ts, row_id}); return;\n"
+                     << "            }\n"
+                     << "            if (slots[idx].hash == h && slots[idx].key == k) { buckets[slots[idx].bid].push_back({ts, row_id}); return; }\n"
+                     << "            idx = (idx + 1) & mask;\n"
+                     << "        }\n"
+                     << "    }\n"
+                     << "    void finalize(unsigned nthreads) {\n"
+                     << "        std::atomic<size_t> next_b{0};\n"
+                     << "        auto sw = [&](unsigned) {\n"
+                     << "            for (;;) {\n"
+                     << "                size_t b = next_b.fetch_add(1, std::memory_order_relaxed);\n"
+                     << "                if (b >= buckets.size()) break;\n"
+                     << "                auto& v = buckets[b];\n"
+                     << "                if (v.size() > 1) {\n"
+                     << "                    auto cmp = [](const AsofEntry_" << jid << "& a, const AsofEntry_" << jid << "& b){ return a.ts < b.ts; };\n"
+                     << "                    if (!std::is_sorted(v.begin(), v.end(), cmp)) std::sort(v.begin(), v.end(), cmp);\n"
+                     << "                }\n"
+                     << "            }\n"
+                     << "        };\n"
+                     << "        warp_parallel(nthreads, sw);\n"
+                     << "    }\n"
+                     << "    inline int32_t find_match(const JoinKey_" << jid << "& k, uint64_t h, " << asof_ct << " pts) const {\n"
+                     << "        size_t idx = h & mask;\n"
+                     << "        while (slots[idx].hash) {\n"
+                     << "            if (slots[idx].hash == h && slots[idx].key == k) { const auto& v = buckets[slots[idx].bid]; return bsearch_slice(v.data(), v.size(), pts); }\n"
+                     << "            idx = (idx + 1) & mask;\n"
+                     << "        }\n"
+                     << "        return -1;\n"
+                     << "    }\n";
+            }
+            // Shared binary search helper matching DuckDB ASOF semantics:
+            //   >= : largest build_ts <= probe_ts  (upper_bound - 1)
+            //   >  : largest build_ts <  probe_ts  (lower_bound - 1)
+            //   <= : smallest build_ts >= probe_ts (lower_bound)
+            //   <  : smallest build_ts >  probe_ts (upper_bound)
+            out_ << "    static inline int32_t bsearch_slice(const AsofEntry_" << jid << "* v, size_t n, " << asof_ct << " pts) {\n"
+                 << "        size_t lo = 0, hi = n;\n";
+            if (js.asof_op == ">=" || js.asof_op == "<") {
+                // upper_bound: first index with v[m].ts > pts
+                out_ << "        while (lo < hi) { size_t m = lo + ((hi - lo) >> 1); if (v[m].ts <= pts) lo = m + 1; else hi = m; }\n";
+                if (js.asof_op == ">=") out_ << "        return (lo == 0) ? -1 : v[lo - 1].row_id;\n";
+                else out_ << "        return (lo >= n) ? -1 : v[lo].row_id;\n";
+            } else {
+                // lower_bound: first index with v[m].ts >= pts
+                out_ << "        while (lo < hi) { size_t m = lo + ((hi - lo) >> 1); if (v[m].ts < pts) lo = m + 1; else hi = m; }\n";
+                if (js.asof_op == ">") out_ << "        return (lo == 0) ? -1 : v[lo - 1].row_id;\n";
+                else out_ << "        return (lo >= n) ? -1 : v[lo].row_id;\n";
+            }
+            out_ << "    }\n};\n\n";
+            continue;
+        }
+
+        if (js.perfect_join_range.has_value()) {
+            int64_t jlo = js.perfect_join_range->first;
+            uint64_t jspan = static_cast<uint64_t>(js.perfect_join_range->second - jlo + 1);
+            out_ << "static constexpr int64_t kJoinLo_" << jid << " = " << jlo << "LL;\n";
+            out_ << "static constexpr uint64_t kJoinSpan_" << jid << " = " << jspan << "ULL;\n";
+            if (is_bitset_only_pj(js)) {
+                out_ << "struct PerfectJoinTable_" << jid << " {\n"
+                     << "    std::vector<uint64_t> bits;\n"
+                     << "    inline int bit_contains(uint64_t u) const {\n"
+                     << "        uint64_t us = (u < kJoinSpan_" << jid << ") ? u : 0ULL;\n"
+                     << "        return int(u < kJoinSpan_" << jid << ") & int((bits[us >> 6] >> (us & 63)) & 1ULL);\n"
+                     << "    }\n"
+                     << "    inline bool contains_key(int64_t key) const {\n"
+                     << "        return bit_contains(static_cast<uint64_t>(key - kJoinLo_" << jid << ")) != 0;\n"
+                     << "    }\n"
+                     << "};\n\n";
+            } else if (is_unfiltered_identity_pj(js)) {
+                out_ << "struct PerfectJoinTable_" << jid << " {\n"
+                     << "    inline int bit_contains(uint64_t u) const { return (u < kJoinSpan_" << jid << ") ? 1 : 0; }\n"
+                     << "    inline int32_t find_row(uint64_t u) const { return (u < kJoinSpan_" << jid << ") ? static_cast<int32_t>(u) : -1; }\n"
+                     << "    inline bool contains_key(int64_t key) const { return bit_contains(static_cast<uint64_t>(key - kJoinLo_" << jid << ")) != 0; }\n"
+                     << "};\n\n";
+            } else if (is_identity_pj(js)) {
+                out_ << "struct PerfectJoinTable_" << jid << " {\n"
+                     << "    std::vector<uint64_t> bits;\n"
+                     << "    inline int bit_contains(uint64_t u) const {\n"
+                     << "        uint64_t us = (u < kJoinSpan_" << jid << ") ? u : 0ULL;\n"
+                     << "        return int(u < kJoinSpan_" << jid << ") & int((bits[us >> 6] >> (us & 63)) & 1ULL);\n"
+                     << "    }\n"
+                     << "    inline int32_t find_row(uint64_t u) const {\n"
+                     << "        return bit_contains(u) ? static_cast<int32_t>(u) : -1;\n"
+                     << "    }\n"
+                     << "    inline bool contains_key(int64_t key) const {\n"
+                     << "        return bit_contains(static_cast<uint64_t>(key - kJoinLo_" << jid << ")) != 0;\n"
+                     << "    }\n"
+                     << "};\n\n";
+            } else if (is_unique_pj(js)) {
+                bool ubits = unique_pj_uses_bits(js);
+                out_ << "struct PerfectJoinTable_" << jid << " {\n";
+                if (ubits) out_ << "    std::vector<uint64_t> bits;\n";
+                out_ << "    std::vector<int32_t> row_id;\n"
+                     << "    inline int bit_contains(uint64_t u) const {\n";
+                if (ubits) {
+                    out_ << "        uint64_t us = (u < kJoinSpan_" << jid << ") ? u : 0ULL;\n"
+                         << "        return int(u < kJoinSpan_" << jid << ") & int((bits[us >> 6] >> (us & 63)) & 1ULL);\n";
+                } else {
+                    out_ << "        return (u < kJoinSpan_" << jid << " && row_id[u] >= 0) ? 1 : 0;\n";
+                }
+                out_ << "    }\n"
+                     << "    inline int32_t find_row(uint64_t u) const {\n";
+                if (ubits) {
+                    out_ << "        if (!bit_contains(u)) return -1;\n"
+                         << "        return row_id[u];\n";
+                } else {
+                    out_ << "        return (u < kJoinSpan_" << jid << ") ? row_id[u] : -1;\n";
+                }
+                out_ << "    }\n"
+                     << "    inline bool contains_key(int64_t key) const {\n"
+                     << "        return bit_contains(static_cast<uint64_t>(key - kJoinLo_" << jid << ")) != 0;\n"
+                     << "    }\n"
+                     << "};\n\n";
+            } else {
+                out_ << "struct PerfectJoinTable_" << jid << " {\n"
+                     << "    std::vector<uint64_t> bits;\n"
+                     << "    std::vector<uint32_t> offsets;\n"
+                     << "    std::vector<int32_t> row_ids;\n"
+                     << "    inline int bit_contains(uint64_t u) const {\n"
+                     << "        uint64_t us = (u < kJoinSpan_" << jid << ") ? u : 0ULL;\n"
+                     << "        return int(u < kJoinSpan_" << jid << ") & int((bits[us >> 6] >> (us & 63)) & 1ULL);\n"
+                     << "    }\n"
+                     << "    inline bool contains_key(int64_t key) const {\n"
+                     << "        return bit_contains(static_cast<uint64_t>(key - kJoinLo_" << jid << ")) != 0;\n"
+                     << "    }\n"
+                     << "};\n\n";
+            }
+            continue;
+        }
+
+        // General Hash Join table with Bloom filter (64-partition parallel build for >= 64K build tables)
+        out_ << "struct JoinKey_" << jid << " {\n";
+        for (size_t ki = 0; ki < js.key_types.size(); ++ki) {
+            out_ << "    " << cpp_type_name(js.key_types[ki]) << " k" << ki << "{};\n";
+        }
+        out_ << "    bool operator==(const JoinKey_" << jid << "& o) const { return ";
+        for (size_t ki = 0; ki < js.key_types.size(); ++ki) {
+            if (ki) out_ << " && ";
+            out_ << eq_expr("k" + std::to_string(ki), "o.k" + std::to_string(ki), js.key_types[ki]);
+        }
+        out_ << "; }\n};\n";
+        out_ << "static inline uint64_t hash_join_key_" << jid << "(const JoinKey_" << jid << "& g) {\n    uint64_t h = 0x9e3779b97f4a7c15ULL;\n";
+        for (size_t ki = 0; ki < js.key_types.size(); ++ki) emit_hash_field(out_, "g.k" + std::to_string(ki), js.key_types[ki], jid + "_" + std::to_string(ki));
+        out_ << "    return h ? h : 1ULL;\n}\n";
+        bool dedup = is_semi_anti_dedup(js);
+        bool inv_s = (j == 0 && is_inverted_semi());
+        if (is_parallel_join_build(js) || inv_s) {
+            out_ << "struct JoinBuildTable_" << jid << " {\n"
+                 << "    static constexpr size_t kJParts = 64;\n"
+                 << "    struct Bucket { uint64_t hash = 0; JoinKey_" << jid << " key{}; int32_t head = -1; };\n"
+                 << "    struct Part {\n"
+                 << "        std::vector<Bucket> buckets; std::vector<int32_t> row_ids; std::vector<int32_t> next_node; std::vector<uint64_t> bloom;\n";
+            if (inv_s) out_ << "        std::atomic<uint8_t>* matched = nullptr;\n        ~Part() { delete[] matched; }\n";
+            out_ << "        size_t mask = 0, bloom_mask = 0; uint64_t use_bloom = 0;\n"
+                 << "        void init(size_t est_rows, bool enable_bloom) {\n"
+                 << "            use_bloom = enable_bloom ? 1ULL : 0ULL;\n";
+            if (inv_s) out_ << "            delete[] matched; matched = est_rows ? new std::atomic<uint8_t>[est_rows]() : nullptr;\n";
+            out_ << "            if (est_rows == 0) { buckets.resize(1); mask = 0; if (enable_bloom) { bloom.assign(1, 0ULL); bloom_mask = 0; } return; }\n"
+                 << "            size_t cap = 64; while (cap < est_rows + (est_rows >> 1) + 64) cap <<= 1;\n"
+                 << "            buckets.resize(cap); mask = cap - 1; row_ids.reserve(est_rows); next_node.reserve(est_rows);\n"
+                 << "            if (enable_bloom) { size_t bw = 64; while (bw * 64 < est_rows * 12 + 1024) bw <<= 1; bloom.assign(bw, 0ULL); bloom_mask = bw - 1; }\n"
+                 << "        }\n"
+                 << "        inline void insert(const JoinKey_" << jid << "& k, uint64_t h, int32_t row_id) {\n"
+                 << "            if (use_bloom) { uint64_t w = (h >> 16) & bloom_mask; uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63)); bloom[w] |= m; }\n"
+                 << "            size_t idx = h & mask;\n"
+                 << "            while (true) {\n"
+                 << "                if (!buckets[idx].hash) {\n"
+                 << "                    int32_t node = static_cast<int32_t>(row_ids.size()); row_ids.push_back(row_id); next_node.push_back(-1);\n"
+                 << "                    buckets[idx].hash = h; buckets[idx].key = k; buckets[idx].head = node; return;\n"
+                 << "                }\n"
+                 << "                if (buckets[idx].hash == h && buckets[idx].key == k) {\n"
+                 << (dedup ? "                    return;\n"
+                           : "                    int32_t node = static_cast<int32_t>(row_ids.size()); row_ids.push_back(row_id); next_node.push_back(buckets[idx].head); buckets[idx].head = node; return;\n")
+                 << "                }\n"
+                 << "                idx = (idx + 1) & mask;\n"
+                 << "            }\n"
+                 << "        }\n"
+                 << "        inline int bloom_may_contain(uint64_t h) const {\n"
+                 << "            if (!use_bloom) return 1;\n"
+                 << "            uint64_t w = (h >> 16) & bloom_mask; uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63));\n"
+                 << "            return ((bloom[w] & m) == m) ? 1 : 0;\n"
+                 << "        }\n"
+                 << "        inline int32_t find_head_no_bloom(const JoinKey_" << jid << "& k, uint64_t h) const {\n"
+                 << "            size_t idx = h & mask;\n"
+                 << "            while (buckets[idx].hash) { if (buckets[idx].hash == h && buckets[idx].key == k) return buckets[idx].head; idx = (idx + 1) & mask; }\n"
+                 << "            return -1;\n"
+                 << "        }\n"
+                 << "        inline int32_t find_head(const JoinKey_" << jid << "& k, uint64_t h) const {\n"
+                 << "            if (!bloom_may_contain(h)) return -1;\n"
+                 << "            return find_head_no_bloom(k, h);\n"
+                 << "        }\n";
+            if (inv_s) {
+                out_ << "        inline void mark_all(const JoinKey_" << jid << "& k, uint64_t h) const {\n"
+                     << "            if (!bloom_may_contain(h)) return;\n"
+                     << "            int32_t c = find_head_no_bloom(k, h);\n"
+                     << "            while (c >= 0) {\n"
+                     << "                if (!matched[static_cast<size_t>(c)].load(std::memory_order_relaxed)) matched[static_cast<size_t>(c)].store(1, std::memory_order_relaxed);\n"
+                     << "                c = next_node[static_cast<size_t>(c)];\n"
+                     << "            }\n"
+                     << "        }\n";
+            }
+            out_ << "    };\n"
+                 << "    Part parts[kJParts];\n"
+                 << "};\n\n";
+        } else {
+            out_ << "struct JoinBuildTable_" << jid << " {\n"
+                 << "    struct Bucket { uint64_t hash = 0; JoinKey_" << jid << " key{}; int32_t head = -1; };\n"
+                 << "    std::vector<Bucket> buckets; std::vector<int32_t> row_ids; std::vector<int32_t> next_node; std::vector<uint64_t> bloom;\n"
+                 << "    size_t mask = 0, bloom_mask = 0; uint64_t use_bloom = 0;\n"
+                 << "    void init(size_t est_rows, bool enable_bloom) {\n"
+                 << "        size_t cap = 64; while (cap < est_rows * 2 + 64) cap <<= 1;\n"
+                 << "        buckets.resize(cap); mask = cap - 1; row_ids.reserve(est_rows); next_node.reserve(est_rows); use_bloom = enable_bloom ? 1ULL : 0ULL;\n"
+                 << "        if (enable_bloom) { size_t bw = 64; while (bw * 64 < est_rows * 12 + 1024) bw <<= 1; bloom.assign(bw, 0ULL); bloom_mask = bw - 1; }\n"
+                 << "    }\n"
+                 << "    inline void insert(const JoinKey_" << jid << "& k, uint64_t h, int32_t row_id) {\n"
+                 << "        if (use_bloom) { uint64_t w = (h >> 16) & bloom_mask; uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63)); bloom[w] |= m; }\n"
+                 << "        size_t idx = h & mask;\n"
+                 << "        while (true) {\n"
+                 << "            if (!buckets[idx].hash) { int32_t node = static_cast<int32_t>(row_ids.size()); row_ids.push_back(row_id); next_node.push_back(-1); buckets[idx].hash = h; buckets[idx].key = k; buckets[idx].head = node; return; }\n"
+                 << "            if (buckets[idx].hash == h && buckets[idx].key == k) {\n"
+                 << (dedup ? "                return;\n"
+                           : "                int32_t node = static_cast<int32_t>(row_ids.size()); row_ids.push_back(row_id); next_node.push_back(buckets[idx].head); buckets[idx].head = node; return;\n")
+                 << "            }\n"
+                 << "            idx = (idx + 1) & mask;\n"
+                 << "        }\n"
+                 << "    }\n"
+                 << "    inline int bloom_may_contain(uint64_t h) const {\n"
+                 << "        if (!use_bloom) return 1;\n"
+                 << "        uint64_t w = (h >> 16) & bloom_mask; uint64_t m = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63));\n"
+                 << "        return ((bloom[w] & m) == m) ? 1 : 0;\n"
+                 << "    }\n"
+                 << "    inline int32_t find_head_no_bloom(const JoinKey_" << jid << "& k, uint64_t h) const {\n"
+                 << "        size_t idx = h & mask;\n"
+                 << "        while (buckets[idx].hash) { if (buckets[idx].hash == h && buckets[idx].key == k) return buckets[idx].head; idx = (idx + 1) & mask; }\n"
+                 << "        return -1;\n"
+                 << "    }\n"
+                 << "    inline int32_t find_head(const JoinKey_" << jid << "& k, uint64_t h) const {\n"
+                 << "        if (!bloom_may_contain(h)) return -1;\n"
+                 << "        return find_head_no_bloom(k, h);\n"
+                 << "    }\n"
+                 << "};\n\n";
+        }
+    }
+}
+
+void Codegen::emit_build_semi_checks(const JoinStep& js, int32_t slot, const std::string& ind) {
+    for (size_t bi = 0; bi < js.build_semi_checks.size(); ++bi) {
+        const auto& bsc = js.build_semi_checks[bi];
+        int32_t tj = bsc.target_join_idx;
+        const auto& tjs = p_.joins[static_cast<size_t>(tj)];
+        std::string tjid = std::to_string(tj);
+        if (tjs.perfect_join_range.has_value()) {
+            std::vector<std::string> ks;
+            auto [kv, kok] = emit_expr(bsc.keys[0], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+            for (const auto& s : ks) out_ << ind << s << "\n";
+            if (kok != "true") out_ << ind << "if (!(" << kok << ")) continue;\n";
+            out_ << ind << "if (!jht_" << tjid << ".contains_key(static_cast<int64_t>(" << kv << "))) continue;\n";
+        } else {
+            std::string bkv = "_bsk_" + std::to_string(slot) + "_" + std::to_string(bi);
+            out_ << ind << "JoinKey_" << tjid << " " << bkv << "{};\n";
+            std::vector<std::string> ks, kgs;
+            for (size_t ki = 0; ki < bsc.keys.size(); ++ki) {
+                auto [kv, kok] = emit_expr(bsc.keys[ki], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                if (kok != "true") kgs.push_back("(" + kok + ")");
+                std::string cv = (tjs.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(tjs.key_types[ki])) + ">(" + kv + ")");
+                ks.push_back(bkv + ".k" + std::to_string(ki) + " = " + cv + ";");
+            }
+            for (const auto& s : ks) out_ << ind << s << "\n";
+            if (!kgs.empty()) {
+                out_ << ind << "if (!(";
+                for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
+                out_ << ")) continue;\n";
+            }
+            std::string bhv = "_bsh_" + std::to_string(slot) + "_" + std::to_string(bi);
+            out_ << ind << "uint64_t " << bhv << " = hash_join_key_" << tjid << "(" << bkv << ");\n";
+            if (is_parallel_join_build(tjs)) {
+                out_ << ind << "if (jht_" << tjid << ".parts[" << bhv << " >> 58].find_head(" << bkv << ", " << bhv << ") < 0) continue;\n";
+            } else {
+                out_ << ind << "if (jht_" << tjid << ".find_head(" << bkv << ", " << bhv << ") < 0) continue;\n";
+            }
+        }
+    }
+}
+
+void Codegen::emit_join_builds() {
+    if (is_inverted_semi()) {
+        const auto& js = p_.joins[0];
+        out_ << "    std::vector<int32_t> semi_matched_rows;\n"
+             << "    {\n"
+             << "        JoinBuildTable_0 jht_0;\n"
+             << "        struct SemiTmp { uint64_t h; JoinKey_0 k; int32_t row_id; };\n"
+             << "        unsigned bt = (nthreads > 1) ? nthreads : 1U;\n"
+             << "        std::vector<std::vector<SemiTmp>> t_parts(static_cast<size_t>(bt) * 64ULL);\n"
+             << "        auto p1 = [&](unsigned tid) {\n"
+             << "            int64_t rlo = (t_rows[0] * tid) / bt;\n"
+             << "            int64_t rhi = (t_rows[0] * (tid + 1)) / bt;\n"
+             << "            auto* lp = t_parts.data() + static_cast<size_t>(tid) * 64ULL;\n"
+             << "            size_t est = std::min<size_t>(2048ULL, static_cast<size_t>((rhi - rlo) / 128 + 16));\n"
+             << "            for (size_t p = 0; p < 64ULL; ++p) lp[p].reserve(est);\n"
+             << "            for (int64_t i = rlo; i < rhi; ++i) {\n";
+        {
+            std::vector<std::string> pf;
+            auto [pv, pok] = emit_expr(p_.probe_filter, pf, "i", "st", "gk", "wr", nullptr, is_branchless_safe(p_.probe_filter));
+            for (const auto& s : pf) out_ << "                " << s << "\n";
+            out_ << "                if (!((" << pok << ") && ((" << pv << ") != 0))) continue;\n";
+        }
+        out_ << "                JoinKey_0 jk{};\n";
+        {
+            std::vector<std::string> ks, kgs;
+            for (size_t ki = 0; ki < js.probe_keys.size(); ++ki) {
+                auto [kv, kok] = emit_expr(js.probe_keys[ki], ks, "i");
+                if (kok != "true") kgs.push_back("(" + kok + ")");
+                std::string cv = (js.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(js.key_types[ki])) + ">(" + kv + ")");
+                ks.push_back("jk.k" + std::to_string(ki) + " = " + cv + ";");
+            }
+            for (const auto& s : ks) out_ << "                " << s << "\n";
+            if (!kgs.empty()) {
+                out_ << "                if (!(";
+                for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
+                out_ << ")) continue;\n";
+            }
+        }
+        out_ << "                uint64_t h = hash_join_key_0(jk);\n"
+             << "                lp[h >> 58].push_back({h, jk, static_cast<int32_t>(i)});\n"
+             << "            }\n        };\n"
+             << "        warp_parallel(bt, p1);\n"
+             << "        std::atomic<size_t> next_p{0};\n"
+             << "        auto p2 = [&](unsigned) {\n"
+             << "            for (;;) {\n"
+             << "                size_t pid = next_p.fetch_add(1, std::memory_order_relaxed);\n"
+             << "                if (pid >= 64ULL) break;\n"
+             << "                size_t cnt = 0;\n"
+             << "                for (unsigned t = 0; t < bt; ++t) cnt += t_parts[static_cast<size_t>(t) * 64ULL + pid].size();\n"
+             << "                auto& pt = jht_0.parts[pid];\n"
+             << "                pt.init(cnt, true);\n"
+             << "                for (unsigned t = 0; t < bt; ++t) {\n"
+             << "                    auto& vec = t_parts[static_cast<size_t>(t) * 64ULL + pid];\n"
+             << "                    for (const auto& br : vec) pt.insert(br.k, br.h, br.row_id);\n"
+             << "                    std::vector<SemiTmp>().swap(vec);\n"
+             << "                }\n"
+             << "            }\n        };\n"
+             << "        warp_parallel(bt, p2);\n"
+             << "        auto p3 = [&](unsigned tid) {\n"
+             << "            int64_t rlo = (t_rows[1] * tid) / bt;\n"
+             << "            int64_t rhi = (t_rows[1] * (tid + 1)) / bt;\n"
+             << "            bool has_pk = false; JoinKey_0 prev_k{};\n"
+             << "            for (int64_t r_blk = rlo; r_blk < rhi; r_blk += 16) {\n"
+             << "                int64_t r_end = (r_blk + 16 < rhi) ? (r_blk + 16) : rhi;\n"
+             << "                JoinKey_0 _bk[16]; uint64_t _bh[16]; int _bn = 0;\n"
+             << "                for (int64_t r_row = r_blk; r_row < r_end; ++r_row) {\n";
+        if (js.build_filter) {
+            std::vector<std::string> bs;
+            auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, 1, "r_row");
+            for (const auto& s : bs) out_ << "                    " << s << "\n";
+            out_ << "                    if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
+        }
+        out_ << "                    JoinKey_0 bk{};\n";
+        {
+            std::vector<std::string> ks, kgs;
+            for (size_t ki = 0; ki < js.build_keys.size(); ++ki) {
+                auto [kv, kok] = emit_expr(js.build_keys[ki], ks, "0", "st", "gk", "wr", nullptr, false, 1, "r_row");
+                if (kok != "true") kgs.push_back("(" + kok + ")");
+                std::string cv = (js.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(js.key_types[ki])) + ">(" + kv + ")");
+                ks.push_back("bk.k" + std::to_string(ki) + " = " + cv + ";");
+            }
+            for (const auto& s : ks) out_ << "                    " << s << "\n";
+            if (!kgs.empty()) {
+                out_ << "                    if (!(";
+                for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
+                out_ << ")) continue;\n";
+            }
+        }
+        out_ << "                    if (has_pk && bk == prev_k) continue;\n"
+             << "                    has_pk = true; prev_k = bk;\n"
+             << "                    uint64_t h = hash_join_key_0(bk);\n"
+             << "                    const auto& _pt = jht_0.parts[h >> 58];\n"
+             << "                    WARP_PREFETCH(&_pt.bloom[(h >> 16) & _pt.bloom_mask]);\n"
+             << "                    _bk[_bn] = bk; _bh[_bn] = h; ++_bn;\n"
+             << "                }\n"
+             << "                int _bm[16]; int _bmn = 0;\n"
+             << "                for (int _q = 0; _q < _bn; ++_q) {\n"
+             << "                    const auto& _pt = jht_0.parts[_bh[_q] >> 58];\n"
+             << "                    if (!_pt.bloom_may_contain(_bh[_q])) continue;\n"
+             << "                    WARP_PREFETCH(&_pt.buckets[_bh[_q] & _pt.mask]);\n"
+             << "                    _bm[_bmn++] = _q;\n"
+             << "                }\n"
+             << "                for (int _qi = 0; _qi < _bmn; ++_qi) {\n"
+             << "                    int _q = _bm[_qi];\n"
+             << "                    const auto& _pt = jht_0.parts[_bh[_q] >> 58];\n"
+             << "                    int32_t _c = _pt.find_head_no_bloom(_bk[_q], _bh[_q]);\n"
+             << "                    while (_c >= 0) {\n"
+             << "                        if (!_pt.matched[static_cast<size_t>(_c)].load(std::memory_order_relaxed)) _pt.matched[static_cast<size_t>(_c)].store(1, std::memory_order_relaxed);\n"
+             << "                        _c = _pt.next_node[static_cast<size_t>(_c)];\n"
+             << "                    }\n"
+             << "                }\n"
+             << "            }\n        };\n"
+             << "        warp_parallel(bt, p3);\n"
+             << "        size_t total_m = 0;\n"
+             << "        for (size_t pid = 0; pid < 64ULL; ++pid) {\n"
+             << "            const auto& pt = jht_0.parts[pid];\n"
+             << "            for (size_t c = 0; c < pt.row_ids.size(); ++c) if (pt.matched[c].load(std::memory_order_relaxed)) ++total_m;\n"
+             << "        }\n"
+             << "        semi_matched_rows.reserve(total_m);\n"
+             << "        for (size_t pid = 0; pid < 64ULL; ++pid) {\n"
+             << "            const auto& pt = jht_0.parts[pid];\n"
+             << "            for (size_t c = 0; c < pt.row_ids.size(); ++c) if (pt.matched[c].load(std::memory_order_relaxed)) semi_matched_rows.push_back(pt.row_ids[c]);\n"
+             << "        }\n"
+             << "    }\n";
+        return;
+    }
+
+    // Build joins in topological build order (smallest/most-selective dimensions first -> largest intermediates last!)
+    std::vector<int32_t> b_ord = p_.join_build_order;
+    if (b_ord.size() != p_.joins.size()) {
+        b_ord.clear();
+        for (int j_idx = static_cast<int>(p_.joins.size()) - 1; j_idx >= 0; --j_idx) b_ord.push_back(j_idx);
+    }
+    for (int32_t j_idx : b_ord) {
+        size_t j = static_cast<size_t>(j_idx);
+        if (join_handled_by_witness(j)) continue;
+        const auto& js = p_.joins[j];
+        if (js.late_build_inverted) continue;
+        std::string jid = std::to_string(j);
+        int32_t slot = js.table_slot;
+        std::string rc_var = "t_rows[" + std::to_string(slot) + "]";
+        if (js.join_type == "CROSS") continue;
+
+        if (js.join_type == "ASOF" || js.join_type == "LEFT_ASOF") {
+            out_ << "    AsofTable_" << jid << " jht_" << jid << ";\n";
+            int64_t alo = 0, ahi = 0;
+            bool dense_asof = !js.key_types.empty() && is_dense_asof(js, alo, ahi);
+            if (dense_asof) {
+                // Parallel 2-pass CSR build for dense integer ASOF keys (preserves per-bucket ts order!)
+                std::vector<std::string> filt_s, ts_s, ks_s;
+                std::string b_cond;
+                if (js.build_filter) {
+                    auto [bv, bok] = emit_expr(js.build_filter, filt_s, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                    b_cond = "((" + bok + ") && ((" + bv + ") != 0))";
+                }
+                auto [tv, tok] = emit_expr(js.asof_build_expr, ts_s, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                auto [kv0, kok0] = emit_expr(js.build_keys[0], ks_s, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                uint64_t span = static_cast<uint64_t>(ahi - alo + 1);
+                out_ << "    {\n"
+                     << "        unsigned bt = (" << rc_var << " >= 65536 && kAsofSpan_" << jid << " <= 16384ULL) ? nthreads : 1U;\n"
+                     << "        std::vector<std::vector<uint32_t>> t_cnt(bt, std::vector<uint32_t>(kAsofSpan_" << jid << ", 0U));\n"
+                     << "        auto cnt_fn = [&](unsigned tid) {\n"
+                     << "            int64_t rlo = (" << rc_var << " * tid) / bt;\n"
+                     << "            int64_t rhi = (" << rc_var << " * (tid + 1)) / bt;\n"
+                     << "            uint32_t* __restrict c = t_cnt[tid].data();\n"
+                     << "            for (int64_t r_row = rlo; r_row < rhi; ++r_row) {\n";
+                for (const auto& s : filt_s) out_ << "                " << s << "\n";
+                if (!b_cond.empty()) out_ << "                if (!" << b_cond << ") continue;\n";
+                for (const auto& s : ts_s) out_ << "                " << s << "\n";
+                if (tok != "true") out_ << "                if (!(" << tok << ")) continue;\n";
+                for (const auto& s : ks_s) out_ << "                " << s << "\n";
+                if (kok0 != "true") out_ << "                if (!(" << kok0 << ")) continue;\n";
+                out_ << "                uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv0 << ") - kAsofLo_" << jid << ");\n"
+                     << "                if (u < kAsofSpan_" << jid << ") ++c[u];\n"
+                     << "            }\n        };\n"
+                     << "        warp_parallel(bt, cnt_fn);\n"
+                     << "        jht_" << jid << ".offsets.resize(kAsofSpan_" << jid << " + 1ULL);\n"
+                     << "        uint32_t running = 0;\n"
+                     << "        for (size_t b = 0; b < kAsofSpan_" << jid << "; ++b) {\n"
+                     << "            jht_" << jid << ".offsets[b] = running;\n"
+                     << "            for (unsigned t = 0; t < bt; ++t) { uint32_t cnt = t_cnt[t][b]; t_cnt[t][b] = running; running += cnt; }\n"
+                     << "        }\n"
+                     << "        jht_" << jid << ".offsets[kAsofSpan_" << jid << "] = running;\n"
+                     << "        jht_" << jid << ".entries.resize(running);\n"
+                     << "        auto scat_fn = [&](unsigned tid) {\n"
+                     << "            int64_t rlo = (" << rc_var << " * tid) / bt;\n"
+                     << "            int64_t rhi = (" << rc_var << " * (tid + 1)) / bt;\n"
+                     << "            uint32_t* __restrict pos = t_cnt[tid].data();\n"
+                     << "            AsofEntry_" << jid << "* __restrict dst = jht_" << jid << ".entries.data();\n"
+                     << "            for (int64_t r_row = rlo; r_row < rhi; ++r_row) {\n";
+                (void)span;
+                for (const auto& s : filt_s) out_ << "                " << s << "\n";
+                if (!b_cond.empty()) out_ << "                if (!" << b_cond << ") continue;\n";
+                for (const auto& s : ts_s) out_ << "                " << s << "\n";
+                if (tok != "true") out_ << "                if (!(" << tok << ")) continue;\n";
+                for (const auto& s : ks_s) out_ << "                " << s << "\n";
+                if (kok0 != "true") out_ << "                if (!(" << kok0 << ")) continue;\n";
+                out_ << "                uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv0 << ") - kAsofLo_" << jid << ");\n"
+                     << "                if (u < kAsofSpan_" << jid << ") dst[pos[u]++] = {static_cast<" << cpp_type_name(js.asof_type) << ">(" << tv << "), static_cast<int32_t>(r_row)};\n"
+                     << "            }\n        };\n"
+                     << "        warp_parallel(bt, scat_fn);\n"
+                     << "    }\n";
+                out_ << "    jht_" << jid << ".finalize(nthreads);\n";
+                continue;
+            }
+            out_ << "    jht_" << jid << ".init(static_cast<size_t>(" << rc_var << "));\n";
+            out_ << "    for (int64_t r_row = 0; r_row < " << rc_var << "; ++r_row) {\n";
+            if (js.build_filter) {
+                std::vector<std::string> bs;
+                auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                for (const auto& s : bs) out_ << "        " << s << "\n";
+                out_ << "        if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
+            }
+            std::vector<std::string> ts_s;
+            auto [tv, tok] = emit_expr(js.asof_build_expr, ts_s, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+            for (const auto& s : ts_s) out_ << "        " << s << "\n";
+            if (tok != "true") out_ << "        if (!(" << tok << ")) continue;\n";
+            if (js.key_types.empty()) {
+                out_ << "        jht_" << jid << ".insert(static_cast<" << cpp_type_name(js.asof_type) << ">(" << tv << "), static_cast<int32_t>(r_row));\n";
+            } else {
+                out_ << "        JoinKey_" << jid << " jk{};\n";
+                std::vector<std::string> ks2, kgs;
+                for (size_t ki = 0; ki < js.build_keys.size(); ++ki) {
+                    auto [kv, kok] = emit_expr(js.build_keys[ki], ks2, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                    if (kok != "true") kgs.push_back("(" + kok + ")");
+                    std::string cv = (js.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(js.key_types[ki])) + ">(" + kv + ")");
+                    ks2.push_back("jk.k" + std::to_string(ki) + " = " + cv + ";");
+                }
+                for (const auto& s : ks2) out_ << "        " << s << "\n";
+                if (!kgs.empty()) {
+                    out_ << "        if (!(";
+                    for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
+                    out_ << ")) continue;\n";
+                }
+                out_ << "        jht_" << jid << ".insert(jk, hash_join_key_" << jid << "(jk), static_cast<" << cpp_type_name(js.asof_type) << ">(" << tv << "), static_cast<int32_t>(r_row));\n";
+            }
+            out_ << "    }\n";
+            out_ << "    jht_" << jid << ".finalize(nthreads);\n";
+            continue;
+        }
+
+        if (js.perfect_join_range.has_value()) {
+            auto bs_it = build_stream_lz4_cols_.find(slot);
+            bool has_blz4 = (bs_it != build_stream_lz4_cols_.end() && !bs_it->second.empty());
+            int64_t brg_sz = js.build_table ? js.build_table->row_group_size : 65536LL;
+            auto emit_blz4_decls = [&](const std::string& ind) {
+                if (!has_blz4) return;
+                for (int32_t ci : bs_it->second) out_ << ind << "StrLz4Rg s" << slot << "_c" << ci << "_rg;\n";
+            };
+            auto emit_blz4_decode = [&](const std::string& ind) {
+                if (!has_blz4) return;
+                for (int32_t ci : bs_it->second) out_ << ind << "s" << slot << "_c" << ci << "_rg.decode_rg(s" << slot << "_c" << ci << "_raw, static_cast<int32_t>(_bg), static_cast<size_t>(b_hi - b_lo));\n";
+            };
+            if (is_unfiltered_identity_pj(js)) {
+                out_ << "    PerfectJoinTable_" << jid << " jht_" << jid << ";\n";
+                continue;
+            }
+            out_ << "    PerfectJoinTable_" << jid << " jht_" << jid << ";\n"
+                 << "    {\n"
+                 << "        unsigned bt = (" << rc_var << " >= 65536 && nthreads > 1) ? nthreads : 1U;\n";
+            if (is_bitset_only_pj(js)) {
+                out_ << "        constexpr size_t kNWords = static_cast<size_t>((kJoinSpan_" << jid << " + 63ULL) / 64ULL);\n";
+                out_ << "        if (bt > 1U && kNWords <= 65536ULL) {\n"
+                     << "            std::vector<std::vector<uint64_t>> t_bits(bt);\n";
+                if (has_blz4) out_ << "            int64_t n_brg = (" << rc_var << " + " << brg_sz << "LL - 1) / " << brg_sz << "LL;\n            std::atomic<int64_t> next_brg{0};\n";
+                out_ << "            auto p1 = [&](unsigned tid) {\n"
+                     << "                t_bits[tid].assign(kNWords, 0ULL);\n"
+                     << "                uint64_t* __restrict lbp = t_bits[tid].data();\n";
+                emit_blz4_decls("                ");
+                if (has_blz4) {
+                    out_ << "                for (;;) {\n                    int64_t _bg = next_brg.fetch_add(1, std::memory_order_relaxed);\n                    if (_bg >= n_brg) break;\n                    int64_t b_lo = _bg * " << brg_sz << "LL;\n                    int64_t b_hi = std::min<int64_t>(" << rc_var << ", b_lo + " << brg_sz << "LL);\n";
+                    emit_blz4_decode("                    ");
+                    out_ << "                    for (int64_t r_row = b_lo; r_row < b_hi; ++r_row) {\n";
+                } else {
+                    out_ << "                int64_t rlo = (" << rc_var << " * tid) / bt;\n                int64_t rhi = (" << rc_var << " * (tid + 1)) / bt;\n                for (int64_t r_row = rlo; r_row < rhi; ++r_row) {\n";
+                }
+                std::string ind = has_blz4 ? "                        " : "                    ";
+                if (js.build_filter) {
+                    std::vector<std::string> bs;
+                    auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                    for (const auto& s : bs) out_ << ind << s << "\n";
+                    out_ << ind << "if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
+                }
+                emit_build_semi_checks(js, slot, ind);
+                {
+                    std::vector<std::string> ks;
+                    auto [kv, kok] = emit_expr(js.build_keys[0], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                    for (const auto& s : ks) out_ << ind << s << "\n";
+                    if (kok != "true") out_ << ind << "if (!(" << kok << ")) continue;\n";
+                    out_ << ind << "uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ");\n"
+                         << ind << "if (u < kJoinSpan_" << jid << ") lbp[u >> 6] |= (1ULL << (u & 63));\n";
+                }
+                if (has_blz4) out_ << "                    }\n                }\n            };\n";
+                else out_ << "                }\n            };\n";
+                out_ << "            warp_parallel(bt, p1);\n"
+                     << "            jht_" << jid << ".bits.resize(kNWords);\n"
+                     << "            auto p2 = [&](unsigned tid) {\n"
+                     << "                size_t wlo = (kNWords * tid) / bt;\n"
+                     << "                size_t whi = (kNWords * (tid + 1)) / bt;\n"
+                     << "                uint64_t* __restrict bp = jht_" << jid << ".bits.data();\n"
+                     << "                for (size_t w = wlo; w < whi; ++w) {\n"
+                     << "                    uint64_t v = 0ULL;\n"
+                     << "                    for (unsigned t = 0; t < bt; ++t) v |= t_bits[t][w];\n"
+                     << "                    bp[w] = v;\n"
+                     << "                }\n"
+                     << "            };\n"
+                     << "            warp_parallel(bt, p2);\n"
+                     << "        } else {\n"
+                     << "            jht_" << jid << ".bits.assign(kNWords, 0ULL);\n"
+                     << "            uint64_t* __restrict bp = jht_" << jid << ".bits.data();\n";
+                if (has_blz4) out_ << "            int64_t n_brg = (" << rc_var << " + " << brg_sz << "LL - 1) / " << brg_sz << "LL;\n            std::atomic<int64_t> next_brg{0};\n";
+                out_ << "            auto p1 = [&](unsigned tid) {\n"
+                     << "                uint64_t cur_w = ~0ULL, cur_m = 0ULL;\n";
+                emit_blz4_decls("                ");
+                if (has_blz4) {
+                    out_ << "                (void)tid;\n                for (;;) {\n                    int64_t _bg = next_brg.fetch_add(1, std::memory_order_relaxed);\n                    if (_bg >= n_brg) break;\n                    int64_t b_lo = _bg * " << brg_sz << "LL;\n                    int64_t b_hi = std::min<int64_t>(" << rc_var << ", b_lo + " << brg_sz << "LL);\n";
+                    emit_blz4_decode("                    ");
+                    out_ << "                    for (int64_t r_row = b_lo; r_row < b_hi; ++r_row) {\n";
+                } else {
+                    out_ << "                int64_t rlo = (" << rc_var << " * tid) / bt;\n                int64_t rhi = (" << rc_var << " * (tid + 1)) / bt;\n                for (int64_t r_row = rlo; r_row < rhi; ++r_row) {\n";
+                }
+                if (js.build_filter) {
+                    std::vector<std::string> bs;
+                    auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                    for (const auto& s : bs) out_ << ind << s << "\n";
+                    out_ << ind << "if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
+                }
+                emit_build_semi_checks(js, slot, ind);
+                {
+                    std::vector<std::string> ks;
+                    auto [kv, kok] = emit_expr(js.build_keys[0], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                    for (const auto& s : ks) out_ << ind << s << "\n";
+                    if (kok != "true") out_ << ind << "if (!(" << kok << ")) continue;\n";
+                    out_ << ind << "uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ");\n"
+                         << ind << "if (u < kJoinSpan_" << jid << ") {\n"
+                         << ind << "    uint64_t w = u >> 6, m = 1ULL << (u & 63);\n"
+                         << ind << "    if (w == cur_w) cur_m |= m;\n"
+                         << ind << "    else { if (cur_m) { if (bt == 1U) bp[cur_w] |= cur_m; else __atomic_fetch_or(&bp[cur_w], cur_m, __ATOMIC_RELAXED); } cur_w = w; cur_m = m; }\n"
+                         << ind << "}\n";
+                }
+                if (has_blz4) out_ << "                    }\n                }\n";
+                else out_ << "                }\n";
+                out_ << "                if (cur_m) { if (bt == 1U) bp[cur_w] |= cur_m; else __atomic_fetch_or(&bp[cur_w], cur_m, __ATOMIC_RELAXED); }\n"
+                     << "            };\n"
+                     << "            warp_parallel(bt, p1);\n"
+                     << "        }\n"
+                     << "    }\n";
+            } else if (is_identity_pj(js)) {
+                // Filtered/semi-checked Identity-Indexed Join: 1-bit/row word-aligned zero-atomic parallel build!
+                out_ << "        constexpr size_t kNWords = static_cast<size_t>((kJoinSpan_" << jid << " + 63ULL) / 64ULL);\n"
+                     << "        jht_" << jid << ".bits.assign(kNWords, 0ULL);\n"
+                     << "        uint64_t* __restrict bp = jht_" << jid << ".bits.data();\n";
+                if (has_blz4) out_ << "        int64_t n_brg = (" << rc_var << " + " << brg_sz << "LL - 1) / " << brg_sz << "LL;\n        std::atomic<int64_t> next_brg{0};\n";
+                out_ << "        auto p1 = [&](unsigned tid) {\n";
+                emit_blz4_decls("            ");
+                if (has_blz4) {
+                    out_ << "            (void)tid;\n            for (;;) {\n                int64_t _bg = next_brg.fetch_add(1, std::memory_order_relaxed);\n                if (_bg >= n_brg) break;\n                int64_t b_lo = _bg * " << brg_sz << "LL;\n                int64_t b_hi = std::min<int64_t>(" << rc_var << ", b_lo + " << brg_sz << "LL);\n";
+                    emit_blz4_decode("                ");
+                    out_ << "                size_t wlo = static_cast<size_t>(b_lo >> 6);\n"
+                         << "                size_t whi = static_cast<size_t>((b_hi + 63LL) >> 6);\n"
+                         << "                for (size_t w = wlo; w < whi; ++w) {\n"
+                         << "                    int64_t r0 = static_cast<int64_t>(w << 6);\n"
+                         << "                    int64_t r1 = std::min<int64_t>(b_hi, r0 + 64LL);\n"
+                         << "                    uint64_t wm = 0ULL;\n"
+                         << "                    for (int64_t r_row = r0; r_row < r1; ++r_row) {\n";
+                } else {
+                    out_ << "            size_t wlo = (kNWords * tid) / bt;\n"
+                         << "            size_t whi = (kNWords * (tid + 1)) / bt;\n"
+                         << "            for (size_t w = wlo; w < whi; ++w) {\n"
+                         << "                int64_t r0 = static_cast<int64_t>(w << 6);\n"
+                         << "                int64_t r1 = std::min<int64_t>(" << rc_var << ", r0 + 64LL);\n"
+                         << "                uint64_t wm = 0ULL;\n"
+                         << "                for (int64_t r_row = r0; r_row < r1; ++r_row) {\n";
+                }
+                std::string ind = has_blz4 ? "                        " : "                    ";
+                if (js.build_filter) {
+                    std::vector<std::string> bs;
+                    auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                    for (const auto& s : bs) out_ << ind << s << "\n";
+                    out_ << ind << "if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
+                }
+                emit_build_semi_checks(js, slot, ind);
+                out_ << ind << "wm |= (1ULL << static_cast<unsigned>(r_row - r0));\n";
+                if (has_blz4) {
+                    out_ << "                    }\n                    bp[w] = wm;\n                }\n            }\n        };\n";
+                } else {
+                    out_ << "                }\n                bp[w] = wm;\n            }\n        };\n";
+                }
+                out_ << "        warp_parallel(bt, p1);\n"
+                     << "    }\n";
+            } else if (is_unique_pj(js)) {
+                bool ubits = unique_pj_uses_bits(js);
+                out_ << "        jht_" << jid << ".row_id.assign(kJoinSpan_" << jid << ", -1);\n"
+                     << "        int32_t* __restrict u_rp = jht_" << jid << ".row_id.data();\n";
+                if (ubits) {
+                    out_ << "        constexpr size_t kNWords = static_cast<size_t>((kJoinSpan_" << jid << " + 63ULL) / 64ULL);\n"
+                         << "        jht_" << jid << ".bits.assign(kNWords, 0ULL);\n"
+                         << "        uint64_t* __restrict bp = jht_" << jid << ".bits.data();\n";
+                }
+                if (has_blz4) out_ << "        int64_t n_brg = (" << rc_var << " + " << brg_sz << "LL - 1) / " << brg_sz << "LL;\n        std::atomic<int64_t> next_brg{0};\n";
+                out_ << "        auto p1 = [&](unsigned tid) {\n";
+                if (ubits) out_ << "            uint64_t cur_w = ~0ULL, cur_m = 0ULL;\n";
+                emit_blz4_decls("            ");
+                if (has_blz4) {
+                    out_ << "            (void)tid;\n            for (;;) {\n                int64_t _bg = next_brg.fetch_add(1, std::memory_order_relaxed);\n                if (_bg >= n_brg) break;\n                int64_t b_lo = _bg * " << brg_sz << "LL;\n                int64_t b_hi = std::min<int64_t>(" << rc_var << ", b_lo + " << brg_sz << "LL);\n";
+                    emit_blz4_decode("                ");
+                    out_ << "                for (int64_t r_row = b_lo; r_row < b_hi; ++r_row) {\n";
+                } else {
+                    out_ << "            int64_t rlo = (" << rc_var << " * tid) / bt;\n            int64_t rhi = (" << rc_var << " * (tid + 1)) / bt;\n            for (int64_t r_row = rlo; r_row < rhi; ++r_row) {\n";
+                }
+                std::string ind = has_blz4 ? "                    " : "                ";
+                if (js.build_filter) {
+                    std::vector<std::string> bs;
+                    auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                    for (const auto& s : bs) out_ << ind << s << "\n";
+                    out_ << ind << "if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
+                }
+                emit_build_semi_checks(js, slot, ind);
+                {
+                    std::vector<std::string> ks;
+                    auto [kv, kok] = emit_expr(js.build_keys[0], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                    for (const auto& s : ks) out_ << ind << s << "\n";
+                    if (kok != "true") out_ << ind << "if (!(" << kok << ")) continue;\n";
+                    out_ << ind << "uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ");\n";
+                    if (ubits) {
+                        out_ << ind << "if (u < kJoinSpan_" << jid << ") {\n"
+                             << ind << "    u_rp[u] = static_cast<int32_t>(r_row);\n"
+                             << ind << "    uint64_t w = u >> 6, m = 1ULL << (u & 63);\n"
+                             << ind << "    if (w == cur_w) cur_m |= m;\n"
+                             << ind << "    else { if (cur_m) { if (bt == 1U) bp[cur_w] |= cur_m; else __atomic_fetch_or(&bp[cur_w], cur_m, __ATOMIC_RELAXED); } cur_w = w; cur_m = m; }\n"
+                             << ind << "}\n";
+                    } else {
+                        out_ << ind << "if (u < kJoinSpan_" << jid << ") u_rp[u] = static_cast<int32_t>(r_row);\n";
+                    }
+                }
+                if (has_blz4) out_ << "                }\n            }\n";
+                else out_ << "            }\n";
+                if (ubits) out_ << "            if (cur_m) { if (bt == 1U) bp[cur_w] |= cur_m; else __atomic_fetch_or(&bp[cur_w], cur_m, __ATOMIC_RELAXED); }\n";
+                out_ << "        };\n"
+                     << "        warp_parallel(bt, p1);\n"
+                     << "    }\n";
+            } else {
+                out_ << "        struct PjTmp_" << jid << " { uint32_t u; int32_t row_id; };\n"
+                     << "        constexpr uint64_t kSliceSz = (((kJoinSpan_" << jid << " + 63ULL) / 64ULL) + 63ULL) & ~63ULL;\n"
+                     << "        constexpr size_t kNSlices = static_cast<size_t>((kJoinSpan_" << jid << " + kSliceSz - 1ULL) / kSliceSz);\n"
+                     << "        std::vector<std::vector<PjTmp_" << jid << ">> t_parts(static_cast<size_t>(bt) * kNSlices);\n";
+                if (has_blz4) out_ << "        int64_t n_brg = (" << rc_var << " + " << brg_sz << "LL - 1) / " << brg_sz << "LL;\n        std::atomic<int64_t> next_brg{0};\n";
+                out_ << "        auto p1 = [&](unsigned tid) {\n"
+                     << "            auto* lp = t_parts.data() + static_cast<size_t>(tid) * kNSlices;\n";
+                emit_blz4_decls("            ");
+                if (has_blz4) {
+                    out_ << "            for (;;) {\n                int64_t _bg = next_brg.fetch_add(1, std::memory_order_relaxed);\n                if (_bg >= n_brg) break;\n                int64_t b_lo = _bg * " << brg_sz << "LL;\n                int64_t b_hi = std::min<int64_t>(" << rc_var << ", b_lo + " << brg_sz << "LL);\n";
+                    emit_blz4_decode("                ");
+                    out_ << "                for (int64_t r_row = b_lo; r_row < b_hi; ++r_row) {\n";
+                } else {
+                    out_ << "            int64_t rlo = (" << rc_var << " * tid) / bt;\n"
+                         << "            int64_t rhi = (" << rc_var << " * (tid + 1)) / bt;\n"
+                         << "            for (int64_t r_row = rlo; r_row < rhi; ++r_row) {\n";
+                }
+                std::string ind = has_blz4 ? "                    " : "                ";
+                if (js.build_filter) {
+                    std::vector<std::string> bs;
+                    auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                    for (const auto& s : bs) out_ << ind << s << "\n";
+                    out_ << ind << "if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
+                }
+                emit_build_semi_checks(js, slot, ind);
+                {
+                    std::vector<std::string> ks;
+                    auto [kv, kok] = emit_expr(js.build_keys[0], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                    for (const auto& s : ks) out_ << ind << s << "\n";
+                    if (kok != "true") out_ << ind << "if (!(" << kok << ")) continue;\n";
+                    out_ << ind << "uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ");\n"
+                         << ind << "if (u < kJoinSpan_" << jid << ") lp[u / kSliceSz].push_back({static_cast<uint32_t>(u), static_cast<int32_t>(r_row)});\n";
+                }
+                if (has_blz4) out_ << "                }\n            }\n        };\n";
+                else out_ << "            }\n        };\n";
+                out_ << "        warp_parallel(bt, p1);\n"
+                     << "        std::vector<uint32_t> slice_base(kNSlices + 1ULL, 0U);\n"
+                     << "        uint32_t total_surv = 0;\n"
+                     << "        for (size_t s = 0; s < kNSlices; ++s) {\n"
+                     << "            slice_base[s] = total_surv;\n"
+                     << "            for (unsigned t = 0; t < bt; ++t) total_surv += static_cast<uint32_t>(t_parts[static_cast<size_t>(t) * kNSlices + s].size());\n"
+                     << "        }\n"
+                     << "        slice_base[kNSlices] = total_surv;\n"
+                     << "        jht_" << jid << ".bits.assign((kJoinSpan_" << jid << " + 63ULL) / 64ULL, 0ULL);\n"
+                     << "        jht_" << jid << ".offsets.assign(kJoinSpan_" << jid << " + 1ULL, 0U);\n"
+                     << "        jht_" << jid << ".row_ids.resize(total_surv);\n"
+                     << "        std::atomic<size_t> next_s{0};\n"
+                     << "        auto p2 = [&](unsigned) {\n"
+                     << "            for (;;) {\n"
+                     << "                size_t sid = next_s.fetch_add(1, std::memory_order_relaxed);\n"
+                     << "                if (sid >= kNSlices) break;\n"
+                     << "                uint64_t u_lo = static_cast<uint64_t>(sid) * kSliceSz;\n"
+                     << "                uint64_t u_hi = std::min<uint64_t>(kJoinSpan_" << jid << ", u_lo + kSliceSz);\n"
+                     << "                size_t slen = static_cast<size_t>(u_hi - u_lo);\n"
+                     << "                std::vector<uint32_t> cnt(slen, 0U);\n"
+                     << "                uint64_t* __restrict bp = jht_" << jid << ".bits.data();\n"
+                     << "                for (unsigned t = 0; t < bt; ++t) {\n"
+                     << "                    for (const auto& br : t_parts[static_cast<size_t>(t) * kNSlices + sid]) {\n"
+                     << "                        ++cnt[br.u - u_lo];\n"
+                     << "                        bp[br.u >> 6] |= (1ULL << (br.u & 63));\n"
+                     << "                    }\n"
+                     << "                }\n"
+                     << "                uint32_t running = slice_base[sid];\n"
+                     << "                uint32_t* __restrict offp = jht_" << jid << ".offsets.data();\n"
+                     << "                for (size_t d = 0; d < slen; ++d) { offp[u_lo + d] = running; uint32_t c = cnt[d]; cnt[d] = running; running += c; }\n"
+                     << "                int32_t* __restrict rp = jht_" << jid << ".row_ids.data();\n"
+                     << "                for (unsigned t = 0; t < bt; ++t) {\n"
+                     << "                    auto& vec = t_parts[static_cast<size_t>(t) * kNSlices + sid];\n"
+                     << "                    for (const auto& br : vec) rp[cnt[br.u - u_lo]++] = br.row_id;\n"
+                     << "                    std::vector<PjTmp_" << jid << ">().swap(vec);\n"
+                     << "                }\n"
+                     << "            }\n        };\n"
+                     << "        warp_parallel(kNSlices <= 1 ? 1U : bt, p2);\n"
+                     << "        jht_" << jid << ".offsets[kJoinSpan_" << jid << "] = total_surv;\n"
+                     << "    }\n";
+            }
+            continue;
+        }
+
+        out_ << "    JoinBuildTable_" << jid << " jht_" << jid << ";\n";
+        {
+        auto bs_it = build_stream_lz4_cols_.find(slot);
+        bool has_blz4 = (bs_it != build_stream_lz4_cols_.end() && !bs_it->second.empty());
+        int64_t brg_sz = js.build_table ? js.build_table->row_group_size : 65536LL;
+        if (is_parallel_join_build(js)) {
+            out_ << "    {\n"
+                 << "        struct BuildTmp_" << jid << " { uint64_t h; JoinKey_" << jid << " k; int32_t row_id; };\n"
+                 << "        unsigned bt = (nthreads > 1) ? nthreads : 1U;\n"
+                 << "        std::vector<std::vector<BuildTmp_" << jid << ">> t_parts(static_cast<size_t>(bt) * 64ULL);\n";
+            if (has_blz4) out_ << "        int64_t n_brg = (" << rc_var << " + " << brg_sz << "LL - 1) / " << brg_sz << "LL;\n        std::atomic<int64_t> next_brg{0};\n";
+            out_ << "        auto p1 = [&](unsigned tid) {\n"
+                 << "            auto* lp = t_parts.data() + static_cast<size_t>(tid) * 64ULL;\n";
+            if (has_blz4) {
+                for (int32_t ci : bs_it->second) out_ << "            StrLz4Rg s" << slot << "_c" << ci << "_rg;\n";
+                out_ << "            for (;;) {\n                int64_t _bg = next_brg.fetch_add(1, std::memory_order_relaxed);\n                if (_bg >= n_brg) break;\n                int64_t b_lo = _bg * " << brg_sz << "LL;\n                int64_t b_hi = std::min<int64_t>(" << rc_var << ", b_lo + " << brg_sz << "LL);\n";
+                for (int32_t ci : bs_it->second) out_ << "                s" << slot << "_c" << ci << "_rg.decode_rg(s" << slot << "_c" << ci << "_raw, static_cast<int32_t>(_bg), static_cast<size_t>(b_hi - b_lo));\n";
+                out_ << "                for (int64_t r_row = b_lo; r_row < b_hi; ++r_row) {\n";
+            } else {
+                out_ << "            int64_t rlo = (" << rc_var << " * tid) / bt;\n"
+                     << "            int64_t rhi = (" << rc_var << " * (tid + 1)) / bt;\n";
+                if (js.build_filter || !js.build_semi_checks.empty()) {
+                    out_ << "            size_t est = std::min<size_t>(2048ULL, static_cast<size_t>((rhi - rlo) / 128 + 16));\n";
+                } else {
+                    out_ << "            size_t est = static_cast<size_t>((rhi - rlo) / 64 + 64);\n";
+                }
+                out_ << "            for (size_t p = 0; p < 64ULL; ++p) lp[p].reserve(est);\n"
+                     << "            for (int64_t r_row = rlo; r_row < rhi; ++r_row) {\n";
+            }
+            std::string ind = has_blz4 ? "                    " : "                ";
+            if (js.build_filter) {
+                std::vector<std::string> bs;
+                auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                for (const auto& s : bs) out_ << ind << s << "\n";
+                out_ << ind << "if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
+            }
+            emit_build_semi_checks(js, slot, ind);
+            out_ << ind << "JoinKey_" << jid << " jk{};\n";
+            std::vector<std::string> ks, kgs;
+            for (size_t ki = 0; ki < js.build_keys.size(); ++ki) {
+                auto [kv, kok] = emit_expr(js.build_keys[ki], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                if (kok != "true") kgs.push_back("(" + kok + ")");
+                std::string cv = (js.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(js.key_types[ki])) + ">(" + kv + ")");
+                ks.push_back("jk.k" + std::to_string(ki) + " = " + cv + ";");
+            }
+            for (const auto& s : ks) out_ << ind << s << "\n";
+            if (!kgs.empty()) {
+                out_ << ind << "if (!(";
+                for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
+                out_ << ")) continue;\n";
+            }
+            out_ << ind << "uint64_t h = hash_join_key_" << jid << "(jk);\n"
+                 << ind << "lp[h >> 58].push_back({h, jk, static_cast<int32_t>(r_row)});\n";
+            if (has_blz4) out_ << "                }\n            }\n        };\n";
+            else out_ << "            }\n        };\n";
+            out_ << "        warp_parallel(bt, p1);\n"
+                 << "        std::atomic<size_t> next_p{0};\n"
+                 << "        auto p2 = [&](unsigned) {\n"
+                 << "            for (;;) {\n"
+                 << "                size_t pid = next_p.fetch_add(1, std::memory_order_relaxed);\n"
+                 << "                if (pid >= 64ULL) break;\n"
+                 << "                size_t cnt = 0;\n"
+                 << "                for (unsigned t = 0; t < bt; ++t) cnt += t_parts[static_cast<size_t>(t) * 64ULL + pid].size();\n"
+                 << "                auto& pt = jht_" << jid << ".parts[pid];\n"
+                 << "                pt.init(cnt, " << (js.use_bloom_filter ? "true" : "false") << ");\n"
+                 << "                for (unsigned t = 0; t < bt; ++t) {\n"
+                 << "                    auto& vec = t_parts[static_cast<size_t>(t) * 64ULL + pid];\n"
+                 << "                    for (const auto& br : vec) pt.insert(br.k, br.h, br.row_id);\n"
+                 << "                    std::vector<BuildTmp_" << jid << ">().swap(vec);\n"
+                 << "                }\n"
+                 << "            }\n"
+                 << "        };\n"
+                 << "        warp_parallel(bt, p2);\n"
+                 << "    }\n";
+        } else if (js.build_filter || !js.build_semi_checks.empty()) {
+            out_ << "    struct BuildTmp_" << jid << " { JoinKey_" << jid << " k; uint64_t h; int32_t row_id; };\n";
+            out_ << "    std::vector<BuildTmp_" << jid << "> bsurv_" << jid << ";\n";
+            out_ << "    bsurv_" << jid << ".reserve(static_cast<size_t>(" << rc_var << " > 1024 ? " << rc_var << " / 4 : " << rc_var << "));\n";
+            if (has_blz4) {
+                for (int32_t ci : bs_it->second) out_ << "    StrLz4Rg s" << slot << "_c" << ci << "_rg;\n";
+                out_ << "    for (int64_t _bg = 0; _bg * " << brg_sz << "LL < " << rc_var << "; ++_bg) {\n"
+                     << "        int64_t b_lo = _bg * " << brg_sz << "LL; int64_t b_hi = std::min<int64_t>(" << rc_var << ", b_lo + " << brg_sz << "LL);\n";
+                for (int32_t ci : bs_it->second) out_ << "        s" << slot << "_c" << ci << "_rg.decode_rg(s" << slot << "_c" << ci << "_raw, static_cast<int32_t>(_bg), static_cast<size_t>(b_hi - b_lo));\n";
+                out_ << "        for (int64_t r_row = b_lo; r_row < b_hi; ++r_row) {\n";
+            } else {
+                out_ << "    for (int64_t r_row = 0; r_row < " << rc_var << "; ++r_row) {\n";
+            }
+            std::string ind = has_blz4 ? "            " : "        ";
+            if (js.build_filter) {
+                std::vector<std::string> bs;
+                auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                for (const auto& s : bs) out_ << ind << s << "\n";
+                out_ << ind << "if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
+            }
+            emit_build_semi_checks(js, slot, ind);
+            out_ << ind << "JoinKey_" << jid << " jk{};\n";
+            std::vector<std::string> ks, kgs;
+            for (size_t ki = 0; ki < js.build_keys.size(); ++ki) {
+                auto [kv, kok] = emit_expr(js.build_keys[ki], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                if (kok != "true") kgs.push_back("(" + kok + ")");
+                std::string cv = (js.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(js.key_types[ki])) + ">(" + kv + ")");
+                ks.push_back("jk.k" + std::to_string(ki) + " = " + cv + ";");
+            }
+            for (const auto& s : ks) out_ << ind << s << "\n";
+            if (!kgs.empty()) {
+                out_ << ind << "if (!(";
+                for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
+                out_ << ")) continue;\n";
+            }
+            out_ << ind << "bsurv_" << jid << ".push_back({jk, hash_join_key_" << jid << "(jk), static_cast<int32_t>(r_row)});\n";
+            if (has_blz4) out_ << "        }\n    }\n";
+            else out_ << "    }\n";
+            out_ << "    jht_" << jid << ".init(bsurv_" << jid << ".size(), " << (js.use_bloom_filter ? "true" : "false") << ");\n";
+            out_ << "    for (const auto& br : bsurv_" << jid << ") jht_" << jid << ".insert(br.k, br.h, br.row_id);\n";
+        } else {
+            out_ << "    jht_" << jid << ".init(static_cast<size_t>(" << rc_var << "), " << (js.use_bloom_filter ? "true" : "false") << ");\n";
+            out_ << "    for (int64_t r_row = 0; r_row < " << rc_var << "; ++r_row) {\n";
+            out_ << "        JoinKey_" << jid << " jk{};\n";
+            std::vector<std::string> ks, kgs;
+            for (size_t ki = 0; ki < js.build_keys.size(); ++ki) {
+                auto [kv, kok] = emit_expr(js.build_keys[ki], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+                if (kok != "true") kgs.push_back("(" + kok + ")");
+                std::string cv = (js.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(js.key_types[ki])) + ">(" + kv + ")");
+                ks.push_back("jk.k" + std::to_string(ki) + " = " + cv + ";");
+            }
+            for (const auto& s : ks) out_ << "        " << s << "\n";
+            if (!kgs.empty()) {
+                out_ << "        if (!(";
+                for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
+                out_ << ")) continue;\n";
+            }
+            out_ << "        jht_" << jid << ".insert(jk, hash_join_key_" << jid << "(jk), static_cast<int32_t>(r_row));\n";
+            out_ << "    }\n";
+        }
+        }
+        if (js.join_type == "FULL") {
+            out_ << "    std::vector<std::atomic<uint8_t>> r_matched_" << jid << "(static_cast<size_t>(" << rc_var << "));\n";
+            out_ << "    for (auto& m : r_matched_" << jid << ") m.store(0, std::memory_order_relaxed);\n";
+        }
+    }
+    if (p_.witness.enabled) {
+        emit_witness_pipeline_build();
+    }
+    if (has_late_build_inverted()) {
+        emit_late_build_probe_collect();
+    }
+}
+
+void Codegen::emit_late_build_probe_collect() {
+    size_t lj = p_.joins.size() - 1;
+    const auto& ljs = p_.joins[lj];
+    out_ << "    LateProbeHashTable lht;\n"
+         << "    {\n"
+         << "        struct LateRec { uint64_t h; LateProbeTuple t; };\n"
+         << "        unsigned bt = (nthreads > 1) ? nthreads : 1U;\n"
+         << "        std::vector<std::vector<LateRec>> t_parts(static_cast<size_t>(bt) * 64ULL);\n"
+         << "        std::atomic<size_t> lb_next_rg{0};\n"
+         << "        auto lb_p1 = [&](unsigned tid) {\n"
+         << "            auto* lp = t_parts.data() + static_cast<size_t>(tid) * 64ULL;\n"
+         << "            for (size_t p = 0; p < 64ULL; ++p) lp[p].reserve(256);\n"
+         << "            for (;;) {\n"
+         << "                size_t pos = lb_next_rg.fetch_add(1, std::memory_order_relaxed);\n"
+         << "                if (pos >= active_rgs.size()) break;\n"
+         << "                int64_t lo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"
+         << "                int64_t hi = std::min(t_rows[0], lo + rg_size);\n";
+    {
+        std::string ktype = cpp_type_name(ljs.key_types[0]);
+        auto pslots = late_payload_slots();
+        std::vector<std::string> cbody;
+        auto [lkv, _] = emit_expr(ljs.probe_keys[0], cbody);
+        cbody.push_back(ktype + " _lk = static_cast<" + ktype + ">(" + lkv + ");");
+        cbody.push_back("uint64_t _lh = warp_mix64(static_cast<uint64_t>(_lk)); if (!_lh) _lh = 1ULL;");
+        std::string tup = "{_lk";
+        for (int32_t s : pslots) {
+            if (s == 0) tup += ", static_cast<int32_t>(i)";
+            else tup += ", static_cast<int32_t>(r_" + std::to_string(s) + ")";
+        }
+        tup += "}";
+        cbody.push_back("lp[_lh >> 58].push_back({_lh, " + tup + "});");
+        late_collecting_ = true;
+        if (can_use_prefetch_batch_probe()) {
+            emit_prefetch_batch_rg_loop(cbody, "                ");
+        } else {
+            out_ << "                for (int64_t i = lo; i < hi; ++i) {\n";
+            emit_probe_pipeline(cbody, "                    ");
+            out_ << "                }\n";
+        }
+        late_collecting_ = false;
+    }
+    out_ << "            }\n"
+         << "        };\n"
+         << "        warp_parallel(bt, lb_p1);\n"
+         << "        std::atomic<size_t> next_lp{0};\n"
+         << "        auto lb_p2 = [&](unsigned) {\n"
+         << "            for (;;) {\n"
+         << "                size_t pid = next_lp.fetch_add(1, std::memory_order_relaxed);\n"
+         << "                if (pid >= 64ULL) break;\n"
+         << "                size_t cnt = 0;\n"
+         << "                for (unsigned t = 0; t < bt; ++t) cnt += t_parts[static_cast<size_t>(t) * 64ULL + pid].size();\n"
+         << "                auto& pt = lht.parts[pid];\n"
+         << "                pt.init(cnt);\n"
+         << "                for (unsigned t = 0; t < bt; ++t) {\n"
+         << "                    auto& vec = t_parts[static_cast<size_t>(t) * 64ULL + pid];\n"
+         << "                    for (const auto& rec : vec) pt.insert(rec.t, rec.h);\n"
+         << "                    std::vector<LateRec>().swap(vec);\n"
+         << "                }\n"
+         << "            }\n"
+         << "        };\n"
+         << "        warp_parallel(bt, lb_p2);\n"
+         << "    }\n";
+}
+
+void Codegen::emit_witness_pipeline_build() {
+    auto active_in = witness_active_inners();
+    size_t nc = p_.witness.count_inner_joins.size();
+    size_t nw = p_.witness.checks.size();
+    out_ << "    std::vector<std::vector<WitnessCandRow>> witness_surv_t(nthreads);\n"
+         << "    {\n"
+         << "        std::vector<std::vector<WitnessCandRow>> cand_vecs(nthreads);\n"
+         << "        std::atomic<size_t> w_next_rg{0};\n"
+         << "        auto w_p1 = [&](unsigned tid) {\n"
+         << "            auto& cv = cand_vecs[tid];\n"
+         << "            cv.reserve(4096);\n"
+         << "            for (;;) {\n"
+         << "                size_t pos = w_next_rg.fetch_add(1, std::memory_order_relaxed);\n"
+         << "                if (pos >= active_rgs.size()) break;\n"
+         << "                int64_t lo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"
+         << "                int64_t hi = std::min(t_rows[0], lo + rg_size);\n"
+         << "                for (int64_t i = lo; i < hi; ++i) {\n";
+    {
+        std::vector<std::string> cbody;
+        auto [ckv, _1] = emit_expr(p_.witness.cand_key_expr, cbody);
+        cbody.push_back("WitnessCandRow wcr{};");
+        cbody.push_back("wcr.ckey = static_cast<int64_t>(" + ckv + ");");
+        for (size_t w = 0; w < nw; ++w) {
+            auto [pv, _2] = emit_expr(p_.witness.checks[w].probe_val, cbody);
+            cbody.push_back("wcr.pv_" + std::to_string(w) + " = static_cast<int64_t>(" + pv + ");");
+        }
+        cbody.push_back("wcr.r0 = static_cast<int32_t>(i);");
+        for (int32_t ij : active_in) {
+            cbody.push_back("wcr.r_" + std::to_string(ij + 1) + " = static_cast<int32_t>(r_" + std::to_string(ij + 1) + ");");
+        }
+        cbody.push_back("cv.push_back(wcr);");
+        witness_collecting_ = true;
+        emit_probe_pipeline(cbody, "                    ");
+        witness_collecting_ = false;
+    }
+    out_ << "                }\n            }\n        };\n"
+         << "        warp_parallel(nthreads, w_p1);\n"
+         << "        size_t total_cands = 0;\n"
+         << "        for (unsigned t = 0; t < nthreads; ++t) total_cands += cand_vecs[t].size();\n"
+         << "        if (total_cands > 0) {\n"
+         << "            WitnessCandMap wmap;\n"
+         << "            struct WKeyRec { uint64_t h; int64_t k; };\n"
+         << "            std::vector<std::vector<WKeyRec>> kparts(static_cast<size_t>(nthreads) * 64ULL);\n"
+         << "            auto w_k1 = [&](unsigned tid) {\n"
+         << "                auto* lp = kparts.data() + static_cast<size_t>(tid) * 64ULL;\n"
+         << "                for (const auto& cr : cand_vecs[tid]) {\n"
+         << "                    uint64_t h = warp_mix64(static_cast<uint64_t>(cr.ckey)); if (!h) h = 1ULL;\n"
+         << "                    lp[h >> 58].push_back({h, cr.ckey});\n"
+         << "                }\n"
+         << "            };\n"
+         << "            warp_parallel(nthreads, w_k1);\n"
+         << "            std::atomic<size_t> next_kp{0};\n"
+         << "            auto w_k2 = [&](unsigned) {\n"
+         << "                for (;;) {\n"
+         << "                    size_t pid = next_kp.fetch_add(1, std::memory_order_relaxed);\n"
+         << "                    if (pid >= 64ULL) break;\n"
+         << "                    size_t cnt = 0;\n"
+         << "                    for (unsigned t = 0; t < nthreads; ++t) cnt += kparts[static_cast<size_t>(t) * 64ULL + pid].size();\n"
+         << "                    auto& pt = wmap.parts[pid];\n"
+         << "                    pt.init(cnt);\n"
+         << "                    for (unsigned t = 0; t < nthreads; ++t) {\n"
+         << "                        auto& vec = kparts[static_cast<size_t>(t) * 64ULL + pid];\n"
+         << "                        for (const auto& kr : vec) pt.insert_key(kr.k, kr.h);\n"
+         << "                        std::vector<WKeyRec>().swap(vec);\n"
+         << "                    }\n"
+         << "                }\n"
+         << "            };\n"
+         << "            warp_parallel(nthreads, w_k2);\n";
+
+    // Pass 2: Parallel 16-row WARP_PREFETCH scan of each count_inner_join (e.g. orders('F') in Q21)
+    for (size_t ci = 0; ci < nc; ++ci) {
+        int32_t j_idx = p_.witness.count_inner_joins[ci];
+        const auto& js = p_.joins[static_cast<size_t>(j_idx)];
+        int32_t slot = js.table_slot;
+        out_ << "            {\n"
+             << "                auto w_ci = [&](unsigned tid) {\n"
+             << "                    int64_t rlo = (t_rows[" << slot << "] * tid) / nthreads;\n"
+             << "                    int64_t rhi = (t_rows[" << slot << "] * (tid + 1)) / nthreads;\n"
+             << "                    for (int64_t r_blk = rlo; r_blk < rhi; r_blk += 16) {\n"
+             << "                        int64_t r_end = (r_blk + 16 < rhi) ? (r_blk + 16) : rhi;\n"
+             << "                        int64_t _bk[16]; uint64_t _bh[16]; int _bn = 0;\n"
+             << "                        for (int64_t r_row = r_blk; r_row < r_end; ++r_row) {\n";
+        if (js.build_filter) {
+            std::vector<std::string> bs;
+            auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+            for (const auto& s : bs) out_ << "                            " << s << "\n";
+            out_ << "                            if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
+        }
+        {
+            std::vector<std::string> ks;
+            auto [kv, kok] = emit_expr(js.build_keys[0], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
+            for (const auto& s : ks) out_ << "                            " << s << "\n";
+            if (kok != "true") out_ << "                            if (!(" << kok << ")) continue;\n";
+            out_ << "                            int64_t k = static_cast<int64_t>(" << kv << ");\n"
+                 << "                            uint64_t h = warp_mix64(static_cast<uint64_t>(k)); if (!h) h = 1ULL;\n"
+                 << "                            const auto& _pt = wmap.parts[h >> 58];\n"
+                 << "                            WARP_PREFETCH(&_pt.bloom[(h >> 16) & _pt.bloom_mask]);\n"
+                 << "                            _bk[_bn] = k; _bh[_bn] = h; ++_bn;\n";
+        }
+        out_ << "                        }\n"
+             << "                        int _bm[16]; int _bmn = 0;\n"
+             << "                        for (int _q = 0; _q < _bn; ++_q) {\n"
+             << "                            const auto& _pt = wmap.parts[_bh[_q] >> 58];\n"
+             << "                            if (!_pt.bloom_may(_bh[_q])) continue;\n"
+             << "                            WARP_PREFETCH(&_pt.entries[_bh[_q] & _pt.mask]);\n"
+             << "                            _bm[_bmn++] = _q;\n"
+             << "                        }\n"
+             << "                        for (int _qi = 0; _qi < _bmn; ++_qi) {\n"
+             << "                            int _q = _bm[_qi];\n"
+             << "                            const auto& _pt = wmap.parts[_bh[_q] >> 58];\n"
+             << "                            auto* _e = _pt.find_no_bloom(_bk[_q], _bh[_q]);\n"
+             << "                            if (_e) _e->icnt_" << ci << ".fetch_add(1U, std::memory_order_relaxed);\n"
+             << "                        }\n"
+             << "                    }\n"
+             << "                };\n"
+             << "                warp_parallel(nthreads, w_ci);\n"
+             << "            }\n";
+    }
+
+    // Pass 3: Group witness checks by (build_table->path, build_key col_index) so l2 + l3 fuse into ONE scan!
+    std::vector<std::vector<size_t>> groups;
+    for (size_t w = 0; w < nw; ++w) {
+        const auto& js = p_.joins[static_cast<size_t>(p_.witness.checks[w].join_idx)];
+        bool placed = false;
+        if (js.build_keys[0]->kind == ExprIR::Kind::ColRef && !js.build_table->path.empty()) {
+            for (auto& grp : groups) {
+                const auto& gjs = p_.joins[static_cast<size_t>(p_.witness.checks[grp[0]].join_idx)];
+                if (gjs.build_table->path == js.build_table->path &&
+                    gjs.build_keys[0]->kind == ExprIR::Kind::ColRef &&
+                    gjs.build_keys[0]->col_index == js.build_keys[0]->col_index) {
+                    grp.push_back(w);
+                    placed = true;
+                    break;
+                }
+            }
+        }
+        if (!placed) groups.push_back({w});
+    }
+
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        const auto& grp = groups[gi];
+        const auto& lead_js = p_.joins[static_cast<size_t>(p_.witness.checks[grp[0]].join_idx)];
+        int32_t lead_slot = lead_js.table_slot;
+        bool sorted_run_scan = false;
+        if (lead_js.build_keys[0]->kind == ExprIR::Kind::ColRef && !lead_js.build_keys[0]->nullable &&
+            lead_js.build_table && !(grp.size() == 1 && lead_js.build_filter)) {
+            int32_t kci = lead_js.build_keys[0]->col_index;
+            if (kci >= 0 && static_cast<size_t>(kci) < lead_js.build_table->columns.size() &&
+                lead_js.build_table->columns[static_cast<size_t>(kci)].is_sorted) {
+                sorted_run_scan = true;
+            }
+        }
+        if (sorted_run_scan) {
+            std::string kexpr_r = emit_col_load_expr(lead_slot, lead_js.build_keys[0]->col_index, "r_cur");
+            out_ << "            {\n"
+                 << "                auto w_sc_" << gi << " = [&](unsigned tid) {\n"
+                 << "                    int64_t rlo = (t_rows[" << lead_slot << "] * tid) / nthreads;\n"
+                 << "                    int64_t rhi = (t_rows[" << lead_slot << "] * (tid + 1)) / nthreads;\n"
+                 << "                    int64_t r_cur = rlo;\n"
+                 << "                    while (r_cur < rhi) {\n"
+                 << "                        int64_t _rs[16], _re[16], _bk[16]; uint64_t _bh[16]; int _bn = 0;\n"
+                 << "                        while (r_cur < rhi && _bn < 16) {\n"
+                 << "                            int64_t r_start = r_cur;\n"
+                 << "                            int64_t k = static_cast<int64_t>(" << kexpr_r << ");\n"
+                 << "                            ++r_cur;\n"
+                 << "                            while (r_cur < rhi && static_cast<int64_t>(" << kexpr_r << ") == k) ++r_cur;\n"
+                 << "                            uint64_t h = warp_mix64(static_cast<uint64_t>(k)); if (!h) h = 1ULL;\n"
+                 << "                            const auto& _pt = wmap.parts[h >> 58];\n"
+                 << "                            WARP_PREFETCH(&_pt.bloom[(h >> 16) & _pt.bloom_mask]);\n"
+                 << "                            _rs[_bn] = r_start; _re[_bn] = r_cur; _bk[_bn] = k; _bh[_bn] = h; ++_bn;\n"
+                 << "                        }\n"
+                 << "                        int _bm[16]; int _bmn = 0;\n"
+                 << "                        for (int _q = 0; _q < _bn; ++_q) {\n"
+                 << "                            const auto& _pt = wmap.parts[_bh[_q] >> 58];\n"
+                 << "                            if (!_pt.bloom_may(_bh[_q])) continue;\n"
+                 << "                            WARP_PREFETCH(&_pt.entries[_bh[_q] & _pt.mask]);\n"
+                 << "                            _bm[_bmn++] = _q;\n"
+                 << "                        }\n"
+                 << "                        for (int _qi = 0; _qi < _bmn; ++_qi) {\n"
+                 << "                            int _q = _bm[_qi];\n"
+                 << "                            const auto& _pt = wmap.parts[_bh[_q] >> 58];\n"
+                 << "                            auto* _e = _pt.find_no_bloom(_bk[_q], _bh[_q]);\n"
+                 << "                            if (!_e) continue;\n";
+            for (size_t ci = 0; ci < nc; ++ci) {
+                out_ << "                            if (_e->icnt_" << ci << ".load(std::memory_order_relaxed) == 0U) continue;\n";
+            }
+            for (size_t w : grp) {
+                out_ << "                            uint8_t _ls_" << w << " = 0; int64_t _lmn_" << w << " = INT64_MAX, _lmx_" << w << " = INT64_MIN;\n";
+            }
+            out_ << "                            for (int64_t r_row = _rs[_q]; r_row < _re[_q]; ++r_row) {\n";
+            for (size_t w : grp) {
+                const auto& ws = p_.witness.checks[w];
+                const auto& wjs = p_.joins[static_cast<size_t>(ws.join_idx)];
+                int32_t wslot = wjs.table_slot;
+                std::string ind_w = "                                ";
+                if (wjs.build_filter) {
+                    std::vector<std::string> bs;
+                    auto [bv, bok] = emit_expr(wjs.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, wslot, "r_row");
+                    out_ << "                                {\n";
+                    for (const auto& s : bs) out_ << "                                    " << s << "\n";
+                    out_ << "                                    if ((" << bok << ") && ((" << bv << ") != 0)) {\n";
+                    ind_w = "                                        ";
+                }
+                std::vector<std::string> vs;
+                auto [vv, vok] = emit_expr(ws.build_val, vs, "0", "st", "gk", "wr", nullptr, false, wslot, "r_row");
+                for (const auto& s : vs) out_ << ind_w << s << "\n";
+                (void)vok;
+                out_ << ind_w << "int64_t _wv_" << w << " = static_cast<int64_t>(" << vv << ");\n"
+                     << ind_w << "_ls_" << w << " = 1; if (_wv_" << w << " < _lmn_" << w << ") _lmn_" << w << " = _wv_" << w << "; if (_wv_" << w << " > _lmx_" << w << ") _lmx_" << w << " = _wv_" << w << ";\n";
+                if (wjs.build_filter) {
+                    out_ << "                                    }\n                                }\n";
+                }
+            }
+            out_ << "                            }\n";
+            for (size_t w : grp) {
+                out_ << "                            if (_ls_" << w << ") {\n"
+                     << "                                if (!_e->wseen_" << w << ".load(std::memory_order_relaxed)) _e->wseen_" << w << ".store(1U, std::memory_order_relaxed);\n"
+                     << "                                if (_lmn_" << w << " < _e->wmin_" << w << ".load(std::memory_order_relaxed)) WitnessCandMap::atomic_min(_e->wmin_" << w << ", _lmn_" << w << ");\n"
+                     << "                                if (_lmx_" << w << " > _e->wmax_" << w << ".load(std::memory_order_relaxed)) WitnessCandMap::atomic_max(_e->wmax_" << w << ", _lmx_" << w << ");\n"
+                     << "                            }\n";
+            }
+            out_ << "                        }\n"
+                 << "                    }\n"
+                 << "                };\n"
+                 << "                warp_parallel(nthreads, w_sc_" << gi << ");\n"
+                 << "            }\n";
+            continue;
+        }
+        out_ << "            {\n"
+             << "                auto w_sc_" << gi << " = [&](unsigned tid) {\n"
+             << "                    int64_t rlo = (t_rows[" << lead_slot << "] * tid) / nthreads;\n"
+             << "                    int64_t rhi = (t_rows[" << lead_slot << "] * (tid + 1)) / nthreads;\n"
+             << "                    for (int64_t r_blk = rlo; r_blk < rhi; r_blk += 16) {\n"
+             << "                        int64_t r_end = (r_blk + 16 < rhi) ? (r_blk + 16) : rhi;\n"
+             << "                        int64_t _br[16]; int64_t _bk[16]; uint64_t _bh[16]; int _bn = 0;\n"
+             << "                        for (int64_t r_row = r_blk; r_row < r_end; ++r_row) {\n";
+        if (grp.size() == 1 && lead_js.build_filter) {
+            std::vector<std::string> bs;
+            auto [bv, bok] = emit_expr(lead_js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, lead_slot, "r_row");
+            for (const auto& s : bs) out_ << "                            " << s << "\n";
+            out_ << "                            if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
+        }
+        {
+            std::vector<std::string> ks;
+            auto [kv, kok] = emit_expr(lead_js.build_keys[0], ks, "0", "st", "gk", "wr", nullptr, false, lead_slot, "r_row");
+            for (const auto& s : ks) out_ << "                            " << s << "\n";
+            if (kok != "true") out_ << "                            if (!(" << kok << ")) continue;\n";
+            out_ << "                            int64_t k = static_cast<int64_t>(" << kv << ");\n"
+                 << "                            uint64_t h = warp_mix64(static_cast<uint64_t>(k)); if (!h) h = 1ULL;\n"
+                 << "                            const auto& _pt = wmap.parts[h >> 58];\n"
+                 << "                            WARP_PREFETCH(&_pt.bloom[(h >> 16) & _pt.bloom_mask]);\n"
+                 << "                            _br[_bn] = r_row; _bk[_bn] = k; _bh[_bn] = h; ++_bn;\n";
+        }
+        out_ << "                        }\n"
+             << "                        int _bm[16]; int _bmn = 0;\n"
+             << "                        for (int _q = 0; _q < _bn; ++_q) {\n"
+             << "                            const auto& _pt = wmap.parts[_bh[_q] >> 58];\n"
+             << "                            if (!_pt.bloom_may(_bh[_q])) continue;\n"
+             << "                            WARP_PREFETCH(&_pt.entries[_bh[_q] & _pt.mask]);\n"
+             << "                            _bm[_bmn++] = _q;\n"
+             << "                        }\n"
+             << "                        for (int _qi = 0; _qi < _bmn; ++_qi) {\n"
+             << "                            int _q = _bm[_qi];\n"
+             << "                            const auto& _pt = wmap.parts[_bh[_q] >> 58];\n"
+             << "                            auto* _e = _pt.find_no_bloom(_bk[_q], _bh[_q]);\n"
+             << "                            if (!_e) continue;\n"
+             << "                            int64_t r_row = _br[_q];\n";
+        for (size_t w : grp) {
+            const auto& ws = p_.witness.checks[w];
+            const auto& wjs = p_.joins[static_cast<size_t>(ws.join_idx)];
+            int32_t wslot = wjs.table_slot;
+            std::string ind_w = "                            ";
+            if (grp.size() > 1 && wjs.build_filter) {
+                std::vector<std::string> bs;
+                auto [bv, bok] = emit_expr(wjs.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, wslot, "r_row");
+                out_ << "                            {\n";
+                for (const auto& s : bs) out_ << "                                " << s << "\n";
+                out_ << "                                if ((" << bok << ") && ((" << bv << ") != 0)) {\n";
+                ind_w = "                                    ";
+            }
+            std::vector<std::string> vs;
+            auto [vv, vok] = emit_expr(ws.build_val, vs, "0", "st", "gk", "wr", nullptr, false, wslot, "r_row");
+            for (const auto& s : vs) out_ << ind_w << s << "\n";
+            (void)vok;
+            out_ << ind_w << "int64_t _wv_" << w << " = static_cast<int64_t>(" << vv << ");\n"
+                 << ind_w << "if (!_e->wseen_" << w << ".load(std::memory_order_relaxed)) _e->wseen_" << w << ".store(1U, std::memory_order_relaxed);\n"
+                 << ind_w << "if (_wv_" << w << " < _e->wmin_" << w << ".load(std::memory_order_relaxed)) WitnessCandMap::atomic_min(_e->wmin_" << w << ", _wv_" << w << ");\n"
+                 << ind_w << "if (_wv_" << w << " > _e->wmax_" << w << ".load(std::memory_order_relaxed)) WitnessCandMap::atomic_max(_e->wmax_" << w << ", _wv_" << w << ");\n";
+            if (grp.size() > 1 && wjs.build_filter) {
+                out_ << "                                }\n                            }\n";
+            }
+        }
+        out_ << "                        }\n"
+             << "                    }\n"
+             << "                };\n"
+             << "                warp_parallel(nthreads, w_sc_" << gi << ");\n"
+             << "            }\n";
+    }
+
+    // Pass 4: Filter candidates in parallel using CandMap counts & exact (min, max) witnesses
+    out_ << "            auto w_f = [&](unsigned tid) {\n"
+         << "                auto& outv = witness_surv_t[tid];\n"
+         << "                for (const auto& cr : cand_vecs[tid]) {\n"
+         << "                    uint64_t h = warp_mix64(static_cast<uint64_t>(cr.ckey)); if (!h) h = 1ULL;\n"
+         << "                    const auto* _e = wmap.parts[h >> 58].find_no_bloom(cr.ckey, h);\n"
+         << "                    if (!_e) continue;\n"
+         << "                    uint64_t mult = 1ULL;\n";
+    for (size_t ci = 0; ci < nc; ++ci) {
+        out_ << "                    { uint32_t _c = _e->icnt_" << ci << ".load(std::memory_order_relaxed); if (_c == 0U) continue; mult *= _c; }\n";
+    }
+    for (size_t w = 0; w < nw; ++w) {
+        const auto& ws = p_.witness.checks[w];
+        out_ << "                    { bool _has_other = (_e->wseen_" << w << ".load(std::memory_order_relaxed) != 0U) && "
+             << "(_e->wmin_" << w << ".load(std::memory_order_relaxed) != cr.pv_" << w
+             << " || _e->wmax_" << w << ".load(std::memory_order_relaxed) != cr.pv_" << w << ");\n"
+             << "                      if (" << (ws.is_anti ? "_has_other" : "!_has_other") << ") continue; }\n";
+    }
+    if (p_.post_join_filter) {
+        out_ << "                    [[maybe_unused]] int64_t i = cr.r0;\n";
+        for (int32_t ij : active_in) {
+            out_ << "                    [[maybe_unused]] int64_t r_" << (ij + 1) << " = cr.r_" << (ij + 1) << ";\n";
+        }
+        std::vector<std::string> pj;
+        auto [pv, pok] = emit_expr(p_.post_join_filter, pj);
+        for (const auto& s : pj) out_ << "                    " << s << "\n";
+        out_ << "                    if (!((" << pok << ") && ((" << pv << ") != 0))) continue;\n";
+    }
+    out_ << "                    for (uint64_t _m = 0; _m < mult; ++_m) outv.push_back(cr);\n"
+         << "                }\n"
+         << "            };\n"
+         << "            warp_parallel(nthreads, w_f);\n"
+         << "        }\n"
+         << "    }\n";
+}
+
+void Codegen::emit_probe_pipeline(const std::vector<std::string>& leaf_body, const std::string& ind) {
+    if (is_inverted_semi()) {
+        for (const auto& s : leaf_body) out_ << ind << s << "\n";
+        return;
+    }
+    // Check fast-path fusion for probe_filter + join 0 (Perfect Hash Join or Bloom)
+    bool fused_j0 = false;
+    if (!p_.joins.empty() && !(witness_collecting_ && join_handled_by_witness(0)) &&
+        p_.probe_filter && is_branchless_safe(p_.probe_filter)) {
+        const auto& j0 = p_.joins[0];
+        if (j0.join_type == "INNER" && j0.perfect_join_range.has_value() && is_branchless_safe(j0.probe_keys[0])) {
+            fused_j0 = true;
+        } else if (j0.join_type == "INNER" && j0.use_bloom_filter && !j0.perfect_join_range.has_value() && j0.join_type != "CROSS" && j0.join_type != "ASOF") {
+            bool all_bl = true;
+            for (const auto& pk : j0.probe_keys) if (!is_branchless_safe(pk)) all_bl = false;
+            if (all_bl) fused_j0 = true;
+        }
+    }
+
+    if (!fused_j0 && p_.probe_filter) {
+        std::vector<std::string> pf;
+        auto [pv, pok] = emit_expr(p_.probe_filter, pf, "i", "st", "gk", "wr", nullptr, is_branchless_safe(p_.probe_filter));
+        for (const auto& s : pf) out_ << ind << s << "\n";
+        out_ << ind << "if (!((" << pok << ") && ((" << pv << ") != 0))) continue;\n";
+    }
+
+    emit_join_level(0, leaf_body, ind, fused_j0);
+}
+
+void Codegen::emit_join_level(size_t j, const std::vector<std::string>& leaf_body, const std::string& ind, bool fused_j0) {
+    if (witness_collecting_ && j < p_.joins.size() && join_handled_by_witness(j)) {
+        emit_join_level(j + 1, leaf_body, ind, false);
+        return;
+    }
+    if (late_collecting_ && j == p_.joins.size() - 1) {
+        for (const auto& s : leaf_body) out_ << ind << s << "\n";
+        return;
+    }
+    if (j >= p_.joins.size()) {
+        if (!witness_collecting_ && p_.post_join_filter) {
+            std::vector<std::string> pj;
+            auto [pv, pok] = emit_expr(p_.post_join_filter, pj);
+            for (const auto& s : pj) out_ << ind << s << "\n";
+            out_ << ind << "if (!((" << pok << ") && ((" << pv << ") != 0))) continue;\n";
+        }
+        for (const auto& s : leaf_body) out_ << ind << s << "\n";
+        return;
+    }
+
+    const auto& js = p_.joins[j];
+    std::string jid = std::to_string(j);
+    std::string rvar = "r_" + std::to_string(js.table_slot);
+    std::string ind2 = ind + "    ";
+
+    if (js.join_type == "CROSS") {
+        out_ << ind << "for (int64_t " << rvar << " = 0; " << rvar << " < t_rows[" << js.table_slot << "]; ++" << rvar << ") {\n";
+        emit_join_level(j + 1, leaf_body, ind2, false);
+        out_ << ind << "}\n";
+        return;
+    }
+
+    if (js.join_type == "ASOF" || js.join_type == "LEFT_ASOF") {
+        std::vector<std::string> ts_s;
+        auto [tv, tok] = emit_expr(js.asof_probe_expr, ts_s);
+        for (const auto& s : ts_s) out_ << ind << s << "\n";
+        out_ << ind << "int64_t " << rvar << " = -1;\n";
+        if (tok != "true") out_ << ind << "if (" << tok << ") {\n";
+        if (js.key_types.empty()) {
+            out_ << ind << "    " << rvar << " = jht_" << jid << ".find_match(static_cast<" << cpp_type_name(js.asof_type) << ">(" << tv << "));\n";
+        } else {
+            int64_t alo = 0, ahi = 0;
+            if (is_dense_asof(js, alo, ahi)) {
+                std::vector<std::string> ks;
+                auto [kv0, kok0] = emit_expr(js.probe_keys[0], ks);
+                for (const auto& s : ks) out_ << ind << "    " << s << "\n";
+                if (kok0 != "true") out_ << ind << "    if (" << kok0 << ") " << rvar << " = jht_" << jid << ".find_match(static_cast<int64_t>(" << kv0 << "), static_cast<" << cpp_type_name(js.asof_type) << ">(" << tv << "));\n";
+                else out_ << ind << "    " << rvar << " = jht_" << jid << ".find_match(static_cast<int64_t>(" << kv0 << "), static_cast<" << cpp_type_name(js.asof_type) << ">(" << tv << "));\n";
+            } else {
+                out_ << ind << "    JoinKey_" << jid << " pjk{};\n";
+                std::vector<std::string> ks2, kgs;
+                for (size_t ki = 0; ki < js.probe_keys.size(); ++ki) {
+                    auto [kv, kok] = emit_expr(js.probe_keys[ki], ks2);
+                    if (kok != "true") kgs.push_back("(" + kok + ")");
+                    std::string cv = (js.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(js.key_types[ki])) + ">(" + kv + ")");
+                    ks2.push_back("pjk.k" + std::to_string(ki) + " = " + cv + ";");
+                }
+                for (const auto& s : ks2) out_ << ind << "    " << s << "\n";
+                if (!kgs.empty()) {
+                    out_ << ind << "    if (";
+                    for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
+                    out_ << ") " << rvar << " = jht_" << jid << ".find_match(pjk, hash_join_key_" << jid << "(pjk), static_cast<" << cpp_type_name(js.asof_type) << ">(" << tv << "));\n";
+                } else {
+                    out_ << ind << "    " << rvar << " = jht_" << jid << ".find_match(pjk, hash_join_key_" << jid << "(pjk), static_cast<" << cpp_type_name(js.asof_type) << ">(" << tv << "));\n";
+                }
+            }
+        }
+        if (tok != "true") out_ << ind << "}\n";
+        if (js.join_type == "ASOF") {
+            out_ << ind << "if (" << rvar << " < 0) continue;\n";
+        }
+        if (js.post_filter) {
+            std::vector<std::string> pjs;
+            auto [pjv, pjok] = emit_expr(js.post_filter, pjs);
+            for (const auto& s : pjs) out_ << ind << s << "\n";
+            if (js.join_type == "ASOF") out_ << ind << "if (!((" << pjok << ") && ((" << pjv << ") != 0))) continue;\n";
+            else out_ << ind << "if (" << rvar << " >= 0 && !((" << pjok << ") && ((" << pjv << ") != 0))) " << rvar << " = -1;\n";
+        }
+        emit_join_level(j + 1, leaf_body, ind, false);
+        return;
+    }
+
+    // Hash / Perfect Hash lookup -> `_jn_<j>` (or CSR range `_jlo_<j> .. _jhi_<j>`, or 1-load unique/bitset PJ)
+    std::string jn = "_jn_" + jid;
+    bool is_pj = js.perfect_join_range.has_value();
+    bool pj_bitset = is_bitset_only_pj(js);
+    bool pj_unique = is_unique_pj(js);
+    bool par_jb = is_parallel_join_build(js);
+    std::string jt_ref = par_jb ? ("_jp_" + jid) : ("jht_" + jid);
+    if (pj_bitset) {
+        if (j == 0 && fused_j0) {
+            std::vector<std::string> pf, ks;
+            auto [pv, _1] = emit_expr(p_.probe_filter, pf, "i", "st", "gk", "wr", nullptr, true);
+            for (const auto& s : pf) out_ << ind << s << "\n";
+            auto [kv, _2] = emit_expr(js.probe_keys[0], ks, "i", "st", "gk", "wr", nullptr, true);
+            for (const auto& s : ks) out_ << ind << s << "\n";
+            out_ << ind << "uint64_t _pu0 = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_0);\n";
+            if (js.join_type == "SEMI") out_ << ind << "if (!(int((" << pv << ") != 0) & jht_0.bit_contains(_pu0))) continue;\n";
+            else out_ << ind << "if (!(int((" << pv << ") != 0) & (1 - jht_0.bit_contains(_pu0)))) continue;\n";
+        } else {
+            std::vector<std::string> ks;
+            auto [kv, kok] = emit_expr(js.probe_keys[0], ks);
+            for (const auto& s : ks) out_ << ind << s << "\n";
+            if (kok != "true") out_ << ind << "uint64_t _pu_" << jid << " = (" << kok << ") ? static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ") : kJoinSpan_" << jid << ";\n";
+            else out_ << ind << "uint64_t _pu_" << jid << " = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ");\n";
+            out_ << ind << "int _pbc_" << jid << " = jht_" << jid << ".bit_contains(_pu_" << jid << ");\n";
+            if (js.join_type == "SEMI") out_ << ind << "if (!_pbc_" << jid << ") continue;\n";
+            else out_ << ind << "if (_pbc_" << jid << ") continue;\n";
+        }
+        out_ << ind << "[[maybe_unused]] int64_t " << rvar << " = -1;\n";
+        emit_join_level(j + 1, leaf_body, ind, false);
+        return;
+    }
+    if (pj_unique) {
+        if (j == 0 && fused_j0) {
+            std::vector<std::string> pf, ks;
+            auto [pv, _1] = emit_expr(p_.probe_filter, pf, "i", "st", "gk", "wr", nullptr, true);
+            for (const auto& s : pf) out_ << ind << s << "\n";
+            auto [kv, _2] = emit_expr(js.probe_keys[0], ks, "i", "st", "gk", "wr", nullptr, true);
+            for (const auto& s : ks) out_ << ind << s << "\n";
+            out_ << ind << "if ((" << pv << ") == 0) continue;\n";
+            out_ << ind << "int32_t _ur_0 = jht_0.find_row(static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_0));\n";
+        } else {
+            std::vector<std::string> ks;
+            auto [kv, kok] = emit_expr(js.probe_keys[0], ks);
+            for (const auto& s : ks) out_ << ind << s << "\n";
+            if (kok != "true") out_ << ind << "int32_t _ur_" << jid << " = (" << kok << ") ? jht_" << jid << ".find_row(static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ")) : -1;\n";
+            else out_ << ind << "int32_t _ur_" << jid << " = jht_" << jid << ".find_row(static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << "));\n";
+        }
+        if (js.join_type == "INNER") {
+            out_ << ind << "if (_ur_" << jid << " < 0) continue;\n";
+            out_ << ind << "[[maybe_unused]] int64_t " << rvar << " = _ur_" << jid << ";\n";
+            if (js.post_filter) {
+                std::vector<std::string> pjs;
+                auto [pjv, pjok] = emit_expr(js.post_filter, pjs);
+                for (const auto& s : pjs) out_ << ind << s << "\n";
+                out_ << ind << "if (!((" << pjok << ") && ((" << pjv << ") != 0))) continue;\n";
+            }
+            emit_join_level(j + 1, leaf_body, ind, false);
+        } else if (js.join_type == "LEFT") {
+            out_ << ind << "[[maybe_unused]] int64_t " << rvar << " = _ur_" << jid << ";\n";
+            if (js.post_filter) {
+                out_ << ind << "if (" << rvar << " >= 0) {\n";
+                std::vector<std::string> pjs;
+                auto [pjv, pjok] = emit_expr(js.post_filter, pjs);
+                for (const auto& s : pjs) out_ << ind2 << s << "\n";
+                out_ << ind2 << "if (!((" << pjok << ") && ((" << pjv << ") != 0))) " << rvar << " = -1;\n";
+                out_ << ind << "}\n";
+            }
+            emit_join_level(j + 1, leaf_body, ind, false);
+        } else { // SEMI or ANTI with post_filter
+            out_ << ind << "bool _m" << jid << " = (_ur_" << jid << " >= 0);\n";
+            if (js.post_filter) {
+                out_ << ind << "if (_m" << jid << ") {\n"
+                     << ind2 << "[[maybe_unused]] int64_t " << rvar << " = _ur_" << jid << ";\n";
+                std::vector<std::string> pjs;
+                auto [pjv, pjok] = emit_expr(js.post_filter, pjs);
+                for (const auto& s : pjs) out_ << ind2 << s << "\n";
+                out_ << ind2 << "if (!((" << pjok << ") && ((" << pjv << ") != 0))) _m" << jid << " = false;\n"
+                     << ind << "}\n";
+            }
+            out_ << ind << "if (" << (js.join_type == "SEMI" ? "" : "!") << "_m" << jid << ") {\n"
+                 << ind2 << "[[maybe_unused]] int64_t " << rvar << " = -1;\n";
+            emit_join_level(j + 1, leaf_body, ind2, false);
+            out_ << ind << "}\n";
+        }
+        return;
+    }
+    if (is_pj) {
+        if (j == 0 && fused_j0) {
+            std::vector<std::string> pf, ks;
+            auto [pv, _1] = emit_expr(p_.probe_filter, pf, "i", "st", "gk", "wr", nullptr, true);
+            for (const auto& s : pf) out_ << ind << s << "\n";
+            auto [kv, _2] = emit_expr(js.probe_keys[0], ks, "i", "st", "gk", "wr", nullptr, true);
+            for (const auto& s : ks) out_ << ind << s << "\n";
+            out_ << ind << "uint64_t _pu0 = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_0);\n";
+            out_ << ind << "if (!(int((" << pv << ") != 0) & jht_0.bit_contains(_pu0))) continue;\n";
+            out_ << ind << "uint32_t _jlo_0 = jht_0.offsets[_pu0], _jhi_0 = jht_0.offsets[_pu0 + 1];\n";
+        } else {
+            std::vector<std::string> ks;
+            auto [kv, kok] = emit_expr(js.probe_keys[0], ks);
+            for (const auto& s : ks) out_ << ind << s << "\n";
+            if (kok != "true") out_ << ind << "uint64_t _pu_" << jid << " = (" << kok << ") ? static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ") : kJoinSpan_" << jid << ";\n";
+            else out_ << ind << "uint64_t _pu_" << jid << " = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ");\n";
+            out_ << ind << "int _pbc_" << jid << " = jht_" << jid << ".bit_contains(_pu_" << jid << ");\n";
+            out_ << ind << "uint32_t _jlo_" << jid << " = _pbc_" << jid << " ? jht_" << jid << ".offsets[_pu_" << jid << "] : 0U;\n";
+            out_ << ind << "uint32_t _jhi_" << jid << " = _pbc_" << jid << " ? jht_" << jid << ".offsets[_pu_" << jid << " + 1] : 0U;\n";
+        }
+    } else {
+        if (j == 0 && fused_j0) {
+            std::vector<std::string> pf, ks;
+            auto [pv, _1] = emit_expr(p_.probe_filter, pf, "i", "st", "gk", "wr", nullptr, true);
+            for (const auto& s : pf) out_ << ind << s << "\n";
+            out_ << ind << "int32_t _pf0 = ((" << pv << ") != 0) ? 1 : 0;\n";
+            out_ << ind << "JoinKey_0 pjk0{};\n";
+            for (size_t ki = 0; ki < js.probe_keys.size(); ++ki) {
+                auto [kv, _2] = emit_expr(js.probe_keys[ki], ks, "i", "st", "gk", "wr", nullptr, true);
+                std::string cv = (js.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(js.key_types[ki])) + ">(" + kv + ")");
+                ks.push_back("pjk0.k" + std::to_string(ki) + " = " + cv + ";");
+            }
+            for (const auto& s : ks) out_ << ind << s << "\n";
+            out_ << ind << "uint64_t _pjh0 = hash_join_key_0(pjk0);\n";
+            if (par_jb) {
+                out_ << ind << "const auto& _jp_0 = jht_0.parts[_pjh0 >> 58];\n";
+                out_ << ind << "if (!(_pf0 & _jp_0.bloom_may_contain(_pjh0))) continue;\n";
+                out_ << ind << "int32_t " << jn << " = _jp_0.find_head_no_bloom(pjk0, _pjh0);\n";
+            } else {
+                out_ << ind << "if (!(_pf0 & jht_0.bloom_may_contain(_pjh0))) continue;\n";
+                out_ << ind << "int32_t " << jn << " = jht_0.find_head_no_bloom(pjk0, _pjh0);\n";
+            }
+        } else {
+            out_ << ind << "JoinKey_" << jid << " pjk_" << jid << "{};\n";
+            std::vector<std::string> ks, kgs;
+            for (size_t ki = 0; ki < js.probe_keys.size(); ++ki) {
+                auto [kv, kok] = emit_expr(js.probe_keys[ki], ks);
+                if (kok != "true") kgs.push_back("(" + kok + ")");
+                std::string cv = (js.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(js.key_types[ki])) + ">(" + kv + ")");
+                ks.push_back("pjk_" + jid + ".k" + std::to_string(ki) + " = " + cv + ";");
+            }
+            for (const auto& s : ks) out_ << ind << s << "\n";
+            std::string gexpr = "true";
+            if (!kgs.empty()) {
+                gexpr.clear();
+                for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) gexpr += " && "; gexpr += kgs[gi]; }
+            }
+            if (par_jb) {
+                out_ << ind << "uint64_t _pjh_" << jid << " = (" << gexpr << ") ? hash_join_key_" << jid << "(pjk_" << jid << ") : 0ULL;\n";
+                out_ << ind << "const auto& _jp_" << jid << " = jht_" << jid << ".parts[_pjh_" << jid << " >> 58];\n";
+                out_ << ind << "int32_t " << jn << " = (" << gexpr << ") ? _jp_" << jid << ".find_head(pjk_" << jid << ", _pjh_" << jid << ") : -1;\n";
+            } else {
+                out_ << ind << "int32_t " << jn << " = (" << gexpr << ") ? jht_" << jid << ".find_head(pjk_" << jid << ", hash_join_key_" << jid << "(pjk_" << jid << ")) : -1;\n";
+            }
+        }
+    }
+
+    std::string loop_hdr = is_pj
+        ? ("for (uint32_t _c" + jid + " = _jlo_" + jid + "; _c" + jid + " < _jhi_" + jid + "; ++_c" + jid + ") {\n")
+        : ("for (int32_t _c" + jid + " = " + jn + "; _c" + jid + " >= 0; _c" + jid + " = " + jt_ref + ".next_node[_c" + jid + "]) {\n");
+    if (js.join_type == "INNER") {
+        out_ << ind << loop_hdr;
+        out_ << ind2 << "[[maybe_unused]] int64_t " << rvar << " = " << jt_ref << ".row_ids[_c" << jid << "];\n";
+        if (js.post_filter) {
+            std::vector<std::string> pjs;
+            auto [pjv, pjok] = emit_expr(js.post_filter, pjs);
+            for (const auto& s : pjs) out_ << ind2 << s << "\n";
+            out_ << ind2 << "if (!((" << pjok << ") && ((" << pjv << ") != 0))) continue;\n";
+        }
+        emit_join_level(j + 1, leaf_body, ind2, false);
+        out_ << ind << "}\n";
+    } else if (js.join_type == "LEFT" || js.join_type == "FULL") {
+        out_ << ind << "bool _m" << jid << " = false;\n";
+        out_ << ind << loop_hdr;
+        out_ << ind2 << "[[maybe_unused]] int64_t " << rvar << " = " << jt_ref << ".row_ids[_c" << jid << "];\n";
+        if (js.post_filter) {
+            std::vector<std::string> pjs;
+            auto [pjv, pjok] = emit_expr(js.post_filter, pjs);
+            for (const auto& s : pjs) out_ << ind2 << s << "\n";
+            out_ << ind2 << "if (!((" << pjok << ") && ((" << pjv << ") != 0))) continue;\n";
+        }
+        out_ << ind2 << "_m" << jid << " = true;\n";
+        if (js.join_type == "FULL") {
+            out_ << ind2 << "r_matched_" << jid << "[static_cast<size_t>(" << rvar << ")].store(1, std::memory_order_relaxed);\n";
+        }
+        emit_join_level(j + 1, leaf_body, ind2, false);
+        out_ << ind << "}\n";
+        out_ << ind << "if (!_m" << jid << ") {\n";
+        out_ << ind2 << "[[maybe_unused]] int64_t " << rvar << " = -1;\n";
+        emit_join_level(j + 1, leaf_body, ind2, false);
+        out_ << ind << "}\n";
+    } else if (js.join_type == "SEMI" || js.join_type == "ANTI") {
+        out_ << ind << "bool _m" << jid << " = false;\n";
+        out_ << ind << loop_hdr;
+        out_ << ind2 << "[[maybe_unused]] int64_t " << rvar << " = " << jt_ref << ".row_ids[_c" << jid << "];\n";
+        if (js.post_filter) {
+            std::vector<std::string> pjs;
+            auto [pjv, pjok] = emit_expr(js.post_filter, pjs);
+            for (const auto& s : pjs) out_ << ind2 << s << "\n";
+            out_ << ind2 << "if (!((" << pjok << ") && ((" << pjv << ") != 0))) continue;\n";
+        }
+        out_ << ind2 << "_m" << jid << " = true; break;\n";
+        out_ << ind << "}\n";
+        out_ << ind << "if (" << (js.join_type == "SEMI" ? "" : "!") << "_m" << jid << ") {\n";
+        out_ << ind2 << "[[maybe_unused]] int64_t " << rvar << " = -1;\n";
+        emit_join_level(j + 1, leaf_body, ind2, false);
+        out_ << ind << "}\n";
+    }
+}
+
+void Codegen::emit_prefetch_batch_rg_loop(const std::vector<std::string>& body, const std::string& ind) {
+    int32_t pk = prefetch_target_join();
+    const auto& jp = p_.joins[static_cast<size_t>(pk)];
+    std::string jid = std::to_string(pk);
+    std::string rvar_pk = "r_" + std::to_string(jp.table_slot);
+    std::string ind1 = ind + "    ";
+    std::string ind2 = ind + "        ";
+    std::string ind3 = ind + "            ";
+    std::string ind4 = ind + "                ";
+    out_ << ind << "for (int64_t _ib = lo; _ib < hi; _ib += 16) {\n"
+         << ind1 << "int64_t _ie = std::min<int64_t>(hi, _ib + 16);\n"
+         << ind1 << "int64_t _bi[16];\n";
+    for (int32_t j = 0; j < pk; ++j) {
+        out_ << ind1 << "int32_t _br_" << j << "[16];\n";
+    }
+    out_ << ind1 << "JoinKey_" << jid << " _bk[16];\n"
+         << ind1 << "uint64_t _bh[16];\n"
+         << ind1 << "int _bn = 0;\n"
+         << ind1 << "for (int64_t i = _ib; i < _ie; ++i) {\n";
+    if (p_.probe_filter) {
+        std::vector<std::string> pf;
+        auto [pv, pok] = emit_expr(p_.probe_filter, pf, "i", "st", "gk", "wr", nullptr, is_branchless_safe(p_.probe_filter));
+        for (const auto& s : pf) out_ << ind2 << s << "\n";
+        out_ << ind2 << "if (!((" << pok << ") && ((" << pv << ") != 0))) continue;\n";
+    }
+    for (int32_t j = 0; j < pk; ++j) {
+        const auto& jl = p_.joins[static_cast<size_t>(j)];
+        std::string ljid = std::to_string(j);
+        std::string lrvar = "r_" + std::to_string(jl.table_slot);
+        std::vector<std::string> lks;
+        auto [lkv, lkok] = emit_expr(jl.probe_keys[0], lks);
+        for (const auto& s : lks) out_ << ind2 << s << "\n";
+        if (lkok != "true") {
+            out_ << ind2 << "int32_t _ur_" << ljid << " = (" << lkok << ") ? jht_" << ljid
+                 << ".find_row(static_cast<uint64_t>(static_cast<int64_t>(" << lkv << ") - kJoinLo_" << ljid << ")) : -1;\n";
+        } else {
+            out_ << ind2 << "int32_t _ur_" << ljid << " = jht_" << ljid
+                 << ".find_row(static_cast<uint64_t>(static_cast<int64_t>(" << lkv << ") - kJoinLo_" << ljid << "));\n";
+        }
+        out_ << ind2 << "if (_ur_" << ljid << " < 0) continue;\n"
+             << ind2 << "[[maybe_unused]] int64_t " << lrvar << " = _ur_" << ljid << ";\n";
+        if (jl.post_filter) {
+            std::vector<std::string> lpjs;
+            auto [lpjv, lpjok] = emit_expr(jl.post_filter, lpjs);
+            for (const auto& s : lpjs) out_ << ind2 << s << "\n";
+            out_ << ind2 << "if (!((" << lpjok << ") && ((" << lpjv << ") != 0))) continue;\n";
+        }
+    }
+    out_ << ind2 << "JoinKey_" << jid << " _pjk{};\n";
+    std::vector<std::string> ks, kgs;
+    for (size_t ki = 0; ki < jp.probe_keys.size(); ++ki) {
+        auto [kv, kok] = emit_expr(jp.probe_keys[ki], ks);
+        if (kok != "true") kgs.push_back("(" + kok + ")");
+        std::string cv = (jp.key_types[ki] == WarpType::GERMAN_STRING)
+            ? kv
+            : ("static_cast<" + std::string(cpp_type_name(jp.key_types[ki])) + ">(" + kv + ")");
+        ks.push_back("_pjk.k" + std::to_string(ki) + " = " + cv + ";");
+    }
+    for (const auto& s : ks) out_ << ind2 << s << "\n";
+    if (!kgs.empty()) {
+        out_ << ind2 << "if (!(";
+        for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
+        out_ << ")) continue;\n";
+    }
+    out_ << ind2 << "uint64_t _h = hash_join_key_" << jid << "(_pjk);\n"
+         << ind2 << "const auto& _pp = jht_" << jid << ".parts[_h >> 58];\n"
+         << ind2 << "WARP_PREFETCH(&_pp.bloom[(_h >> 16) & _pp.bloom_mask]);\n"
+         << ind2 << "_bi[_bn] = i;\n";
+    for (int32_t j = 0; j < pk; ++j) {
+        out_ << ind2 << "_br_" << j << "[_bn] = _ur_" << j << ";\n";
+    }
+    out_ << ind2 << "_bk[_bn] = _pjk;\n"
+         << ind2 << "_bh[_bn] = _h;\n"
+         << ind2 << "++_bn;\n"
+         << ind1 << "}\n"
+         << ind1 << "int _bm[16]; int _bmn = 0;\n"
+         << ind1 << "for (int _q = 0; _q < _bn; ++_q) {\n"
+         << ind2 << "const auto& _pp = jht_" << jid << ".parts[_bh[_q] >> 58];\n"
+         << ind2 << "if (_pp.bloom_may_contain(_bh[_q])) {\n"
+         << ind3 << "WARP_PREFETCH(&_pp.buckets[_bh[_q] & _pp.mask]);\n"
+         << ind3 << "_bm[_bmn++] = _q;\n"
+         << ind2 << "}\n"
+         << ind1 << "}\n"
+         << ind1 << "for (int _qi = 0; _qi < _bmn; ++_qi) {\n"
+         << ind2 << "int _q = _bm[_qi];\n"
+         << ind2 << "[[maybe_unused]] int64_t i = _bi[_q];\n";
+    for (int32_t j = 0; j < pk; ++j) {
+        out_ << ind2 << "[[maybe_unused]] int64_t r_" << p_.joins[static_cast<size_t>(j)].table_slot << " = _br_" << j << "[_q];\n";
+    }
+    out_ << ind2 << "const auto& _jp_" << jid << " = jht_" << jid << ".parts[_bh[_q] >> 58];\n"
+         << ind2 << "int32_t _jn_" << jid << " = _jp_" << jid << ".find_head_no_bloom(_bk[_q], _bh[_q]);\n";
+    if (jp.join_type == "INNER") {
+        out_ << ind2 << "for (int32_t _c" << jid << " = _jn_" << jid << "; _c" << jid << " >= 0; _c" << jid << " = _jp_" << jid << ".next_node[_c" << jid << "]) {\n"
+             << ind3 << "[[maybe_unused]] int64_t " << rvar_pk << " = _jp_" << jid << ".row_ids[_c" << jid << "];\n";
+        if (jp.post_filter) {
+            std::vector<std::string> pjs;
+            auto [pjv, pjok] = emit_expr(jp.post_filter, pjs);
+            for (const auto& s : pjs) out_ << ind3 << s << "\n";
+            out_ << ind3 << "if (!((" << pjok << ") && ((" << pjv << ") != 0))) continue;\n";
+        }
+        emit_join_level(static_cast<size_t>(pk + 1), body, ind3, false);
+        out_ << ind2 << "}\n";
+    } else {
+        // SEMI join
+        out_ << ind2 << "bool _m" << jid << " = false;\n"
+             << ind2 << "for (int32_t _c" << jid << " = _jn_" << jid << "; _c" << jid << " >= 0; _c" << jid << " = _jp_" << jid << ".next_node[_c" << jid << "]) {\n"
+             << ind3 << "[[maybe_unused]] int64_t " << rvar_pk << " = _jp_" << jid << ".row_ids[_c" << jid << "];\n";
+        if (jp.post_filter) {
+            std::vector<std::string> pjs;
+            auto [pjv, pjok] = emit_expr(jp.post_filter, pjs);
+            for (const auto& s : pjs) out_ << ind3 << s << "\n";
+            out_ << ind3 << "if (!((" << pjok << ") && ((" << pjv << ") != 0))) continue;\n";
+        }
+        out_ << ind3 << "_m" << jid << " = true; break;\n"
+             << ind2 << "}\n"
+             << ind2 << "if (_m" << jid << ") {\n"
+             << ind3 << "[[maybe_unused]] int64_t " << rvar_pk << " = -1;\n";
+        emit_join_level(static_cast<size_t>(pk + 1), body, ind3, false);
+        out_ << ind2 << "}\n";
+    }
+    out_ << ind1 << "}\n"
+         << ind << "}\n";
+}
+
+bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const std::string& ind) {
+    if (!p_.joins.empty() || !p_.probe_filter || p_.probe_filter->nullable || !probe_stream_lz4_cols_.empty()) {
+        return false;
+    }
+    // Split probe_filter into AND conjuncts
+    std::vector<ExprIRPtr> conjs;
+    auto split_and = [&](auto&& self, const ExprIRPtr& e) -> void {
+        if (!e) return;
+        if (e->kind == ExprIR::Kind::Binary && e->op == "AND") {
+            self(self, e->left);
+            self(self, e->right);
+            return;
+        }
+        conjs.push_back(e);
+    };
+    split_and(split_and, p_.probe_filter);
+
+    struct SwarCol {
+        int32_t col_index = 0;
+        int bits = 8; // 8 or 16
+        int64_t lo = 0;
+        int64_t hi = 255;
+    };
+    std::map<int32_t, SwarCol> swar_cols;
+    std::vector<ExprIRPtr> residuals;
+    bool always_false = false;
+
+    for (const auto& c : conjs) {
+        bool absorbed = false;
+        if (c->kind == ExprIR::Kind::Binary &&
+            (c->op == "=" || c->op == "<" || c->op == "<=" || c->op == ">" || c->op == ">=")) {
+            const ExprIRPtr* col_p = nullptr;
+            const ExprIRPtr* lit_p = nullptr;
+            std::string op = c->op;
+            if (c->left && c->right && c->left->kind == ExprIR::Kind::ColRef && c->right->kind == ExprIR::Kind::Lit && !c->right->is_null) {
+                col_p = &c->left; lit_p = &c->right;
+            } else if (c->left && c->right && c->right->kind == ExprIR::Kind::ColRef && c->left->kind == ExprIR::Kind::Lit && !c->left->is_null) {
+                col_p = &c->right; lit_p = &c->left;
+                if (op == "<") op = ">";
+                else if (op == "<=") op = ">=";
+                else if (op == ">") op = "<";
+                else if (op == ">=") op = "<=";
+            }
+            if (col_p && (*col_p)->table_slot == 0 && !(*col_p)->col_has_nulls &&
+                (*col_p)->dtype != WarpType::GERMAN_STRING && (*lit_p)->dtype != WarpType::GERMAN_STRING) {
+                const ExprIRPtr& ce = *col_p;
+                const ExprIRPtr& le = *lit_p;
+                const ColumnMeta* cm = col_meta_for(0, ce->col_index);
+                if (cm) {
+                    int bits = 0;
+                    int64_t max_t = 0;
+                    int64_t r_lo = 0, r_hi = 0;
+                    bool ok_int = false;
+                    if (cm->phys_encoding == PhysEncoding::FOR_U8 || cm->phys_encoding == PhysEncoding::FOR_U16) {
+                        if (!is_float(le->dtype) && le->dtype != WarpType::DECIMAL128 &&
+                            (!is_decimal(ce->dtype) || (is_decimal(le->dtype) && le->decimal_scale == ce->decimal_scale))) {
+                            bits = (cm->phys_encoding == PhysEncoding::FOR_U8) ? 8 : 16;
+                            max_t = (bits == 8) ? 255LL : 65535LL;
+                            int64_t diff = le->ival - cm->phys_base;
+                            r_lo = 0; r_hi = max_t;
+                            if (op == "=") { r_lo = diff; r_hi = diff; }
+                            else if (op == "<") { r_hi = diff - 1; }
+                            else if (op == "<=") { r_hi = diff; }
+                            else if (op == ">") { r_lo = diff + 1; }
+                            else if (op == ">=") { r_lo = diff; }
+                            ok_int = true;
+                        }
+                    } else if (cm->phys_encoding == PhysEncoding::DICT_U8 && op == "=" && !is_float(le->dtype)) {
+                        bits = 8; max_t = 255LL;
+                        r_lo = le->ival; r_hi = le->ival;
+                        ok_int = true;
+                    } else if (cm->phys_encoding == PhysEncoding::SCALED_U8) {
+                        double lv = is_float(le->dtype) ? le->dval : static_cast<double>(le->ival);
+                        if (std::isfinite(lv)) {
+                            bits = 8; max_t = 255LL;
+                            static constexpr double kPow10[5] = {1.0, 10.0, 100.0, 1000.0, 10000.0};
+                            double p10 = (cm->phys_scale >= 0 && cm->phys_scale <= 4) ? kPow10[cm->phys_scale] : std::pow(10.0, cm->phys_scale);
+                            auto dec = [&](int64_t r) -> double { return (cm->phys_scale == 0) ? static_cast<double>(r) : (static_cast<double>(r) / p10); };
+                            auto sat = [&](int64_t r) -> bool {
+                                double dv = dec(r);
+                                if (op == "=") return dv == lv;
+                                if (op == "<") return dv < lv;
+                                if (op == "<=") return dv <= lv;
+                                if (op == ">") return dv > lv;
+                                return dv >= lv;
+                            };
+                            r_lo = 256; r_hi = -1;
+                            for (int64_t r = 0; r <= 255; ++r) {
+                                if (sat(r)) {
+                                    if (r < r_lo) r_lo = r;
+                                    if (r > r_hi) r_hi = r;
+                                }
+                            }
+                            ok_int = true;
+                        }
+                    }
+                    if (ok_int) {
+                        auto it = swar_cols.find(ce->col_index);
+                        if (it == swar_cols.end()) {
+                            swar_cols[ce->col_index] = SwarCol{ce->col_index, bits, 0, max_t};
+                            it = swar_cols.find(ce->col_index);
+                        }
+                        if (r_lo > it->second.lo) it->second.lo = r_lo;
+                        if (r_hi < it->second.hi) it->second.hi = r_hi;
+                        if (it->second.lo > it->second.hi) always_false = true;
+                        absorbed = true;
+                    }
+                }
+            }
+        }
+        if (!absorbed) residuals.push_back(c);
+    }
+
+    if (always_false) {
+        out_ << ind << "// SWAR predicate contradiction: 0 rows match\n";
+        return true;
+    }
+
+    std::vector<SwarCol> u8_cols, u16_cols;
+    for (const auto& kv : swar_cols) {
+        int64_t max_t = (kv.second.bits == 8) ? 255LL : 65535LL;
+        if (kv.second.lo <= 0 && kv.second.hi >= max_t) continue; // tautology
+        if (kv.second.bits == 8) u8_cols.push_back(kv.second);
+        else u16_cols.push_back(kv.second);
+    }
+    if (u8_cols.empty() && u16_cols.empty()) return false;
+
+    std::string ind1 = ind + "    ";
+    std::string ind2 = ind + "        ";
+    out_ << ind << "int64_t _sb = lo;\n"
+         << ind << "for (; _sb + 8 <= hi; _sb += 8) {\n";
+    if (!u8_cols.empty()) {
+        out_ << ind1 << "constexpr uint64_t kM8 = 0x7F7F7F7F7F7F7F7FULL, kH8 = 0x8080808080808080ULL, kU8 = 0x0101010101010101ULL;\n"
+             << ind1 << "uint64_t _f8 = 0ULL;\n";
+        for (const auto& sc : u8_cols) {
+            std::string cn = "s0_c" + std::to_string(sc.col_index);
+            out_ << ind1 << "{ uint64_t _w; std::memcpy(&_w, " << cn << " + _sb, 8);\n";
+            if (sc.lo == sc.hi) {
+                out_ << ind1 << "  uint64_t _x = _w ^ (" << sc.lo << "ULL * kU8);\n"
+                     << ind1 << "  _f8 |= (_x | ((_x & kM8) + kM8)) & kH8; }\n";
+            } else {
+                if (sc.lo > 0) {
+                    if (sc.lo < 128) out_ << ind1 << "  _f8 |= (~_w) & (~((_w & kM8) + " << (128 - sc.lo) << "ULL * kU8)) & kH8;\n";
+                    else if (sc.lo == 128) out_ << ind1 << "  _f8 |= (~_w) & kH8;\n";
+                    else out_ << ind1 << "  _f8 |= ((~_w) | (~((_w & kM8) + " << (256 - sc.lo) << "ULL * kU8))) & kH8;\n";
+                }
+                if (sc.hi < 255) {
+                    if (sc.hi < 127) out_ << ind1 << "  _f8 |= (_w | ((_w & kM8) + " << (127 - sc.hi) << "ULL * kU8)) & kH8;\n";
+                    else if (sc.hi == 127) out_ << ind1 << "  _f8 |= _w & kH8;\n";
+                    else out_ << ind1 << "  _f8 |= (_w & ((_w & kM8) + " << (255 - sc.hi) << "ULL * kU8)) & kH8;\n";
+                }
+                out_ << ind1 << "}\n";
+            }
+        }
+        out_ << ind1 << "uint32_t _smask = static_cast<uint32_t>((((~_f8) & kH8) * 0x0002040810204081ULL) >> 56);\n";
+    } else {
+        out_ << ind1 << "uint32_t _smask = 0xFFU;\n";
+    }
+    if (!u16_cols.empty()) {
+        out_ << ind1 << "constexpr uint64_t kM16 = 0x7FFF7FFF7FFF7FFFULL, kH16 = 0x8000800080008000ULL, kU16 = 0x0001000100010001ULL;\n"
+             << ind1 << "uint64_t _f16_0 = 0ULL, _f16_1 = 0ULL;\n";
+        for (const auto& sc : u16_cols) {
+            std::string cn = "s0_c" + std::to_string(sc.col_index);
+            auto emit_u16_half = [&](const char* fvar, const char* off_s) {
+                out_ << ind1 << "{ uint64_t _w; std::memcpy(&_w, " << cn << " + _sb" << off_s << ", 8);\n";
+                if (sc.lo == sc.hi) {
+                    out_ << ind1 << "  uint64_t _x = _w ^ (" << sc.lo << "ULL * kU16);\n"
+                         << ind1 << "  " << fvar << " |= (_x | ((_x & kM16) + kM16)) & kH16; }\n";
+                } else {
+                    if (sc.lo > 0) {
+                        if (sc.lo < 32768) out_ << ind1 << "  " << fvar << " |= (~_w) & (~((_w & kM16) + " << (32768 - sc.lo) << "ULL * kU16)) & kH16;\n";
+                        else if (sc.lo == 32768) out_ << ind1 << "  " << fvar << " |= (~_w) & kH16;\n";
+                        else out_ << ind1 << "  " << fvar << " |= ((~_w) | (~((_w & kM16) + " << (65536 - sc.lo) << "ULL * kU16))) & kH16;\n";
+                    }
+                    if (sc.hi < 65535) {
+                        if (sc.hi < 32767) out_ << ind1 << "  " << fvar << " |= (_w | ((_w & kM16) + " << (32767 - sc.hi) << "ULL * kU16)) & kH16;\n";
+                        else if (sc.hi == 32767) out_ << ind1 << "  " << fvar << " |= _w & kH16;\n";
+                        else out_ << ind1 << "  " << fvar << " |= (_w & ((_w & kM16) + " << (65535 - sc.hi) << "ULL * kU16)) & kH16;\n";
+                    }
+                    out_ << ind1 << "}\n";
+                }
+            };
+            emit_u16_half("_f16_0", "");
+            emit_u16_half("_f16_1", " + 4");
+        }
+        out_ << ind1 << "uint32_t _m16 = static_cast<uint32_t>((((~_f16_0) & kH16) * 0x0000200040008001ULL) >> 60) | "
+             << "static_cast<uint32_t>(((((~_f16_1) & kH16) * 0x0000200040008001ULL) >> 60) << 4);\n"
+             << ind1 << "_smask &= _m16;\n";
+    }
+    out_ << ind1 << "if (!_smask) continue;\n"
+         << ind1 << "while (_smask) {\n"
+         << ind2 << "int _sl = __builtin_ctz(_smask);\n"
+         << ind2 << "_smask &= (_smask - 1U);\n"
+         << ind2 << "int64_t i = _sb + _sl;\n";
+    for (const auto& rc : residuals) {
+        std::vector<std::string> rs;
+        auto [rv, rok] = emit_expr(rc, rs, "i", "st", "gk", "wr", nullptr, is_branchless_safe(rc));
+        for (const auto& s : rs) out_ << ind2 << s << "\n";
+        out_ << ind2 << "if (!((" << rok << ") && ((" << rv << ") != 0))) continue;\n";
+    }
+    for (const auto& s : body) out_ << ind2 << s << "\n";
+    out_ << ind1 << "}\n"
+         << ind << "}\n"
+         << ind << "for (int64_t i = _sb; i < hi; ++i) {\n";
+    emit_probe_pipeline(body, ind1);
+    out_ << ind << "}\n";
+    return true;
+}
+
+void Codegen::emit_morsel_scan(const std::vector<std::string>& body, bool bind_rg_out_vec) {
+    if (p_.witness.enabled) {
+        auto active_in = witness_active_inners();
+        if (bind_rg_out_vec) out_ << "        auto& out_vec = rg_rows[tid];\n";
+        out_ << "        for (const auto& _wr : witness_surv_t[tid]) {\n"
+             << "            [[maybe_unused]] int64_t i = _wr.r0;\n";
+        for (int32_t ij : active_in) {
+            out_ << "            [[maybe_unused]] int64_t r_" << (ij + 1) << " = _wr.r_" << (ij + 1) << ";\n";
+        }
+        for (const auto& s : body) out_ << "            " << s << "\n";
+        out_ << "        }\n";
+        return;
+    }
+    if (is_inverted_semi()) {
+        if (bind_rg_out_vec) out_ << "        auto& out_vec = rg_rows[tid];\n";
+        out_ << "        size_t _slo = (semi_matched_rows.size() * tid) / nthreads;\n"
+             << "        size_t _shi = (semi_matched_rows.size() * (tid + 1)) / nthreads;\n"
+             << "        for (size_t _si = _slo; _si < _shi; ++_si) {\n"
+             << "            int64_t i = semi_matched_rows[_si];\n";
+        for (const auto& s : body) out_ << "            " << s << "\n";
+        out_ << "        }\n";
+        return;
+    }
+    if (has_late_build_inverted()) {
+        size_t lj = p_.joins.size() - 1;
+        const auto& ljs = p_.joins[lj];
+        int32_t bslot = ljs.table_slot;
+        std::string ktype = cpp_type_name(ljs.key_types[0]);
+        auto pslots = late_payload_slots();
+        if (bind_rg_out_vec) out_ << "        auto& out_vec = rg_rows[tid];\n";
+        out_ << "        int64_t _rlo = (t_rows[" << bslot << "] * tid) / nthreads;\n"
+             << "        int64_t _rhi = (t_rows[" << bslot << "] * (tid + 1)) / nthreads;\n"
+             << "        for (int64_t r_blk = _rlo; r_blk < _rhi; r_blk += 16) {\n"
+             << "            int64_t r_end = (r_blk + 16 < _rhi) ? (r_blk + 16) : _rhi;\n"
+             << "            int64_t _br[16]; " << ktype << " _bk[16]; uint64_t _bh[16]; int _bn = 0;\n"
+             << "            for (int64_t r_row = r_blk; r_row < r_end; ++r_row) {\n";
+        {
+            std::vector<std::string> ks;
+            auto [kv, _] = emit_expr(ljs.build_keys[0], ks, "0", "st", "gk", "wr", nullptr, false, bslot, "r_row");
+            for (const auto& s : ks) out_ << "                " << s << "\n";
+            out_ << "                " << ktype << " _k = static_cast<" << ktype << ">(" << kv << ");\n"
+                 << "                uint64_t _h = warp_mix64(static_cast<uint64_t>(_k)); if (!_h) _h = 1ULL;\n"
+                 << "                const auto& _pt = lht.parts[_h >> 58];\n"
+                 << "                WARP_PREFETCH(&_pt.bloom[(_h >> 16) & _pt.bloom_mask]);\n"
+                 << "                _br[_bn] = r_row; _bk[_bn] = _k; _bh[_bn] = _h; ++_bn;\n";
+        }
+        out_ << "            }\n"
+             << "            int _bm[16]; int _bmn = 0;\n"
+             << "            for (int _q = 0; _q < _bn; ++_q) {\n"
+             << "                const auto& _pt = lht.parts[_bh[_q] >> 58];\n"
+             << "                if (!_pt.bloom_may_contain(_bh[_q])) continue;\n"
+             << "                WARP_PREFETCH(&_pt.buckets[_bh[_q] & _pt.mask]);\n"
+             << "                _bm[_bmn++] = _q;\n"
+             << "            }\n"
+             << "            for (int _qi = 0; _qi < _bmn; ++_qi) {\n"
+             << "                int _q = _bm[_qi];\n"
+             << "                const auto& _pt = lht.parts[_bh[_q] >> 58];\n"
+             << "                int32_t _head = _pt.find_head_no_bloom(_bk[_q], _bh[_q]);\n"
+             << "                if (_head < 0) continue;\n"
+             << "                [[maybe_unused]] int64_t r_" << bslot << " = _br[_q];\n"
+             << "                for (int32_t _lc = _head; _lc >= 0; _lc = _pt.next_node[_lc]) {\n"
+             << "                    const auto& _lt = _pt.tuples[_lc];\n";
+        for (int32_t s : pslots) {
+            if (s == 0) out_ << "                    [[maybe_unused]] int64_t i = _lt.r0;\n";
+            else out_ << "                    [[maybe_unused]] int64_t r_" << s << " = _lt.r_" << s << ";\n";
+        }
+        if (ljs.post_filter) {
+            std::vector<std::string> pjs;
+            auto [pjv, pjok] = emit_expr(ljs.post_filter, pjs);
+            for (const auto& s : pjs) out_ << "                    " << s << "\n";
+            out_ << "                    if (!((" << pjok << ") && ((" << pjv << ") != 0))) continue;\n";
+        }
+        if (p_.post_join_filter) {
+            std::vector<std::string> pj;
+            auto [pv, pok] = emit_expr(p_.post_join_filter, pj);
+            for (const auto& s : pj) out_ << "                    " << s << "\n";
+            out_ << "                    if (!((" << pok << ") && ((" << pv << ") != 0))) continue;\n";
+        }
+        for (const auto& s : body) out_ << "                    " << s << "\n";
+        out_ << "                }\n"
+             << "            }\n"
+             << "        }\n";
+        return;
+    }
+    out_ << "        for (;;) {\n"
+         << "            size_t pos = next_rg.fetch_add(1, std::memory_order_relaxed);\n"
+         << "            if (pos >= active_rgs.size()) break;\n"
+         << "            int64_t lo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"
+         << "            int64_t hi = std::min(t_rows[0], lo + rg_size);\n";
+    emit_probe_lz4_decode("            ");
+    if (bind_rg_out_vec) out_ << "            auto& out_vec = rg_rows[pos];\n";
+    if (can_use_prefetch_batch_probe()) {
+        emit_prefetch_batch_rg_loop(body, "            ");
+        out_ << "        }\n";
+    } else if (try_emit_swar_rg_loop(body, "            ")) {
+        out_ << "        }\n";
+    } else {
+        out_ << "            for (int64_t i = lo; i < hi; ++i) {\n";
+        emit_probe_pipeline(body, "                ");
+        out_ << "            }\n        }\n";
+    }
+}
+
+}  // namespace warpdb::codegen_detail

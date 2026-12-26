@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ctypes
 import datetime
+import inspect
 import json
+import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,9 +15,49 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import pyarrow as pa
 
 from .compiler import CompileArtifact, CompileError
-from .native import export_result_to_arrow, get_lib, last_error
+from .native import export_result_to_arrow, get_lib, last_error, register_arrow_native
 from .storage import TableHandle, ingest_object, open_table
 from .types import WarpType
+
+_SQL_FROM_JOIN_RE = re.compile(r"\b(?:FROM|JOIN)\s+([A-Za-z_][A-Za-z0-9_]*)\b", re.IGNORECASE)
+_SQL_CTE_RE = re.compile(r"\b(?:WITH(?:\s+RECURSIVE)?|,)\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s+AS\s*\(", re.IGNORECASE)
+_SQL_KW_SKIP = frozenset({
+    "select", "where", "group", "order", "having", "limit", "offset", "union", "intersect",
+    "except", "inner", "left", "right", "full", "outer", "cross", "semi", "anti", "asof",
+    "on", "as", "lateral", "values", "unnest", "read_parquet", "read_csv", "read_csv_auto",
+})
+
+
+def _strip_sql_literals_and_comments(sql: str) -> str:
+    s = re.sub(r"--[^\n]*", " ", sql)
+    s = re.sub(r"/\*.*?\*/", " ", s, flags=re.DOTALL)
+    s = re.sub(r"\$\$.*?\$\$", " ", s, flags=re.DOTALL)
+    s = re.sub(r"'(?:''|[^'])*'", "''", s)
+    return s
+
+
+def _to_arrow_for_shm(obj: Any) -> Optional[pa.Table]:
+    if isinstance(obj, pa.Table):
+        return obj
+    if isinstance(obj, pa.RecordBatch):
+        return pa.Table.from_batches([obj])
+    if hasattr(obj, "to_arrow") and callable(obj.to_arrow):
+        t = obj.to_arrow()
+        if isinstance(t, pa.Table):
+            return t
+    cls_mod = type(obj).__module__
+    cls_name = type(obj).__name__
+    if cls_name == "DataFrame" and cls_mod.startswith("pandas"):
+        return pa.Table.from_pandas(obj, preserve_index=False)
+    if isinstance(obj, Mapping) and obj:
+        vals = list(obj.values())
+        if all(isinstance(k, str) for k in obj.keys()) and all(
+            isinstance(v, (pa.Array, pa.ChunkedArray))
+            or (type(v).__module__ == "numpy" and type(v).__name__ == "ndarray")
+            for v in vals
+        ):
+            return pa.table(dict(obj))
+    return None
 
 
 @dataclass
@@ -145,6 +187,7 @@ class Connection:
 
         self.backend = (self._lib.warpdb_default_backend(self._sess) or b"ftlc").decode("utf-8")
         self.tables: Dict[str, TableHandle] = _TableRegistry(self)
+        self._shm_registry: Dict[str, Tuple[int, int]] = {}
         self.udfs: Dict[str, Any] = {}
 
         # Populate Python table handles for persisted directories
@@ -184,8 +227,56 @@ class Connection:
     def register(self, name: str, obj: Any, *, string_mode: str = "auto", compress: bool = True) -> TableHandle:
         dest = self.db_dir / name.lower()
         handle = ingest_object(obj, dest, name, string_mode=string_mode, compress=compress)
+        self._shm_registry.pop(name.lower(), None)
         self.tables[name.lower()] = handle
         return handle
+
+    def register_arrow(self, name: str, obj: Any) -> None:
+        """Register an Arrow Table, Polars DataFrame, Pandas DataFrame, or NumPy dict zero-disk via POSIX SHM."""
+        tbl = _to_arrow_for_shm(obj)
+        if tbl is None and isinstance(obj, Mapping):
+            tbl = pa.table(dict(obj))
+        if tbl is None:
+            raise TypeError(f"Unsupported object for register_arrow: {type(obj)!r}")
+        register_arrow_native(self._lib, self._sess, name, tbl)
+        self._shm_registry[name.lower()] = (id(obj), int(tbl.num_rows))
+
+    def _resolve_replacement_scans(self, query: str, caller_frame: Any) -> None:
+        if caller_frame is None:
+            return
+        cleaned = _strip_sql_literals_and_comments(query)
+        ctes = {m.group(1).lower() for m in _SQL_CTE_RE.finditer(cleaned)}
+        cands = [m.group(1) for m in _SQL_FROM_JOIN_RE.finditer(cleaned)]
+        if not cands:
+            return
+        f_locals = caller_frame.f_locals or {}
+        f_globals = caller_frame.f_globals or {}
+        seen: set[str] = set()
+        for raw_ident in cands:
+            low = raw_ident.lower()
+            if low in seen or low in _SQL_KW_SKIP or low in ctes or low in self.tables:
+                continue
+            seen.add(low)
+            obj = f_locals.get(raw_ident)
+            if obj is None:
+                obj = f_globals.get(raw_ident)
+            if obj is None:
+                for ns in (f_locals, f_globals):
+                    for k, v in ns.items():
+                        if k.lower() == low:
+                            obj = v
+                            break
+                    if obj is not None:
+                        break
+            if obj is None:
+                continue
+            tbl = _to_arrow_for_shm(obj)
+            if tbl is None:
+                continue
+            sig = (id(obj), int(tbl.num_rows))
+            if self._shm_registry.get(low) != sig:
+                register_arrow_native(self._lib, self._sess, raw_ident, tbl)
+                self._shm_registry[low] = sig
 
     def register_cpp_udf(
         self,
@@ -217,7 +308,7 @@ class Connection:
         raw = {int(k): v for k, v in params.items()} if isinstance(params, Mapping) else {i + 1: v for i, v in enumerate(params)}
         out: Dict[str, Any] = {}
         for k, v in raw.items():
-            if isinstance(v, datetime.date):
+            if isinstance(v, (datetime.datetime, datetime.date, datetime.time)):
                 out[str(k)] = v.isoformat()
             else:
                 out[str(k)] = v
@@ -233,8 +324,18 @@ class Connection:
         emit_facts: bool = False,
         threads: Optional[int] = None,
         use_worker: Optional[bool] = None,
+        _caller_frame: Any = None,
     ) -> QueryResult:
         """Execute SQL via native C++23 `libwarpdb` and import results zero-copy via Arrow C Data Interface."""
+        if _caller_frame is not None:
+            self._resolve_replacement_scans(query, _caller_frame)
+        else:
+            frame = inspect.currentframe()
+            try:
+                caller = frame.f_back if frame is not None else None
+                self._resolve_replacement_scans(query, caller)
+            finally:
+                del frame
         opts: Dict[str, Any] = {
             "backend": backend or self.backend,
             "use_cache": bool(use_cache),
@@ -354,6 +455,40 @@ def connect(
         threads=threads,
         persistent_workers=persistent_workers,
     )
+
+
+_DEFAULT_CON: Optional[Connection] = None
+
+
+def sql(
+    query: str,
+    *,
+    params: Optional[Union[Sequence[Any], Mapping[int, Any]]] = None,
+    backend: Optional[str] = None,
+    use_cache: bool = True,
+    emit_facts: bool = False,
+    threads: Optional[int] = None,
+    use_worker: Optional[bool] = None,
+) -> QueryResult:
+    """Execute SQL directly against Python Arrow/Polars/Pandas variables in caller scope (zero disk)."""
+    global _DEFAULT_CON
+    if _DEFAULT_CON is None:
+        _DEFAULT_CON = Connection()
+    frame = inspect.currentframe()
+    try:
+        caller = frame.f_back if frame is not None else None
+        return _DEFAULT_CON.sql(
+            query,
+            params=params,
+            backend=backend,
+            use_cache=use_cache,
+            emit_facts=emit_facts,
+            threads=threads,
+            use_worker=use_worker,
+            _caller_frame=caller,
+        )
+    finally:
+        del frame
 
 
 def format_explain(plan: Any, stats: Optional[ExecutionStats] = None) -> str:

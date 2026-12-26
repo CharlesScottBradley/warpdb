@@ -60,7 +60,7 @@ def test_native_parquet_duckdb_codecs(tmp_path: Path, codec: str) -> None:
         got = wcon.sql(f"SELECT id, big, amt, flt, dt, flag, txt FROM '{p}' ORDER BY id").fetchall()
         _assert_same_table(expected, got)
         got2 = wcon.sql(f"SELECT id, amt FROM read_parquet('{p}') WHERE id <= 2 ORDER BY id").fetchall()
-        assert len(got2) == 2 and abs(got2[0][1] - 12.34) < 1e-9
+        assert len(got2) == 2 and abs(float(got2[0][1]) - 12.34) < 1e-9
 
 
 def test_native_parquet_pyarrow_and_polars_v2(tmp_path: Path) -> None:

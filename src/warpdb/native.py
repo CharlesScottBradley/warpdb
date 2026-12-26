@@ -83,6 +83,14 @@ def get_lib() -> ctypes.CDLL:
     lib.warpdb_register_table.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
     lib.warpdb_register_table.restype = ctypes.c_int32
 
+    lib.warpdb_register_arrow.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(_ArrowSchema),
+        ctypes.POINTER(_ArrowArray),
+    ]
+    lib.warpdb_register_arrow.restype = ctypes.c_int32
+
     lib.warpdb_register_udf.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -218,6 +226,26 @@ def export_result_to_arrow(lib: ctypes.CDLL, res_ptr: int) -> pa.Table:
         raise RuntimeError(f"Arrow C export failed: {msg}")
     batch = pa.RecordBatch._import_from_c(ctypes.addressof(array), ctypes.addressof(schema))
     return pa.Table.from_batches([batch])
+
+
+def register_arrow_native(lib: ctypes.CDLL, sess_ptr: int, name: str, table: pa.Table) -> None:
+    """Import a PyArrow Table into WarpDB zero-disk POSIX SHM via Arrow C Data Interface."""
+    cols: List[pa.Array] = []
+    names: List[str] = []
+    for idx, field in enumerate(table.schema):
+        arr = table.column(idx).combine_chunks()
+        if pa.types.is_string_view(arr.type) or pa.types.is_dictionary(arr.type):
+            arr = arr.cast(pa.string())
+        cols.append(arr)
+        names.append(field.name)
+    batch = pa.RecordBatch.from_arrays(cols, names=names)
+    schema = _ArrowSchema()
+    array = _ArrowArray()
+    batch._export_to_c(ctypes.addressof(array), ctypes.addressof(schema))
+    rc = lib.warpdb_register_arrow(sess_ptr, name.encode("utf-8"), ctypes.byref(schema), ctypes.byref(array))
+    if rc != 0:
+        msg, _ = last_error(lib)
+        raise RuntimeError(f"Native Arrow SHM registration failed for {name!r}: {msg}")
 
 
 def write_german_col_native(

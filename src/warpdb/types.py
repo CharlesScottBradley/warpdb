@@ -19,6 +19,11 @@ class WarpType(str, Enum):
     DATE32 = "date32"
     DICT_STRING = "dict_string"
     GERMAN_STRING = "string"
+    TIMESTAMP = "timestamp"
+    TIMESTAMPTZ = "timestamptz"
+    TIME = "time"
+    DECIMAL64 = "decimal64"
+    DECIMAL128 = "decimal128"
 
     @property
     def cpp_type(self) -> str:
@@ -34,7 +39,18 @@ class WarpType(str, Enum):
 
     @property
     def is_integer(self) -> bool:
-        return self in (WarpType.INT32, WarpType.INT64, WarpType.DATE32)
+        return self in (
+            WarpType.INT32,
+            WarpType.INT64,
+            WarpType.DATE32,
+            WarpType.TIMESTAMP,
+            WarpType.TIMESTAMPTZ,
+            WarpType.TIME,
+        )
+
+    @property
+    def is_decimal(self) -> bool:
+        return self in (WarpType.DECIMAL64, WarpType.DECIMAL128)
 
     @property
     def is_float(self) -> bool:
@@ -48,6 +64,8 @@ class WarpType(str, Enum):
             WarpType.FLOAT32,
             WarpType.FLOAT64,
             WarpType.BOOL,
+            WarpType.DECIMAL64,
+            WarpType.DECIMAL128,
         )
 
     @property
@@ -64,6 +82,11 @@ _CPP_TYPES: Dict[WarpType, str] = {
     WarpType.DATE32: "int32_t",
     WarpType.DICT_STRING: "int32_t",
     WarpType.GERMAN_STRING: "GSView",
+    WarpType.TIMESTAMP: "int64_t",
+    WarpType.TIMESTAMPTZ: "int64_t",
+    WarpType.TIME: "int64_t",
+    WarpType.DECIMAL64: "int64_t",
+    WarpType.DECIMAL128: "__int128",
 }
 
 _NP_DTYPES: Dict[WarpType, np.dtype] = {
@@ -75,6 +98,11 @@ _NP_DTYPES: Dict[WarpType, np.dtype] = {
     WarpType.DATE32: np.dtype("<i4"),
     WarpType.DICT_STRING: np.dtype("<i4"),
     WarpType.GERMAN_STRING: np.dtype([("len", "<u4"), ("prefix", "<u4"), ("tail_or_off", "<u8")]),
+    WarpType.TIMESTAMP: np.dtype("<i8"),
+    WarpType.TIMESTAMPTZ: np.dtype("<i8"),
+    WarpType.TIME: np.dtype("<i8"),
+    WarpType.DECIMAL64: np.dtype("<i8"),
+    WarpType.DECIMAL128: np.dtype("V16"),
 }
 
 
@@ -87,12 +115,18 @@ def arrow_type_to_warp(arrow_type: pa.DataType) -> WarpType:
         return WarpType.INT64
     if pa.types.is_float16(arrow_type) or pa.types.is_float32(arrow_type):
         return WarpType.FLOAT32
-    if pa.types.is_float64(arrow_type) or pa.types.is_decimal(arrow_type):
+    if pa.types.is_float64(arrow_type):
         return WarpType.FLOAT64
+    if pa.types.is_decimal(arrow_type):
+        return WarpType.DECIMAL64 if arrow_type.precision <= 18 else WarpType.DECIMAL128
     if pa.types.is_boolean(arrow_type):
         return WarpType.BOOL
     if pa.types.is_date32(arrow_type) or pa.types.is_date64(arrow_type):
         return WarpType.DATE32
+    if pa.types.is_timestamp(arrow_type):
+        return WarpType.TIMESTAMPTZ if arrow_type.tz else WarpType.TIMESTAMP
+    if pa.types.is_time(arrow_type):
+        return WarpType.TIME
     if (
         pa.types.is_string(arrow_type)
         or pa.types.is_large_string(arrow_type)
@@ -111,12 +145,22 @@ def sql_type_to_warp(sql_type_name: str) -> WarpType:
         return WarpType.INT64
     if t in ("FLOAT", "REAL", "FLOAT4", "FLOAT32"):
         return WarpType.FLOAT32
-    if t in ("DOUBLE", "DOUBLE PRECISION", "FLOAT8", "FLOAT64", "DECIMAL", "NUMERIC"):
+    if t in ("DOUBLE", "DOUBLE PRECISION", "FLOAT8", "FLOAT64"):
         return WarpType.FLOAT64
+    if t in ("DECIMAL", "NUMERIC", "DECIMAL64"):
+        return WarpType.DECIMAL64
+    if t == "DECIMAL128":
+        return WarpType.DECIMAL128
     if t in ("BOOL", "BOOLEAN"):
         return WarpType.BOOL
     if t in ("DATE", "DATE32"):
         return WarpType.DATE32
+    if t in ("TIMESTAMP", "DATETIME", "TIMESTAMP_US"):
+        return WarpType.TIMESTAMP
+    if t in ("TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE"):
+        return WarpType.TIMESTAMPTZ
+    if t in ("TIME", "TIME64"):
+        return WarpType.TIME
     if t in ("VARCHAR", "TEXT", "STRING", "CHAR"):
         return WarpType.GERMAN_STRING
     raise ValueError(f"Unsupported SQL type: {sql_type_name!r}")
@@ -142,7 +186,7 @@ def promote_numeric(a: WarpType, b: WarpType) -> WarpType:
     return WarpType.FLOAT64
 
 
-def warp_to_arrow(wt: WarpType) -> pa.DataType:
+def warp_to_arrow(wt: WarpType, decimal_precision: int = 18, decimal_scale: int = 0) -> pa.DataType:
     if wt is WarpType.INT32:
         return pa.int32()
     if wt is WarpType.INT64:
@@ -155,6 +199,16 @@ def warp_to_arrow(wt: WarpType) -> pa.DataType:
         return pa.bool_()
     if wt is WarpType.DATE32:
         return pa.date32()
+    if wt is WarpType.TIMESTAMP:
+        return pa.timestamp("us")
+    if wt is WarpType.TIMESTAMPTZ:
+        return pa.timestamp("us", tz="UTC")
+    if wt is WarpType.TIME:
+        return pa.time64("us")
+    if wt is WarpType.DECIMAL64:
+        return pa.decimal128(decimal_precision or 18, decimal_scale)
+    if wt is WarpType.DECIMAL128:
+        return pa.decimal128(decimal_precision or 38, decimal_scale)
     if wt in (WarpType.DICT_STRING, WarpType.GERMAN_STRING):
         return pa.string()
     raise ValueError(f"Unknown WarpType: {wt}")
@@ -175,5 +229,7 @@ class ColumnMeta:
     phys_base: int = 0
     phys_base_d: float = 0.0
     phys_scale: int = 0
+    decimal_precision: int = 0
+    decimal_scale: int = 0
     is_sorted: bool = False
     is_unique: bool = False

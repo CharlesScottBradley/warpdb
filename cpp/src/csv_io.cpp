@@ -71,6 +71,20 @@ inline bool try_parse_date(std::string_view s, int32_t& out) {
     }
 }
 
+inline bool try_parse_timestamp(std::string_view s, int64_t& out) {
+    if (s.size() < 16 || s[4] != '-' || s[7] != '-' || (s[10] != ' ' && s[10] != 'T' && s[10] != 't')) return false;
+    for (int idx : {0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15}) {
+        if (!std::isdigit(static_cast<unsigned char>(s[static_cast<size_t>(idx)]))) return false;
+    }
+    if (s[13] != ':') return false;
+    try {
+        out = parse_timestamp_literal(s);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 inline bool try_parse_bool(std::string_view s, uint8_t& out) {
     if (s == "true" || s == "TRUE" || s == "True") { out = 1; return true; }
     if (s == "false" || s == "FALSE" || s == "False") { out = 0; return true; }
@@ -202,7 +216,7 @@ std::shared_ptr<TableMeta> import_csv_to_warpdb(
     rt.columns.resize(ncols);
 
     for (size_t c = 0; c < ncols; ++c) {
-        bool can_int = true, can_dbl = true, can_date = true, can_bool = true;
+        bool can_int = true, can_dbl = true, can_date = true, can_ts = true, can_bool = true;
         bool has_nulls = false;
         int64_t non_null = 0;
         for (int64_t r = 0; r < nrows; ++r) {
@@ -212,8 +226,9 @@ std::shared_ptr<TableMeta> import_csv_to_warpdb(
             if (can_int) { int64_t iv = 0; if (!try_parse_int64(v, iv)) can_int = false; }
             if (can_dbl) { double dv = 0.0; if (!try_parse_double(v, dv)) can_dbl = false; }
             if (can_date) { int32_t dt = 0; if (!try_parse_date(v, dt)) can_date = false; }
+            if (can_ts) { int64_t ts = 0; if (!try_parse_timestamp(v, ts)) can_ts = false; }
             if (can_bool) { uint8_t bv = 0; if (!try_parse_bool(v, bv)) can_bool = false; }
-            if (!can_int && !can_dbl && !can_date && !can_bool && has_nulls) break;
+            if (!can_int && !can_dbl && !can_date && !can_ts && !can_bool && has_nulls) break;
         }
         WarpType wt = WarpType::GERMAN_STRING;
         if (non_null > 0) {
@@ -221,6 +236,7 @@ std::shared_ptr<TableMeta> import_csv_to_warpdb(
             else if (can_int) wt = WarpType::INT64;
             else if (can_dbl) wt = WarpType::FLOAT64;
             else if (can_date) wt = WarpType::DATE32;
+            else if (can_ts) wt = WarpType::TIMESTAMP;
         }
 
         auto& rc = rt.columns[c];
@@ -252,6 +268,14 @@ std::shared_ptr<TableMeta> import_csv_to_warpdb(
                 const auto& v = cols_raw[c][static_cast<size_t>(r)];
                 if (is_null_token(v)) { if (has_nulls) rc.valid[static_cast<size_t>(r)] = 0; dst[r] = 0; }
                 else { int32_t dt = 0; try_parse_date(v, dt); dst[r] = dt; }
+            }
+        } else if (wt == WarpType::TIMESTAMP) {
+            rc.data.resize(static_cast<size_t>(nrows) * 8, 0);
+            auto* dst = reinterpret_cast<int64_t*>(rc.data.data());
+            for (int64_t r = 0; r < nrows; ++r) {
+                const auto& v = cols_raw[c][static_cast<size_t>(r)];
+                if (is_null_token(v)) { if (has_nulls) rc.valid[static_cast<size_t>(r)] = 0; dst[r] = 0; }
+                else { int64_t ts = 0; try_parse_timestamp(v, ts); dst[r] = ts; }
             }
         } else if (wt == WarpType::BOOL) {
             rc.data.resize(static_cast<size_t>(nrows), 0);
@@ -312,6 +336,31 @@ void write_result_to_csv(const ResultTable& rt, const std::string& csv_path) {
                     break;
                 case WarpType::DATE32: {
                     std::string ds = format_date_literal(reinterpret_cast<const int32_t*>(col.data.data())[r]);
+                    std::fwrite(ds.data(), 1, ds.size(), f);
+                    break;
+                }
+                case WarpType::TIMESTAMP: {
+                    std::string ds = format_timestamp_literal(reinterpret_cast<const int64_t*>(col.data.data())[r], false);
+                    std::fwrite(ds.data(), 1, ds.size(), f);
+                    break;
+                }
+                case WarpType::TIMESTAMPTZ: {
+                    std::string ds = format_timestamp_literal(reinterpret_cast<const int64_t*>(col.data.data())[r], true);
+                    std::fwrite(ds.data(), 1, ds.size(), f);
+                    break;
+                }
+                case WarpType::TIME: {
+                    std::string ds = format_time_literal(reinterpret_cast<const int64_t*>(col.data.data())[r]);
+                    std::fwrite(ds.data(), 1, ds.size(), f);
+                    break;
+                }
+                case WarpType::DECIMAL64: {
+                    std::string ds = format_decimal_i128(static_cast<__int128>(reinterpret_cast<const int64_t*>(col.data.data())[r]), col.decimal_scale);
+                    std::fwrite(ds.data(), 1, ds.size(), f);
+                    break;
+                }
+                case WarpType::DECIMAL128: {
+                    std::string ds = format_decimal_i128(reinterpret_cast<const __int128*>(col.data.data())[r], col.decimal_scale);
                     std::fwrite(ds.data(), 1, ds.size(), f);
                     break;
                 }

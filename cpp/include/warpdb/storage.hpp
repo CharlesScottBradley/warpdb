@@ -82,10 +82,18 @@ struct ColumnMeta {
     int32_t index = 0;
     WarpType dtype = WarpType::INT64;
     int32_t phys_scale = 0;
+    int32_t decimal_precision = 0;
+    int32_t decimal_scale = 0;
     bool has_nulls = false;
     PhysEncoding phys_encoding = PhysEncoding::RAW;
     bool is_sorted = false;
     bool is_unique = false;
+    std::string shm_data_name;
+    std::string shm_valid_name;
+    std::string shm_blob_name;
+    size_t shm_data_bytes = 0;
+    size_t shm_valid_bytes = 0;
+    size_t shm_blob_bytes = 0;
 };
 
 struct TableMeta {
@@ -97,7 +105,9 @@ struct TableMeta {
     std::unordered_map<std::string, int32_t> col_index_by_lower;
     int32_t format_version = 2;
     int32_t producer_stage = -1;
+    int shm_fd = -1;
     bool is_virtual = false;
+    bool is_inmem_shm = false;
 
     int32_t find_col(const std::string& col_name) const {
         auto it = col_index_by_lower.find(to_lower(col_name));
@@ -114,6 +124,8 @@ struct TableMeta {
 struct ResultColumn {
     std::string name;
     WarpType dtype = WarpType::INT64;
+    int32_t decimal_precision = 0;
+    int32_t decimal_scale = 0;
     bool nullable = false;
     std::vector<uint8_t> data;   // raw typed values (GermanString[n] for GERMAN_STRING, int32[n] for DICT_STRING)
     std::vector<uint8_t> valid;  // 1 byte per row (1=valid, 0=NULL) when nullable

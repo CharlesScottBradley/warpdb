@@ -61,6 +61,7 @@ struct ExprIR {
         StageScalarRef,
     };
 
+    __int128 i128val = 0;
     int64_t ival = 0;
     double dval = 0.0;
     std::string sval;
@@ -75,6 +76,8 @@ struct ExprIR {
     std::shared_ptr<UdfSpec> udf;
     Kind kind = Kind::Lit;
     WarpType dtype = WarpType::INT64;
+    int32_t decimal_precision = 0;
+    int32_t decimal_scale = 0;
     int32_t param_index = 0;
     int32_t table_slot = 0;  // 0 = probe, j+1 = build table of join j
     int32_t col_index = 0;
@@ -91,6 +94,8 @@ struct AggSpec {
     std::string func; // COUNT_STAR, COUNT, SUM, AVG, MIN, MAX, COUNT_DISTINCT
     ExprIRPtr arg;
     WarpType dtype = WarpType::INT64;
+    int32_t decimal_precision = 0;
+    int32_t decimal_scale = 0;
     bool nullable = false;
 };
 
@@ -110,6 +115,8 @@ struct WindowSpec {
     FrameBoundAst frame_start{FrameBoundAst::Kind::UnboundedPreceding, 0};
     FrameBoundAst frame_end{FrameBoundAst::Kind::CurrentRow, 0};
     WarpType dtype = WarpType::INT64;
+    int32_t decimal_precision = 0;
+    int32_t decimal_scale = 0;
     bool has_frame = false;
     bool nullable = false;
 };
@@ -137,12 +144,15 @@ struct JoinStep {
     WarpType asof_type = WarpType::INT64;
     bool swapped = false;
     bool use_bloom_filter = true;
+    bool late_build_inverted = false; // M6a Performance Hunt: materialize compact probe side, stream huge unfiltered build table once
 };
 
 struct OutputCol {
     std::string name;
     ExprIRPtr expr;
     std::vector<std::string> dict_values;
+    int32_t decimal_precision = 0;
+    int32_t decimal_scale = 0;
     bool hidden_order_col = false;
 };
 
@@ -160,11 +170,12 @@ struct ZoneMapStats {
 };
 
 struct ParamValue {
-    WarpType dtype = WarpType::INT64;
-    bool is_null = false;
+    __int128 i128val = 0;
     int64_t ival = 0;
     double dval = 0.0;
     std::string sval;
+    WarpType dtype = WarpType::INT64;
+    bool is_null = false;
 };
 
 struct WitnessCheckSpec {
@@ -229,6 +240,8 @@ struct StageSpec {
     std::shared_ptr<TableMeta> virtual_meta;
     int32_t stage_id = 0;
     WarpType scalar_type = WarpType::FLOAT64;
+    int32_t scalar_precision = 0;
+    int32_t scalar_scale = 0;
     bool is_scalar = false;
     bool is_exists = false;
     bool scalar_negated = false;

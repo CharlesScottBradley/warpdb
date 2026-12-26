@@ -300,7 +300,7 @@ def main() -> None:
         print(f"SF{sf} SUMMARY:", json.dumps(results[f"sf{sf}"]["summary"]), flush=True)
 
     payload = {
-        "version": "0.4.0",
+        "version": warpdb.__version__,
         "platform": platform.system(),
         "machine": platform.machine(),
         "cpu_count": os.cpu_count(),

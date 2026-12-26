@@ -116,14 +116,23 @@ void release_arrow_array(struct ArrowArray* a) {
     a->release = nullptr;
 }
 
-const char* arrow_format_for(warpdb::WarpType dt, bool large_str) {
-    switch (dt) {
+std::string arrow_format_for(const warpdb::ResultColumn& col, bool large_str) {
+    switch (col.dtype) {
         case warpdb::WarpType::INT32: return "i";
         case warpdb::WarpType::INT64: return "l";
         case warpdb::WarpType::FLOAT32: return "f";
         case warpdb::WarpType::FLOAT64: return "g";
         case warpdb::WarpType::BOOL: return "b";
         case warpdb::WarpType::DATE32: return "tdD";
+        case warpdb::WarpType::TIMESTAMP: return "tsu:";
+        case warpdb::WarpType::TIMESTAMPTZ: return "tsu:UTC";
+        case warpdb::WarpType::TIME: return "ttu";
+        case warpdb::WarpType::DECIMAL64:
+        case warpdb::WarpType::DECIMAL128: {
+            int32_t p = col.decimal_precision > 0 ? col.decimal_precision : (col.dtype == warpdb::WarpType::DECIMAL128 ? 38 : 18);
+            int32_t s = col.decimal_scale;
+            return "d:" + std::to_string(p) + "," + std::to_string(s);
+        }
         case warpdb::WarpType::DICT_STRING:
         case warpdb::WarpType::GERMAN_STRING:
             return large_str ? "U" : "u";
@@ -232,6 +241,193 @@ int32_t warpdb_register_table(warpdb_session_t* sess, const char* name, const ch
     try {
         clear_error();
         sess->impl->register_table_dir(name ? name : "", dir_path ? dir_path : "");
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_register_arrow(
+    warpdb_session_t* sess,
+    const char* name,
+    struct ArrowSchema* schema,
+    struct ArrowArray* array) {
+    struct ArrowReleaseGuard {
+        struct ArrowSchema* s;
+        struct ArrowArray* a;
+        ~ArrowReleaseGuard() {
+            if (a && a->release) a->release(a);
+            if (s && s->release) s->release(s);
+        }
+    } guard{schema, array};
+    try {
+        clear_error();
+        if (!sess || !sess->impl || !name || !schema || !array) {
+            set_error("Null argument to warpdb_register_arrow");
+            return -1;
+        }
+        if (!schema->format || std::strcmp(schema->format, "+s") != 0) {
+            set_error("warpdb_register_arrow expects a struct ArrowSchema ('+s')");
+            return -1;
+        }
+        if (schema->n_children != array->n_children) {
+            set_error("ArrowSchema and ArrowArray child count mismatch");
+            return -1;
+        }
+
+        warpdb::ResultTable rt;
+        rt.num_rows = array->length;
+        rt.columns.resize(static_cast<size_t>(schema->n_children));
+
+        for (int64_t ci = 0; ci < schema->n_children; ++ci) {
+            const struct ArrowSchema* cs = schema->children[ci];
+            const struct ArrowArray* ca = array->children[ci];
+            if (!cs || !ca || !cs->format) throw std::runtime_error("Invalid Arrow child column");
+            std::string_view fmt(cs->format);
+            int64_t n = ca->length;
+            int64_t off = ca->offset;
+            if (n != rt.num_rows) throw std::runtime_error("Arrow child column length mismatch");
+
+            auto& rc = rt.columns[static_cast<size_t>(ci)];
+            rc.name = (cs->name && *cs->name) ? cs->name : ("c" + std::to_string(ci));
+
+            if (ca->n_buffers >= 1 && ca->buffers[0] != nullptr && ca->null_count != 0) {
+                const auto* bm = static_cast<const uint8_t*>(ca->buffers[0]);
+                rc.valid.resize(static_cast<size_t>(n), 1);
+                bool any_n = false;
+                for (int64_t i = 0; i < n; ++i) {
+                    int64_t bi = off + i;
+                    uint8_t bit = (bm[static_cast<size_t>(bi >> 3)] >> (bi & 7)) & 1U;
+                    rc.valid[static_cast<size_t>(i)] = bit;
+                    if (!bit) any_n = true;
+                }
+                if (any_n) rc.nullable = true;
+                else rc.valid.clear();
+            }
+
+            if (fmt == "i") {
+                rc.dtype = warpdb::WarpType::INT32;
+                rc.data.resize(static_cast<size_t>(n) * 4);
+                if (n > 0) std::memcpy(rc.data.data(), static_cast<const int32_t*>(ca->buffers[1]) + off, static_cast<size_t>(n) * 4);
+            } else if (fmt == "c" || fmt == "s" || fmt == "C" || fmt == "S") {
+                rc.dtype = warpdb::WarpType::INT32;
+                rc.data.resize(static_cast<size_t>(n) * 4);
+                auto* dst = reinterpret_cast<int32_t*>(rc.data.data());
+                if (fmt == "c") { const auto* src = static_cast<const int8_t*>(ca->buffers[1]) + off; for (int64_t i = 0; i < n; ++i) dst[i] = src[i]; }
+                else if (fmt == "s") { const auto* src = static_cast<const int16_t*>(ca->buffers[1]) + off; for (int64_t i = 0; i < n; ++i) dst[i] = src[i]; }
+                else if (fmt == "C") { const auto* src = static_cast<const uint8_t*>(ca->buffers[1]) + off; for (int64_t i = 0; i < n; ++i) dst[i] = src[i]; }
+                else { const auto* src = static_cast<const uint16_t*>(ca->buffers[1]) + off; for (int64_t i = 0; i < n; ++i) dst[i] = src[i]; }
+            } else if (fmt == "l") {
+                rc.dtype = warpdb::WarpType::INT64;
+                rc.data.resize(static_cast<size_t>(n) * 8);
+                if (n > 0) std::memcpy(rc.data.data(), static_cast<const int64_t*>(ca->buffers[1]) + off, static_cast<size_t>(n) * 8);
+            } else if (fmt == "I" || fmt == "L") {
+                rc.dtype = warpdb::WarpType::INT64;
+                rc.data.resize(static_cast<size_t>(n) * 8);
+                auto* dst = reinterpret_cast<int64_t*>(rc.data.data());
+                if (fmt == "I") { const auto* src = static_cast<const uint32_t*>(ca->buffers[1]) + off; for (int64_t i = 0; i < n; ++i) dst[i] = static_cast<int64_t>(src[i]); }
+                else { const auto* src = static_cast<const uint64_t*>(ca->buffers[1]) + off; for (int64_t i = 0; i < n; ++i) dst[i] = static_cast<int64_t>(src[i]); }
+            } else if (fmt == "f") {
+                rc.dtype = warpdb::WarpType::FLOAT32;
+                rc.data.resize(static_cast<size_t>(n) * 4);
+                if (n > 0) std::memcpy(rc.data.data(), static_cast<const float*>(ca->buffers[1]) + off, static_cast<size_t>(n) * 4);
+            } else if (fmt == "g") {
+                rc.dtype = warpdb::WarpType::FLOAT64;
+                rc.data.resize(static_cast<size_t>(n) * 8);
+                if (n > 0) std::memcpy(rc.data.data(), static_cast<const double*>(ca->buffers[1]) + off, static_cast<size_t>(n) * 8);
+            } else if (fmt == "b") {
+                rc.dtype = warpdb::WarpType::BOOL;
+                rc.data.resize(static_cast<size_t>(n), 0);
+                if (n > 0 && ca->buffers[1]) {
+                    const auto* bm = static_cast<const uint8_t*>(ca->buffers[1]);
+                    for (int64_t i = 0; i < n; ++i) {
+                        int64_t bi = off + i;
+                        rc.data[static_cast<size_t>(i)] = (bm[static_cast<size_t>(bi >> 3)] >> (bi & 7)) & 1U;
+                    }
+                }
+            } else if (fmt == "tdD") {
+                rc.dtype = warpdb::WarpType::DATE32;
+                rc.data.resize(static_cast<size_t>(n) * 4);
+                if (n > 0) std::memcpy(rc.data.data(), static_cast<const int32_t*>(ca->buffers[1]) + off, static_cast<size_t>(n) * 4);
+            } else if (fmt == "tdm") {
+                rc.dtype = warpdb::WarpType::DATE32;
+                rc.data.resize(static_cast<size_t>(n) * 4);
+                const auto* src = static_cast<const int64_t*>(ca->buffers[1]) + off;
+                auto* dst = reinterpret_cast<int32_t*>(rc.data.data());
+                for (int64_t i = 0; i < n; ++i) dst[i] = static_cast<int32_t>(src[i] / 86400000LL);
+            } else if (fmt.size() >= 4 && fmt[0] == 't' && fmt[1] == 's' && fmt[3] == ':') {
+                char unit = fmt[2];
+                rc.dtype = (fmt.size() > 4) ? warpdb::WarpType::TIMESTAMPTZ : warpdb::WarpType::TIMESTAMP;
+                rc.data.resize(static_cast<size_t>(n) * 8);
+                if (n > 0) {
+                    const auto* src = static_cast<const int64_t*>(ca->buffers[1]) + off;
+                    auto* dst = reinterpret_cast<int64_t*>(rc.data.data());
+                    if (unit == 'u') std::memcpy(dst, src, static_cast<size_t>(n) * 8);
+                    else if (unit == 's') for (int64_t i = 0; i < n; ++i) dst[i] = src[i] * 1000000LL;
+                    else if (unit == 'm') for (int64_t i = 0; i < n; ++i) dst[i] = src[i] * 1000LL;
+                    else if (unit == 'n') for (int64_t i = 0; i < n; ++i) dst[i] = src[i] / 1000LL;
+                    else throw std::runtime_error("Unsupported Arrow timestamp unit: " + std::string(fmt));
+                }
+            } else if (fmt.size() == 3 && fmt[0] == 't' && fmt[1] == 't') {
+                char unit = fmt[2];
+                rc.dtype = warpdb::WarpType::TIME;
+                rc.data.resize(static_cast<size_t>(n) * 8);
+                if (n > 0) {
+                    auto* dst = reinterpret_cast<int64_t*>(rc.data.data());
+                    if (unit == 'u') std::memcpy(dst, static_cast<const int64_t*>(ca->buffers[1]) + off, static_cast<size_t>(n) * 8);
+                    else if (unit == 'n') { const auto* src = static_cast<const int64_t*>(ca->buffers[1]) + off; for (int64_t i = 0; i < n; ++i) dst[i] = src[i] / 1000LL; }
+                    else if (unit == 's') { const auto* src = static_cast<const int32_t*>(ca->buffers[1]) + off; for (int64_t i = 0; i < n; ++i) dst[i] = static_cast<int64_t>(src[i]) * 1000000LL; }
+                    else if (unit == 'm') { const auto* src = static_cast<const int32_t*>(ca->buffers[1]) + off; for (int64_t i = 0; i < n; ++i) dst[i] = static_cast<int64_t>(src[i]) * 1000LL; }
+                    else throw std::runtime_error("Unsupported Arrow time unit: " + std::string(fmt));
+                }
+            } else if (fmt.size() >= 5 && fmt[0] == 'd' && fmt[1] == ':') {
+                int p = 18, s = 0;
+                std::string ftmp(fmt.substr(2));
+                if (std::sscanf(ftmp.c_str(), "%d,%d", &p, &s) < 2) {
+                    throw std::runtime_error("Invalid Arrow decimal format: " + std::string(fmt));
+                }
+                rc.decimal_precision = p;
+                rc.decimal_scale = s;
+                const auto* src128 = static_cast<const __int128*>(ca->buffers[1]) + off;
+                if (p <= 18) {
+                    rc.dtype = warpdb::WarpType::DECIMAL64;
+                    rc.data.resize(static_cast<size_t>(n) * 8);
+                    auto* dst = reinterpret_cast<int64_t*>(rc.data.data());
+                    for (int64_t i = 0; i < n; ++i) dst[i] = static_cast<int64_t>(src128[i]);
+                } else {
+                    rc.dtype = warpdb::WarpType::DECIMAL128;
+                    rc.data.resize(static_cast<size_t>(n) * 16);
+                    if (n > 0) std::memcpy(rc.data.data(), src128, static_cast<size_t>(n) * 16);
+                }
+            } else if (fmt == "u" || fmt == "U") {
+                rc.dtype = warpdb::WarpType::GERMAN_STRING;
+                rc.data.resize(static_cast<size_t>(n) * sizeof(warpdb::GermanString));
+                auto* dst = reinterpret_cast<warpdb::GermanString*>(rc.data.data());
+                const char* bytes = static_cast<const char*>(ca->buffers[2]);
+                if (fmt == "u") {
+                    const auto* offs = static_cast<const int32_t*>(ca->buffers[1]) + off;
+                    for (int64_t i = 0; i < n; ++i) {
+                        if (rc.nullable && rc.valid[static_cast<size_t>(i)] == 0) { dst[i] = warpdb::GermanString{}; continue; }
+                        int32_t o0 = offs[i], o1 = offs[i + 1];
+                        size_t ln = (o1 > o0) ? static_cast<size_t>(o1 - o0) : 0U;
+                        dst[i] = warpdb::gs_encode(std::string_view(bytes + o0, ln), rc.blob);
+                    }
+                } else {
+                    const auto* offs = static_cast<const int64_t*>(ca->buffers[1]) + off;
+                    for (int64_t i = 0; i < n; ++i) {
+                        if (rc.nullable && rc.valid[static_cast<size_t>(i)] == 0) { dst[i] = warpdb::GermanString{}; continue; }
+                        int64_t o0 = offs[i], o1 = offs[i + 1];
+                        size_t ln = (o1 > o0) ? static_cast<size_t>(o1 - o0) : 0U;
+                        dst[i] = warpdb::gs_encode(std::string_view(bytes + o0, ln), rc.blob);
+                    }
+                }
+            } else {
+                throw std::runtime_error("Unsupported Arrow C Data Interface format: " + std::string(fmt));
+            }
+        }
+
+        sess->impl->register_arrow_table(name, rt);
         return 0;
     } catch (const std::exception& ex) {
         set_error(ex.what());
@@ -442,8 +638,18 @@ int32_t warpdb_result_export_arrow(
                     null_cnt > 0 ? c_apriv->validity_bitmap.data() : nullptr,
                     c_apriv->owned_data.data(),
                 };
+            } else if (col.dtype == warpdb::WarpType::DECIMAL64) {
+                // Arrow C Data Interface "d:p,s" always uses 16-byte __int128 values
+                c_apriv->owned_data.resize(static_cast<size_t>(n_rows) * 16);
+                const auto* src = reinterpret_cast<const int64_t*>(col.data.data());
+                auto* dst = reinterpret_cast<__int128*>(c_apriv->owned_data.data());
+                for (int64_t i = 0; i < n_rows; ++i) dst[i] = static_cast<__int128>(src[i]);
+                c_apriv->buffers = {
+                    null_cnt > 0 ? c_apriv->validity_bitmap.data() : nullptr,
+                    c_apriv->owned_data.data(),
+                };
             } else {
-                // Move raw typed numeric/date buffer directly into Arrow ownership (zero copy!)
+                // Move raw typed numeric/date/timestamp/time/decimal128 buffer directly into Arrow ownership
                 c_apriv->owned_data = col.data;
                 c_apriv->buffers = {
                     null_cnt > 0 ? c_apriv->validity_bitmap.data() : nullptr,
@@ -451,7 +657,7 @@ int32_t warpdb_result_export_arrow(
                 };
             }
 
-            c_spriv->format = arrow_format_for(col.dtype, use_large_str);
+            c_spriv->format = arrow_format_for(col, use_large_str);
             c_spriv->name = col.name;
             cs->format = c_spriv->format.c_str();
             cs->name = c_spriv->name.c_str();
