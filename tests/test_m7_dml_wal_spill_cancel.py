@@ -378,7 +378,7 @@ def test_set_and_pragma_configuration(tmp_path: Path) -> None:
     sp_dir = str(tmp_path / "sp")
     con.sql(f"SET temp_directory = '{sp_dir}'")
     assert con.sql("PRAGMA temp_directory").fetchall() == [(sp_dir,)]
-    assert con.sql("PRAGMA version").fetchall() == [("0.6.0",)]
+    assert con.sql("PRAGMA version").fetchall() == [(warpdb.__version__,)]
     ti = con.sql("PRAGMA table_info('pt')").fetchall()
     assert len(ti) == 2 and ti[0][1] == "a" and ti[1][1] == "b"
     con.close()
@@ -584,7 +584,7 @@ def test_cli_sigint_cancellation(tmp_path: Path) -> None:
     assert proc.stdin is not None and proc.stdout is not None
     # Wait for REPL startup banner so SIGINT handler is installed
     banner = proc.stdout.readline()
-    assert "WarpDB 0.6.0" in banner, f"Unexpected REPL banner: {banner!r}"
+    assert f"WarpDB {warpdb.__version__}" in banner, f"Unexpected REPL banner: {banner!r}"
     proc.stdin.write(f"{udf_sql}\nSET threads = 1;\n")
     proc.stdin.flush()
     # Drain until SET threads = 1 finishes before starting the heavy query

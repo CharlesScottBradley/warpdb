@@ -250,9 +250,10 @@ void Codegen::emit_late_build_structs() {
          << "        std::vector<uint64_t> bloom;\n"
          << "        size_t mask = 0, bloom_mask = 0;\n"
          << "        void init(size_t est_rows) {\n"
-         << "            if (est_rows == 0) { buckets.resize(1); mask = 0; bloom.assign(1, 0ULL); bloom_mask = 0; return; }\n"
+         << "            tuples.clear(); next_node.clear();\n"
+         << "            if (est_rows == 0) { buckets.assign(1, Bucket{}); mask = 0; bloom.assign(1, 0ULL); bloom_mask = 0; return; }\n"
          << "            size_t cap = 64; while (cap < est_rows + (est_rows >> 1) + 64) cap <<= 1;\n"
-         << "            buckets.resize(cap); mask = cap - 1; tuples.reserve(est_rows); next_node.reserve(est_rows);\n"
+         << "            buckets.assign(cap, Bucket{}); mask = cap - 1; tuples.reserve(est_rows); next_node.reserve(est_rows);\n"
          << "            size_t bw = 64; while (bw * 64 < est_rows * 12 + 1024) bw <<= 1;\n"
          << "            bloom.assign(bw, 0ULL); bloom_mask = bw - 1;\n"
          << "        }\n"
@@ -540,14 +541,15 @@ void Codegen::emit_join_structs() {
                  << "    struct Bucket { uint64_t hash = 0; JoinKey_" << jid << " key{}; int32_t head = -1; };\n"
                  << "    struct Part {\n"
                  << "        std::vector<Bucket> buckets; std::vector<int32_t> row_ids; std::vector<int32_t> next_node; std::vector<uint64_t> bloom;\n";
-            if (inv_s) out_ << "        std::atomic<uint8_t>* matched = nullptr;\n        ~Part() { delete[] matched; }\n";
+            if (inv_s) out_ << "        std::atomic<uint8_t>* matched = nullptr; size_t matched_cap = 0;\n        ~Part() { delete[] matched; }\n";
             out_ << "        size_t mask = 0, bloom_mask = 0; uint64_t use_bloom = 0;\n"
                  << "        void init(size_t est_rows, bool enable_bloom) {\n"
+                 << "            row_ids.clear(); next_node.clear();\n"
                  << "            use_bloom = enable_bloom ? 1ULL : 0ULL;\n";
-            if (inv_s) out_ << "            delete[] matched; matched = est_rows ? new std::atomic<uint8_t>[est_rows]() : nullptr;\n";
-            out_ << "            if (est_rows == 0) { buckets.resize(1); mask = 0; if (enable_bloom) { bloom.assign(1, 0ULL); bloom_mask = 0; } return; }\n"
+            if (inv_s) out_ << "            if (est_rows > matched_cap) { delete[] matched; matched = new std::atomic<uint8_t>[est_rows](); matched_cap = est_rows; } else { for (size_t _i = 0; _i < est_rows; ++_i) matched[_i].store(0, std::memory_order_relaxed); }\n";
+            out_ << "            if (est_rows == 0) { buckets.assign(1, Bucket{}); mask = 0; if (enable_bloom) { bloom.assign(1, 0ULL); bloom_mask = 0; } return; }\n"
                  << "            size_t cap = 64; while (cap < est_rows + (est_rows >> 1) + 64) cap <<= 1;\n"
-                 << "            buckets.resize(cap); mask = cap - 1; row_ids.reserve(est_rows); next_node.reserve(est_rows);\n"
+                 << "            buckets.assign(cap, Bucket{}); mask = cap - 1; row_ids.reserve(est_rows); next_node.reserve(est_rows);\n"
                  << "            if (enable_bloom) { size_t bw = 64; while (bw * 64 < est_rows * 12 + 1024) bw <<= 1; bloom.assign(bw, 0ULL); bloom_mask = bw - 1; }\n"
                  << "        }\n"
                  << "        inline void insert(const JoinKey_" << jid << "& k, uint64_t h, int32_t row_id) {\n"
@@ -598,8 +600,9 @@ void Codegen::emit_join_structs() {
                  << "    std::vector<Bucket> buckets; std::vector<int32_t> row_ids; std::vector<int32_t> next_node; std::vector<uint64_t> bloom;\n"
                  << "    size_t mask = 0, bloom_mask = 0; uint64_t use_bloom = 0;\n"
                  << "    void init(size_t est_rows, bool enable_bloom) {\n"
+                 << "        row_ids.clear(); next_node.clear();\n"
                  << "        size_t cap = 64; while (cap < est_rows * 2 + 64) cap <<= 1;\n"
-                 << "        buckets.resize(cap); mask = cap - 1; row_ids.reserve(est_rows); next_node.reserve(est_rows); use_bloom = enable_bloom ? 1ULL : 0ULL;\n"
+                 << "        buckets.assign(cap, Bucket{}); mask = cap - 1; row_ids.reserve(est_rows); next_node.reserve(est_rows); use_bloom = enable_bloom ? 1ULL : 0ULL;\n"
                  << "        if (enable_bloom) { size_t bw = 64; while (bw * 64 < est_rows * 12 + 1024) bw <<= 1; bloom.assign(bw, 0ULL); bloom_mask = bw - 1; }\n"
                  << "    }\n"
                  << "    inline void insert(const JoinKey_" << jid << "& k, uint64_t h, int32_t row_id) {\n"
@@ -677,9 +680,9 @@ void Codegen::emit_join_builds() {
         const auto& js = p_.joins[0];
         out_ << "    std::vector<int32_t> semi_matched_rows;\n"
              << "    {\n"
-             << "        JoinBuildTable_0 jht_0;\n"
+             << "        " << (uses_spill_ ? "" : "static ") << "JoinBuildTable_0 jht_0;\n"
              << "        struct SemiTmp { uint64_t h; JoinKey_0 k; int32_t row_id; };\n"
-             << "        unsigned bt = (nthreads > 1) ? nthreads : 1U;\n"
+             << "        unsigned bt = static_cast<unsigned>(std::max<int64_t>(1LL, std::min<int64_t>(static_cast<int64_t>(nthreads), (t_rows[0] + 8191LL) / 8192LL)));\n"
              << "        std::vector<std::vector<SemiTmp>> t_parts(static_cast<size_t>(bt) * 64ULL);\n"
              << "        auto p1 = [&](unsigned tid) {\n"
              << "            int64_t rlo = (t_rows[0] * tid) / bt;\n"
@@ -825,7 +828,7 @@ void Codegen::emit_join_builds() {
              << "            if (p_fds[p] >= 0) g_spill_files.fetch_add(1, std::memory_order_relaxed);\n"
              << "            ::pthread_mutex_init(&b_mtx[p], nullptr); ::pthread_mutex_init(&p_mtx[p], nullptr);\n"
              << "        }\n"
-             << "        unsigned bt = (nthreads > 1) ? nthreads : 1U;\n"
+             << "        unsigned bt = static_cast<unsigned>(std::max<int64_t>(1LL, std::min<int64_t>(static_cast<int64_t>(nthreads), (t_rows[1] + 8191LL) / 8192LL)));\n"
              << "        auto part_b = [&](unsigned tid) {\n"
              << "            std::vector<GraceRec> buf[64];\n"
              << "            for (size_t p = 0; p < 64ULL; ++p) buf[p].reserve(2048);\n"
@@ -1066,9 +1069,9 @@ void Codegen::emit_join_builds() {
                 out_ << "    PerfectJoinTable_" << jid << " jht_" << jid << ";\n";
                 continue;
             }
-            out_ << "    PerfectJoinTable_" << jid << " jht_" << jid << ";\n"
+            out_ << "    " << (uses_spill_ ? "" : "static ") << "PerfectJoinTable_" << jid << " jht_" << jid << ";\n"
                  << "    {\n"
-                 << "        unsigned bt = (" << rc_var << " >= 65536 && nthreads > 1) ? nthreads : 1U;\n";
+                 << "        unsigned bt = (" << rc_var << " >= 65536 && nthreads > 1) ? static_cast<unsigned>(std::max<int64_t>(1LL, std::min<int64_t>(static_cast<int64_t>(nthreads), (" << rc_var << " + 8191LL) / 8192LL))) : 1U;\n";
             if (is_bitset_only_pj(js)) {
                 out_ << "        constexpr size_t kNWords = static_cast<size_t>((kJoinSpan_" << jid << " + 63ULL) / 64ULL);\n";
                 out_ << "        if (bt > 1U && kNWords <= 65536ULL) {\n"
@@ -1330,7 +1333,7 @@ void Codegen::emit_join_builds() {
             continue;
         }
 
-        out_ << "    JoinBuildTable_" << jid << " jht_" << jid << ";\n";
+        out_ << "    " << (uses_spill_ ? "" : "static ") << "JoinBuildTable_" << jid << " jht_" << jid << ";\n";
         {
         auto bs_it = build_stream_lz4_cols_.find(slot);
         bool has_blz4 = (bs_it != build_stream_lz4_cols_.end() && !bs_it->second.empty());
@@ -1338,7 +1341,7 @@ void Codegen::emit_join_builds() {
         if (is_parallel_join_build(js)) {
             out_ << "    {\n"
                  << "        struct BuildTmp_" << jid << " { uint64_t h; JoinKey_" << jid << " k; int32_t row_id; };\n"
-                 << "        unsigned bt = (nthreads > 1) ? nthreads : 1U;\n"
+                 << "        unsigned bt = static_cast<unsigned>(std::max<int64_t>(1LL, std::min<int64_t>(static_cast<int64_t>(nthreads), (" << rc_var << " + 8191LL) / 8192LL)));\n"
                  << "        std::vector<std::vector<BuildTmp_" << jid << ">> t_parts(static_cast<size_t>(bt) * 64ULL);\n";
             if (has_blz4) out_ << "        int64_t n_brg = (" << rc_var << " + " << brg_sz << "LL - 1) / " << brg_sz << "LL;\n        std::atomic<int64_t> next_brg{0};\n";
             out_ << "        auto p1 = [&](unsigned tid) {\n"
@@ -1481,10 +1484,10 @@ void Codegen::emit_join_builds() {
 void Codegen::emit_late_build_probe_collect() {
     size_t lj = p_.joins.size() - 1;
     const auto& ljs = p_.joins[lj];
-    out_ << "    LateProbeHashTable lht;\n"
+    out_ << "    " << (uses_spill_ ? "" : "static ") << "LateProbeHashTable lht;\n"
          << "    {\n"
          << "        struct LateRec { uint64_t h; LateProbeTuple t; };\n"
-         << "        unsigned bt = (nthreads > 1) ? nthreads : 1U;\n"
+         << "        unsigned bt = static_cast<unsigned>(std::max<int64_t>(1LL, std::min<int64_t>(static_cast<int64_t>(nthreads), (t_rows[0] + 8191LL) / 8192LL)));\n"
          << "        std::vector<std::vector<LateRec>> t_parts(static_cast<size_t>(bt) * 64ULL);\n"
          << "        std::atomic<size_t> lb_next_rg{0};\n"
          << "        auto lb_p1 = [&](unsigned tid) {\n"

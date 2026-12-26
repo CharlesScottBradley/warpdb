@@ -105,25 +105,36 @@ std::string expr_key_str(const ExprIRPtr& e) {
     return oss.str();
 }
 
-bool is_agg_name_planner(const std::string& fn) {
-    return fn == "COUNT" || fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX" ||
-           fn == "STRING_AGG" || fn == "GROUP_CONCAT" ||
-           fn == "STDDEV" || fn == "STDDEV_SAMP" || fn == "STDDEV_POP" ||
-           fn == "VAR_SAMP" || fn == "VAR_POP" || fn == "VARIANCE" ||
-           fn == "MEDIAN" || fn == "QUANTILE" || fn == "QUANTILE_CONT" || fn == "PERCENTILE_CONT" ||
-           fn == "ARG_MAX" || fn == "ARG_MIN" || fn == "MAX_BY" || fn == "MIN_BY" ||
-           fn == "FIRST" || fn == "LAST" || fn == "ANY_VALUE";
+bool is_agg_name_planner(
+    const std::string& fn,
+    const std::unordered_map<std::string, std::shared_ptr<UdfSpec>>* udfs = nullptr) {
+    if (fn == "COUNT" || fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX" ||
+        fn == "STRING_AGG" || fn == "GROUP_CONCAT" ||
+        fn == "STDDEV" || fn == "STDDEV_SAMP" || fn == "STDDEV_POP" ||
+        fn == "VAR_SAMP" || fn == "VAR_POP" || fn == "VARIANCE" ||
+        fn == "MEDIAN" || fn == "QUANTILE" || fn == "QUANTILE_CONT" || fn == "PERCENTILE_CONT" ||
+        fn == "ARG_MAX" || fn == "ARG_MIN" || fn == "MAX_BY" || fn == "MIN_BY" ||
+        fn == "FIRST" || fn == "LAST" || fn == "ANY_VALUE") {
+        return true;
+    }
+    if (udfs) {
+        auto it = udfs->find(to_lower(fn));
+        if (it != udfs->end() && it->second && it->second->is_aggregate) return true;
+    }
+    return false;
 }
 
-bool ast_contains_agg(const ExprAstPtr& e) {
+bool ast_contains_agg(
+    const ExprAstPtr& e,
+    const std::unordered_map<std::string, std::shared_ptr<UdfSpec>>* udfs = nullptr) {
     if (!e) return false;
     if (e->kind == ExprAst::Kind::FuncCall) {
         if (e->window.has_value()) return false; // window fn is NOT a group aggregate
-        if (is_agg_name_planner(e->sval)) return true;
+        if (is_agg_name_planner(e->sval, udfs)) return true;
     }
-    if (ast_contains_agg(e->left) || ast_contains_agg(e->right) || ast_contains_agg(e->third)) return true;
-    for (const auto& a : e->args) if (ast_contains_agg(a)) return true;
-    for (const auto& w : e->whens) if (ast_contains_agg(w.first) || ast_contains_agg(w.second)) return true;
+    if (ast_contains_agg(e->left, udfs) || ast_contains_agg(e->right, udfs) || ast_contains_agg(e->third, udfs)) return true;
+    for (const auto& a : e->args) if (ast_contains_agg(a, udfs)) return true;
+    for (const auto& w : e->whens) if (ast_contains_agg(w.first, udfs) || ast_contains_agg(w.second, udfs)) return true;
     return false;
 }
 
@@ -285,7 +296,7 @@ struct Binder {
         if (!a) return nullptr;
 
         // If we are in post-aggregate context, check if this entire AST matches a GROUP BY key first
-        if (allow_agg && group_keys && !group_key_index.empty() && !ast_contains_agg(a)) {
+        if (allow_agg && group_keys && !group_key_index.empty() && !ast_contains_agg(a, &udfs)) {
             if (a->kind == ExprAst::Kind::Column || a->kind == ExprAst::Kind::Binary || a->kind == ExprAst::Kind::Cast || a->kind == ExprAst::Kind::FuncCall || a->kind == ExprAst::Kind::Extract) {
                 // Temporarily bind without agg/group substitution to check exact group key match
                 auto saved_gk = group_keys;
@@ -1024,8 +1035,8 @@ struct Binder {
                     return ref;
                 }
 
-                // Aggregate functions (with optional FILTER (WHERE ...))
-                if (is_agg_name_planner(fn)) {
+                // Aggregate functions (built-in + inline C++23 UDAFs, with optional FILTER (WHERE ...))
+                if (is_agg_name_planner(fn, &udfs)) {
                     if (!allow_agg || !aggs) {
                         throw std::runtime_error("Aggregate function '" + fn + "' not allowed here");
                     }
@@ -1033,7 +1044,21 @@ struct Binder {
                     if (a->filter_expr) {
                         spec.filter = bind(a->filter_expr, false, false);
                     }
-                    if (fn == "COUNT" && (a->args.empty() || a->args[0]->kind == ExprAst::Kind::Star)) {
+                    auto udaf_it = udfs.find(to_lower(fn));
+                    if (udaf_it != udfs.end() && udaf_it->second && udaf_it->second->is_aggregate) {
+                        const auto& u = udaf_it->second;
+                        if (a->args.size() != u->args.size()) {
+                            throw std::runtime_error("Aggregate '" + fn + "' expects " + std::to_string(u->args.size()) +
+                                                     " arguments, got " + std::to_string(a->args.size()));
+                        }
+                        spec.func = "CPP_UDAF";
+                        spec.udaf = u;
+                        spec.dtype = u->ret_type;
+                        spec.nullable = true;
+                        for (size_t k = 0; k < a->args.size(); ++k) {
+                            spec.udaf_args.push_back(bind(a->args[k], false, false));
+                        }
+                    } else if (fn == "COUNT" && (a->args.empty() || a->args[0]->kind == ExprAst::Kind::Star)) {
                         spec.func = "COUNT_STAR";
                         spec.dtype = WarpType::INT64;
                         spec.nullable = false;
@@ -1119,7 +1144,9 @@ struct Binder {
                     // Deduplicate identical aggregate specs
                     int32_t aidx = -1;
                     auto agg_key_of = [](const AggSpec& sp) {
-                        return sp.func + ":" + expr_key_str(sp.arg) + ":" + expr_key_str(sp.arg2) + ":" + expr_key_str(sp.filter) + ":" + std::to_string(sp.quantile_p);
+                        std::string k = sp.func + ":" + (sp.udaf ? sp.udaf->name : "") + ":" + expr_key_str(sp.arg) + ":" + expr_key_str(sp.arg2) + ":" + expr_key_str(sp.filter) + ":" + std::to_string(sp.quantile_p);
+                        for (const auto& ua : sp.udaf_args) k += ":" + expr_key_str(ua);
+                        return k;
                     };
                     std::string ak = agg_key_of(spec);
                     for (size_t k = 0; k < aggs->size(); ++k) {
@@ -2472,17 +2499,17 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     std::vector<ExprAstPtr> eff_group_by = stmt.group_by;
     if (stmt.group_by_all) {
         for (const auto& it : expanded_items) {
-            if (it.expr && !ast_contains_agg(it.expr) && !ast_contains_window(it.expr)) {
+            if (it.expr && !ast_contains_agg(it.expr, &udfs_) && !ast_contains_window(it.expr)) {
                 eff_group_by.push_back(it.expr);
             }
         }
     }
 
     // Detect aggregate and window queries
-    bool has_agg = !eff_group_by.empty() || ast_contains_agg(stmt.having_expr);
+    bool has_agg = !eff_group_by.empty() || ast_contains_agg(stmt.having_expr, &udfs_);
     bool has_win = false;
     for (const auto& it : expanded_items) {
-        if (ast_contains_agg(it.expr)) has_agg = true;
+        if (ast_contains_agg(it.expr, &udfs_)) has_agg = true;
         if (ast_contains_window(it.expr)) has_win = true;
     }
     plan.is_aggregate = has_agg;
@@ -2839,6 +2866,8 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         collect_cols_and_udfs(ag.arg, cols_per_slot, udfs_map);
         collect_cols_and_udfs(ag.arg2, cols_per_slot, udfs_map);
         collect_cols_and_udfs(ag.filter, cols_per_slot, udfs_map);
+        if (ag.udaf) udfs_map[ag.udaf->name] = ag.udaf;
+        for (const auto& ua : ag.udaf_args) collect_cols_and_udfs(ua, cols_per_slot, udfs_map);
     }
     collect_cols_and_udfs(plan.having, cols_per_slot, udfs_map);
     for (const auto& ws : plan.windows) {

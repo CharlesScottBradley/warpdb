@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "warpdb/http_io.hpp"
 #include "warpdb/storage.hpp"
 
 namespace warpdb {
@@ -33,7 +34,8 @@ std::vector<std::string> expand_file_glob(const std::string& pattern);
 
 int64_t parquet_count_rows_fast(
     const std::string& parquet_path_or_glob,
-    const std::vector<PqFilterPred>& preds = {});
+    const std::vector<PqFilterPred>& preds = {},
+    const HttpSessionContext* http_ctx = nullptr);
 
 std::shared_ptr<TableMeta> import_parquet_to_warpdb(
     const std::string& parquet_path_or_glob,
@@ -41,7 +43,8 @@ std::shared_ptr<TableMeta> import_parquet_to_warpdb(
     const std::string& table_name,
     const std::set<std::string>& projected_cols_lower = {},
     const std::vector<PqFilterPred>& preds = {},
-    ParquetReadStats* out_stats = nullptr);
+    ParquetReadStats* out_stats = nullptr,
+    const HttpSessionContext* http_ctx = nullptr);
 
 void write_result_to_parquet(const ResultTable& rt, const std::string& parquet_path);
 

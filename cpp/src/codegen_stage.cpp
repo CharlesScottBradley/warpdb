@@ -374,12 +374,18 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         << "    unsigned nthreads = warp_hw_threads();\n"
         << "    bool quiet = false;\n"
         << "    bool serve_mode = false;\n"
+        << "    int out_shm_fd = -1;\n"
+        << "    size_t out_shm_sz = 0;\n"
         << "    QueryParams prm{};\n"
         << "    for (int a = 1; a < argc; ++a) {\n"
         << "        if (std::strcmp(argv[a], \"--out-dir\") == 0 && a + 1 < argc) out_dir = argv[++a];\n"
         << "        else if (std::strcmp(argv[a], \"--rg-file\") == 0 && a + 1 < argc) rg_file = argv[++a];\n"
         << "        else if (std::strcmp(argv[a], \"--threads\") == 0 && a + 1 < argc) nthreads = static_cast<unsigned>(std::strtoul(argv[++a], nullptr, 10));\n"
         << "        else if (std::strcmp(argv[a], \"--cancel-fd\") == 0 && a + 1 < argc) warp_init_cancel_fd(static_cast<int>(std::strtol(argv[++a], nullptr, 10)));\n"
+        << "        else if (std::strcmp(argv[a], \"--out-shm-fd\") == 0 && a + 1 < argc) out_shm_fd = static_cast<int>(std::strtol(argv[++a], nullptr, 10));\n"
+        << "        else if (std::strcmp(argv[a], \"--out-shm-bytes\") == 0 && a + 1 < argc) out_shm_sz = static_cast<size_t>(std::strtoull(argv[++a], nullptr, 10));\n"
+        << "        else if (std::strcmp(argv[a], \"--format\") == 0 && a + 1 < argc) g_out_fmt = argv[++a];\n"
+        << "        else if (std::strcmp(argv[a], \"--no-header\") == 0) g_no_header = true;\n"
         << "        else if (std::strcmp(argv[a], \"--quiet\") == 0) quiet = true;\n"
         << "        else if (std::strcmp(argv[a], \"--serve\") == 0) serve_mode = true;\n";
     if (any_spill) {
@@ -399,7 +405,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
             out << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) prm.param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(std::strtoll(argv[++a], nullptr, 10));\n";
         }
     }
-    out << "    }\n    unsigned default_nthreads = nthreads;\n";
+    out << "    }\n    if (out_shm_fd >= 0 && out_shm_sz > 0) warp_init_out_shm(out_shm_fd, out_shm_sz);\n    unsigned default_nthreads = nthreads;\n";
     for (size_t d = 0; d < n_disk; ++d) {
         out << "    if (!t_dirs[" << d << "]) { std::fprintf(stderr, \"warpdb: missing table dir " << d << "\\n\"); return 2; }\n";
     }
@@ -466,7 +472,9 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         }
     }
     out << "        run_once();\n"
-        << "        if (WARP_CANCELLED()) std::fputs(\"CANCELLED\\n\", stdout); else std::fputs(\"OK\\n\", stdout);\n"
+        << "        if (WARP_CANCELLED()) std::fputs(\"CANCELLED\\n\", stdout);\n"
+        << "        else if (g_out_shm_used > 0) std::fprintf(stdout, \"OK_SHM %zu\\n\", g_out_shm_used);\n"
+        << "        else std::fputs(\"OK\\n\", stdout);\n"
         << "        std::fflush(stdout);\n    }\n"
         << "    std::fflush(nullptr); _exit(0);\n}\n";
     return out.str();

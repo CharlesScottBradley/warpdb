@@ -72,6 +72,14 @@ int32_t warpdb_register_udf(
     const char* body,
     const char* helpers);
 
+int32_t warpdb_register_udaf(
+    warpdb_session_t* sess,
+    const char* name,
+    const char* args_json,
+    const char* ret_type,
+    const char* body,
+    const char* helpers);
+
 warpdb_result_t* warpdb_execute(
     warpdb_session_t* sess,
     const char* sql,

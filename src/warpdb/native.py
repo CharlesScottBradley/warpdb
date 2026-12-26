@@ -104,6 +104,16 @@ def get_lib() -> ctypes.CDLL:
     ]
     lib.warpdb_register_udf.restype = ctypes.c_int32
 
+    lib.warpdb_register_udaf.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+    ]
+    lib.warpdb_register_udaf.restype = ctypes.c_int32
+
     lib.warpdb_execute.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
     lib.warpdb_execute.restype = ctypes.c_void_p
 

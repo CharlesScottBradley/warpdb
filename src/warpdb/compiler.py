@@ -210,7 +210,7 @@ def verify_ftlc_diff_opt(source_path: Path, run_args: List[str]) -> Tuple[bool, 
     """Run FTLC's built-in `--diff-opt` (`-O0` vs `-O3`) UB verification on a generated query."""
     comp_bin = resolve_compiler_binary("ftlc")
     cmd = [comp_bin, "-std=c++23", "--diff-opt", str(source_path), "--"] + list(run_args)
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if proc.returncode == 0:
         return True, (proc.stdout + proc.stderr).strip()
     return False, (proc.stdout + "\n" + proc.stderr).strip()

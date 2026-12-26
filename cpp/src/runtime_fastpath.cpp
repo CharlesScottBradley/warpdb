@@ -929,7 +929,9 @@ std::optional<ExecResult> Session::try_execute_fastpath(
                 runtime_detail::extract_pq_filter_preds(stmt.where_expr, &opts.params, preds, all_exact);
             }
             if (all_exact) {
-                int64_t cnt = parquet_count_rows_fast(stmt.from.file_path, preds);
+                HttpStats hst{};
+                HttpSessionContext hctx = make_http_ctx(&hst);
+                int64_t cnt = parquet_count_rows_fast(stmt.from.file_path, preds, &hctx);
                 if (cnt >= 0) {
                     ResultTable rt;
                     rt.num_rows = 1;
@@ -949,6 +951,8 @@ std::optional<ExecResult> Session::try_execute_fastpath(
                     er.stats.rows_returned = 1;
                     er.stats.num_stages = 1;
                     er.stats.num_compiles = 0;
+                    er.stats.http_requests = hst.requests;
+                    er.stats.http_bytes_read = hst.bytes_read;
                     er.stats.cache_hit = true;
                     return er;
                 }

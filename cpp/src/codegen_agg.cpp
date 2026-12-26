@@ -96,6 +96,8 @@ void Codegen::emit_agg_structs() {
             out_ << "    " << cpp_type_name(a.dtype) << " a" << ai << "{};\n    " << cpp_type_name(a.arg2->dtype) << " a" << ai << "_ord{};\n    uint8_t a" << ai << "_has = 0;\n";
         } else if (a.func == "FIRST" || a.func == "LAST") {
             out_ << "    " << cpp_type_name(a.dtype) << " a" << ai << "{};\n    uint8_t a" << ai << "_has = 0;\n";
+        } else if (a.func == "CPP_UDAF") {
+            out_ << "    " << a.udaf->cpp_fn_name << "::State a" << ai << "_udaf{};\n    uint8_t a" << ai << "_has = 0;\n";
         }
     }
     for (int32_t fds : p_.fd_tracked_slots) {
@@ -138,6 +140,9 @@ void Codegen::emit_agg_structs() {
             out_ << "        if (!a" << id << "_has && o.a" << id << "_has) { a" << id << " = o.a" << id << "; a" << id << "_has = 1; }\n";
         } else if (a.func == "LAST") {
             out_ << "        if (o.a" << id << "_has) { a" << id << " = o.a" << id << "; a" << id << "_has = 1; }\n";
+        } else if (a.func == "CPP_UDAF") {
+            out_ << "        if (o.a" << id << "_has) { if (!a" << id << "_has) { a" << id << "_udaf = o.a" << id << "_udaf; a" << id << "_has = 1; } else { "
+                 << a.udaf->cpp_fn_name << "::merge(a" << id << "_udaf, o.a" << id << "_udaf); } }\n";
         }
     }
     for (int32_t fds : p_.fd_tracked_slots) {
@@ -237,10 +242,17 @@ inline AggState& get_or_insert(const GroupKey& k, uint64_t h) {
                 out_ << "struct RadixItem {\n    uint64_t hash;\n    GroupKey key;\n";
                 for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
                     const auto& a = p_.aggregates[ai];
-                    if (a.arg) {
+                    if (a.func == "CPP_UDAF") {
+                        for (size_t k = 0; k < a.udaf_args.size(); ++k) {
+                            out_ << "    " << cpp_type_name(a.udaf->args[k].second) << " u" << ai << "_" << k << "{};\n";
+                        }
+                        out_ << "    uint8_t uv" << ai << " = 0;\n";
+                    } else if (a.arg) {
                         std::string vct = is_scaled_i128_agg(ai) ? "__int128" : cpp_type_name(a.arg->dtype);
                         out_ << "    " << vct << " v" << ai << "{};\n";
-                        if (a.arg->nullable) out_ << "    uint8_t vv" << ai << " = 0;\n";
+                        if (a.arg->nullable || a.filter != nullptr) out_ << "    uint8_t vv" << ai << " = 0;\n";
+                    } else if (a.filter != nullptr) {
+                        out_ << "    uint8_t vv" << ai << " = 0;\n";
                     }
                 }
                 for (int32_t fds : p_.fd_tracked_slots) {
@@ -254,6 +266,9 @@ inline AggState& get_or_insert(const GroupKey& k, uint64_t h) {
 
 bool Codegen::use_radix_rle() const {
     if (p_.memory_limit_bytes > 0) return false;
+    for (const auto& a : p_.aggregates) {
+        if (a.func == "CPP_UDAF") return false;
+    }
     return p_.group_keys.size() == 1 && is_integer(std::get<1>(p_.group_keys[0])->dtype);
 }
 
@@ -303,6 +318,31 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
         }
         if (a.func == "COUNT_STAR") {
             stmts.push_back(cur_ind + target_var + ".a" + aid + " += 1;");
+            if (a.filter) stmts.push_back(ind + "}");
+            continue;
+        }
+        if (a.func == "CPP_UDAF") {
+            std::vector<std::string> sub;
+            std::vector<std::string> uvals;
+            std::string all_ok = "true";
+            for (size_t k = 0; k < a.udaf_args.size(); ++k) {
+                auto [uv, uok] = emit_expr(a.udaf_args[k], sub);
+                std::string ct = cpp_type_name(a.udaf->args[k].second);
+                uvals.push_back(a.udaf->args[k].second == WarpType::GERMAN_STRING ? uv : ("static_cast<" + ct + ">(" + uv + ")"));
+                if (uok != "true") {
+                    if (all_ok == "true") all_ok = "(" + uok + ")";
+                    else all_ok += " && (" + uok + ")";
+                }
+            }
+            for (const auto& s : sub) stmts.push_back(cur_ind + s);
+            std::string call = a.udaf->cpp_fn_name + "::update(" + target_var + ".a" + aid + "_udaf";
+            for (const auto& uv : uvals) call += ", " + uv;
+            call += "); " + target_var + ".a" + aid + "_has = 1;";
+            if (all_ok != "true") {
+                stmts.push_back(cur_ind + "if (" + all_ok + ") { " + call + " }");
+            } else {
+                stmts.push_back(cur_ind + call);
+            }
             if (a.filter) stmts.push_back(ind + "}");
             continue;
         }
@@ -612,7 +652,7 @@ void Codegen::emit_global_agg_to_rows() {
     if (p_.having) out_ << "    }\n";
 }
 
-void Codegen::emit_group_entry_to_row(const std::string& ind) {
+void Codegen::emit_group_entry_to_row(const std::string& ind, int64_t topk_push) {
     for (int32_t fds : p_.fd_tracked_slots) {
         if (fds == 0) out_ << ind << "[[maybe_unused]] int64_t i = st.fd_r_0;\n";
         else out_ << ind << "[[maybe_unused]] int64_t r_" << fds << " = st.fd_r_" << fds << ";\n";
@@ -639,7 +679,16 @@ void Codegen::emit_group_entry_to_row(const std::string& ind) {
         out_ << ind << "row.c" << oi << " = " << cv << ";\n";
         if (p_.outputs[oi].expr->nullable) out_ << ind << "row.v" << oi << " = (" << ook << ") ? 1 : 0;\n";
     }
-    out_ << ind << "rows.push_back(row);\n";
+    if (topk_push > 0) {
+        out_ << ind << "if (rows.size() < " << topk_push << "ULL) {\n"
+             << ind << "    rows.push_back(row);\n"
+             << ind << "    if (rows.size() == " << topk_push << "ULL) std::make_heap(rows.begin(), rows.end(), _tk_cmp);\n"
+             << ind << "} else if (_tk_cmp(row, rows.front())) {\n"
+             << ind << "    std::pop_heap(rows.begin(), rows.end(), _tk_cmp); rows.back() = row; std::push_heap(rows.begin(), rows.end(), _tk_cmp);\n"
+             << ind << "}\n";
+    } else {
+        out_ << ind << "rows.push_back(row);\n";
+    }
 }
 
 void Codegen::emit_dense_array_group_agg() {
@@ -668,6 +717,7 @@ void Codegen::emit_dense_array_group_agg() {
     }
     for (const auto& a : p_.aggregates) {
         if (a.func == "COUNT_DISTINCT") has_cd = true;
+        if (a.func == "CPP_UDAF" || a.filter != nullptr) all_agg_bl = false;
         if (a.arg && !is_branchless_safe(a.arg)) all_agg_bl = false;
     }
     auto count_and_d = [](auto&& self, const ExprIRPtr& e) -> int {
@@ -724,6 +774,10 @@ void Codegen::emit_dense_array_group_agg() {
         }
     };
 
+    int64_t dense_topk = (!p_.order_by.empty() && p_.limit.has_value() && (*p_.limit + p_.offset) > 0 &&
+                          (*p_.limit + p_.offset) <= 4096 && !p_.distinct)
+                             ? (*p_.limit + p_.offset)
+                             : 0;
     if (use_shared_atomic_i64) {
         // Shared L2/L3-resident atomic int64_t accumulator + 1-bit seen bitset:
         // shrinks 100K-slot working set by >80x vs per-thread __int128 tables and eliminates T-way merge.
@@ -745,12 +799,14 @@ void Codegen::emit_dense_array_group_agg() {
         emit_morsel_scan(body, false);
         out_ << "    };\n";
         emit_thread_launch();
-        out_ << "    std::vector<std::vector<OutputRow>> m_rows(nthreads);\n"
+        out_ << "    unsigned mt = static_cast<unsigned>(std::max<size_t>(1ULL, std::min<size_t>(nthreads, (kDenseSpan + 4095ULL) / 4096ULL)));\n"
+             << "    std::vector<std::vector<OutputRow>> m_rows(mt);\n"
              << "    auto m_worker = [&](unsigned tid) {\n"
-             << "        size_t wlo = (kSeenWords * tid) / nthreads;\n"
-             << "        size_t whi = (kSeenWords * (tid + 1)) / nthreads;\n"
-             << "        auto& rows = m_rows[tid];\n"
-             << "        for (size_t w = wlo; w < whi; ++w) {\n"
+             << "        size_t wlo = (kSeenWords * tid) / mt;\n"
+             << "        size_t whi = (kSeenWords * (tid + 1)) / mt;\n"
+             << "        auto& rows = m_rows[tid];\n";
+        if (dense_topk > 0) out_ << "        rows.reserve(" << dense_topk << "ULL); OutputRowLess _tk_cmp{};\n";
+        out_ << "        for (size_t w = wlo; w < whi; ++w) {\n"
              << "            uint64_t bits = sh_seen[w].load(std::memory_order_relaxed);\n"
              << "            while (bits) {\n"
              << "                unsigned b = static_cast<unsigned>(__builtin_ctzll(bits));\n"
@@ -761,9 +817,9 @@ void Codegen::emit_dense_array_group_agg() {
              << "                st.a0 = static_cast<__int128>(sh_sum[s].load(std::memory_order_relaxed));\n"
              << "                st.a0_has = 1;\n";
         emit_unpack_gk("                ");
-        emit_group_entry_to_row("                ");
+        emit_group_entry_to_row("                ", dense_topk);
         out_ << "            }\n        }\n    };\n"
-             << "    warp_parallel(nthreads, m_worker);\n"
+             << "    warp_parallel(mt, m_worker);\n"
              << "    size_t total_out = 0; for (auto& v : m_rows) total_out += v.size();\n"
              << "    std::vector<OutputRow> rows; rows.reserve(total_out);\n"
              << "    for (auto& v : m_rows) rows.insert(rows.end(), v.begin(), v.end());\n";
@@ -813,19 +869,21 @@ void Codegen::emit_dense_array_group_agg() {
     emit_thread_launch();
 
     if (span >= 4096) {
-        out_ << "    std::vector<std::vector<OutputRow>> m_rows(nthreads);\n"
+        out_ << "    unsigned mt = static_cast<unsigned>(std::max<size_t>(1ULL, std::min<size_t>(nthreads, (kDenseSpan + 4095ULL) / 4096ULL)));\n"
+             << "    std::vector<std::vector<OutputRow>> m_rows(mt);\n"
              << "    auto m_worker = [&](unsigned tid) {\n"
-             << "        size_t slo = (kDenseSpan * tid) / nthreads;\n"
-             << "        size_t shi = (kDenseSpan * (tid + 1)) / nthreads;\n"
-             << "        auto& rows = m_rows[tid];\n"
-             << "        for (size_t s = slo; s < shi; ++s) {\n"
+             << "        size_t slo = (kDenseSpan * tid) / mt;\n"
+             << "        size_t shi = (kDenseSpan * (tid + 1)) / mt;\n"
+             << "        auto& rows = m_rows[tid];\n";
+        if (dense_topk > 0) out_ << "        rows.reserve(" << dense_topk << "ULL); OutputRowLess _tk_cmp{};\n";
+        out_ << "        for (size_t s = slo; s < shi; ++s) {\n"
              << "            uint8_t any = 0; AggState st{};\n"
              << "            for (unsigned t = 0; t < nthreads; ++t) if (d_seen[t][s]) { st.merge(d_aggs[t][s]); any = 1; }\n"
              << "            if (!any) continue;\n";
         emit_unpack_gk("            ");
-        emit_group_entry_to_row("            ");
+        emit_group_entry_to_row("            ", dense_topk);
         out_ << "        }\n    };\n"
-             << "    warp_parallel(nthreads, m_worker);\n"
+             << "    warp_parallel(mt, m_worker);\n"
              << "    size_t total_out = 0; for (auto& v : m_rows) total_out += v.size();\n"
              << "    std::vector<OutputRow> rows; rows.reserve(total_out);\n"
              << "    for (auto& v : m_rows) rows.insert(rows.end(), v.begin(), v.end());\n";
@@ -1059,6 +1117,9 @@ bool Codegen::can_spill_radix() const {
     }
     for (const auto& a : p_.aggregates) {
         if (a.arg && a.arg->dtype == WarpType::GERMAN_STRING) return false;
+        if (a.func == "CPP_UDAF") {
+            for (const auto& ua : a.udaf_args) if (ua && ua->dtype == WarpType::GERMAN_STRING) return false;
+        }
     }
     return true;
 }
@@ -1105,7 +1166,30 @@ void Codegen::emit_radix_group_agg() {
         body.push_back("RadixItem ri{}; ri.hash = gh; ri.key = gk;");
         for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
             const auto& a = p_.aggregates[ai];
-            if (!a.arg) continue;
+            std::string fcond = "true";
+            if (a.filter) {
+                auto [fv, fok] = emit_expr(a.filter, body);
+                fcond = "((" + fok + ") && ((" + fv + ") != 0))";
+            }
+            if (a.func == "CPP_UDAF") {
+                std::string all_ok = fcond;
+                for (size_t k = 0; k < a.udaf_args.size(); ++k) {
+                    auto [uv, uok] = emit_expr(a.udaf_args[k], body);
+                    std::string ct = cpp_type_name(a.udaf->args[k].second);
+                    std::string cv = (a.udaf->args[k].second == WarpType::GERMAN_STRING) ? uv : ("static_cast<" + ct + ">(" + uv + ")");
+                    body.push_back("ri.u" + std::to_string(ai) + "_" + std::to_string(k) + " = " + cv + ";");
+                    if (uok != "true") {
+                        if (all_ok == "true") all_ok = "(" + uok + ")";
+                        else all_ok += " && (" + uok + ")";
+                    }
+                }
+                body.push_back("ri.uv" + std::to_string(ai) + " = (" + all_ok + ") ? 1 : 0;");
+                continue;
+            }
+            if (!a.arg) {
+                if (a.filter) body.push_back("ri.vv" + std::to_string(ai) + " = (" + fcond + ") ? 1 : 0;");
+                continue;
+            }
             if (is_scaled_i128_agg(ai)) {
                 std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], body, "i", scaled_agg_wide_[ai] != 0);
                 body.push_back("ri.v" + std::to_string(ai) + " = static_cast<__int128>(" + av + ");");
@@ -1114,8 +1198,9 @@ void Codegen::emit_radix_group_agg() {
             auto [av, aok] = emit_expr(a.arg, body);
             std::string cv = (a.arg->dtype == WarpType::GERMAN_STRING) ? av : ("static_cast<" + std::string(cpp_type_name(a.arg->dtype)) + ">(" + av + ")");
             std::string zv = (a.arg->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (std::string(cpp_type_name(a.arg->dtype)) + "(0)");
-            if (a.arg->nullable) {
-                body.push_back("ri.vv" + std::to_string(ai) + " = (" + aok + ") ? 1 : 0;");
+            if (a.arg->nullable || a.filter != nullptr) {
+                std::string ok_c = (fcond == "true") ? aok : ("(" + fcond + " && (" + aok + "))");
+                body.push_back("ri.vv" + std::to_string(ai) + " = (" + ok_c + ") ? 1 : 0;");
                 body.push_back("ri.v" + std::to_string(ai) + " = ri.vv" + std::to_string(ai) + " ? " + cv + " : " + zv + ";");
             } else {
                 body.push_back("ri.v" + std::to_string(ai) + " = " + cv + ";");
@@ -1168,9 +1253,19 @@ void Codegen::emit_radix_group_agg() {
         for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
             const auto& a = p_.aggregates[ai];
             std::string aid = std::to_string(ai);
-            if (a.func == "COUNT_STAR") { out_ << "                st.a" << aid << " += 1;\n"; continue; }
+            if (a.func == "CPP_UDAF") {
+                out_ << "                if (ri.uv" << aid << ") { " << a.udaf->cpp_fn_name << "::update(st.a" << aid << "_udaf";
+                for (size_t k = 0; k < a.udaf_args.size(); ++k) out_ << ", ri.u" << aid << "_" << k;
+                out_ << "); st.a" << aid << "_has = 1; }\n";
+                continue;
+            }
+            if (a.func == "COUNT_STAR") {
+                if (a.filter != nullptr) out_ << "                if (ri.vv" << aid << ") st.a" << aid << " += 1;\n";
+                else out_ << "                st.a" << aid << " += 1;\n";
+                continue;
+            }
             std::string in2 = "                ";
-            if (a.arg->nullable) { out_ << "                if (ri.vv" << aid << ") {\n"; in2 = "                    "; }
+            if (a.arg->nullable || a.filter != nullptr) { out_ << "                if (ri.vv" << aid << ") {\n"; in2 = "                    "; }
             if (a.func == "COUNT") out_ << in2 << "st.a" << aid << " += 1;\n";
             else if (a.func == "SUM") {
                 std::string sum_ct = is_scaled_i128_agg(ai) ? "__int128" : cpp_type_name(a.dtype);
@@ -1184,7 +1279,7 @@ void Codegen::emit_radix_group_agg() {
             }
             else if (a.func == "MIN") out_ << in2 << "if (!st.a" << aid << "_has || " << lt_expr("ri.v" + aid, "st.a" + aid, a.dtype) << ") { st.a" << aid << " = ri.v" << aid << "; st.a" << aid << "_has = 1; }\n";
             else if (a.func == "MAX") out_ << in2 << "if (!st.a" << aid << "_has || " << gt_expr("ri.v" + aid, "st.a" + aid, a.dtype) << ") { st.a" << aid << " = ri.v" << aid << "; st.a" << aid << "_has = 1; }\n";
-            if (a.arg->nullable) out_ << "                }\n";
+            if (a.arg->nullable || a.filter != nullptr) out_ << "                }\n";
         }
         for (int32_t fds : p_.fd_tracked_slots) {
             out_ << "                if (st.fd_r_" << fds << " < 0) st.fd_r_" << fds << " = ri.fd_r_" << fds << ";\n";
@@ -1212,17 +1307,26 @@ void Codegen::emit_radix_group_agg() {
              << "                ::unlink(sp_paths[pid].c_str());\n"
              << "            }\n";
     }
-    out_ << "            auto& rows = part_rows[pid]; rows.reserve(gm.count);\n"
-         << "            for (auto& e : gm.slots) {\n"
+    int64_t radix_topk = (!p_.order_by.empty() && p_.limit.has_value() && (*p_.limit + p_.offset) > 0 &&
+                          (*p_.limit + p_.offset) <= 4096 && !p_.distinct)
+                             ? (*p_.limit + p_.offset)
+                             : 0;
+    if (radix_topk > 0) {
+        out_ << "            auto& rows = part_rows[pid]; rows.reserve(" << radix_topk << "ULL); OutputRowLess _tk_cmp{};\n";
+    } else {
+        out_ << "            auto& rows = part_rows[pid]; rows.reserve(gm.count);\n";
+    }
+    out_ << "            for (auto& e : gm.slots) {\n"
          << "                if (!e.hash) continue;\n"
          << "                const GroupKey& gk = e.key; AggState& st = e.val;\n";
-    emit_group_entry_to_row("                ");
+    emit_group_entry_to_row("                ", radix_topk);
     out_ << "            }\n        }\n    };\n";
     if (spill) {
         out_ << "    unsigned sp_wt = static_cast<unsigned>(std::max<uint64_t>(1ULL, std::min<uint64_t>(nthreads, g_mem_limit / (16ULL * 1024ULL * 1024ULL) + 1ULL)));\n"
              << "    warp_parallel(sp_wt, p_worker);\n";
     } else {
-        out_ << "    warp_parallel(nthreads, p_worker);\n";
+        out_ << "    unsigned pt = static_cast<unsigned>(std::max<int64_t>(1LL, std::min<int64_t>(nthreads, (t_rows[0] + 4095LL) / 4096LL)));\n"
+             << "    warp_parallel(pt, p_worker);\n";
     }
     out_ << "    size_t total_out = 0; for (auto& pr : part_rows) total_out += pr.size();\n"
          << "    std::vector<OutputRow> rows; rows.reserve(total_out);\n"

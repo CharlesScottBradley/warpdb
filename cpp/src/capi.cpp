@@ -68,6 +68,8 @@ std::string build_stats_json(const warpdb::ExecStats& st) {
         << ",\"temp_dirs_used\":" << st.temp_dirs_used
         << ",\"spilled_bytes\":" << st.spilled_bytes
         << ",\"spill_files\":" << st.spill_files
+        << ",\"http_requests\":" << st.http_requests
+        << ",\"http_bytes_read\":" << st.http_bytes_read
         << ",\"use_radix_agg\":" << (st.use_radix_agg ? "true" : "false")
         << ",\"facts\":" << (st.facts_json.empty() ? "null" : st.facts_json)
         << "}";
@@ -464,6 +466,39 @@ int32_t warpdb_register_udf(
             }
         }
         sess->impl->register_cpp_udf(
+            name ? name : "",
+            args,
+            warpdb::sql_type_to_warp(ret_type ? ret_type : "DOUBLE"),
+            body ? body : "",
+            helpers ? helpers : "");
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_register_udaf(
+    warpdb_session_t* sess,
+    const char* name,
+    const char* args_json,
+    const char* ret_type,
+    const char* body,
+    const char* helpers) {
+    try {
+        clear_error();
+        std::vector<std::pair<std::string, warpdb::WarpType>> args;
+        if (args_json && *args_json) {
+            auto j = warpdb::parse_json(args_json);
+            if (j.is_array()) {
+                for (const auto& item : j.arr) {
+                    if (item.is_array() && item.arr.size() >= 2) {
+                        args.emplace_back(item.arr[0].sval, warpdb::sql_type_to_warp(item.arr[1].sval));
+                    }
+                }
+            }
+        }
+        sess->impl->register_cpp_udaf(
             name ? name : "",
             args,
             warpdb::sql_type_to_warp(ret_type ? ret_type : "DOUBLE"),

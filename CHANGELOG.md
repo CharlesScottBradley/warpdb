@@ -2,6 +2,29 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [0.7.0] - 2026-12-26
+
+### Added & Optimized (Milestone 8: Remote `httpfs`/S3 SigV4 Parquet, `pgwire` v3 Server Mode, Inline C++23 UDAFs & Standalone ETL, & Performance Hunt #3)
+- **Remote `httpfs` / `s3://` / `r2://` / `hf://` Streaming Range-Request Parquet & `CREATE SECRET` (`cpp/include/warpdb/http_io.hpp`, `cpp/src/{http_io,parquet_io,parser,runtime_catalog,runtime_exec,runtime_fastpath}.cpp`, `src/warpdb/runtime.py`):**
+  - Added pure-C++23 SHA-256, HMAC-SHA256, and AWS Signature Version 4 (`AWS4-HMAC-SHA256`) canonical request signing with zero OpenSSL or libcurl link flags, SQL `CREATE [OR REPLACE] SECRET` / `DROP SECRET` / `PRAGMA secrets` (redacting secret values), `SET`/`PRAGMA http_verify_ssl`, and `AWS_*`/`S3_*` environment credential fallback.
+  - Implemented direct POSIX keep-alive HTTP/1.1 Range transport for `http://`, `dlopen("libcurl")` / `posix_spawnp("/usr/bin/curl")` Range transport for `https://`/`s3://`/`r2://`/`hf://`, a thread-safe 64 MB LRU block cache, and `http_requests`/`http_bytes_read` reporting in `ExecutionStats` and `EXPLAIN ANALYZE`.
+  - Transfers **`0.227%`** of file bytes on footer `COUNT(*)` (`0` compiles) and **`0.568%`** on selective `s3://` SigV4 Parquet queries (`5/5` verified, `0` network requests on LRU cache hit) across both `libwarpdb` and standalone FTLC `build/warpdb`.
+- **PostgreSQL Wire Protocol (`pgwire` v3) Multi-Client Server (`cpp/include/warpdb/pgwire.hpp`, `cpp/src/{pgwire,cli_main}.cpp`):**
+  - Added `./build/warpdb serve [db_dir] --host 127.0.0.1 --port 5432 [--backend ...] [--threads N]` supporting StartupMessage, Simple Query (multi-statement), Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`/`Close`/`Flush`) with text/binary formats and `$1..$N` binding into persistent `--serve` workers, `CancelRequest` mapped to `Session::cancel()`, and `pg_catalog` introspection (`version()`, `current_database()`, `current_schema()`, `pg_tables`, `information_schema.tables`, `pg_type`, `SHOW`).
+  - Verified live with `psycopg 3.3.11` (`0` protocol errors; `1,259.2 QPS` / `0.794 ms` p50 macOS and `1,467.3 QPS` / `0.682 ms` p50 ARM64 Linux on Extended `$1` queries over `1M` rows) and `psql` on macOS.
+  - Made `Session::compile_cpp()` cache writes atomic via unique temp files and `rename()`, preventing concurrent client compilation races on shared cache directories, and added multi-statement `;` splitting to `warpdb -c`.
+- **Zero-FFI Inline C++23 UDAFs & Standalone ETL CLI (`cpp/include/warpdb/{ir,warpdb_c.h,codegen_internal.hpp}`, `cpp/src/{parser,planner,codegen_core,codegen_expr,codegen_agg,runtime_catalog,runtime_exec,capi}.cpp`, `src/warpdb/{native,runtime}.py`):**
+  - Added `CREATE [OR REPLACE] AGGREGATE ... LANGUAGE CPP`, `DROP AGGREGATE`, `warpdb_register_udaf()`, and `con.register_cpp_udaf()`, embedding user `State` across global, `FlatGroupMap`, dense-array, sorted-streaming, and 2-pass Radix `GROUP BY` (including `FILTER`, `HAVING`, all-NULL groups, and scalar subqueries).
+  - On `20M` rows (`64` groups), `wavg(x, w)` compiles in **`20.96 ms`** macOS / **`29.62 ms`** Linux under FTLC and runs in **`4.58 ms`** macOS (`275.4x` vs. DuckDB Python UDF, `2.28x` vs. DuckDB native SQL) and **`9.87 ms`** Linux (`224.3x` vs. DuckDB Python UDF, `2.00x` vs. DuckDB native SQL) with `0` `ftlc --diff-opt` UB diffs.
+  - Added `--format csv|ndjson|table`, `--no-header`, and `--stdin` CSV streaming pipe support to standalone `warpdb compile` executables.
+- **Performance Hunt #3: Zero-Disk 16 MB Kernel SHM Output Slab, Reusable Static Join Buffers, & Top-K Pushdown (`cpp/include/warpdb/{runtime,runtime_internal}.hpp`, `cpp/src/{runtime_catalog,runtime_exec,codegen_core,codegen_join,codegen_agg,codegen_stage}.cpp`):**
+  - Replaced per-query worker disk result files with an unlinked 16 MB kernel SHM output slab (`--out-shm-fd`/`--out-shm-bytes`, `OK_SHM` reply, `0` disk files on hot path, transparent fallback to `_out_fb` when `> 16 MB`).
+  - Reused unconstrained `JoinBuildTable`, `PerfectJoinTable`, and `LateProbeHashTable` allocations in place across `--serve` executions, eliminating per-query `munmap()` TLB shootdowns after `write_output_rows()`.
+  - Added parallel Top-K binary-heap pushdown inside dense-array and 64-partition Radix `GROUP BY` merge workers, dynamic thread scaling for small join builds/merges, honest lazy `STR_LZ4` decode accounting in `exec_ms`, and fixed a latent `ORDER BY ... LIMIT 0` heap crash and `verify_ftlc_diff_opt` stdin EOF wait.
+- **Cross-Platform Verification (`tests/test_m8_httpfs_pgwire_udaf_shm.py`, `bench/run_m8_ecosystem_bench.py`, `results/m8_*.json`, `M8_VERDICT.md`):**
+  - Expanded test suite by `40` tests to **`436 / 436` PASS** on Apple Silicon macOS (`ftlc 0.4.24` + `clang++`) and **`435 / 435` applicable PASS** (`1` skipped for absent `psql`) on ARM64 Linux (`ftlc 0.4.24` + `g++`) with `0` compiler warnings and `0` UB diffs.
+  - Slashed TPC-H SF1 wall-to-exec ratio from `1.184x` to **`1.017x`** on macOS (`109.46 ms` wall vs. `107.63 ms` exec, `21/22` FTLC wins, `2.390x` geomean; SF10 `1.003x`) and from `1.244x` to **`1.034x`** on ARM64 Linux (`22/22` SF1 clean sweep at `3.856x` geomean, `22/22` SF10 clean sweep at `2.592x` geomean, SF10 `1.010x` wall-to-exec).
+
 ## [0.6.0] - 2026-12-26
 
 ### Added & Optimized (Milestone 7: Stateful `.warpdb` v4 Storage, Full DML/WAL/MVCC, Out-of-Core Spilling, Cooperative Cancellation, & Performance Hunt #2)

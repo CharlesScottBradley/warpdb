@@ -1,4 +1,5 @@
 #include "warpdb/runtime_internal.hpp"
+#include <atomic>
 #include <cmath>
 
 namespace warpdb {
@@ -138,6 +139,61 @@ std::vector<char> read_blob_vec(const std::string& path) {
     std::fclose(f);
     buf.resize(got);
     return buf;
+}
+
+ResultTable read_result_shm(
+    const uint8_t* shm_base,
+    size_t shm_cap,
+    const QueryPlan& plan,
+    double& out_exec_ms,
+    int64_t* out_spilled_bytes = nullptr,
+    int32_t* out_spill_files = nullptr) {
+    constexpr uint64_t kWarpOutMagic = 0x574152504F555431ULL;
+    if (!shm_base || shm_cap < 64) throw std::runtime_error("Invalid SHM result buffer");
+    const auto* hdr = reinterpret_cast<const uint64_t*>(shm_base);
+    if (hdr[0] != kWarpOutMagic) throw std::runtime_error("Corrupt SHM result magic");
+    int64_t n_rows = static_cast<int64_t>(hdr[1]);
+    uint64_t n_cols = hdr[2];
+    uint64_t ems_bits = hdr[3];
+    std::memcpy(&out_exec_ms, &ems_bits, sizeof(double));
+    if (out_spilled_bytes) *out_spilled_bytes = static_cast<int64_t>(hdr[4]);
+    if (out_spill_files) *out_spill_files = static_cast<int32_t>(hdr[5]);
+
+    ResultTable rt;
+    rt.num_rows = n_rows;
+    size_t vis_i = 0;
+    for (const auto& oc : plan.outputs) {
+        if (oc.hidden_order_col) continue;
+        if (vis_i >= n_cols) throw std::runtime_error("SHM column count mismatch");
+        ResultColumn rc;
+        rc.name = oc.name;
+        rc.dtype = oc.expr->dtype;
+        rc.decimal_precision = oc.decimal_precision > 0 ? oc.decimal_precision : oc.expr->decimal_precision;
+        rc.decimal_scale = oc.decimal_scale > 0 ? oc.decimal_scale : oc.expr->decimal_scale;
+        rc.nullable = oc.expr->nullable;
+        rc.dict_values = oc.dict_values;
+        uint64_t d_off = hdr[6 + vis_i * 6 + 0];
+        uint64_t d_len = hdr[6 + vis_i * 6 + 1];
+        uint64_t v_off = hdr[6 + vis_i * 6 + 2];
+        uint64_t v_len = hdr[6 + vis_i * 6 + 3];
+        uint64_t b_off = hdr[6 + vis_i * 6 + 4];
+        uint64_t b_len = hdr[6 + vis_i * 6 + 5];
+        if (n_rows > 0) {
+            if (d_len > 0 && d_off + d_len <= shm_cap) {
+                rc.data.assign(shm_base + d_off, shm_base + d_off + d_len);
+            }
+            if (rc.dtype == WarpType::GERMAN_STRING && b_len > 0 && b_off + b_len <= shm_cap) {
+                rc.blob.assign(reinterpret_cast<const char*>(shm_base + b_off),
+                               reinterpret_cast<const char*>(shm_base + b_off + b_len));
+            }
+            if (rc.nullable && v_len > 0 && v_off + v_len <= shm_cap) {
+                rc.valid.assign(shm_base + v_off, shm_base + v_off + v_len);
+            }
+        }
+        rt.columns.push_back(std::move(rc));
+        ++vis_i;
+    }
+    return rt;
 }
 
 ResultTable read_result_dir(
@@ -476,20 +532,27 @@ Session::CompileArtifact Session::compile_cpp(
         }
     }
 
+    static std::atomic<uint64_t> s_comp_seq{0};
+    std::string tmp_tag = "." + std::to_string(static_cast<long>(::getpid())) + "_" +
+                          std::to_string(s_comp_seq.fetch_add(1, std::memory_order_relaxed));
+    std::string tmp_src = src_path + tmp_tag + ".cpp";
+    std::string tmp_bin = bin_path + tmp_tag + ".tmp";
+    std::string tmp_facts = facts_path + tmp_tag + ".tmp";
+
     {
-        std::ofstream ofs(src_path, std::ios::binary);
+        std::ofstream ofs(tmp_src, std::ios::binary);
         ofs << cpp_src;
     }
 
     std::vector<std::string> cmd;
     if (b == "ftlc") {
         cmd = {comp_bin, "-std=c++23", "-O3", "--cache=off", "--diagnostics-format=json"};
-        if (emit_facts) cmd.push_back("--facts=" + facts_path);
-        cmd.push_back(src_path);
+        if (emit_facts) cmd.push_back("--facts=" + tmp_facts);
+        cmd.push_back(tmp_src);
         cmd.push_back("-o");
-        cmd.push_back(bin_path);
+        cmd.push_back(tmp_bin);
     } else {
-        cmd = {comp_bin, "-std=c++20", "-O3", "-pthread", src_path, "-o", bin_path};
+        cmd = {comp_bin, "-std=c++20", "-O3", "-pthread", tmp_src, "-o", tmp_bin};
     }
 
     auto t0 = std::chrono::steady_clock::now();
@@ -497,6 +560,9 @@ Session::CompileArtifact Session::compile_cpp(
     double c_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
     if (sr.exit_code != 0) {
+        ::unlink(tmp_src.c_str());
+        ::unlink(tmp_bin.c_str());
+        if (emit_facts) ::unlink(tmp_facts.c_str());
         std::string djson = "[";
         if (b == "ftlc") {
             std::istringstream iss(sr.stderr_str);
@@ -514,6 +580,15 @@ Session::CompileArtifact Session::compile_cpp(
         }
         djson += "]";
         throw CompileError("WarpDB compilation failed (" + b + ", exit " + std::to_string(sr.exit_code) + "):\n" + sr.stderr_str, djson);
+    }
+
+    if (::rename(tmp_src.c_str(), src_path.c_str()) != 0) ::unlink(tmp_src.c_str());
+    if (emit_facts && b == "ftlc") {
+        if (::rename(tmp_facts.c_str(), facts_path.c_str()) != 0) ::unlink(tmp_facts.c_str());
+    }
+    if (::rename(tmp_bin.c_str(), bin_path.c_str()) != 0) {
+        ::unlink(tmp_bin.c_str());
+        throw std::runtime_error("Failed to install compiled WarpDB binary into cache");
     }
 
     ::stat(bin_path.c_str(), &bst);
@@ -554,6 +629,12 @@ PersistentWorker* Session::get_or_start_worker_tables(
     if (cancel_shm_fd_ >= 0) {
         cmd.push_back("--cancel-fd");
         cmd.push_back(std::to_string(cancel_shm_fd_));
+    }
+    if (out_shm_fd_ >= 0 && out_shm_bytes_ > 0) {
+        cmd.push_back("--out-shm-fd");
+        cmd.push_back(std::to_string(out_shm_fd_));
+        cmd.push_back("--out-shm-bytes");
+        cmd.push_back(std::to_string(out_shm_bytes_));
     }
     if (memory_limit_bytes_ > 0) {
         cmd.push_back("--mem-limit");
@@ -696,14 +777,18 @@ bool is_agg_func_name(const std::string& fn) {
            fn == "FIRST" || fn == "LAST" || fn == "ANY_VALUE";
 }
 
-bool ast_has_agg_fn(const ExprAstPtr& e) {
+bool ast_has_agg_fn(const ExprAstPtr& e, const std::unordered_map<std::string, std::shared_ptr<UdfSpec>>* udfs = nullptr) {
     if (!e) return false;
     if (e->kind == ExprAst::Kind::FuncCall && !e->window.has_value()) {
         if (is_agg_func_name(e->sval)) return true;
+        if (udfs) {
+            auto it = udfs->find(to_lower(e->sval));
+            if (it != udfs->end() && it->second && it->second->is_aggregate) return true;
+        }
     }
-    if (ast_has_agg_fn(e->left) || ast_has_agg_fn(e->right) || ast_has_agg_fn(e->third) || ast_has_agg_fn(e->filter_expr)) return true;
-    for (const auto& a : e->args) if (ast_has_agg_fn(a)) return true;
-    for (const auto& w : e->whens) if (ast_has_agg_fn(w.first) || ast_has_agg_fn(w.second)) return true;
+    if (ast_has_agg_fn(e->left, udfs) || ast_has_agg_fn(e->right, udfs) || ast_has_agg_fn(e->third, udfs) || ast_has_agg_fn(e->filter_expr, udfs)) return true;
+    for (const auto& a : e->args) if (ast_has_agg_fn(a, udfs)) return true;
+    for (const auto& w : e->whens) if (ast_has_agg_fn(w.first, udfs) || ast_has_agg_fn(w.second, udfs)) return true;
     return false;
 }
 
@@ -889,7 +974,7 @@ ExprAstPtr Session::resolve_subqueries_in_expr(
         // Check if correlated scalar aggregate subquery (e.g. TPC-H Q2, Q17, Q20)
         if (enclosing_stmt && temp_dirs && expr->subquery && expr->subquery->branches.size() == 1 && expr->subquery->ctes.empty()) {
             const auto& sub_s = *expr->subquery->branches[0];
-            if (sub_s.has_from && sub_s.group_by.empty() && sub_s.items.size() == 1 && ast_has_agg_fn(sub_s.items[0].expr)) {
+            if (sub_s.has_from && sub_s.group_by.empty() && sub_s.items.size() == 1 && ast_has_agg_fn(sub_s.items[0].expr, &udfs_)) {
                 ScopeNames outer_sc = collect_select_scope(*enclosing_stmt, scope_tables);
                 ScopeNames inner_sc = collect_select_scope(sub_s, scope_tables);
                 if (expr_has_outer_ref(sub_s.where_expr, inner_sc, outer_sc)) {
@@ -1302,19 +1387,27 @@ ExecResult Session::execute_select_stmt(
     int32_t th = (opts.threads > 0) ? opts.threads : threads_;
     bool use_w = (opts.use_worker >= 0 ? (opts.use_worker != 0) : persistent_workers_) && opts.use_cache && temp_dirs.empty();
 
-    std::string run_tmp = make_temp_dir("warpdb_run_");
-    std::string out_dir = run_tmp + "/out";
-    ensure_dir(out_dir);
+    bool need_rg_file = (plan.zone_maps.pruned_row_groups > 0 && !plan.params.empty());
+    bool use_shm_fast = use_w && !need_rg_file && out_shm_ptr_ != nullptr && !shm_fallback_dir_.empty();
 
+    std::string run_tmp;
+    std::string out_dir;
     std::string rg_path;
-    if (plan.zone_maps.pruned_row_groups > 0 && !plan.params.empty()) {
-        rg_path = run_tmp + "/active_rgs.bin";
-        FILE* rf = std::fopen(rg_path.c_str(), "wb");
-        if (rf) {
-            if (!plan.zone_maps.active_rg_indices.empty()) {
-                std::fwrite(plan.zone_maps.active_rg_indices.data(), sizeof(int32_t), plan.zone_maps.active_rg_indices.size(), rf);
+    if (use_shm_fast) {
+        out_dir = shm_fallback_dir_;
+    } else {
+        run_tmp = make_temp_dir("warpdb_run_");
+        out_dir = run_tmp + "/out";
+        ensure_dir(out_dir);
+        if (need_rg_file) {
+            rg_path = run_tmp + "/active_rgs.bin";
+            FILE* rf = std::fopen(rg_path.c_str(), "wb");
+            if (rf) {
+                if (!plan.zone_maps.active_rg_indices.empty()) {
+                    std::fwrite(plan.zone_maps.active_rg_indices.data(), sizeof(int32_t), plan.zone_maps.active_rg_indices.size(), rf);
+                }
+                std::fclose(rf);
             }
-            std::fclose(rf);
         }
     }
 
@@ -1322,7 +1415,7 @@ ExecResult Session::execute_select_stmt(
     for (const auto& kv : plan.params) {
         auto pit = opts.params.find(kv.first);
         if (pit == opts.params.end()) {
-            remove_dir_quiet(run_tmp);
+            if (!run_tmp.empty()) remove_dir_quiet(run_tmp);
             for (const auto& td : temp_dirs) remove_dir_quiet(td);
             throw std::runtime_error("Missing parameter binding for $" + std::to_string(kv.first));
         }
@@ -1330,6 +1423,7 @@ ExecResult Session::execute_select_stmt(
     }
 
     double wall_ms = 0.0;
+    bool got_shm = false;
     try {
         if (use_w) {
             std::ostringstream req;
@@ -1337,7 +1431,7 @@ ExecResult Session::execute_select_stmt(
             for (const auto& pv : param_cli) req << "\t" << pv.second;
             auto t0 = std::chrono::steady_clock::now();
             PersistentWorker* w = get_or_start_worker(plan, art);
-            w->request(req.str());
+            got_shm = w->request(req.str());
             wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         } else {
             std::vector<std::string> cmd = {
@@ -1373,7 +1467,7 @@ ExecResult Session::execute_select_stmt(
             }
         }
     } catch (...) {
-        remove_dir_quiet(run_tmp);
+        if (!run_tmp.empty()) remove_dir_quiet(run_tmp);
         for (const auto& td : temp_dirs) remove_dir_quiet(td);
         throw;
     }
@@ -1381,8 +1475,10 @@ ExecResult Session::execute_select_stmt(
     double exec_ms = 0.0;
     int64_t spilled_b = 0;
     int32_t spill_f = 0;
-    ResultTable rt = read_result_dir(out_dir, plan, exec_ms, &spilled_b, &spill_f);
-    remove_dir_quiet(run_tmp);
+    ResultTable rt = got_shm
+                         ? read_result_shm(out_shm_ptr_, out_shm_bytes_, plan, exec_ms, &spilled_b, &spill_f)
+                         : read_result_dir(out_dir, plan, exec_ms, &spilled_b, &spill_f);
+    if (!run_tmp.empty()) remove_dir_quiet(run_tmp);
     for (const auto& td : temp_dirs) remove_dir_quiet(td);
 
     ExecResult er;
@@ -1403,6 +1499,8 @@ ExecResult Session::execute_select_stmt(
     er.stats.temp_dirs_used = static_cast<int32_t>(temp_dirs.size());
     er.stats.spilled_bytes = spilled_b;
     er.stats.spill_files = spill_f;
+    er.stats.http_requests = last_http_stats_.requests;
+    er.stats.http_bytes_read = last_http_stats_.bytes_read;
     er.stats.use_radix_agg = plan.use_radix_agg;
     er.stats.facts_json = art.facts_json;
     return er;
@@ -1514,7 +1612,7 @@ bool Session::try_build_multistage_plan(
             if (!expr->subquery || expr->subquery->branches.size() != 1) return false;
             if (enclosing_stmt && expr->subquery->ctes.empty()) {
                 const auto& sub_s = *expr->subquery->branches[0];
-                if (sub_s.has_from && sub_s.group_by.empty() && sub_s.items.size() == 1 && ast_has_agg_fn(sub_s.items[0].expr)) {
+                if (sub_s.has_from && sub_s.group_by.empty() && sub_s.items.size() == 1 && ast_has_agg_fn(sub_s.items[0].expr, &udfs_)) {
                     ScopeNames outer_sc = collect_select_scope(*enclosing_stmt, local_tables);
                     ScopeNames inner_sc = collect_select_scope(sub_s, local_tables);
                     if (expr_has_outer_ref(sub_s.where_expr, inner_sc, outer_sc)) {
@@ -1982,19 +2080,27 @@ ExecResult Session::execute_multistage_plan(
     int32_t th = (opts.threads > 0) ? opts.threads : threads_;
     bool use_w = (opts.use_worker >= 0 ? (opts.use_worker != 0) : persistent_workers_) && opts.use_cache && temp_dirs.empty();
 
-    std::string run_tmp = make_temp_dir("warpdb_run_");
-    std::string out_dir = run_tmp + "/out";
-    ensure_dir(out_dir);
+    bool need_rg_file = (!msp.params.empty() && !final_st.slot_inputs[0].is_stage && msp.root_zone_maps.pruned_row_groups > 0);
+    bool use_shm_fast = use_w && !need_rg_file && out_shm_ptr_ != nullptr && !shm_fallback_dir_.empty();
 
+    std::string run_tmp;
+    std::string out_dir;
     std::string rg_path;
-    if (!msp.params.empty() && !final_st.slot_inputs[0].is_stage && msp.root_zone_maps.pruned_row_groups > 0) {
-        rg_path = run_tmp + "/active_rgs.bin";
-        FILE* rf = std::fopen(rg_path.c_str(), "wb");
-        if (rf) {
-            if (!msp.root_zone_maps.active_rg_indices.empty()) {
-                std::fwrite(msp.root_zone_maps.active_rg_indices.data(), sizeof(int32_t), msp.root_zone_maps.active_rg_indices.size(), rf);
+    if (use_shm_fast) {
+        out_dir = shm_fallback_dir_;
+    } else {
+        run_tmp = make_temp_dir("warpdb_run_");
+        out_dir = run_tmp + "/out";
+        ensure_dir(out_dir);
+        if (need_rg_file) {
+            rg_path = run_tmp + "/active_rgs.bin";
+            FILE* rf = std::fopen(rg_path.c_str(), "wb");
+            if (rf) {
+                if (!msp.root_zone_maps.active_rg_indices.empty()) {
+                    std::fwrite(msp.root_zone_maps.active_rg_indices.data(), sizeof(int32_t), msp.root_zone_maps.active_rg_indices.size(), rf);
+                }
+                std::fclose(rf);
             }
-            std::fclose(rf);
         }
     }
 
@@ -2002,7 +2108,7 @@ ExecResult Session::execute_multistage_plan(
     for (const auto& kv : msp.params) {
         auto pit = opts.params.find(kv.first);
         if (pit == opts.params.end()) {
-            remove_dir_quiet(run_tmp);
+            if (!run_tmp.empty()) remove_dir_quiet(run_tmp);
             for (const auto& td : temp_dirs) remove_dir_quiet(td);
             throw std::runtime_error("Missing parameter binding for $" + std::to_string(kv.first));
         }
@@ -2010,6 +2116,7 @@ ExecResult Session::execute_multistage_plan(
     }
 
     double wall_ms = 0.0;
+    bool got_shm = false;
     try {
         if (use_w) {
             std::ostringstream req;
@@ -2017,7 +2124,7 @@ ExecResult Session::execute_multistage_plan(
             for (const auto& pv : param_cli) req << "\t" << pv.second;
             auto t0 = std::chrono::steady_clock::now();
             PersistentWorker* w = get_or_start_worker_tables(cli_tables, art);
-            w->request(req.str());
+            got_shm = w->request(req.str());
             wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         } else {
             std::vector<std::string> cmd = {art.binary_path, "--out-dir", out_dir};
@@ -2048,7 +2155,7 @@ ExecResult Session::execute_multistage_plan(
             }
         }
     } catch (...) {
-        remove_dir_quiet(run_tmp);
+        if (!run_tmp.empty()) remove_dir_quiet(run_tmp);
         for (const auto& td : temp_dirs) remove_dir_quiet(td);
         throw;
     }
@@ -2056,8 +2163,10 @@ ExecResult Session::execute_multistage_plan(
     double exec_ms = 0.0;
     int64_t spilled_b = 0;
     int32_t spill_f = 0;
-    ResultTable rt = read_result_dir(out_dir, final_plan, exec_ms, &spilled_b, &spill_f);
-    remove_dir_quiet(run_tmp);
+    ResultTable rt = got_shm
+                         ? read_result_shm(out_shm_ptr_, out_shm_bytes_, final_plan, exec_ms, &spilled_b, &spill_f)
+                         : read_result_dir(out_dir, final_plan, exec_ms, &spilled_b, &spill_f);
+    if (!run_tmp.empty()) remove_dir_quiet(run_tmp);
     for (const auto& td : temp_dirs) remove_dir_quiet(td);
 
     ExecResult er;
@@ -2078,6 +2187,8 @@ ExecResult Session::execute_multistage_plan(
     er.stats.temp_dirs_used = static_cast<int32_t>(temp_dirs.size());
     er.stats.spilled_bytes = spilled_b;
     er.stats.spill_files = spill_f;
+    er.stats.http_requests = last_http_stats_.requests;
+    er.stats.http_bytes_read = last_http_stats_.bytes_read;
     er.stats.use_radix_agg = final_plan.use_radix_agg;
     er.stats.facts_json = art.facts_json;
     return er;
@@ -2958,6 +3069,7 @@ static void push_dml_val_to_col(ResultColumn& rc, const DmlLitVal& v, size_t row
 
 ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
     clear_cancel();
+    last_http_stats_ = HttpStats{};
     auto t_parse0 = std::chrono::steady_clock::now();
     ParsedStmt parsed = parse_sql(sql);
     double parse_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_parse0).count();
@@ -2965,6 +3077,7 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
     if (parsed.kind == ParsedStmt::Kind::SetVar) {
         const std::string& k = parsed.set_stmt.key;
         const std::string& v = parsed.set_stmt.value;
+        std::string vl = to_lower(v);
         if (k == "memory_limit") {
             memory_limit_bytes_ = parse_memory_limit_str(v);
             close_workers();
@@ -2976,12 +3089,77 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             if (nt < 0) throw std::runtime_error("threads must be >= 0");
             threads_ = nt;
         } else if (k == "backend") {
-            backend_ = to_lower(v);
+            backend_ = vl;
+        } else if (k == "http_verify_ssl") {
+            http_verify_ssl_ = (vl == "true" || vl == "1" || vl == "on");
+        } else if (k == "http_ca_bundle") {
+            http_ca_bundle_ = v;
+        } else if (k == "http_cache") {
+            http_cache_ = (vl == "true" || vl == "1" || vl == "on");
+            if (!http_cache_) http_clear_global_cache();
+        } else if (k == "extra_float_digits" || k == "application_name" || k == "client_encoding" ||
+                   k == "datestyle" || k == "search_path" || k == "time_zone" || k == "timezone" ||
+                   k == "standard_conforming_strings" || k == "client_min_messages" ||
+                   k == "bytea_output" || k == "statement_timeout") {
+            // Accepted Postgres client session parameters (no-op in WarpDB)
         } else {
             throw std::runtime_error("Unknown SET variable: " + k);
         }
         ExecResult er;
         er.table = make_status_table("status", "set:" + k + "=" + v);
+        er.stats.backend = "fastpath";
+        er.stats.num_compiles = 0;
+        er.stats.rows_returned = 1;
+        return er;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::CreateSecret) {
+        HttpSecret sec;
+        sec.name = to_lower(parsed.secret_stmt.name);
+        sec.type = "S3";
+        for (const auto& kv : parsed.secret_stmt.options) {
+            const std::string& ok = kv.first;
+            const std::string& ov = kv.second;
+            if (ok == "type") sec.type = to_upper(ov);
+            else if (ok == "key_id" || ok == "access_key_id") sec.key_id = ov;
+            else if (ok == "secret" || ok == "secret_access_key" || ok == "token") sec.secret = ov;
+            else if (ok == "session_token") sec.session_token = ov;
+            else if (ok == "region") sec.region = ov;
+            else if (ok == "endpoint") sec.endpoint = ov;
+            else if (ok == "url_style") sec.url_style = to_lower(ov);
+            else if (ok == "scope") sec.scope = ov;
+            else if (ok == "use_ssl") {
+                std::string lo = to_lower(ov);
+                sec.use_ssl = !(lo == "false" || lo == "0" || lo == "off");
+            }
+        }
+        if (secrets_.contains(sec.name) && !parsed.replace) {
+            if (!parsed.if_exists_or_not_exists) {
+                throw std::runtime_error("Secret already exists: " + sec.name);
+            }
+        } else {
+            secrets_[sec.name] = std::move(sec);
+        }
+        ExecResult er;
+        er.table = make_status_table("status", "created_secret:" + to_lower(parsed.secret_stmt.name));
+        er.stats.backend = "fastpath";
+        er.stats.num_compiles = 0;
+        er.stats.rows_returned = 1;
+        return er;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::DropSecret) {
+        std::string sname = to_lower(parsed.target_name);
+        auto it = secrets_.find(sname);
+        if (it == secrets_.end()) {
+            if (!parsed.if_exists_or_not_exists) {
+                throw std::runtime_error("Unknown secret: " + parsed.target_name);
+            }
+        } else {
+            secrets_.erase(it);
+        }
+        ExecResult er;
+        er.table = make_status_table("status", "dropped_secret:" + sname);
         er.stats.backend = "fastpath";
         er.stats.num_compiles = 0;
         er.stats.rows_returned = 1;
@@ -3017,7 +3195,43 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             if (!arg.empty()) { temp_directory_ = arg; ensure_dir(temp_directory_); }
             er.table = make_status_table("temp_directory", temp_directory_);
         } else if (pn == "version") {
-            er.table = make_status_table("version", "0.6.0");
+            er.table = make_status_table("version", "0.7.0");
+        } else if (pn == "secrets") {
+            // Never return key_id, secret, or session_token values
+            ResultTable rt;
+            ResultColumn c_nm; c_nm.name = "name"; c_nm.dtype = WarpType::GERMAN_STRING;
+            ResultColumn c_tp; c_tp.name = "type"; c_tp.dtype = WarpType::GERMAN_STRING;
+            ResultColumn c_rg; c_rg.name = "region"; c_rg.dtype = WarpType::GERMAN_STRING;
+            ResultColumn c_ep; c_ep.name = "endpoint"; c_ep.dtype = WarpType::GERMAN_STRING;
+            ResultColumn c_us; c_us.name = "url_style"; c_us.dtype = WarpType::GERMAN_STRING;
+            ResultColumn c_sl; c_sl.name = "use_ssl"; c_sl.dtype = WarpType::BOOL;
+            ResultColumn c_sc; c_sc.name = "scope"; c_sc.dtype = WarpType::GERMAN_STRING;
+            std::vector<std::string> names;
+            for (const auto& kv : secrets_) names.push_back(kv.first);
+            std::sort(names.begin(), names.end());
+            auto push_gs = [](ResultColumn& col, const std::string& s) {
+                GermanString g = gs_encode(s, col.blob);
+                col.data.insert(col.data.end(), reinterpret_cast<const uint8_t*>(&g),
+                                reinterpret_cast<const uint8_t*>(&g) + sizeof(GermanString));
+            };
+            for (const auto& nm : names) {
+                const auto& sc = secrets_.at(nm);
+                push_gs(c_nm, sc.name);
+                push_gs(c_tp, sc.type);
+                push_gs(c_rg, sc.region);
+                push_gs(c_ep, sc.endpoint);
+                push_gs(c_us, sc.url_style);
+                c_sl.data.push_back(sc.use_ssl ? 1 : 0);
+                push_gs(c_sc, sc.scope);
+                ++rt.num_rows;
+            }
+            rt.columns = {std::move(c_nm), std::move(c_tp), std::move(c_rg),
+                          std::move(c_ep), std::move(c_us), std::move(c_sl), std::move(c_sc)};
+            er.table = std::move(rt);
+        } else if (pn == "http_verify_ssl") {
+            er.table = make_status_table("http_verify_ssl", http_verify_ssl_ ? "true" : "false");
+        } else if (pn == "http_cache") {
+            er.table = make_status_table("http_cache", http_cache_ ? "true" : "false");
         } else if (pn == "table_info") {
             std::string lname = to_lower(arg);
             auto it = tables_.find(lname);
@@ -3057,6 +3271,35 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
         ExecResult er;
         er.table = make_status_table("status", "registered_udf:" + to_lower(parsed.udf.name));
         er.stats.backend = opts.backend.empty() ? backend_ : opts.backend;
+        er.stats.rows_returned = 1;
+        return er;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::CreateAggregate) {
+        std::vector<std::pair<std::string, WarpType>> args;
+        for (const auto& kv : parsed.udf.args) args.emplace_back(kv.first, sql_type_to_warp(kv.second));
+        register_cpp_udaf(parsed.udf.name, args, sql_type_to_warp(parsed.udf.ret_type), parsed.udf.body);
+        ExecResult er;
+        er.table = make_status_table("status", "registered_aggregate:" + to_lower(parsed.udf.name));
+        er.stats.backend = opts.backend.empty() ? backend_ : opts.backend;
+        er.stats.rows_returned = 1;
+        return er;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::DropAggregate) {
+        std::string aname = to_lower(parsed.target_name);
+        auto it = udfs_.find(aname);
+        if (it == udfs_.end() || !it->second->is_aggregate) {
+            if (!parsed.if_exists_or_not_exists) {
+                throw std::runtime_error("Unknown aggregate: " + parsed.target_name);
+            }
+        } else {
+            udfs_.erase(it);
+        }
+        ExecResult er;
+        er.table = make_status_table("status", "dropped_aggregate:" + aname);
+        er.stats.backend = "fastpath";
+        er.stats.num_compiles = 0;
         er.stats.rows_returned = 1;
         return er;
     }
@@ -3629,6 +3872,10 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             if (er.stats.spilled_bytes > 0) {
                 oss << " | Spill: " << (static_cast<double>(er.stats.spilled_bytes) / (1024.0 * 1024.0))
                     << " MB (" << er.stats.spill_files << " files)";
+            }
+            if (er.stats.http_requests > 0) {
+                oss << " | HTTP: " << er.stats.http_requests << " reqs ("
+                    << er.stats.http_bytes_read << " bytes)";
             }
             oss << "\n";
             if (!er.stats.facts_json.empty()) {

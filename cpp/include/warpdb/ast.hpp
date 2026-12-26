@@ -170,6 +170,11 @@ struct CreateUdfStmt {
     std::string body;
 };
 
+struct CreateSecretStmt {
+    std::string name;
+    std::vector<std::pair<std::string, std::string>> options; // lower_key -> val
+};
+
 struct CopyToStmt {
     QueryStmtPtr query;
     std::string table_name;
@@ -234,6 +239,10 @@ struct ParsedStmt {
     enum class Kind {
         Query,
         CreateUdf,
+        CreateAggregate,
+        DropAggregate,
+        CreateSecret,
+        DropSecret,
         CreateTableAs,
         CreateTableDef,
         CreateView,
@@ -256,6 +265,7 @@ struct ParsedStmt {
     };
     QueryStmtPtr query;
     CreateUdfStmt udf;
+    CreateSecretStmt secret_stmt;
     CopyToStmt copy_to;
     std::vector<ColumnDefAst> table_cols;
     InsertStmt insert_stmt;

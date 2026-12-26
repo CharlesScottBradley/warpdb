@@ -72,20 +72,25 @@ public:
 
     ~PersistentWorker() { close(); }
 
-    void request(const std::string& line) {
+    // Returns true if worker wrote result into pre-mapped SHM slab ("OK_SHM"), false if written to out_dir ("OK")
+    bool request(const std::string& line) {
         std::fputs(line.c_str(), in_f_);
         std::fputc('\n', in_f_);
         std::fflush(in_f_);
-        char resp[64] = {};
+        char resp[128] = {};
         if (!std::fgets(resp, sizeof(resp), out_f_)) {
             throw std::runtime_error("WarpDB persistent worker returned error");
         }
         if (std::strncmp(resp, "CANCELLED", 9) == 0) {
             throw std::runtime_error("Query cancelled");
         }
-        if (std::strncmp(resp, "OK", 2) != 0) {
-            throw std::runtime_error("WarpDB persistent worker returned error");
+        if (std::strncmp(resp, "OK_SHM", 6) == 0) {
+            return true;
         }
+        if (std::strncmp(resp, "OK", 2) == 0) {
+            return false;
+        }
+        throw std::runtime_error("WarpDB persistent worker returned error");
     }
 
     void close() {

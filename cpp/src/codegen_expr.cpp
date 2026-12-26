@@ -626,6 +626,13 @@ std::pair<std::string, std::string> Codegen::emit_expr(
                 double p10 = std::pow(10.0, static_cast<double>(sc));
                 return {"(static_cast<double>(" + agg_var + ".a" + ai + ") / " + cpp_double_lit(p10) + ")", "(" + agg_var + ".a" + ai + "_has != 0)"};
             }
+            if (sp.func == "CPP_UDAF") {
+                std::string ok = "(" + agg_var + ".a" + ai + "_has != 0)";
+                std::string rv = fresh("udaf_r");
+                std::string zv = (sp.dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (std::string(cpp_type_name(sp.dtype)) + "(0)");
+                stmts.push_back(std::string(cpp_type_name(sp.dtype)) + " " + rv + " = " + ok + " ? static_cast<" + std::string(cpp_type_name(sp.dtype)) + ">(" + sp.udaf->cpp_fn_name + "::finalize(" + agg_var + ".a" + ai + "_udaf)) : " + zv + ";");
+                return {rv, ok};
+            }
             return {agg_var + ".a" + ai, "(" + agg_var + ".a" + ai + "_has != 0)"};
         }
 

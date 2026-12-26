@@ -10,10 +10,10 @@ else
   SHARED_FLAGS := -shared
 endif
 
-CORE_SRCS := cpp/src/storage.cpp cpp/src/v4_storage.cpp cpp/src/csv_io.cpp cpp/src/parquet_io.cpp cpp/src/json_io.cpp cpp/src/parser.cpp cpp/src/planner.cpp \
+CORE_SRCS := cpp/src/storage.cpp cpp/src/v4_storage.cpp cpp/src/http_io.cpp cpp/src/csv_io.cpp cpp/src/parquet_io.cpp cpp/src/json_io.cpp cpp/src/parser.cpp cpp/src/planner.cpp \
 	cpp/src/codegen_core.cpp cpp/src/codegen_expr.cpp cpp/src/codegen_join.cpp cpp/src/codegen_agg.cpp cpp/src/codegen_stage.cpp \
 	cpp/src/runtime_catalog.cpp cpp/src/runtime_exec.cpp cpp/src/runtime_fastpath.cpp
-CLI_SRCS := $(CORE_SRCS) cpp/src/cli_main.cpp
+CLI_SRCS := $(CORE_SRCS) cpp/src/pgwire.cpp cpp/src/cli_main.cpp
 LIB_SRCS := $(CORE_SRCS) cpp/src/capi.cpp
 
 INC_FLAGS := -Icpp/include

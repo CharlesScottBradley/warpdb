@@ -243,7 +243,9 @@ public:
             next();
             if (match_kw("TABLE")) out.kind = ParsedStmt::Kind::DropTable;
             else if (match_kw("VIEW")) out.kind = ParsedStmt::Kind::DropView;
-            else err("Expected TABLE or VIEW after DROP");
+            else if (match_kw("SECRET")) out.kind = ParsedStmt::Kind::DropSecret;
+            else if (match_kw("AGGREGATE")) out.kind = ParsedStmt::Kind::DropAggregate;
+            else err("Expected TABLE, VIEW, SECRET, or AGGREGATE after DROP");
             if (match_kw("IF")) { expect_kw("EXISTS"); out.if_exists_or_not_exists = true; }
             out.target_name = parse_ident_name();
             match(TokKind::Semicolon);
@@ -383,9 +385,22 @@ public:
         if (check_kw("SET")) {
             next();
             out.kind = ParsedStmt::Kind::SetVar;
-            out.set_stmt.key = to_lower(parse_ident_name());
-            if (!match(TokKind::Eq)) expect_kw("TO");
-            if (check(TokKind::StrLit) || check(TokKind::IntLit) || check(TokKind::FloatLit) || check(TokKind::Ident)) {
+            if (check_kw("TIME") && check_kw("ZONE", 1)) {
+                next(); next();
+                out.set_stmt.key = "time_zone";
+                match(TokKind::Eq);
+                match_kw("TO");
+            } else {
+                out.set_stmt.key = to_lower(parse_ident_name());
+                if (!match(TokKind::Eq)) expect_kw("TO");
+            }
+            if (match(TokKind::Minus)) {
+                if (check(TokKind::IntLit) || check(TokKind::FloatLit)) {
+                    out.set_stmt.value = "-" + next().text;
+                } else {
+                    err("Expected numeric value after '-' in SET");
+                }
+            } else if (check(TokKind::StrLit) || check(TokKind::IntLit) || check(TokKind::FloatLit) || check(TokKind::Ident)) {
                 out.set_stmt.value = next().text;
             } else {
                 err("Expected value after SET " + out.set_stmt.key);
@@ -423,6 +438,47 @@ public:
                 i_ = save;
                 out.kind = ParsedStmt::Kind::CreateUdf;
                 out.udf = parse_create_udf();
+                match(TokKind::Semicolon);
+                expect(TokKind::Eof);
+                return out;
+            }
+            if (check_kw("AGGREGATE")) {
+                i_ = save;
+                out.kind = ParsedStmt::Kind::CreateAggregate;
+                out.replace = repl;
+                out.udf = parse_create_udf(true);
+                match(TokKind::Semicolon);
+                expect(TokKind::Eof);
+                return out;
+            }
+            if (match_kw("SECRET")) {
+                out.kind = ParsedStmt::Kind::CreateSecret;
+                out.replace = repl;
+                out.temporary = temp;
+                if (match_kw("IF")) { expect_kw("NOT"); expect_kw("EXISTS"); out.if_exists_or_not_exists = true; }
+                if (!check(TokKind::LParen)) {
+                    out.secret_stmt.name = parse_ident_name();
+                } else {
+                    out.secret_stmt.name = "__default_secret";
+                }
+                expect(TokKind::LParen, "'('");
+                if (!check(TokKind::RParen)) {
+                    for (;;) {
+                        std::string k = to_lower(parse_ident_name());
+                        match(TokKind::Eq); // allow optional '='
+                        std::string v;
+                        if (check(TokKind::StrLit)) {
+                            v = next().text;
+                        } else if (check(TokKind::IntLit) || check(TokKind::FloatLit)) {
+                            v = next().text;
+                        } else {
+                            v = parse_ident_name();
+                        }
+                        out.secret_stmt.options.emplace_back(std::move(k), std::move(v));
+                        if (!match(TokKind::Comma)) break;
+                    }
+                }
+                expect(TokKind::RParen, "')'");
                 match(TokKind::Semicolon);
                 expect(TokKind::Eof);
                 return out;
@@ -586,10 +642,11 @@ private:
         return cd;
     }
 
-    CreateUdfStmt parse_create_udf() {
+    CreateUdfStmt parse_create_udf(bool is_aggregate = false) {
         expect_kw("CREATE");
         if (match_kw("OR")) expect_kw("REPLACE");
-        expect_kw("FUNCTION");
+        if (is_aggregate) expect_kw("AGGREGATE");
+        else expect_kw("FUNCTION");
         CreateUdfStmt u;
         u.name = parse_ident_name();
         expect(TokKind::LParen, "'('");
@@ -771,8 +828,13 @@ private:
         return q;
     }
 
+    static std::string strip_url_query(const std::string& p) {
+        size_t q = p.find_first_of("?#");
+        return (q == std::string::npos) ? p : p.substr(0, q);
+    }
+
     static std::string infer_file_format(const std::string& p) {
-        std::string lp = to_lower(p);
+        std::string lp = to_lower(strip_url_query(p));
         if (lp.size() >= 8 && lp.substr(lp.size() - 8) == ".parquet") return "parquet";
         if (lp.size() >= 3 && lp.substr(lp.size() - 3) == ".pq") return "parquet";
         if ((lp.size() >= 6 && lp.substr(lp.size() - 6) == ".jsonl") ||
@@ -782,8 +844,9 @@ private:
     }
 
     static std::string file_stem_alias(const std::string& p) {
-        size_t s = p.find_last_of("/\\");
-        std::string base = (s == std::string::npos) ? p : p.substr(s + 1);
+        std::string clean = strip_url_query(p);
+        size_t s = clean.find_last_of("/\\");
+        std::string base = (s == std::string::npos) ? clean : clean.substr(s + 1);
         size_t d = base.find_last_of('.');
         if (d != std::string::npos && d > 0) base = base.substr(0, d);
         std::string out;

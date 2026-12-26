@@ -17,7 +17,7 @@ from .runtime import (
 from .storage import ROW_GROUP_SIZE, TableHandle, ingest_object, open_table, write_arrow_table, write_numpy_columns
 from .types import ColumnMeta, WarpType
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "ROW_GROUP_SIZE",

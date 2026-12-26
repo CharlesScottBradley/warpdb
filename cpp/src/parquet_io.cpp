@@ -27,6 +27,9 @@
 namespace warpdb {
 
 std::vector<std::string> expand_file_glob(const std::string& pattern) {
+    if (is_remote_url(pattern)) {
+        return {pattern};
+    }
     bool has_glob = pattern.contains('*') || pattern.contains('?') || pattern.contains('[');
     if (!has_glob) {
         struct stat st{};
@@ -1065,10 +1068,58 @@ void append_pod(std::vector<uint8_t>& data, T v) {
 struct MappedParquet {
     const uint8_t* base = nullptr;
     size_t fbytes = 0;
+    bool is_remote = false;
+    RemoteRangeReader remote;
     PqFileMeta fm;
     std::vector<PqSchemaElem> leaves;
 
-    void open_file(const std::string& path) {
+    void open_file(const std::string& path, const HttpSessionContext* http_ctx = nullptr) {
+        close();
+        if (is_remote_url(path)) {
+            is_remote = true;
+            HttpSessionContext def_ctx;
+            remote.open(path, http_ctx ? *http_ctx : def_ctx);
+            fbytes = static_cast<size_t>(remote.file_size());
+            if (fbytes < 12) {
+                close();
+                throw std::runtime_error("Invalid remote Parquet file (too small): " + path);
+            }
+            // Fetch up to 16 KB tail in a single Range GET; covers almost all Parquet footers
+            size_t tail_len = std::min<size_t>(fbytes, 16384ULL);
+            uint64_t tail_off = static_cast<uint64_t>(fbytes - tail_len);
+            std::vector<uint8_t> tail;
+            remote.read_range(tail_off, tail_len, tail);
+            if (tail.size() < 12 || std::memcmp(tail.data() + tail.size() - 4, "PAR1", 4) != 0) {
+                close();
+                throw std::runtime_error("Invalid remote Parquet magic footer: " + path);
+            }
+            uint32_t footer_len = 0;
+            std::memcpy(&footer_len, tail.data() + tail.size() - 8, 4);
+            if (footer_len + 12 > fbytes) {
+                close();
+                throw std::runtime_error("Corrupt remote Parquet footer length: " + path);
+            }
+            if (footer_len + 8 <= tail.size()) {
+                size_t fstart = tail.size() - 8 - footer_len;
+                fm = parse_file_meta(tail.data() + fstart, footer_len);
+            } else {
+                // Footer exceeded 16 KB tail: fetch exact missing prefix
+                uint64_t f_off = static_cast<uint64_t>(fbytes - 8 - footer_len);
+                size_t miss_len = static_cast<size_t>(tail_off - f_off);
+                std::vector<uint8_t> fbuf;
+                remote.read_range(f_off, miss_len, fbuf);
+                fbuf.insert(fbuf.end(), tail.begin(), tail.end() - 8);
+                fm = parse_file_meta(fbuf.data(), footer_len);
+            }
+            leaves.clear();
+            for (size_t i = 1; i < fm.schema.size(); ++i) {
+                if (fm.schema[i].num_children == 0 && fm.schema[i].phys_type >= 0) {
+                    leaves.push_back(fm.schema[i]);
+                }
+            }
+            return;
+        }
+
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("Failed to open Parquet file: " + path);
         struct stat st{};
@@ -1102,15 +1153,19 @@ struct MappedParquet {
         if (base) {
             ::munmap(const_cast<uint8_t*>(base), fbytes);
             base = nullptr;
-            fbytes = 0;
         }
+        if (is_remote) {
+            remote.close();
+            is_remote = false;
+        }
+        fbytes = 0;
     }
 
     ~MappedParquet() { close(); }
 };
 
 void decode_parquet_col_rg(
-    const MappedParquet& mp,
+    MappedParquet& mp,
     const PqRowGroup& rg,
     size_t ci,
     const PqSchemaElem& se,
@@ -1128,19 +1183,33 @@ void decode_parquet_col_rg(
                             : cm.data_page_offset;
     int64_t end_off = start_off + cm.total_compressed_size;
     if (end_off > static_cast<int64_t>(mp.fbytes)) end_off = static_cast<int64_t>(mp.fbytes);
+    if (end_off <= start_off) return;
+
+    std::vector<uint8_t> remote_chunk;
+    const uint8_t* chunk_ptr = mp.base;
+    size_t chunk_len = mp.fbytes;
+    size_t cur_off = static_cast<size_t>(start_off);
+    size_t limit_off = static_cast<size_t>(end_off);
+    if (mp.is_remote) {
+        size_t req_len = static_cast<size_t>(end_off - start_off);
+        mp.remote.read_range(static_cast<uint64_t>(start_off), req_len, remote_chunk);
+        chunk_ptr = remote_chunk.data();
+        chunk_len = remote_chunk.size();
+        cur_off = 0;
+        limit_off = chunk_len;
+    }
 
     DictValues dict;
     int64_t vals_read = 0;
-    size_t cur_off = static_cast<size_t>(start_off);
 
-    while (vals_read < cm.num_values && cur_off < static_cast<size_t>(end_off)) {
-        ThriftReader htr{mp.base, mp.fbytes, cur_off};
+    while (vals_read < cm.num_values && cur_off < limit_off) {
+        ThriftReader htr{chunk_ptr, chunk_len, cur_off};
         PqPageHeader ph = parse_page_header(htr);
         size_t body_off = htr.pos;
         cur_off = body_off + static_cast<size_t>(ph.comp_size);
 
         if (ph.type == 2) {
-            decompress_page(cm.codec, mp.base + body_off, static_cast<size_t>(ph.comp_size),
+            decompress_page(cm.codec, chunk_ptr + body_off, static_cast<size_t>(ph.comp_size),
                             static_cast<size_t>(ph.uncomp_size), page_buf);
             decode_dict_page(se, wt, page_buf.data(), page_buf.size(), ph.num_values, dict);
             continue;
@@ -1153,7 +1222,7 @@ void decode_parquet_col_rg(
         def_lvls.clear();
 
         if (ph.type == 0) {
-            decompress_page(cm.codec, mp.base + body_off, static_cast<size_t>(ph.comp_size),
+            decompress_page(cm.codec, chunk_ptr + body_off, static_cast<size_t>(ph.comp_size),
                             static_cast<size_t>(ph.uncomp_size), page_buf);
             size_t ppos = 0;
             if (se.repetition == 1) {
@@ -1169,7 +1238,7 @@ void decode_parquet_col_rg(
         } else {
             size_t lvl_off = body_off + static_cast<size_t>(ph.rep_levels_byte_len);
             if (se.repetition == 1 && ph.def_levels_byte_len > 0) {
-                decode_rle_hybrid(mp.base + lvl_off, static_cast<size_t>(ph.def_levels_byte_len), 1, nvals, def_lvls);
+                decode_rle_hybrid(chunk_ptr + lvl_off, static_cast<size_t>(ph.def_levels_byte_len), 1, nvals, def_lvls);
             }
             size_t data_off = lvl_off + static_cast<size_t>(ph.def_levels_byte_len);
             size_t data_comp = static_cast<size_t>(ph.comp_size) -
@@ -1179,11 +1248,11 @@ void decode_parquet_col_rg(
                                  static_cast<size_t>(ph.rep_levels_byte_len) -
                                  static_cast<size_t>(ph.def_levels_byte_len);
             if (ph.is_compressed_v2) {
-                decompress_page(cm.codec, mp.base + data_off, data_comp, data_uncomp, page_buf);
+                decompress_page(cm.codec, chunk_ptr + data_off, data_comp, data_uncomp, page_buf);
                 val_ptr = page_buf.data();
                 val_len = page_buf.size();
             } else {
-                val_ptr = mp.base + data_off;
+                val_ptr = chunk_ptr + data_off;
                 val_len = data_comp;
             }
         }
@@ -1376,7 +1445,8 @@ std::vector<HiveColSpec> infer_hive_specs(
 
 int64_t parquet_count_rows_fast(
     const std::string& parquet_path_or_glob,
-    const std::vector<PqFilterPred>& preds) {
+    const std::vector<PqFilterPred>& preds,
+    const HttpSessionContext* http_ctx) {
     std::vector<std::string> files = expand_file_glob(parquet_path_or_glob);
     std::vector<std::map<std::string, std::string>> file_hives;
     file_hives.reserve(files.size());
@@ -1394,7 +1464,7 @@ int64_t parquet_count_rows_fast(
     for (size_t fi = 0; fi < files.size(); ++fi) {
         if (!hive_file_matches_preds(file_hives[fi], hive_specs, preds)) continue;
         MappedParquet mp;
-        mp.open_file(files[fi]);
+        mp.open_file(files[fi], http_ctx);
         total += mp.fm.num_rows;
     }
     return total;
@@ -1406,19 +1476,17 @@ std::shared_ptr<TableMeta> import_parquet_to_warpdb(
     const std::string& table_name,
     const std::set<std::string>& projected_cols_lower,
     const std::vector<PqFilterPred>& preds,
-    ParquetReadStats* out_stats) {
+    ParquetReadStats* out_stats,
+    const HttpSessionContext* http_ctx) {
     std::vector<std::string> files = expand_file_glob(parquet_path_or_glob);
     std::vector<std::map<std::string, std::string>> file_hives;
     file_hives.reserve(files.size());
     for (const auto& f : files) file_hives.push_back(parse_hive_partitions(f));
 
-    // Read schema from first file
-    std::vector<PqSchemaElem> schema_leaves;
-    {
-        MappedParquet mp0;
-        mp0.open_file(files[0]);
-        schema_leaves = mp0.leaves;
-    }
+    // Open first file once and reuse its handle/keep-alive socket for fi == 0
+    MappedParquet mp0;
+    mp0.open_file(files[0], http_ctx);
+    std::vector<PqSchemaElem> schema_leaves = mp0.leaves;
     std::set<std::string> base_cols_lower;
     for (const auto& se : schema_leaves) base_cols_lower.insert(to_lower(se.name));
     std::vector<HiveColSpec> hive_specs = infer_hive_specs(file_hives, base_cols_lower);
@@ -1482,8 +1550,9 @@ std::shared_ptr<TableMeta> import_parquet_to_warpdb(
             continue;
         }
 
-        MappedParquet mp;
-        mp.open_file(files[fi]);
+        MappedParquet mp_other;
+        if (fi > 0) mp_other.open_file(files[fi], http_ctx);
+        MappedParquet& mp = (fi == 0) ? mp0 : mp_other;
 
         // Map base_col_indices by name in case file column order differs slightly
         std::vector<int32_t> file_ci(n_base, -1);

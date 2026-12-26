@@ -89,6 +89,8 @@ class ExecutionStats:
     temp_dirs_used: int = 0
     spilled_bytes: int = 0
     spill_files: int = 0
+    http_requests: int = 0
+    http_bytes_read: int = 0
 
 
 class QueryResult:
@@ -309,6 +311,30 @@ class Connection:
             raise RuntimeError(f"Failed to register C++ UDF {name!r}: {msg}")
         self.udfs[name.lower()] = {"name": name, "args": args_list, "ret_type": rt}
 
+    def register_cpp_udaf(
+        self,
+        name: str,
+        args: Sequence[Tuple[str, Union[str, WarpType]]],
+        ret_type: Union[str, WarpType],
+        body: str,
+        *,
+        helpers: str = "",
+    ) -> None:
+        args_list = [[an, (at.value if isinstance(at, WarpType) else str(at))] for an, at in args]
+        rt = ret_type.value if isinstance(ret_type, WarpType) else str(ret_type)
+        rc = self._lib.warpdb_register_udaf(
+            self._sess,
+            name.encode("utf-8"),
+            json.dumps(args_list).encode("utf-8"),
+            rt.encode("utf-8"),
+            body.encode("utf-8"),
+            helpers.encode("utf-8"),
+        )
+        if rc != 0:
+            msg, _ = last_error(self._lib)
+            raise RuntimeError(f"Failed to register C++ UDAF {name!r}: {msg}")
+        self.udfs[name.lower()] = {"name": name, "args": args_list, "ret_type": rt, "is_aggregate": True}
+
     def _normalize_params(self, params: Optional[Union[Sequence[Any], Mapping[int, Any]]]) -> Dict[str, Any]:
         if params is None:
             return {}
@@ -388,6 +414,8 @@ class Connection:
             temp_dirs_used=int(st_d.get("temp_dirs_used", 0)),
             spilled_bytes=int(st_d.get("spilled_bytes", 0)),
             spill_files=int(st_d.get("spill_files", 0)),
+            http_requests=int(st_d.get("http_requests", 0)),
+            http_bytes_read=int(st_d.get("http_bytes_read", 0)),
         )
         plan = PlanSummary(use_radix_agg=bool(st_d.get("use_radix_agg", False)), sql=query, _con=self)
         return QueryResult(tbl, stats, plan)

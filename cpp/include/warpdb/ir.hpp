@@ -18,11 +18,18 @@ struct UdfSpec {
     std::string name;
     std::string cpp_fn_name;
     std::vector<std::pair<std::string, WarpType>> args;
-    WarpType ret_type = WarpType::FLOAT64;
     std::string body;
     std::string helpers;
+    WarpType ret_type = WarpType::FLOAT64;
+    bool is_aggregate = false;
 
     std::string emit_cpp() const {
+        if (is_aggregate) {
+            std::string out = "namespace " + cpp_fn_name + " {\n";
+            if (!helpers.empty()) out += helpers + "\n";
+            out += body + "\n} // namespace " + cpp_fn_name;
+            return out;
+        }
         std::string out;
         if (!helpers.empty()) {
             out += helpers + "\n";
@@ -91,10 +98,12 @@ struct ExprIR {
 };
 
 struct AggSpec {
-    std::string func; // COUNT_STAR, COUNT, SUM, AVG, MIN, MAX, COUNT_DISTINCT, STRING_AGG, STDDEV_SAMP, STDDEV_POP, VAR_SAMP, VAR_POP, MEDIAN, QUANTILE, ARG_MAX, ARG_MIN, FIRST, LAST
+    std::string func; // COUNT_STAR, COUNT, SUM, AVG, MIN, MAX, COUNT_DISTINCT, STRING_AGG, STDDEV_SAMP, STDDEV_POP, VAR_SAMP, VAR_POP, MEDIAN, QUANTILE, ARG_MAX, ARG_MIN, FIRST, LAST, CPP_UDAF
     ExprIRPtr arg;
     ExprIRPtr arg2;   // separator for STRING_AGG, ordering expr for ARG_MAX/ARG_MIN
     ExprIRPtr filter; // optional FILTER (WHERE pred)
+    std::vector<ExprIRPtr> udaf_args;
+    std::shared_ptr<UdfSpec> udaf;
     double quantile_p = 0.5;
     WarpType dtype = WarpType::INT64;
     int32_t decimal_precision = 0;

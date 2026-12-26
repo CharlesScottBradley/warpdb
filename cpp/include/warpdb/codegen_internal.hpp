@@ -156,6 +156,10 @@ inline bool plan_uses_german_strings(const QueryPlan& p) {
     for (const auto& ag : p.aggregates) {
         if (ag.func == "STRING_AGG" || expr_uses_german_or_strfunc(ag.arg) ||
             expr_uses_german_or_strfunc(ag.arg2) || expr_uses_german_or_strfunc(ag.filter)) return true;
+        if (ag.func == "CPP_UDAF") {
+            if (ag.dtype == WarpType::GERMAN_STRING) return true;
+            for (const auto& ua : ag.udaf_args) if (expr_uses_german_or_strfunc(ua)) return true;
+        }
     }
     for (const auto& ws : p.windows) {
         if (expr_uses_german_or_strfunc(ws.arg) || expr_uses_german_or_strfunc(ws.default_expr)) return true;
@@ -415,7 +419,7 @@ public:
     void emit_morsel_scan(const std::vector<std::string>& body, bool bind_rg_out_vec = false);
     void emit_general_global_agg();
     void emit_global_agg_to_rows();
-    void emit_group_entry_to_row(const std::string& ind);
+    void emit_group_entry_to_row(const std::string& ind, int64_t topk_push = 0);
     void emit_dense_array_group_agg();
     void emit_group_key_extract(std::vector<std::string>& stmts);
     void emit_thread_local_group_agg();

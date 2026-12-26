@@ -124,6 +124,16 @@ Session::Session(
         cancel_flag_ptr_ = static_cast<volatile uint32_t*>(cptr);
         *cancel_flag_ptr_ = 0U;
     }
+    // Allocate 16 MB immediately-unlinked kernel SHM output slab for zero-disk --serve worker IPC
+    {
+        constexpr size_t kDefaultOutShmBytes = 16ULL * 1024ULL * 1024ULL;
+        void* optr = nullptr;
+        out_shm_fd_ = create_packed_shm_fd(kDefaultOutShmBytes, &optr);
+        out_shm_ptr_ = static_cast<uint8_t*>(optr);
+        out_shm_bytes_ = kDefaultOutShmBytes;
+        shm_fallback_dir_ = db_dir_ + "/_out_fb";
+        ensure_dir(shm_fallback_dir_);
+    }
 
     // Auto-discover existing tables and views inside db_dir
     std::error_code ec;
@@ -170,10 +180,23 @@ void Session::load_views_catalog() {
     } catch (...) {}
 }
 
+HttpSessionContext Session::make_http_ctx(HttpStats* stats_out) const {
+    HttpSessionContext ctx;
+    ctx.secrets.reserve(secrets_.size());
+    for (const auto& kv : secrets_) ctx.secrets.push_back(kv.second);
+    ctx.ca_bundle = http_ca_bundle_;
+    ctx.verify_ssl = http_verify_ssl_;
+    ctx.enable_cache = http_cache_;
+    ctx.stats = stats_out;
+    return ctx;
+}
+
 void Session::import_file_as_table(const std::string& file_path, const std::string& table_name, const std::string& format) {
     std::string fmt = to_lower(format);
     if (fmt.empty()) {
-        std::string lp = to_lower(file_path);
+        size_t qm = file_path.find_first_of("?#");
+        std::string clean = (qm == std::string::npos) ? file_path : file_path.substr(0, qm);
+        std::string lp = to_lower(clean);
         if ((lp.size() >= 8 && lp.substr(lp.size() - 8) == ".parquet") ||
             (lp.size() >= 3 && lp.substr(lp.size() - 3) == ".pq")) {
             fmt = "parquet";
@@ -189,12 +212,31 @@ void Session::import_file_as_table(const std::string& file_path, const std::stri
     std::string dest = db_dir_ + "/" + lname;
     close_workers();
     remove_dir_quiet(dest);
+    HttpSessionContext hctx = make_http_ctx(&last_http_stats_);
     if (fmt == "parquet") {
-        tables_[lname] = import_parquet_to_warpdb(file_path, dest, lname);
+        tables_[lname] = import_parquet_to_warpdb(file_path, dest, lname, {}, {}, nullptr, &hctx);
     } else if (fmt == "json" || fmt == "ndjson" || fmt == "jsonl") {
-        tables_[lname] = import_json_to_warpdb(file_path, dest, lname);
+        if (is_remote_url(file_path)) {
+            auto bytes = http_fetch_all(file_path, hctx);
+            std::string tmp_f = db_dir_ + "/_remote_" + hash_hex_128(file_path) + ".json";
+            FILE* f = std::fopen(tmp_f.c_str(), "wb");
+            if (f) { if (!bytes.empty()) std::fwrite(bytes.data(), 1, bytes.size(), f); std::fclose(f); }
+            tables_[lname] = import_json_to_warpdb(tmp_f, dest, lname);
+            std::remove(tmp_f.c_str());
+        } else {
+            tables_[lname] = import_json_to_warpdb(file_path, dest, lname);
+        }
     } else if (fmt == "csv") {
-        tables_[lname] = import_csv_to_warpdb(file_path, dest, lname);
+        if (is_remote_url(file_path)) {
+            auto bytes = http_fetch_all(file_path, hctx);
+            std::string tmp_f = db_dir_ + "/_remote_" + hash_hex_128(file_path) + ".csv";
+            FILE* f = std::fopen(tmp_f.c_str(), "wb");
+            if (f) { if (!bytes.empty()) std::fwrite(bytes.data(), 1, bytes.size(), f); std::fclose(f); }
+            tables_[lname] = import_csv_to_warpdb(tmp_f, dest, lname);
+            std::remove(tmp_f.c_str());
+        } else {
+            tables_[lname] = import_csv_to_warpdb(file_path, dest, lname);
+        }
     } else {
         throw std::runtime_error("Unsupported import format: " + fmt);
     }
@@ -206,13 +248,18 @@ void Session::materialize_file_source(
     std::vector<std::string>&,
     const SelectStmt* ctx_stmt,
     const std::map<int32_t, ParamValue>* params) {
+    bool remote = is_remote_url(ts.file_path);
     std::vector<std::string> matched = expand_file_glob(ts.file_path);
     std::ostringstream key_ss;
     key_ss << ts.file_format << "|" << ts.file_path << "|";
-    for (const auto& fp : matched) {
-        struct stat st{};
-        if (::stat(fp.c_str(), &st) != 0) throw std::runtime_error("File not found: " + fp);
-        key_ss << fp << ":" << st.st_mtime << ":" << st.st_size << ";";
+    if (!remote) {
+        for (const auto& fp : matched) {
+            struct stat st{};
+            if (::stat(fp.c_str(), &st) != 0) throw std::runtime_error("File not found: " + fp);
+            key_ss << fp << ":" << st.st_mtime << ":" << st.st_size << ";";
+        }
+    } else {
+        key_ss << "REMOTE;";
     }
 
     std::set<std::string> proj_cols;
@@ -246,21 +293,51 @@ void Session::materialize_file_source(
 
     std::string ckey = key_ss.str();
     std::string tname = "_file_" + hash_hex_128(ckey);
-    auto it = file_cache_.find(ckey);
+    bool allow_file_cache = !remote || http_cache_;
+    auto it = allow_file_cache ? file_cache_.find(ckey) : file_cache_.end();
     if (it == file_cache_.end()) {
         std::string tdir = db_dir_ + "/" + tname;
+        if (remote && !http_cache_) {
+            close_workers();
+            remove_dir_quiet(tdir);
+        }
+        HttpSessionContext hctx = make_http_ctx(&last_http_stats_);
         std::shared_ptr<TableMeta> tm;
         if (ts.file_format == "parquet") {
-            tm = import_parquet_to_warpdb(ts.file_path, tdir, tname, proj_cols, preds);
+            tm = import_parquet_to_warpdb(ts.file_path, tdir, tname, proj_cols, preds, nullptr, &hctx);
         } else if (ts.file_format == "json") {
-            tm = import_json_to_warpdb(ts.file_path, tdir, tname, proj_cols);
+            if (remote) {
+                auto bytes = http_fetch_all(ts.file_path, hctx);
+                std::string tmp_f = db_dir_ + "/_remote_" + tname + ".json";
+                FILE* f = std::fopen(tmp_f.c_str(), "wb");
+                if (f) { if (!bytes.empty()) std::fwrite(bytes.data(), 1, bytes.size(), f); std::fclose(f); }
+                tm = import_json_to_warpdb(tmp_f, tdir, tname, proj_cols);
+                std::remove(tmp_f.c_str());
+            } else {
+                tm = import_json_to_warpdb(ts.file_path, tdir, tname, proj_cols);
+            }
         } else {
-            tm = import_csv_to_warpdb(matched[0], tdir, tname);
+            if (remote) {
+                auto bytes = http_fetch_all(ts.file_path, hctx);
+                std::string tmp_f = db_dir_ + "/_remote_" + tname + ".csv";
+                FILE* f = std::fopen(tmp_f.c_str(), "wb");
+                if (f) { if (!bytes.empty()) std::fwrite(bytes.data(), 1, bytes.size(), f); std::fclose(f); }
+                tm = import_csv_to_warpdb(tmp_f, tdir, tname);
+                std::remove(tmp_f.c_str());
+            } else {
+                tm = import_csv_to_warpdb(matched[0], tdir, tname);
+            }
         }
-        file_cache_[ckey] = tm;
-        it = file_cache_.find(ckey);
+        if (allow_file_cache) {
+            file_cache_[ckey] = tm;
+            it = file_cache_.find(ckey);
+            scope_tables[tname] = it->second;
+        } else {
+            scope_tables[tname] = tm;
+        }
+    } else {
+        scope_tables[tname] = it->second;
     }
-    scope_tables[tname] = it->second;
     ts.table_name = tname;
     ts.file_path.clear();
 }
@@ -280,6 +357,14 @@ Session::~Session() {
     if (cancel_shm_fd_ >= 0) {
         ::close(cancel_shm_fd_);
         cancel_shm_fd_ = -1;
+    }
+    if (out_shm_ptr_) {
+        ::munmap(out_shm_ptr_, out_shm_bytes_);
+        out_shm_ptr_ = nullptr;
+    }
+    if (out_shm_fd_ >= 0) {
+        ::close(out_shm_fd_);
+        out_shm_fd_ = -1;
     }
     if (owns_tmp_db_) remove_dir_quiet(db_dir_);
 }
@@ -579,6 +664,24 @@ void Session::register_cpp_udf(
     spec->ret_type = ret_type;
     spec->body = body;
     spec->helpers = helpers;
+    spec->is_aggregate = false;
+    udfs_[spec->name] = spec;
+}
+
+void Session::register_cpp_udaf(
+    const std::string& name,
+    const std::vector<std::pair<std::string, WarpType>>& args,
+    WarpType ret_type,
+    const std::string& body,
+    const std::string& helpers) {
+    auto spec = std::make_shared<UdfSpec>();
+    spec->name = to_lower(name);
+    spec->cpp_fn_name = "warp_udaf_" + spec->name;
+    spec->args = args;
+    spec->ret_type = ret_type;
+    spec->body = body;
+    spec->helpers = helpers;
+    spec->is_aggregate = true;
     udfs_[spec->name] = spec;
 }
 

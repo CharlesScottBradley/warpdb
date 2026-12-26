@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "warpdb/http_io.hpp"
 #include "warpdb/ir.hpp"
 #include "warpdb/storage.hpp"
 
@@ -28,6 +29,8 @@ struct ExecStats {
     int64_t binary_bytes = 0;
     int64_t rows_returned = 0;
     int64_t spilled_bytes = 0;
+    int64_t http_requests = 0;
+    int64_t http_bytes_read = 0;
     std::string facts_json;
     int32_t row_groups_total = 0;
     int32_t row_groups_scanned = 0;
@@ -86,6 +89,12 @@ public:
         WarpType ret_type,
         const std::string& body,
         const std::string& helpers = "");
+    void register_cpp_udaf(
+        const std::string& name,
+        const std::vector<std::pair<std::string, WarpType>>& args,
+        WarpType ret_type,
+        const std::string& body,
+        const std::string& helpers = "");
 
     ExecResult execute(const std::string& sql, const ExecOptions& opts = {});
 
@@ -124,22 +133,31 @@ private:
     std::string cache_dir_;
     std::string backend_;
     std::string temp_directory_;
+    std::string shm_fallback_dir_;
     size_t max_workers_ = 8;
+    size_t out_shm_bytes_ = 0;
     uint64_t tmp_seq_ = 0;
     uint64_t memory_limit_bytes_ = 0;
-    int cancel_shm_fd_ = -1;
     volatile uint32_t* cancel_flag_ptr_ = nullptr;
+    uint8_t* out_shm_ptr_ = nullptr;
     std::unordered_map<std::string, std::shared_ptr<TableMeta>> tables_;
     std::unordered_map<std::string, std::string> views_; // lower_name -> SELECT SQL
     std::unordered_map<std::string, std::shared_ptr<TableMeta>> file_cache_; // path|mtime|size -> temp TableMeta
     std::unordered_map<std::string, std::pair<uint64_t, std::shared_ptr<TableMeta>>> v4_shm_cache_;
     std::unordered_map<std::string, std::shared_ptr<UdfSpec>> udfs_;
+    std::unordered_map<std::string, HttpSecret> secrets_;
+    std::string http_ca_bundle_;
+    HttpStats last_http_stats_{};
     struct WorkerEntry {
         std::string key;
         std::unique_ptr<PersistentWorker> worker;
     };
     std::list<WorkerEntry> workers_;
+    int cancel_shm_fd_ = -1;
+    int out_shm_fd_ = -1;
     int32_t threads_ = 0;
+    bool http_verify_ssl_ = true;
+    bool http_cache_ = true;
     bool persistent_workers_ = true;
     bool owns_tmp_db_ = false;
 
@@ -199,6 +217,7 @@ private:
         double* extra_exec_ms = nullptr,
         double* extra_wall_ms = nullptr);
 
+    HttpSessionContext make_http_ctx(HttpStats* stats_out) const;
     void save_views_catalog() const;
     void load_views_catalog();
     void unlink_table_shm(TableMeta& tm);
