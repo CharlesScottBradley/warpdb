@@ -54,7 +54,11 @@ Locked files: [results/v1_3_tpch_macos.json](results/v1_3_tpch_macos.json), [res
    - Caught immediately by the full 682-test suite (`test_fuzz_06_ctes_subqueries_setops_100` and 4 `sqllogictest` CTE/derived-table cases).
    - When adding `parent_valid_files` for `STRUCT` field pushdown, `ColRef` checked `cm->has_nulls && !cm->valid_file.empty()`, which accidentally skipped `_v` checks for virtual in-RAM `StageOut` columns (whose `cm->has_nulls` is `true` while `cm->valid_file` is empty).
    - Fixed to match `codegen_core.cpp`'s `cm->has_nulls && (!cm->valid_file.empty() || is_virt)` check and guarded the O(1) `LIST_LEN` fast path against virtual/pushed-down columns. All 208 affected tests and all 2,100 differential fuzzer queries passed on both platforms immediately after.
-2. **Parallel Object Compilation in `Makefile`:**
+2. **Non-Trivial `FlatGroupMap` `std::memset` UB on `ARRAY_AGG` & Nested Keys (`cpp/src/codegen_agg.cpp`, `cpp/src/codegen_join.cpp`):**
+   - Caught by GitHub Actions `ubuntu-latest` (`x86_64`, GNU `libstdc++` `g++` + ASan) where `std::string` SSO stores a non-zero internal self-pointer (`_M_dataplus._M_p`).
+   - `Codegen::agg_is_all_zero_init()` did not return `false` for `ARRAY_AGG` (which embeds `std::vector<WarpNested>` and `WarpNested` containing `std::string`) or nested `GROUP BY` / aggregate types, causing `FlatGroupMap::reset()` to `std::memset` non-trivial `Entry` slots to zero.
+   - Updated `agg_is_all_zero_init()` to return `false` for `ARRAY_AGG`, nested aggregate outputs, and nested `GROUP BY` keys (using `slots.assign(cap, Entry{})`), and added the same triviality guard to parallel `JoinBuildTable` buckets.
+3. **Parallel Object Compilation in `Makefile`:**
    - Refactored `CXX_SHARED` targets (`lib`, `adbc`, `asan`, `ubsan`, and no-FTLC `cli`) to share compiled object files in `build/obj_{rel,asan,ubsan}/` across `libwarpdb` and `libwarpdb_adbc` while keeping `FTLC` single-command CLI builds (`~0.4-0.6 s`) untouched, reducing `g++`/`clang++` sanitizer and fallback build times by roughly an order of magnitude across local hosts and GitHub Actions.
 
 ---

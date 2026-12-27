@@ -36,8 +36,12 @@ bool Codegen::can_use_fast_4way_global_agg() const {
 }
 
 bool Codegen::agg_is_all_zero_init() const {
+    for (const auto& gk : p_.group_keys) {
+        if (is_nested(std::get<1>(gk)->dtype)) return false;
+    }
     for (const auto& a : p_.aggregates) {
-        if (a.func == "COUNT_DISTINCT" || a.func == "STRING_AGG" || a.func == "QUANTILE" || a.func == "CPP_UDAF") {
+        if (a.func == "COUNT_DISTINCT" || a.func == "STRING_AGG" || a.func == "ARRAY_AGG" ||
+            a.func == "QUANTILE" || a.func == "CPP_UDAF" || is_nested(a.dtype)) {
             return false;
         }
     }

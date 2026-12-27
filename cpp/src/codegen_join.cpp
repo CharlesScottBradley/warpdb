@@ -811,9 +811,15 @@ void Codegen::emit_join_structs() {
                  << "            use_bloom = enable_bloom ? 1ULL : 0ULL;\n";
             if (inv_s) out_ << "            if (est_rows > matched_cap) { delete[] matched; matched = new std::atomic<uint8_t>[est_rows](); matched_cap = est_rows; } else { for (size_t _i = 0; _i < est_rows; ++_i) matched[_i].store(0, std::memory_order_relaxed); }\n";
             out_ << "            if (est_rows == 0) { buckets.assign(1, Bucket{}); mask = 0; if (enable_bloom) { bloom.assign(1, 0ULL); bloom_mask = 0; } return; }\n"
-                 << "            size_t cap = 64; while (cap < est_rows + (est_rows >> 1) + 64) cap <<= 1;\n"
-                 << "            buckets.resize(cap); std::memset(buckets.data(), 0, cap * sizeof(Bucket)); mask = cap - 1; row_ids.reserve(est_rows); next_node.reserve(est_rows);\n"
-                 << "            if (enable_bloom) { size_t bw = 64; while (bw * 64 < est_rows * 12 + 1024) bw <<= 1; bloom.resize(bw); std::memset(bloom.data(), 0, bw * sizeof(uint64_t)); bloom_mask = bw - 1; }\n"
+                 << "            size_t cap = 64; while (cap < est_rows + (est_rows >> 1) + 64) cap <<= 1;\n";
+            bool jk_trivial = true;
+            for (auto kt : js.key_types) if (is_nested(kt)) jk_trivial = false;
+            if (jk_trivial) {
+                out_ << "            buckets.resize(cap); std::memset(buckets.data(), 0, cap * sizeof(Bucket)); mask = cap - 1; row_ids.reserve(est_rows); next_node.reserve(est_rows);\n";
+            } else {
+                out_ << "            buckets.assign(cap, Bucket{}); mask = cap - 1; row_ids.reserve(est_rows); next_node.reserve(est_rows);\n";
+            }
+            out_ << "            if (enable_bloom) { size_t bw = 64; while (bw * 64 < est_rows * 12 + 1024) bw <<= 1; bloom.resize(bw); std::memset(bloom.data(), 0, bw * sizeof(uint64_t)); bloom_mask = bw - 1; }\n"
                  << "        }\n";
             emit_jht_methods("        ");
             if (inv_s) {
