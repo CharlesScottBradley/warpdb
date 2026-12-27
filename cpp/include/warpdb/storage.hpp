@@ -94,6 +94,22 @@ struct ColumnMeta {
     size_t shm_data_bytes = 0;
     size_t shm_valid_bytes = 0;
     size_t shm_blob_bytes = 0;
+    // .warpdb v5 additive nested columnar children (empty for all v1-v4 flat columns)
+    int64_t child_rows = 0;
+    std::vector<ColumnMeta> children;
+    // Optional parent validity files carried when a STRUCT child is projected directly (pushdown)
+    std::vector<std::string> parent_valid_files;
+
+    TypeDesc to_type_desc() const {
+        TypeDesc td;
+        td.dtype = dtype;
+        td.field_name = name;
+        td.decimal_precision = decimal_precision;
+        td.decimal_scale = decimal_scale;
+        td.children.reserve(children.size());
+        for (const auto& ch : children) td.children.push_back(ch.to_type_desc());
+        return td;
+    }
 };
 
 struct SegmentRef {
@@ -166,16 +182,54 @@ struct ResultColumn {
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
     bool nullable = false;
-    std::vector<uint8_t> data;   // raw typed values (GermanString[n] for GERMAN_STRING, int32[n] for DICT_STRING)
+    int64_t num_values = -1;     // >= 0 overrides parent num_rows for LIST/MAP child columns
+    std::vector<uint8_t> data;   // raw typed values (GermanString[n], int32[n] for DICT_STRING, int32[n+1] offsets for LIST/MAP)
     std::vector<uint8_t> valid;  // 1 byte per row (1=valid, 0=NULL) when nullable
     std::vector<char> blob;      // contiguous UTF-8 heap for GERMAN_STRING
     std::vector<std::string> dict_values;
+    std::vector<ResultColumn> children; // LIST: [item]; STRUCT: [f0..]; MAP: [STRUCT("entries", [key, value])]
+
+    TypeDesc to_type_desc() const {
+        TypeDesc td;
+        td.dtype = dtype;
+        td.field_name = name;
+        td.decimal_precision = decimal_precision;
+        td.decimal_scale = decimal_scale;
+        td.children.reserve(children.size());
+        for (const auto& ch : children) td.children.push_back(ch.to_type_desc());
+        return td;
+    }
 };
+
+inline bool table_has_nested_cols(const TableMeta& tm) {
+    for (const auto& c : tm.columns) {
+        if (is_nested(c.dtype) || !c.children.empty()) return true;
+    }
+    return false;
+}
+
+std::string format_nested_cell(const ResultColumn& col, int64_t row_idx, bool json_mode = false);
+
+// Unpack binary nested column output (written by compiled query worker) into recursive columnar ResultColumn
+ResultColumn unpack_nested_column(
+    const uint8_t* raw,
+    size_t raw_len,
+    int64_t n_rows,
+    const std::string& name,
+    const TypeDesc& td,
+    bool nullable);
 
 struct ResultTable {
     int64_t num_rows = 0;
     std::vector<ResultColumn> columns;
 };
+
+inline bool result_has_nested_cols(const ResultTable& rt) {
+    for (const auto& c : rt.columns) {
+        if (is_nested(c.dtype) || !c.children.empty()) return true;
+    }
+    return false;
+}
 
 std::shared_ptr<TableMeta> open_table_meta(const std::string& dir_path, const std::string& name_override = "");
 

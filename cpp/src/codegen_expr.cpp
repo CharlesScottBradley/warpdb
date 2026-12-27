@@ -699,6 +699,7 @@ std::pair<std::string, std::string> Codegen::emit_expr(
 
     auto as_gs = [&](const ExprIRPtr& child, const std::string& cv) -> std::string {
         if (child->kind == ExprIR::Kind::Lit && child->is_null) return "GSView{}";
+        if (is_nested(child->dtype)) return "wn_to_json_gs(" + cv + ")";
         if (child->dtype == WarpType::GERMAN_STRING) return cv;
         if (child->dtype == WarpType::DICT_STRING) {
             std::string k = std::to_string(child->table_slot) + "." + std::to_string(child->col_index);
@@ -751,23 +752,43 @@ std::pair<std::string, std::string> Codegen::emit_expr(
         case ExprIR::Kind::ColRef: {
             std::string cname = "s" + std::to_string(e->table_slot) + "_c" + std::to_string(e->col_index);
             std::string idx = row_idx_for(e->table_slot);
+            const ColumnMeta* cm = col_meta_for(e->table_slot, e->col_index);
+            const auto& stbl = (e->table_slot == 0) ? p_.probe_table : p_.joins[static_cast<size_t>(e->table_slot - 1)].build_table;
+            bool is_virt = stbl && stbl->is_virtual;
             bool outer_n = (e->table_slot != build_override_slot) && slot_is_outer_nullable(e->table_slot);
+            auto valid_cond = [&]() -> std::string {
+                std::string cond;
+                bool has_own_v = cm ? (cm->has_nulls && (!cm->valid_file.empty() || is_virt)) : e->col_has_nulls;
+                if (has_own_v) {
+                    std::string vp = is_nested(e->dtype) ? ("_g_" + cname + "_v") : (cname + "_v");
+                    cond = "(" + vp + "[" + idx + "] != 0)";
+                }
+                if (cm) {
+                    for (size_t pvi = 0; pvi < cm->parent_valid_files.size(); ++pvi) {
+                        std::string pc = "(" + cname + "_pv" + std::to_string(pvi) + "[" + idx + "] != 0)";
+                        cond = cond.empty() ? pc : ("(" + cond + " && " + pc + ")");
+                    }
+                }
+                return cond.empty() ? "true" : cond;
+            };
             auto load_val = [&]() -> std::string {
+                if (is_nested(e->dtype)) return "_load_" + cname + "(" + idx + ")";
                 return emit_col_load_expr(e->table_slot, e->col_index, idx);
             };
+            std::string vc = valid_cond();
             if (outer_n) {
                 std::string vv = fresh("v");
                 std::string okv = fresh("ok");
-                if (e->col_has_nulls) {
-                    stmts.push_back("bool " + okv + " = (" + idx + " >= 0) && (" + cname + "_v[" + idx + "] != 0);");
+                if (vc != "true") {
+                    stmts.push_back("bool " + okv + " = (" + idx + " >= 0) && " + vc + ";");
                 } else {
                     stmts.push_back("bool " + okv + " = (" + idx + " >= 0);");
                 }
-                std::string zero_v = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (std::string(cpp_type_name(e->dtype)) + "(0)");
+                std::string zero_v = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (is_nested(e->dtype) ? "WarpNested{}" : (std::string(cpp_type_name(e->dtype)) + "(0)"));
                 stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + vv + " = " + okv + " ? " + load_val() + " : " + zero_v + ";");
                 return {vv, okv};
             }
-            if (cse && !e->col_has_nulls && e->dtype != WarpType::GERMAN_STRING) {
+            if (cse && vc == "true" && e->dtype != WarpType::GERMAN_STRING && !is_nested(e->dtype)) {
                 std::string ck = "C:" + std::to_string(e->table_slot) + "." + std::to_string(e->col_index) + "@" + idx;
                 auto it = cse->find(ck);
                 if (it != cse->end()) return it->second;
@@ -776,8 +797,19 @@ std::pair<std::string, std::string> Codegen::emit_expr(
                 (*cse)[ck] = {lv, "true"};
                 return {lv, "true"};
             }
-            if (e->col_has_nulls) {
-                return {load_val(), "(" + cname + "_v[" + idx + "] != 0)"};
+            if (is_nested(e->dtype)) {
+                std::string lv = fresh("nv");
+                if (vc != "true") {
+                    std::string okv = fresh("nok");
+                    stmts.push_back("bool " + okv + " = " + vc + ";");
+                    stmts.push_back("WarpNested " + lv + " = " + okv + " ? " + load_val() + " : wn_null();");
+                    return {lv, okv};
+                }
+                stmts.push_back("WarpNested " + lv + " = " + load_val() + ";");
+                return {lv, "true"};
+            }
+            if (vc != "true") {
+                return {load_val(), vc};
             }
             return {load_val(), "true"};
         }
@@ -1291,6 +1323,14 @@ std::pair<std::string, std::string> Codegen::emit_expr(
             std::string both_ok = (lok == "true" && rok == "true") ? "true" :
                                   ((lok == "false" || rok == "false") ? "false" : "((" + lok + ") && (" + rok + "))");
             if (e->op == "=" || e->op == "!=" || e->op == "<" || e->op == "<=" || e->op == ">" || e->op == ">=") {
+                if (is_nested(e->left->dtype) || is_nested(e->right->dtype)) {
+                    if (e->op == "=") return {"wn_eq(" + lv + ", " + rv + ")", both_ok};
+                    if (e->op == "!=") return {"(!wn_eq(" + lv + ", " + rv + "))", both_ok};
+                    if (e->op == "<") return {"wn_lt(" + lv + ", " + rv + ")", both_ok};
+                    if (e->op == "<=") return {"(!wn_lt(" + rv + ", " + lv + "))", both_ok};
+                    if (e->op == ">") return {"wn_lt(" + rv + ", " + lv + ")", both_ok};
+                    return {"(!wn_lt(" + lv + ", " + rv + "))", both_ok};
+                }
                 if (e->left->dtype == WarpType::GERMAN_STRING || e->right->dtype == WarpType::GERMAN_STRING ||
                     (e->left->dtype == WarpType::DICT_STRING && e->right->dtype == WarpType::DICT_STRING &&
                      !e->left->dict_values.empty() && !e->right->dict_values.empty() &&
@@ -1508,7 +1548,7 @@ std::pair<std::string, std::string> Codegen::emit_expr(
             }
             std::string rv = fresh("coalv"), ro = fresh("coalok");
             std::string ct = cpp_type_name(e->dtype);
-            std::string z = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (ct + "(0)");
+            std::string z = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (is_nested(e->dtype) ? "WarpNested{}" : (ct + "(0)"));
             stmts.push_back(ct + " " + rv + " = " + z + ";");
             stmts.push_back("bool " + ro + " = false;");
             for (const auto& arg : e->args) {
@@ -1518,6 +1558,7 @@ std::pair<std::string, std::string> Codegen::emit_expr(
                 for (const auto& s : sub) blk += "        " + s + "\n";
                 std::string conv;
                 if (e->dtype == WarpType::GERMAN_STRING) conv = as_gs(arg, av);
+                else if (is_nested(e->dtype)) conv = av;
                 else if (is_decimal(e->dtype)) conv = rescale_to_dec(arg, av, e->dtype, e->decimal_scale);
                 else if (is_float(e->dtype) && is_decimal(arg->dtype)) conv = "static_cast<" + ct + ">(" + to_double_expr(arg, av) + ")";
                 else conv = "static_cast<" + ct + ">(" + av + ")";
@@ -1530,7 +1571,7 @@ std::pair<std::string, std::string> Codegen::emit_expr(
         case ExprIR::Kind::Case: {
             std::string rv = fresh("casev"), ro = fresh("caseok"), dn = fresh("casedn");
             std::string ct = cpp_type_name(e->dtype);
-            std::string z = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (ct + "(0)");
+            std::string z = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (is_nested(e->dtype) ? "WarpNested{}" : (ct + "(0)"));
             stmts.push_back(ct + " " + rv + " = " + z + ";");
             stmts.push_back("bool " + ro + " = false;");
             stmts.push_back("bool " + dn + " = false;");
@@ -1540,6 +1581,7 @@ std::pair<std::string, std::string> Codegen::emit_expr(
                 auto [tv, tok] = emit_expr(wt.second, tsub, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
                 std::string conv;
                 if (e->dtype == WarpType::GERMAN_STRING) conv = as_gs(wt.second, tv);
+                else if (is_nested(e->dtype)) conv = tv;
                 else if (is_decimal(e->dtype)) conv = rescale_to_dec(wt.second, tv, e->dtype, e->decimal_scale);
                 else if (is_float(e->dtype) && is_decimal(wt.second->dtype)) conv = "static_cast<" + ct + ">(" + to_double_expr(wt.second, tv) + ")";
                 else conv = "static_cast<" + ct + ">(" + tv + ")";
@@ -1554,6 +1596,7 @@ std::pair<std::string, std::string> Codegen::emit_expr(
             auto [ev, eok] = emit_expr(e->left, esub, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
             std::string econv;
             if (e->dtype == WarpType::GERMAN_STRING) econv = as_gs(e->left, ev);
+            else if (is_nested(e->dtype)) econv = ev;
             else if (is_decimal(e->dtype)) econv = rescale_to_dec(e->left, ev, e->dtype, e->decimal_scale);
             else if (is_float(e->dtype) && is_decimal(e->left->dtype)) econv = "static_cast<" + ct + ">(" + to_double_expr(e->left, ev) + ")";
             else econv = "static_cast<" + ct + ">(" + ev + ")";
@@ -1599,8 +1642,179 @@ std::pair<std::string, std::string> Codegen::emit_expr(
             if (!ck.empty()) (*cse)[ck] = res;
             return res;
         }
+
+        case ExprIR::Kind::UnnestElemRef: {
+            std::string ok = "(_u_elem.tag != 0)";
+            if (is_nested(e->dtype)) {
+                return {"_u_elem", ok};
+            }
+            std::string rv = fresh("uv");
+            stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = " + ok + " ? " + emit_unwrap_from_wn("_u_elem", e->dtype) + " : " + (e->dtype == WarpType::GERMAN_STRING ? "GSView{}" : (std::string(cpp_type_name(e->dtype)) + "(0)")) + ";");
+            return {rv, ok};
+        }
+
+        case ExprIR::Kind::NestedFunc: {
+            auto wrap_arg = [&](const ExprIRPtr& arg, std::vector<std::string>& s) -> std::string {
+                auto [av, aok] = emit_expr(arg, s, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                std::string dref;
+                if (arg->dtype == WarpType::DICT_STRING) {
+                    std::string dk = std::to_string(arg->table_slot) + "." + std::to_string(arg->col_index);
+                    auto dit = col_dict_table_id_.find(dk);
+                    if (dit != col_dict_table_id_.end()) dref = "kColDictStr_" + std::to_string(dit->second);
+                }
+                return emit_wrap_to_wn(av, aok, arg->dtype, dref);
+            };
+            if (e->op == "LIST_LIT" || e->op == "STRUCT_LIT" || e->op == "MAP_LIT") {
+                std::string rv = fresh("nlit");
+                int tag = (e->op == "LIST_LIT") ? 5 : ((e->op == "STRUCT_LIT") ? 6 : 7);
+                stmts.push_back("WarpNested " + rv + "; " + rv + ".tag = " + std::to_string(tag) + "; " + rv + ".elems.reserve(" + std::to_string(e->args.size()) + "ULL);");
+                if (e->op == "STRUCT_LIT" && !e->field_names.empty()) {
+                    std::string ks = rv + ".keys = {";
+                    for (size_t fi = 0; fi < e->field_names.size(); ++fi) {
+                        if (fi) ks += ", ";
+                        ks += "\"" + cpp_escape(e->field_names[fi]) + "\"";
+                    }
+                    ks += "};";
+                    stmts.push_back(std::move(ks));
+                }
+                for (const auto& a : e->args) {
+                    std::string we = wrap_arg(a, stmts);
+                    stmts.push_back(rv + ".elems.push_back(" + we + ");");
+                }
+                return {rv, "true"};
+            }
+            if (e->op == "MAP_FROM_LISTS") {
+                auto [kv, kok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                auto [vv, vok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                std::string rv = fresh("nmap");
+                std::string ok = "(" + kok + ") && (" + vok + ")";
+                stmts.push_back("WarpNested " + rv + " = (" + ok + ") ? wn_map_from_lists(" + kv + ", " + vv + ") : wn_null();");
+                return {rv, "(" + rv + ".tag != 0)"};
+            }
+            if (e->op == "LIST_LEN") {
+                // O(1) zero-copy fast path for direct table LIST/MAP columns!
+                if (e->args[0]->kind == ExprIR::Kind::ColRef && !slot_is_outer_nullable(e->args[0]->table_slot)) {
+                    const auto& ltbl = (e->args[0]->table_slot == 0) ? p_.probe_table : p_.joins[static_cast<size_t>(e->args[0]->table_slot - 1)].build_table;
+                    const ColumnMeta* cm = col_meta_for(e->args[0]->table_slot, e->args[0]->col_index);
+                    if (ltbl && !ltbl->is_virtual && cm && cm->parent_valid_files.empty()) {
+                        std::string cn = "_g_s" + std::to_string(e->args[0]->table_slot) + "_c" + std::to_string(e->args[0]->col_index);
+                        std::string idx = row_idx_for(e->args[0]->table_slot);
+                        std::string ok = (cm->has_nulls && !cm->valid_file.empty()) ? ("(" + cn + "_v[" + idx + "] != 0)") : "true";
+                        return {"static_cast<int64_t>(" + cn + "[" + idx + " + 1] - " + cn + "[" + idx + "])", ok};
+                    }
+                }
+                auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                return {"wn_len(" + av + ")", aok};
+            }
+            if (e->op == "LIST_SUBSCRIPT") {
+                auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                auto [iv, iok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                std::string wv = fresh("nsub");
+                stmts.push_back("WarpNested " + wv + " = ((" + aok + ") && (" + iok + ")) ? wn_list_sub(" + av + ", static_cast<int64_t>(" + iv + ")) : wn_null();");
+                if (is_nested(e->dtype)) return {wv, "(" + wv + ".tag != 0)"};
+                std::string rv = fresh("nsv");
+                std::string zv = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (std::string(cpp_type_name(e->dtype)) + "(0)");
+                stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = (" + wv + ".tag != 0) ? " + emit_unwrap_from_wn(wv, e->dtype) + " : " + zv + ";");
+                return {rv, "(" + wv + ".tag != 0)"};
+            }
+            if (e->op == "FIELD_ACCESS") {
+                auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                std::string wv = fresh("nfld");
+                stmts.push_back("WarpNested " + wv + " = (" + aok + ") ? wn_field(" + av + ", " + std::to_string(e->ival) + "LL) : wn_null();");
+                if (is_nested(e->dtype)) return {wv, "(" + wv + ".tag != 0)"};
+                std::string rv = fresh("nfv");
+                std::string zv = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (std::string(cpp_type_name(e->dtype)) + "(0)");
+                stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = (" + wv + ".tag != 0) ? " + emit_unwrap_from_wn(wv, e->dtype) + " : " + zv + ";");
+                return {rv, "(" + wv + ".tag != 0)"};
+            }
+            if (e->op == "MAP_SUBSCRIPT" || e->op == "MAP_EXTRACT") {
+                auto [mv, mok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                std::string kw = wrap_arg(e->args[1], stmts);
+                std::string wv = fresh("nmv");
+                if (e->op == "MAP_EXTRACT") {
+                    stmts.push_back("WarpNested " + wv + " = (" + mok + ") ? wn_map_extract(" + mv + ", " + kw + ") : wn_null();");
+                    return {wv, mok};
+                }
+                stmts.push_back("WarpNested " + wv + " = (" + mok + ") ? wn_map_sub(" + mv + ", " + kw + ") : wn_null();");
+                if (is_nested(e->dtype)) return {wv, "(" + wv + ".tag != 0)"};
+                std::string rv = fresh("nmr");
+                std::string zv = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (std::string(cpp_type_name(e->dtype)) + "(0)");
+                stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = (" + wv + ".tag != 0) ? " + emit_unwrap_from_wn(wv, e->dtype) + " : " + zv + ";");
+                return {rv, "(" + wv + ".tag != 0)"};
+            }
+            if (e->op == "LIST_CONTAINS") {
+                auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                std::string vw = wrap_arg(e->args[1], stmts);
+                std::string rv = fresh("nlc");
+                stmts.push_back("uint8_t " + rv + " = (" + aok + ") ? wn_list_contains(" + av + ", " + vw + ") : uint8_t(0);");
+                return {rv, aok};
+            }
+            if (e->op == "LIST_SUM" || e->op == "LIST_AVG") {
+                auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                std::string rv = fresh("nls"), okv = fresh("nlsok");
+                stmts.push_back("bool " + okv + " = false;");
+                if (e->op == "LIST_AVG") {
+                    stmts.push_back("double " + rv + " = (" + aok + ") ? wn_list_avg(" + av + ", " + okv + ") : 0.0;");
+                } else if (is_float(e->dtype)) {
+                    stmts.push_back("double " + rv + " = (" + aok + ") ? wn_list_sum_f64(" + av + ", " + okv + ") : 0.0;");
+                } else {
+                    stmts.push_back("int64_t " + rv + " = (" + aok + ") ? wn_list_sum_i64(" + av + ", " + okv + ") : 0LL;");
+                }
+                return {rv, okv};
+            }
+            if (e->op == "LIST_MIN" || e->op == "LIST_MAX") {
+                auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                std::string wv = fresh("nlm");
+                stmts.push_back("WarpNested " + wv + " = (" + aok + ") ? wn_list_minmax(" + av + ", " + (e->op == "LIST_MAX" ? "true" : "false") + ") : wn_null();");
+                if (is_nested(e->dtype)) return {wv, "(" + wv + ".tag != 0)"};
+                std::string rv = fresh("nlmr");
+                std::string zv = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (std::string(cpp_type_name(e->dtype)) + "(0)");
+                stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = (" + wv + ".tag != 0) ? " + emit_unwrap_from_wn(wv, e->dtype) + " : " + zv + ";");
+                return {rv, "(" + wv + ".tag != 0)"};
+            }
+            if (e->op == "LIST_SORT" || e->op == "LIST_DISTINCT") {
+                auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                std::string rv = fresh("nlx");
+                std::string fn = (e->op == "LIST_SORT") ? "wn_list_sort" : "wn_list_distinct";
+                stmts.push_back("WarpNested " + rv + " = (" + aok + ") ? " + fn + "(" + av + ") : wn_null();");
+                return {rv, aok};
+            }
+            if (e->op == "LIST_CONCAT") {
+                auto [a1, o1] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                auto [a2, o2] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                std::string rv = fresh("nlcc");
+                std::string ok = "(" + o1 + ") && (" + o2 + ")";
+                stmts.push_back("WarpNested " + rv + " = (" + ok + ") ? wn_list_concat(" + a1 + ", " + a2 + ") : wn_null();");
+                return {rv, ok};
+            }
+            throw std::runtime_error("Unhandled NestedFunc op: " + e->op);
+        }
     }
     throw std::runtime_error("Unhandled ExprIR kind");
+}
+
+std::string Codegen::emit_wrap_to_wn(const std::string& val, const std::string& ok, WarpType dt, const std::string& dict_ref) const {
+    std::string inner;
+    if (is_nested(dt)) inner = val;
+    else if (dt == WarpType::BOOL) inner = "wn_bool(" + val + ")";
+    else if (dt == WarpType::FLOAT32 || dt == WarpType::FLOAT64) inner = "wn_f64(static_cast<double>(" + val + "))";
+    else if (dt == WarpType::DECIMAL128) inner = "wn_i128(" + val + ")";
+    else if (dt == WarpType::GERMAN_STRING) inner = "wn_str(" + val + ")";
+    else if (dt == WarpType::DICT_STRING && !dict_ref.empty()) inner = "wn_cstr(" + dict_ref + "[" + val + "])";
+    else inner = "wn_i64(static_cast<int64_t>(" + val + "))";
+    if (ok == "true") return inner;
+    if (ok == "false") return "wn_null()";
+    return "((" + ok + ") ? " + inner + " : wn_null())";
+}
+
+std::string Codegen::emit_unwrap_from_wn(const std::string& wvar, WarpType dt) const {
+    if (is_nested(dt)) return wvar;
+    if (dt == WarpType::BOOL) return "static_cast<uint8_t>(wn_as_i64(" + wvar + ") != 0 ? 1 : 0)";
+    if (dt == WarpType::FLOAT32) return "static_cast<float>(wn_as_f64(" + wvar + "))";
+    if (dt == WarpType::FLOAT64) return "wn_as_f64(" + wvar + ")";
+    if (dt == WarpType::DECIMAL128) return "wn_as_i128(" + wvar + ")";
+    if (dt == WarpType::GERMAN_STRING) return "wn_as_gs(" + wvar + ")";
+    return "static_cast<" + std::string(cpp_type_name(dt)) + ">(wn_as_i64(" + wvar + "))";
 }
 
 }  // namespace warpdb::codegen_detail

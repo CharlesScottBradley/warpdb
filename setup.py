@@ -21,16 +21,17 @@ except ImportError:  # pragma: no cover
 REPO_ROOT = Path(__file__).resolve().parent
 
 
-def _ensure_native_artifacts() -> tuple[Path, Path]:
+def _ensure_native_artifacts() -> tuple[Path, Path, Path]:
     ext = "dylib" if platform.system() == "Darwin" else "so"
     cli_p = REPO_ROOT / "build" / "warpdb"
     lib_p = REPO_ROOT / "build" / f"libwarpdb.{ext}"
+    adbc_p = REPO_ROOT / "build" / f"libwarpdb_adbc.{ext}"
     force_rebuild = os.environ.get("WARPDB_WHEEL_REBUILD", "0") == "1"
-    if force_rebuild or not (cli_p.is_file() and lib_p.is_file()):
+    if force_rebuild or not (cli_p.is_file() and lib_p.is_file() and adbc_p.is_file()):
         subprocess.run(["make", "all"], cwd=str(REPO_ROOT), check=True)
-    if not (cli_p.is_file() and lib_p.is_file()):
-        raise FileNotFoundError(f"Expected native build artifacts at {cli_p} and {lib_p}")
-    return cli_p, lib_p
+    if not (cli_p.is_file() and lib_p.is_file() and adbc_p.is_file()):
+        raise FileNotFoundError(f"Expected native build artifacts at {cli_p}, {lib_p}, and {adbc_p}")
+    return cli_p, lib_p, adbc_p
 
 
 class WarpDBDistribution(Distribution):
@@ -41,10 +42,10 @@ class WarpDBDistribution(Distribution):
 class BuildPyWithNative(_build_py):
     def run(self) -> None:
         super().run()
-        cli_p, lib_p = _ensure_native_artifacts()
+        cli_p, lib_p, adbc_p = _ensure_native_artifacts()
         dest_dir = Path(self.build_lib) / "warpdb" / "_bin"
         dest_dir.mkdir(parents=True, exist_ok=True)
-        for src in (cli_p, lib_p):
+        for src in (cli_p, lib_p, adbc_p):
             dst = dest_dir / src.name
             shutil.copy2(src, dst)
             mode = dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH

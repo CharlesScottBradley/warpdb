@@ -2293,6 +2293,25 @@ void Codegen::emit_join_level(size_t j, const std::vector<std::string>& leaf_bod
         return;
     }
     if (j >= p_.joins.size()) {
+        if (!witness_collecting_ && p_.has_unnest && p_.unnest_expr) {
+            std::vector<std::string> us;
+            auto [uv, uok] = emit_expr(p_.unnest_expr, us);
+            for (const auto& s : us) out_ << ind << s << "\n";
+            out_ << ind << "if ((" << uok << ") && (" << uv << ").tag == 5) {\n";
+            out_ << ind << "    const auto& _u_list = (" << uv << ").elems;\n";
+            out_ << ind << "    for (size_t _ui = 0; _ui < _u_list.size(); ++_ui) {\n";
+            out_ << ind << "        const WarpNested& _u_elem = _u_list[_ui];\n";
+            if (p_.post_join_filter) {
+                std::vector<std::string> pj;
+                auto [pv, pok] = emit_expr(p_.post_join_filter, pj);
+                for (const auto& s : pj) out_ << ind << "        " << s << "\n";
+                out_ << ind << "        if (!((" << pok << ") && ((" << pv << ") != 0))) continue;\n";
+            }
+            for (const auto& s : leaf_body) out_ << ind << "        " << s << "\n";
+            out_ << ind << "    }\n";
+            out_ << ind << "}\n";
+            return;
+        }
         if (!witness_collecting_ && p_.post_join_filter) {
             std::vector<std::string> pj;
             auto [pv, pok] = emit_expr(p_.post_join_filter, pj);

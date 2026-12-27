@@ -62,6 +62,10 @@ std::string format_cell(const warpdb::ResultColumn& col, int64_t row) {
         }
         case warpdb::WarpType::GERMAN_STRING:
             return warpdb::gs_decode(reinterpret_cast<const warpdb::GermanString*>(col.data.data())[row], col.blob.data());
+        case warpdb::WarpType::LIST:
+        case warpdb::WarpType::STRUCT:
+        case warpdb::WarpType::MAP:
+            return warpdb::format_nested_cell(col, row, false);
     }
     return "";
 }
@@ -104,6 +108,8 @@ void print_result(const warpdb::ExecResult& res, const std::string& fmt) {
                 const auto& col = tbl.columns[c];
                 if (col.nullable && static_cast<size_t>(r) < col.valid.size() && col.valid[static_cast<size_t>(r)] == 0) {
                     std::fputs("null", stdout);
+                } else if (warpdb::is_nested(col.dtype)) {
+                    std::fputs(warpdb::format_nested_cell(col, r, true).c_str(), stdout);
                 } else if (warpdb::is_string(col.dtype) || warpdb::is_temporal(col.dtype)) {
                     std::fputs(warpdb::json_escape(format_cell(col, r)).c_str(), stdout);
                 } else {
@@ -177,7 +183,7 @@ std::string trim_ws(std::string_view s) {
 
 void print_help() {
     std::puts(
-        "WarpDB Native C++23 Analytical SQL Engine (v1.2.0)\n"
+        "WarpDB Native C++23 Analytical SQL Engine (v1.3.0)\n"
         "Usage:\n"
         "  warpdb --version\n"
         "  warpdb [db_dir]                                                # Interactive SQL REPL\n"
@@ -222,7 +228,7 @@ void print_schema(const warpdb::Session& sess, const std::string& filter_tbl) {
 
 int main(int argc, char** argv) {
     if (argc >= 2 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-V") == 0)) {
-        std::puts("warpdb 1.2.0 (native C++23)");
+        std::puts("warpdb 1.3.0 (native C++23)");
         return 0;
     }
     if (argc >= 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
@@ -443,7 +449,7 @@ int main(int argc, char** argv) {
         if (!format_explicit) format = "box";
         bool timer_on = false;
         if (!quiet) {
-            std::printf("WarpDB 1.2.0 interactive SQL shell (backend=%s, type .help or .quit)\n", sess.default_backend().c_str());
+            std::printf("WarpDB 1.3.0 interactive SQL shell (backend=%s, type .help or .quit)\n", sess.default_backend().c_str());
             std::fflush(stdout);
         }
         std::string buf;

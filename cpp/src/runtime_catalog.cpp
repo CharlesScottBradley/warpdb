@@ -1,4 +1,5 @@
 #include "warpdb/runtime_internal.hpp"
+#include "warpdb/lakehouse_io.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -249,14 +250,32 @@ void Session::materialize_file_source(
     const SelectStmt* ctx_stmt,
     const std::map<int32_t, ParamValue>* params) {
     bool remote = is_remote_url(ts.file_path);
-    std::vector<std::string> matched = expand_file_glob(ts.file_path);
+    bool is_lakehouse = (ts.file_format == "delta" || ts.file_format == "iceberg");
+    std::vector<std::string> matched = is_lakehouse ? std::vector<std::string>{ts.file_path} : expand_file_glob(ts.file_path);
     std::ostringstream key_ss;
-    key_ss << ts.file_format << "|" << ts.file_path << "|";
-    if (!remote) {
+    key_ss << ts.file_format << "|" << ts.file_path << "|V:" << ts.time_travel_version << "|S:" << ts.time_travel_snapshot << "|";
+    if (!remote && !is_lakehouse) {
         for (const auto& fp : matched) {
             struct stat st{};
             if (::stat(fp.c_str(), &st) != 0) throw std::runtime_error("File not found: " + fp);
             key_ss << fp << ":" << st.st_mtime << ":" << st.st_size << ";";
+        }
+    } else if (is_lakehouse && !remote) {
+        std::string lp = ts.file_path;
+        if (lp.rfind("file://", 0) == 0) lp = lp.substr(7);
+        std::string meta_sub = (ts.file_format == "delta") ? (lp + "/_delta_log") : (lp + "/metadata");
+        struct stat st{};
+        if (::stat(meta_sub.c_str(), &st) == 0) {
+            key_ss << meta_sub << ":" << st.st_mtime << ";";
+            std::error_code ec;
+            for (const auto& de : std::filesystem::directory_iterator(meta_sub, ec)) {
+                struct stat fst{};
+                if (::stat(de.path().c_str(), &fst) == 0) {
+                    key_ss << de.path().filename().string() << ":" << fst.st_mtime << ":" << fst.st_size << ";";
+                }
+            }
+        } else if (::stat(lp.c_str(), &st) == 0) {
+            key_ss << lp << ":" << st.st_mtime << ":" << st.st_size << ";";
         }
     } else {
         key_ss << "REMOTE;";
@@ -264,11 +283,11 @@ void Session::materialize_file_source(
 
     std::set<std::string> proj_cols;
     std::vector<PqFilterPred> preds;
-    if ((ts.file_format == "parquet" || ts.file_format == "json") && ctx_stmt != nullptr) {
+    if ((ts.file_format == "parquet" || ts.file_format == "json" || is_lakehouse) && ctx_stmt != nullptr) {
         bool has_star = false;
         runtime_detail::collect_projected_cols_ast(*ctx_stmt, proj_cols, has_star);
         if (has_star) proj_cols.clear();
-        if (ts.file_format == "parquet" && ctx_stmt->joins.empty() && ctx_stmt->where_expr) {
+        if ((ts.file_format == "parquet" || is_lakehouse) && ctx_stmt->joins.empty() && ctx_stmt->where_expr) {
             bool all_exact = true;
             runtime_detail::extract_pq_filter_preds(ctx_stmt->where_expr, params, preds, all_exact);
         }
@@ -305,6 +324,10 @@ void Session::materialize_file_source(
         std::shared_ptr<TableMeta> tm;
         if (ts.file_format == "parquet") {
             tm = import_parquet_to_warpdb(ts.file_path, tdir, tname, proj_cols, preds, nullptr, &hctx);
+        } else if (ts.file_format == "delta") {
+            tm = import_delta_to_warpdb(ts.file_path, tdir, tname, ts.time_travel_version, proj_cols, preds, nullptr, &hctx);
+        } else if (ts.file_format == "iceberg") {
+            tm = import_iceberg_to_warpdb(ts.file_path, tdir, tname, ts.time_travel_snapshot, proj_cols, preds, nullptr, &hctx);
         } else if (ts.file_format == "json") {
             if (remote) {
                 auto bytes = http_fetch_all(ts.file_path, hctx);
@@ -652,33 +675,61 @@ void Session::register_table_dir(const std::string& name, const std::string& dir
 }
 
 std::shared_ptr<TableMeta> Session::pack_result_to_shm(const std::string& name, const ResultTable& rt) {
-    size_t ncols = rt.columns.size();
-    std::vector<uint8_t> col_has_null(ncols, 0);
-    for (size_t ci = 0; ci < ncols; ++ci) {
-        const auto& rc = rt.columns[ci];
+    struct FlatShmNode {
+        const ResultColumn* rc = nullptr;
+        int64_t n_rows = 0;
+        bool has_null = false;
+        uint64_t d_off = 0, d_len = 0, v_off = 0, v_len = 0, b_off = 0, b_len = 0;
+    };
+    std::vector<FlatShmNode> nodes;
+    std::function<size_t(const ResultColumn&, int64_t)> collect_nodes = [&](const ResultColumn& rc, int64_t n) -> size_t {
+        size_t id = nodes.size();
+        bool hn = false;
         if (rc.nullable && !rc.valid.empty()) {
-            for (uint8_t b : rc.valid) { if (b == 0) { col_has_null[ci] = 1; break; } }
+            for (uint8_t b : rc.valid) { if (b == 0) { hn = true; break; } }
         }
+        nodes.push_back({&rc, n, hn, 0, 0, 0, 0, 0, 0});
+        if (rc.dtype == WarpType::LIST || rc.dtype == WarpType::MAP) {
+            int64_t child_n = 0;
+            if (rc.data.size() >= static_cast<size_t>(n + 1) * sizeof(int32_t)) {
+                int32_t last_off = 0;
+                std::memcpy(&last_off, rc.data.data() + static_cast<size_t>(n) * sizeof(int32_t), sizeof(int32_t));
+                child_n = std::max<int64_t>(0, last_off);
+            }
+            for (const auto& ch : rc.children) {
+                int64_t cn = (ch.num_values >= 0) ? ch.num_values : child_n;
+                collect_nodes(ch, cn);
+            }
+        } else if (rc.dtype == WarpType::STRUCT) {
+            for (const auto& ch : rc.children) {
+                int64_t cn = (ch.num_values >= 0) ? ch.num_values : n;
+                collect_nodes(ch, cn);
+            }
+        }
+        return id;
+    };
+    for (const auto& rc : rt.columns) {
+        collect_nodes(rc, rt.num_rows);
     }
 
+    size_t nnodes = nodes.size();
     // Compute 64-byte-aligned offsets inside a single packed kernel SHM FD
-    size_t hdr_bytes = align64((2 + 6 * ncols) * sizeof(uint64_t));
+    size_t hdr_bytes = align64((2 + 6 * nnodes) * sizeof(uint64_t));
     size_t cur_off = hdr_bytes;
-    struct ColOffs { uint64_t d_off = 0, d_len = 0, v_off = 0, v_len = 0, b_off = 0, b_len = 0; };
-    std::vector<ColOffs> coffs(ncols);
-    for (size_t ci = 0; ci < ncols; ++ci) {
-        const auto& rc = rt.columns[ci];
-        coffs[ci].d_off = cur_off;
-        coffs[ci].d_len = rc.data.size();
+    for (size_t ni = 0; ni < nnodes; ++ni) {
+        auto& nd = nodes[ni];
+        const auto& rc = *nd.rc;
+        nd.d_off = cur_off;
+        nd.d_len = rc.data.size();
         cur_off += align64(rc.data.size());
-        if (col_has_null[ci]) {
-            coffs[ci].v_off = cur_off;
-            coffs[ci].v_len = rc.valid.size();
+        if (nd.has_null) {
+            nd.v_off = cur_off;
+            nd.v_len = rc.valid.size();
             cur_off += align64(rc.valid.size());
         }
         if (rc.dtype == WarpType::GERMAN_STRING) {
-            coffs[ci].b_off = cur_off;
-            coffs[ci].b_len = rc.blob.size();
+            nd.b_off = cur_off;
+            nd.b_len = rc.blob.size();
             cur_off += align64(rc.blob.size());
         }
     }
@@ -689,19 +740,19 @@ std::shared_ptr<TableMeta> Session::pack_result_to_shm(const std::string& name, 
     auto* base = static_cast<uint8_t*>(base_raw);
     auto* hdr = reinterpret_cast<uint64_t*>(base);
     hdr[0] = kWarpShmMagic;
-    hdr[1] = static_cast<uint64_t>(ncols);
-    for (size_t ci = 0; ci < ncols; ++ci) {
-        const auto& rc = rt.columns[ci];
-        const auto& co = coffs[ci];
-        hdr[2 + ci * 6 + 0] = co.d_off;
-        hdr[2 + ci * 6 + 1] = co.d_len;
-        hdr[2 + ci * 6 + 2] = co.v_off;
-        hdr[2 + ci * 6 + 3] = co.v_len;
-        hdr[2 + ci * 6 + 4] = co.b_off;
-        hdr[2 + ci * 6 + 5] = co.b_len;
-        if (!rc.data.empty()) std::memcpy(base + co.d_off, rc.data.data(), rc.data.size());
-        if (col_has_null[ci] && !rc.valid.empty()) std::memcpy(base + co.v_off, rc.valid.data(), rc.valid.size());
-        if (rc.dtype == WarpType::GERMAN_STRING && !rc.blob.empty()) std::memcpy(base + co.b_off, rc.blob.data(), rc.blob.size());
+    hdr[1] = static_cast<uint64_t>(nnodes);
+    for (size_t ni = 0; ni < nnodes; ++ni) {
+        const auto& nd = nodes[ni];
+        const auto& rc = *nd.rc;
+        hdr[2 + ni * 6 + 0] = nd.d_off;
+        hdr[2 + ni * 6 + 1] = nd.d_len;
+        hdr[2 + ni * 6 + 2] = nd.v_off;
+        hdr[2 + ni * 6 + 3] = nd.v_len;
+        hdr[2 + ni * 6 + 4] = nd.b_off;
+        hdr[2 + ni * 6 + 5] = nd.b_len;
+        if (!rc.data.empty()) std::memcpy(base + nd.d_off, rc.data.data(), rc.data.size());
+        if (nd.has_null && !rc.valid.empty()) std::memcpy(base + nd.v_off, rc.valid.data(), rc.valid.size());
+        if (rc.dtype == WarpType::GERMAN_STRING && !rc.blob.empty()) std::memcpy(base + nd.b_off, rc.blob.data(), rc.blob.size());
     }
     ::munmap(base_raw, total_bytes);
 
@@ -711,36 +762,58 @@ std::shared_ptr<TableMeta> Session::pack_result_to_shm(const std::string& name, 
     tm->path = "@shmfd:" + std::to_string(fd);
     tm->num_rows = rt.num_rows;
     tm->row_group_size = kDefaultRowGroupSize;
-    tm->format_version = 3;
+    tm->format_version = result_has_nested_cols(rt) ? 5 : 3;
     tm->is_inmem_shm = true;
 
     try {
-        for (size_t ci = 0; ci < ncols; ++ci) {
-            const auto& rc = rt.columns[ci];
+        size_t cursor = 0;
+        std::function<ColumnMeta(int32_t)> build_meta = [&](int32_t col_idx) -> ColumnMeta {
+            size_t ni = cursor++;
+            const auto& nd = nodes[ni];
+            const auto& rc = *nd.rc;
             ColumnMeta cm;
-            cm.index = static_cast<int32_t>(ci);
+            cm.index = col_idx;
             cm.name = rc.name;
             cm.dtype = rc.dtype;
             cm.decimal_precision = rc.decimal_precision;
             cm.decimal_scale = rc.decimal_scale;
             cm.phys_encoding = PhysEncoding::RAW;
-            cm.data_file = std::to_string(ci) + "d";
-
+            cm.dict_values = rc.dict_values;
+            if (rc.dtype != WarpType::STRUCT) {
+                cm.data_file = std::to_string(ni) + "d";
+            }
             const uint8_t* vptr = nullptr;
-            if (col_has_null[ci]) {
+            if (nd.has_null) {
                 cm.has_nulls = true;
-                cm.valid_file = std::to_string(ci) + "v";
+                cm.valid_file = std::to_string(ni) + "v";
                 vptr = rc.valid.data();
             }
-
-            if (rc.dtype == WarpType::GERMAN_STRING) {
-                cm.blob_file = std::to_string(ci) + "b";
+            if (rc.dtype == WarpType::LIST || rc.dtype == WarpType::MAP) {
+                int64_t child_n = 0;
+                if (rc.data.size() >= static_cast<size_t>(nd.n_rows + 1) * sizeof(int32_t)) {
+                    int32_t last_off = 0;
+                    std::memcpy(&last_off, rc.data.data() + static_cast<size_t>(nd.n_rows) * sizeof(int32_t), sizeof(int32_t));
+                    child_n = std::max<int64_t>(0, last_off);
+                }
+                cm.child_rows = child_n;
+                cm.children.reserve(rc.children.size());
+                for (size_t k = 0; k < rc.children.size(); ++k) {
+                    cm.children.push_back(build_meta(static_cast<int32_t>(k)));
+                }
+            } else if (rc.dtype == WarpType::STRUCT) {
+                cm.child_rows = nd.n_rows;
+                cm.children.reserve(rc.children.size());
+                for (size_t k = 0; k < rc.children.size(); ++k) {
+                    cm.children.push_back(build_meta(static_cast<int32_t>(k)));
+                }
+            } else if (rc.dtype == WarpType::GERMAN_STRING) {
+                cm.blob_file = std::to_string(ni) + "b";
                 const auto* gs = reinterpret_cast<const GermanString*>(rc.data.data());
-                int64_t n_rg = (rt.num_rows > 0) ? ((rt.num_rows + tm->row_group_size - 1) / tm->row_group_size) : 0;
+                int64_t n_rg = (nd.n_rows > 0) ? ((nd.n_rows + tm->row_group_size - 1) / tm->row_group_size) : 0;
                 cm.zone_maps.reserve(static_cast<size_t>(n_rg));
                 for (int64_t g = 0; g < n_rg; ++g) {
                     int64_t lo = g * tm->row_group_size;
-                    int64_t hi = std::min(rt.num_rows, lo + tm->row_group_size);
+                    int64_t hi = std::min(nd.n_rows, lo + tm->row_group_size);
                     ZoneMap zm;
                     for (int64_t i = lo; i < hi; ++i) {
                         if (vptr && vptr[i] == 0) { ++zm.null_count; continue; }
@@ -755,30 +828,30 @@ std::shared_ptr<TableMeta> Session::pack_result_to_shm(const std::string& name, 
                     case WarpType::INT32:
                     case WarpType::DATE32:
                     case WarpType::DICT_STRING:
-                        cm.zone_maps = compute_shm_num_zones(reinterpret_cast<const int32_t*>(rc.data.data()), vptr, rt.num_rows, tm->row_group_size, false, cm.is_sorted, cm.is_unique);
+                        cm.zone_maps = compute_shm_num_zones(reinterpret_cast<const int32_t*>(rc.data.data()), vptr, nd.n_rows, tm->row_group_size, false, cm.is_sorted, cm.is_unique);
                         break;
                     case WarpType::INT64:
                     case WarpType::TIMESTAMP:
                     case WarpType::TIMESTAMPTZ:
                     case WarpType::TIME:
                     case WarpType::DECIMAL64:
-                        cm.zone_maps = compute_shm_num_zones(reinterpret_cast<const int64_t*>(rc.data.data()), vptr, rt.num_rows, tm->row_group_size, false, cm.is_sorted, cm.is_unique);
+                        cm.zone_maps = compute_shm_num_zones(reinterpret_cast<const int64_t*>(rc.data.data()), vptr, nd.n_rows, tm->row_group_size, false, cm.is_sorted, cm.is_unique);
                         break;
                     case WarpType::FLOAT32:
-                        cm.zone_maps = compute_shm_num_zones(reinterpret_cast<const float*>(rc.data.data()), vptr, rt.num_rows, tm->row_group_size, true, cm.is_sorted, cm.is_unique);
+                        cm.zone_maps = compute_shm_num_zones(reinterpret_cast<const float*>(rc.data.data()), vptr, nd.n_rows, tm->row_group_size, true, cm.is_sorted, cm.is_unique);
                         break;
                     case WarpType::FLOAT64:
-                        cm.zone_maps = compute_shm_num_zones(reinterpret_cast<const double*>(rc.data.data()), vptr, rt.num_rows, tm->row_group_size, true, cm.is_sorted, cm.is_unique);
+                        cm.zone_maps = compute_shm_num_zones(reinterpret_cast<const double*>(rc.data.data()), vptr, nd.n_rows, tm->row_group_size, true, cm.is_sorted, cm.is_unique);
                         break;
                     case WarpType::BOOL:
-                        cm.zone_maps = compute_shm_num_zones(rc.data.data(), vptr, rt.num_rows, tm->row_group_size, false, cm.is_sorted, cm.is_unique);
+                        cm.zone_maps = compute_shm_num_zones(rc.data.data(), vptr, nd.n_rows, tm->row_group_size, false, cm.is_sorted, cm.is_unique);
                         break;
                     case WarpType::DECIMAL128: {
-                        int64_t n_rg = (rt.num_rows > 0) ? ((rt.num_rows + tm->row_group_size - 1) / tm->row_group_size) : 0;
+                        int64_t n_rg = (nd.n_rows > 0) ? ((nd.n_rows + tm->row_group_size - 1) / tm->row_group_size) : 0;
                         cm.zone_maps.resize(static_cast<size_t>(n_rg));
                         for (int64_t g = 0; g < n_rg; ++g) {
                             int64_t lo = g * tm->row_group_size;
-                            int64_t hi = std::min(rt.num_rows, lo + tm->row_group_size);
+                            int64_t hi = std::min(nd.n_rows, lo + tm->row_group_size);
                             ZoneMap zm;
                             if (vptr) for (int64_t i = lo; i < hi; ++i) if (vptr[i] == 0) ++zm.null_count;
                             cm.zone_maps[static_cast<size_t>(g)] = zm;
@@ -786,9 +859,16 @@ std::shared_ptr<TableMeta> Session::pack_result_to_shm(const std::string& name, 
                         break;
                     }
                     case WarpType::GERMAN_STRING:
+                    case WarpType::LIST:
+                    case WarpType::STRUCT:
+                    case WarpType::MAP:
                         break;
                 }
             }
+            return cm;
+        };
+        for (size_t ci = 0; ci < rt.columns.size(); ++ci) {
+            ColumnMeta cm = build_meta(static_cast<int32_t>(ci));
             tm->col_index_by_lower[to_lower(cm.name)] = static_cast<int32_t>(tm->columns.size());
             tm->columns.push_back(std::move(cm));
         }
@@ -983,7 +1063,11 @@ void extract_pq_filter_preds(
 static void collect_expr_cols(const ExprAstPtr& e, std::set<std::string>& out, bool& has_star) {
     if (!e) return;
     if (e->kind == ExprAst::Kind::Star) { has_star = true; return; }
-    if (e->kind == ExprAst::Kind::Column) { out.insert(to_lower(e->sval)); return; }
+    if (e->kind == ExprAst::Kind::Column) {
+        out.insert(to_lower(e->sval));
+        if (!e->table_name.empty()) out.insert(to_lower(e->table_name));
+        return;
+    }
     if (e->kind == ExprAst::Kind::FuncCall && e->sval == "COUNT" && e->args.size() == 1 && e->args[0] && e->args[0]->kind == ExprAst::Kind::Star) {
         // COUNT(*) does not require projecting all columns
         return;
@@ -1011,7 +1095,11 @@ void collect_projected_cols_ast(
     for (const auto& g : stmt.group_by) collect_expr_cols(g, out_cols_lower, has_star);
     collect_expr_cols(stmt.having_expr, out_cols_lower, has_star);
     for (const auto& o : stmt.order_by) collect_expr_cols(o.expr, out_cols_lower, has_star);
-    for (const auto& j : stmt.joins) collect_expr_cols(j.on_expr, out_cols_lower, has_star);
+    collect_expr_cols(stmt.from.unnest_expr, out_cols_lower, has_star);
+    for (const auto& j : stmt.joins) {
+        collect_expr_cols(j.on_expr, out_cols_lower, has_star);
+        collect_expr_cols(j.right.unnest_expr, out_cols_lower, has_star);
+    }
 }
 
 }  // namespace runtime_detail

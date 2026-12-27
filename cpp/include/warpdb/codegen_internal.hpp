@@ -85,6 +85,10 @@ inline std::string cpp_lit(const ExprIR& e) {
             return cpp_double_lit(e.dval);
         case WarpType::GERMAN_STRING:
             return "gs_lit(\"" + cpp_escape(e.sval) + "\", " + std::to_string(e.sval.size()) + "U)";
+        case WarpType::LIST:
+        case WarpType::STRUCT:
+        case WarpType::MAP:
+            return "WarpNested{}";
     }
     return "0";
 }
@@ -104,6 +108,9 @@ inline std::string init_min_val(WarpType dt) {
         case WarpType::FLOAT64: return "std::numeric_limits<double>::infinity()";
         case WarpType::BOOL: return "uint8_t(1)";
         case WarpType::GERMAN_STRING: return "GSView{}";
+        case WarpType::LIST:
+        case WarpType::STRUCT:
+        case WarpType::MAP: return "WarpNested{}";
     }
     return "0";
 }
@@ -123,8 +130,52 @@ inline std::string init_max_val(WarpType dt) {
         case WarpType::FLOAT64: return "-std::numeric_limits<double>::infinity()";
         case WarpType::BOOL: return "uint8_t(0)";
         case WarpType::GERMAN_STRING: return "GSView{}";
+        case WarpType::LIST:
+        case WarpType::STRUCT:
+        case WarpType::MAP: return "WarpNested{}";
     }
     return "0";
+}
+
+inline bool col_meta_uses_gs_recursive(const ColumnMeta& cm) {
+    if (cm.dtype == WarpType::GERMAN_STRING) return true;
+    for (const auto& ch : cm.children) if (col_meta_uses_gs_recursive(ch)) return true;
+    return false;
+}
+
+inline bool expr_uses_nested(const ExprIRPtr& e) {
+    if (!e) return false;
+    if (is_nested(e->dtype) || e->kind == ExprIR::Kind::NestedFunc || e->kind == ExprIR::Kind::UnnestElemRef) return true;
+    if (expr_uses_nested(e->left) || expr_uses_nested(e->right)) return true;
+    for (const auto& a : e->args) if (expr_uses_nested(a)) return true;
+    for (const auto& w : e->whens) if (expr_uses_nested(w.first) || expr_uses_nested(w.second)) return true;
+    return false;
+}
+
+inline bool plan_uses_nested_types(const QueryPlan& p) {
+    if (p.has_unnest || expr_uses_nested(p.unnest_expr)) return true;
+    for (const auto& sc : p.cols_used_per_slot) {
+        for (const auto& cm : sc) if (is_nested(cm.dtype)) return true;
+    }
+    if (expr_uses_nested(p.probe_filter) || expr_uses_nested(p.post_join_filter) || expr_uses_nested(p.having)) return true;
+    for (const auto& j : p.joins) {
+        for (WarpType kt : j.key_types) if (is_nested(kt)) return true;
+        for (const auto& k : j.probe_keys) if (expr_uses_nested(k)) return true;
+        for (const auto& k : j.build_keys) if (expr_uses_nested(k)) return true;
+        if (expr_uses_nested(j.build_filter) || expr_uses_nested(j.post_filter)) return true;
+    }
+    for (const auto& gk : p.group_keys) if (expr_uses_nested(std::get<1>(gk))) return true;
+    for (const auto& ag : p.aggregates) {
+        if (ag.func == "ARRAY_AGG" || is_nested(ag.dtype) || expr_uses_nested(ag.arg) ||
+            expr_uses_nested(ag.arg2) || expr_uses_nested(ag.filter)) return true;
+    }
+    for (const auto& ws : p.windows) {
+        if (expr_uses_nested(ws.arg) || expr_uses_nested(ws.default_expr)) return true;
+        for (const auto& pe : ws.partition_by) if (expr_uses_nested(pe)) return true;
+        for (const auto& oe : ws.order_by) if (expr_uses_nested(oe.expr)) return true;
+    }
+    for (const auto& oc : p.outputs) if (expr_uses_nested(oc.expr)) return true;
+    return false;
 }
 
 inline bool expr_uses_german_or_strfunc(const ExprIRPtr& e) {
@@ -142,8 +193,9 @@ inline bool expr_uses_german_or_strfunc(const ExprIRPtr& e) {
 }
 
 inline bool plan_uses_german_strings(const QueryPlan& p) {
+    if (plan_uses_nested_types(p)) return true;
     for (const auto& sc : p.cols_used_per_slot) {
-        for (const auto& cm : sc) if (cm.dtype == WarpType::GERMAN_STRING) return true;
+        for (const auto& cm : sc) if (col_meta_uses_gs_recursive(cm)) return true;
     }
     if (expr_uses_german_or_strfunc(p.probe_filter) || expr_uses_german_or_strfunc(p.post_join_filter) || expr_uses_german_or_strfunc(p.having)) return true;
     for (const auto& j : p.joins) {
@@ -363,7 +415,8 @@ public:
           uses_str_lz4_(plan_uses_str_lz4(plan)),
           uses_json_(plan_uses_json_funcs(plan)),
           uses_regex_(plan_needs_std_regex(plan, cg_opts.use_re_plugin)),
-          uses_spill_(plan.memory_limit_bytes > 0) {
+          uses_spill_(plan.memory_limit_bytes > 0),
+          uses_nested_(plan_uses_nested_types(plan)) {
         for (size_t i = 0; i < p_.outputs.size(); ++i) {
             if (!p_.outputs[i].hidden_order_col) visible_out_indices_.push_back(i);
         }
@@ -372,7 +425,7 @@ public:
         init_agg_cse();
     }
     std::string generate();
-    std::string generate_preamble_only(bool u_gs, bool u_date, bool u_lz4, bool u_json = false, bool u_regex = false, bool u_spill = false);
+    std::string generate_preamble_only(bool u_gs, bool u_date, bool u_lz4, bool u_json = false, bool u_regex = false, bool u_spill = false, bool u_nested = false);
     static void collect_stage_scalar_ids(const ExprIRPtr& e, std::set<int32_t>& ids) {
         if (!e) return;
         if (e->kind == ExprIR::Kind::StageScalarRef) { ids.insert(e->ref_index); return; }
@@ -391,6 +444,11 @@ public:
     }
     std::string generate_stage_namespace(const StageSpec& st, const MultiStagePlan& msp, bool is_final, bool global_gs);
     const ColumnMeta* col_meta_for(int32_t slot, int32_t col_index) const {
+        if (slot >= 0 && static_cast<size_t>(slot) < p_.cols_used_per_slot.size()) {
+            for (const auto& cm : p_.cols_used_per_slot[static_cast<size_t>(slot)]) {
+                if (cm.index == col_index) return &cm;
+            }
+        }
         const auto& tbl = (slot == 0) ? p_.probe_table : p_.joins[static_cast<size_t>(slot - 1)].build_table;
         if (!tbl || col_index < 0 || static_cast<size_t>(col_index) >= tbl->columns.size()) return nullptr;
         return &tbl->columns[static_cast<size_t>(col_index)];
@@ -487,19 +545,24 @@ public:
     void emit_udfs_and_dicts(bool emit_udfs = true);
     static std::string eq_expr(const std::string& a, const std::string& b, WarpType dt) {
         if (dt == WarpType::GERMAN_STRING) return "gs_eq(" + a + ", " + b + ")";
+        if (is_nested(dt)) return "wn_eq(" + a + ", " + b + ")";
         return "(" + a + " == " + b + ")";
     }
     static std::string lt_expr(const std::string& a, const std::string& b, WarpType dt) {
         if (dt == WarpType::GERMAN_STRING) return "(gs_cmp(" + a + ", " + b + ") < 0)";
+        if (is_nested(dt)) return "wn_lt(" + a + ", " + b + ")";
         return "(" + a + " < " + b + ")";
     }
     static std::string gt_expr(const std::string& a, const std::string& b, WarpType dt) {
         if (dt == WarpType::GERMAN_STRING) return "(gs_cmp(" + a + ", " + b + ") > 0)";
+        if (is_nested(dt)) return "wn_lt(" + b + ", " + a + ")";
         return "(" + a + " > " + b + ")";
     }
     static void emit_hash_field(std::ostringstream& os, const std::string& expr, WarpType dt, const std::string& tag) {
         if (dt == WarpType::GERMAN_STRING) {
             os << "    h = warp_mix64(h ^ gs_hash(" << expr << "));\n";
+        } else if (is_nested(dt)) {
+            os << "    h = warp_mix64(h ^ wn_hash(" << expr << "));\n";
         } else if (dt == WarpType::DECIMAL128) {
             os << "    { unsigned __int128 u" << tag << " = static_cast<unsigned __int128>(" << expr << "); h = warp_mix64(h ^ static_cast<uint64_t>(u" << tag << ")); h = warp_mix64(h ^ static_cast<uint64_t>(u" << tag << " >> 64)); }\n";
         } else if (is_float(dt)) {
@@ -582,6 +645,10 @@ public:
     void emit_unaggregated_scan();
     void emit_post_sort_limit();
     void emit_output_writer_fn(bool emit_writer = true);
+    void emit_nested_col_mmap(const ColumnMeta& cm, size_t slot, const std::string& pfx);
+    void emit_nested_col_loader(const ColumnMeta& cm, const std::string& pfx, const std::string& fn_name);
+    std::string emit_wrap_to_wn(const std::string& val, const std::string& ok, WarpType dt, const std::string& dict_ref = "") const;
+    std::string emit_unwrap_from_wn(const std::string& wvar, WarpType dt) const;
     void emit_main();
 
 private:
@@ -612,6 +679,7 @@ private:
     bool uses_json_;
     bool uses_regex_;
     bool uses_spill_;
+    bool uses_nested_;
     bool witness_collecting_ = false;
     bool late_collecting_ = false;
     bool hoisted_jviews_ = false;

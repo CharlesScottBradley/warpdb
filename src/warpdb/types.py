@@ -24,6 +24,9 @@ class WarpType(str, Enum):
     TIME = "time"
     DECIMAL64 = "decimal64"
     DECIMAL128 = "decimal128"
+    LIST = "list"
+    STRUCT = "struct"
+    MAP = "map"
 
     @property
     def cpp_type(self) -> str:
@@ -72,6 +75,10 @@ class WarpType(str, Enum):
     def is_string(self) -> bool:
         return self in (WarpType.DICT_STRING, WarpType.GERMAN_STRING)
 
+    @property
+    def is_nested(self) -> bool:
+        return self in (WarpType.LIST, WarpType.STRUCT, WarpType.MAP)
+
 
 _CPP_TYPES: Dict[WarpType, str] = {
     WarpType.INT32: "int32_t",
@@ -87,6 +94,9 @@ _CPP_TYPES: Dict[WarpType, str] = {
     WarpType.TIME: "int64_t",
     WarpType.DECIMAL64: "int64_t",
     WarpType.DECIMAL128: "__int128",
+    WarpType.LIST: "WarpNested",
+    WarpType.STRUCT: "WarpNested",
+    WarpType.MAP: "WarpNested",
 }
 
 _NP_DTYPES: Dict[WarpType, np.dtype] = {
@@ -103,6 +113,9 @@ _NP_DTYPES: Dict[WarpType, np.dtype] = {
     WarpType.TIME: np.dtype("<i8"),
     WarpType.DECIMAL64: np.dtype("<i8"),
     WarpType.DECIMAL128: np.dtype("V16"),
+    WarpType.LIST: np.dtype("<i4"),
+    WarpType.STRUCT: np.dtype("u1"),
+    WarpType.MAP: np.dtype("<i4"),
 }
 
 
@@ -134,6 +147,12 @@ def arrow_type_to_warp(arrow_type: pa.DataType) -> WarpType:
         or pa.types.is_dictionary(arrow_type)
     ):
         return WarpType.DICT_STRING
+    if pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type):
+        return WarpType.LIST
+    if pa.types.is_struct(arrow_type):
+        return WarpType.STRUCT
+    if pa.types.is_map(arrow_type):
+        return WarpType.MAP
     raise TypeError(f"Unsupported Arrow type for WarpDB: {arrow_type}")
 
 

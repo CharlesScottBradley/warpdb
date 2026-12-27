@@ -12,3 +12,5 @@ data/
 .DS_Store
 src/warpdb/_bin/
 results_repro/
+bindings/rust/target/
+bindings/node/build/

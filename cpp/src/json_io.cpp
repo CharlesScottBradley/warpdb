@@ -332,6 +332,259 @@ bool json_parse_f64(const char* p, size_t s, size_t e, double& out) {
     return true;
 }
 
+template <typename Fn>
+void for_each_arr_elem(const char* p, size_t s, size_t e, Fn&& cb) {
+    size_t pos = s;
+    skip_ws(p, e, pos);
+    if (pos >= e || p[pos] != '[') return;
+    ++pos;
+    for (;;) {
+        skip_ws(p, e, pos);
+        if (pos >= e || p[pos] == ']') break;
+        if (p[pos] == ',') { ++pos; continue; }
+        size_t vs = 0, ve = 0;
+        if (!scan_json_value_span(p, e, pos, vs, ve)) break;
+        cb(vs, ve);
+    }
+}
+
+struct JsonSchemaNode {
+    InferredKind scalar_kind = InferredKind::UNKNOWN;
+    bool is_list = false;
+    bool is_struct = false;
+    bool forced_string = false;
+    std::unique_ptr<JsonSchemaNode> elem;
+    std::vector<std::string> field_order;
+    std::unordered_map<std::string, size_t> field_by_lower;
+    std::vector<std::unique_ptr<JsonSchemaNode>> fields;
+};
+
+void observe_json_node(JsonSchemaNode& node, const char* p, size_t vs, size_t ve, int depth) {
+    if (node.forced_string || vs >= ve) return;
+    std::string_view sv(p + vs, ve - vs);
+    if (sv == "null") return;
+    if (p[vs] == '[' && depth < 6) {
+        if (node.is_struct || node.scalar_kind != InferredKind::UNKNOWN) {
+            node.forced_string = true;
+            return;
+        }
+        if (!node.is_list) {
+            node.is_list = true;
+            node.elem = std::make_unique<JsonSchemaNode>();
+        }
+        for_each_arr_elem(p, vs, ve, [&](size_t es, size_t ee) {
+            observe_json_node(*node.elem, p, es, ee, depth + 1);
+        });
+        return;
+    }
+    if (p[vs] == '{' && depth < 6) {
+        if (node.is_list || node.scalar_kind != InferredKind::UNKNOWN) {
+            node.forced_string = true;
+            return;
+        }
+        node.is_struct = true;
+        std::string kbuf;
+        for_each_obj_kv(p, vs, ve, kbuf, [&](const std::string& key, size_t es, size_t ee) {
+            std::string kl = to_lower(key);
+            auto it = node.field_by_lower.find(kl);
+            size_t fi = 0;
+            if (it == node.field_by_lower.end()) {
+                fi = node.field_order.size();
+                node.field_by_lower[kl] = fi;
+                node.field_order.push_back(key);
+                node.fields.push_back(std::make_unique<JsonSchemaNode>());
+            } else {
+                fi = it->second;
+            }
+            observe_json_node(*node.fields[fi], p, es, ee, depth + 1);
+        });
+        return;
+    }
+    if (node.is_list || node.is_struct) {
+        node.forced_string = true;
+        return;
+    }
+    node.scalar_kind = merge_kind(node.scalar_kind, classify_raw_value(p, vs, ve));
+}
+
+TypeDesc json_schema_to_typedesc(const JsonSchemaNode& node) {
+    if (node.forced_string) return TypeDesc::scalar(WarpType::GERMAN_STRING);
+    if (node.is_list) {
+        TypeDesc etd = node.elem ? json_schema_to_typedesc(*node.elem) : TypeDesc::scalar(WarpType::INT64);
+        if (node.elem && !node.elem->is_list && !node.elem->is_struct && !node.elem->forced_string && node.elem->scalar_kind == InferredKind::UNKNOWN) {
+            etd = TypeDesc::scalar(WarpType::INT64);
+        }
+        return TypeDesc::list_of(etd);
+    }
+    if (node.is_struct) {
+        if (node.field_order.empty()) return TypeDesc::scalar(WarpType::GERMAN_STRING);
+        std::vector<TypeDesc> ftds;
+        ftds.reserve(node.field_order.size());
+        for (size_t i = 0; i < node.field_order.size(); ++i) {
+            TypeDesc ftd = json_schema_to_typedesc(*node.fields[i]);
+            ftd.field_name = node.field_order[i];
+            ftds.push_back(std::move(ftd));
+        }
+        return TypeDesc::struct_of(std::move(ftds));
+    }
+    return TypeDesc::scalar(inferred_to_warp(node.scalar_kind));
+}
+
+template <typename T>
+void json_append_pod(std::vector<uint8_t>& buf, T v) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+    buf.insert(buf.end(), p, p + sizeof(T));
+}
+
+void init_json_result_col(ResultColumn& rc, const std::string& name, const TypeDesc& td) {
+    rc = ResultColumn{};
+    rc.name = name;
+    rc.dtype = td.dtype;
+    rc.decimal_precision = td.decimal_precision;
+    rc.decimal_scale = td.decimal_scale;
+    rc.nullable = true;
+    rc.num_values = 0;
+    if (td.dtype == WarpType::LIST) {
+        json_append_pod<int32_t>(rc.data, 0);
+        rc.children.resize(1);
+        TypeDesc etd = td.children.empty() ? TypeDesc::scalar(WarpType::INT64) : td.children[0];
+        init_json_result_col(rc.children[0], "item", etd);
+    } else if (td.dtype == WarpType::STRUCT) {
+        rc.children.resize(td.children.size());
+        for (size_t k = 0; k < td.children.size(); ++k) {
+            std::string fn = !td.children[k].field_name.empty() ? td.children[k].field_name : ("f" + std::to_string(k));
+            init_json_result_col(rc.children[k], fn, td.children[k]);
+        }
+    }
+}
+
+void append_json_null_val(ResultColumn& rc, const TypeDesc& td) {
+    rc.valid.push_back(0);
+    ++rc.num_values;
+    if (td.dtype == WarpType::LIST) {
+        int32_t cur_off = static_cast<int32_t>(rc.children[0].num_values);
+        json_append_pod<int32_t>(rc.data, cur_off);
+    } else if (td.dtype == WarpType::STRUCT) {
+        for (size_t k = 0; k < rc.children.size(); ++k) {
+            append_json_null_val(rc.children[k], td.children[k]);
+        }
+    } else if (td.dtype == WarpType::GERMAN_STRING) {
+        json_append_pod<GermanString>(rc.data, GermanString{});
+    } else if (td.dtype == WarpType::BOOL) {
+        rc.data.push_back(0);
+    } else if (warp_type_itemsize(td.dtype) == 4) {
+        json_append_pod<int32_t>(rc.data, 0);
+    } else {
+        json_append_pod<int64_t>(rc.data, 0);
+    }
+}
+
+void append_json_val(ResultColumn& rc, const TypeDesc& td, const char* base, size_t vs, size_t ve) {
+    if (vs >= ve) { append_json_null_val(rc, td); return; }
+    std::string_view sv(base + vs, ve - vs);
+    if (sv == "null") { append_json_null_val(rc, td); return; }
+
+    if (td.dtype == WarpType::LIST) {
+        if (base[vs] != '[') { append_json_null_val(rc, td); return; }
+        rc.valid.push_back(1);
+        ++rc.num_values;
+        TypeDesc etd = td.children.empty() ? TypeDesc::scalar(WarpType::INT64) : td.children[0];
+        for_each_arr_elem(base, vs, ve, [&](size_t es, size_t ee) {
+            append_json_val(rc.children[0], etd, base, es, ee);
+        });
+        int32_t cur_off = static_cast<int32_t>(rc.children[0].num_values);
+        json_append_pod<int32_t>(rc.data, cur_off);
+        return;
+    }
+    if (td.dtype == WarpType::STRUCT) {
+        if (base[vs] != '{') { append_json_null_val(rc, td); return; }
+        rc.valid.push_back(1);
+        ++rc.num_values;
+        std::vector<std::pair<size_t, size_t>> fspans(rc.children.size(), {0, 0});
+        std::vector<uint8_t> fseen(rc.children.size(), 0);
+        std::string kbuf;
+        for_each_obj_kv(base, vs, ve, kbuf, [&](const std::string& key, size_t es, size_t ee) {
+            std::string kl = to_lower(key);
+            for (size_t k = 0; k < td.children.size(); ++k) {
+                if (to_lower(td.children[k].field_name) == kl) {
+                    fspans[k] = {es, ee};
+                    fseen[k] = 1;
+                    break;
+                }
+            }
+        });
+        for (size_t k = 0; k < rc.children.size(); ++k) {
+            if (fseen[k]) append_json_val(rc.children[k], td.children[k], base, fspans[k].first, fspans[k].second);
+            else append_json_null_val(rc.children[k], td.children[k]);
+        }
+        return;
+    }
+
+    std::string sbuf;
+    if (td.dtype == WarpType::BOOL) {
+        if (sv == "true") { rc.data.push_back(1); rc.valid.push_back(1); ++rc.num_values; return; }
+        if (sv == "false") { rc.data.push_back(0); rc.valid.push_back(1); ++rc.num_values; return; }
+        append_json_null_val(rc, td);
+        return;
+    }
+    if (td.dtype == WarpType::INT64) {
+        int64_t v = 0;
+        if (json_parse_i64(base, vs, ve, v)) { json_append_pod<int64_t>(rc.data, v); rc.valid.push_back(1); ++rc.num_values; return; }
+        append_json_null_val(rc, td);
+        return;
+    }
+    if (td.dtype == WarpType::FLOAT64) {
+        double v = 0.0;
+        if (json_parse_f64(base, vs, ve, v)) { json_append_pod<double>(rc.data, v); rc.valid.push_back(1); ++rc.num_values; return; }
+        append_json_null_val(rc, td);
+        return;
+    }
+    if (td.dtype == WarpType::DATE32) {
+        if (base[vs] == '"') {
+            size_t tp = vs;
+            if (parse_json_str_raw(base, ve, tp, sbuf)) {
+                try { int32_t d = parse_date_literal(sbuf); json_append_pod<int32_t>(rc.data, d); rc.valid.push_back(1); ++rc.num_values; return; } catch (...) {}
+            }
+        }
+        append_json_null_val(rc, td);
+        return;
+    }
+    if (td.dtype == WarpType::TIMESTAMP) {
+        if (base[vs] == '"') {
+            size_t tp = vs;
+            if (parse_json_str_raw(base, ve, tp, sbuf)) {
+                try { int64_t ts = parse_timestamp_literal(sbuf); json_append_pod<int64_t>(rc.data, ts); rc.valid.push_back(1); ++rc.num_values; return; } catch (...) {}
+            }
+        }
+        append_json_null_val(rc, td);
+        return;
+    }
+    // GERMAN_STRING
+    GermanString gs;
+    if (base[vs] == '"') {
+        size_t tp = vs;
+        if (parse_json_str_raw(base, ve, tp, sbuf)) gs = gs_encode(sbuf, rc.blob);
+        else gs = gs_encode(sv, rc.blob);
+    } else {
+        gs = gs_encode(sv, rc.blob);
+    }
+    json_append_pod<GermanString>(rc.data, gs);
+    rc.valid.push_back(1);
+    ++rc.num_values;
+}
+
+void finalize_json_col_validity(ResultColumn& rc) {
+    bool any_n = false;
+    for (uint8_t v : rc.valid) { if (v == 0) { any_n = true; break; } }
+    if (!any_n) {
+        rc.valid.clear();
+        rc.nullable = false;
+    } else {
+        rc.nullable = true;
+    }
+    for (auto& ch : rc.children) finalize_json_col_validity(ch);
+}
+
 }  // namespace
 
 std::shared_ptr<TableMeta> import_json_to_warpdb(
@@ -347,10 +600,10 @@ std::shared_ptr<TableMeta> import_json_to_warpdb(
         collect_object_spans(files[fi], static_cast<uint32_t>(fi), spans);
     }
 
-    // Schema inference on up to first 2,048 rows across files
+    // Schema inference on up to first 2,048 rows across files (recursive for nested arrays/objects)
     std::vector<std::string> col_order;
     std::unordered_map<std::string, size_t> col_idx_by_lower;
-    std::vector<InferredKind> col_kinds;
+    std::vector<JsonSchemaNode> col_schemas;
     std::string kbuf;
 
     size_t sample_n = std::min<size_t>(spans.size(), 2048);
@@ -366,18 +619,54 @@ std::shared_ptr<TableMeta> import_json_to_warpdb(
                 ci = col_order.size();
                 col_idx_by_lower[kl] = ci;
                 col_order.push_back(key);
-                col_kinds.push_back(InferredKind::UNKNOWN);
+                col_schemas.emplace_back();
             } else {
                 ci = it->second;
             }
-            col_kinds[ci] = merge_kind(col_kinds[ci], classify_raw_value(base, vs, ve));
+            observe_json_node(col_schemas[ci], base, vs, ve, 0);
         });
     }
 
     size_t ncols = col_order.size();
     size_t nrows = spans.size();
+    std::vector<TypeDesc> col_tds(ncols);
     std::vector<WarpType> col_types(ncols);
-    for (size_t ci = 0; ci < ncols; ++ci) col_types[ci] = inferred_to_warp(col_kinds[ci]);
+    bool any_nested = false;
+    for (size_t ci = 0; ci < ncols; ++ci) {
+        col_tds[ci] = json_schema_to_typedesc(col_schemas[ci]);
+        col_types[ci] = col_tds[ci].dtype;
+        if (is_nested(col_types[ci])) any_nested = true;
+    }
+
+    if (any_nested) {
+        ResultTable rt;
+        rt.num_rows = static_cast<int64_t>(nrows);
+        rt.columns.resize(ncols);
+        for (size_t ci = 0; ci < ncols; ++ci) {
+            init_json_result_col(rt.columns[ci], col_order[ci], col_tds[ci]);
+        }
+        std::vector<std::pair<size_t, size_t>> row_spans(ncols);
+        std::vector<uint8_t> row_seen(ncols);
+        std::string lkbuf;
+        for (size_t r = 0; r < nrows; ++r) {
+            std::fill(row_seen.begin(), row_seen.end(), 0);
+            const auto& sp = spans[r];
+            const char* base = files[sp.file_idx].base;
+            for_each_obj_kv(base, sp.start, sp.end, lkbuf, [&](const std::string& key, size_t vs, size_t ve) {
+                auto it = col_idx_by_lower.find(to_lower(key));
+                if (it == col_idx_by_lower.end()) return;
+                size_t ci = it->second;
+                row_spans[ci] = {vs, ve};
+                row_seen[ci] = 1;
+            });
+            for (size_t ci = 0; ci < ncols; ++ci) {
+                if (row_seen[ci]) append_json_val(rt.columns[ci], col_tds[ci], base, row_spans[ci].first, row_spans[ci].second);
+                else append_json_null_val(rt.columns[ci], col_tds[ci]);
+            }
+        }
+        for (size_t ci = 0; ci < ncols; ++ci) finalize_json_col_validity(rt.columns[ci]);
+        return write_result_as_table(rt, dest_dir, table_name);
+    }
 
     // Parallel chunked parsing into per-chunk ResultColumn chunks
     unsigned nthreads = std::thread::hardware_concurrency();
@@ -603,6 +892,12 @@ void write_result_to_json(const ResultTable& rt, const std::string& out_path, bo
                 case WarpType::GERMAN_STRING: {
                     std::string sv = gs_decode(reinterpret_cast<const GermanString*>(col.data.data())[r], col.blob.data());
                     line += json_escape(sv);
+                    break;
+                }
+                case WarpType::LIST:
+                case WarpType::STRUCT:
+                case WarpType::MAP: {
+                    line += format_nested_cell(col, r, true);
                     break;
                 }
             }

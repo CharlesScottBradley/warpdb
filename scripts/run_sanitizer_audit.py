@@ -12,6 +12,7 @@ import argparse
 import http.server
 import json
 import os
+import platform
 import socket
 import socketserver
 import struct
@@ -19,6 +20,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -325,6 +327,290 @@ def run_audit(mode: str) -> Dict[str, Any]:
             _, pg_err = pg_proc.communicate(timeout=15)
             _check_san_output("pgwire_server", pg_err, 0, expect_zero=False)
         checks_passed.append("pgwire_hostile_and_psycopg_tx")
+
+        # Check 6: Nested columnar types (LIST/STRUCT/MAP), Dremel Parquet R/W, UNNEST, ARRAY_AGG, nested JSON
+        nested_pq = tmp / "nested.parquet"
+        nested_pq_out = tmp / "nested_out.parquet"
+        nested_json = tmp / "nested.jsonl"
+        ntbl = pa.table(
+            {
+                "id": pa.array([1, 2, 3], type=pa.int64()),
+                "nums": pa.array([[10, 20], [], [30, None, 40]], type=pa.list_(pa.int64())),
+                "info": pa.array(
+                    [{"a": 100, "b": "short"}, {"a": 200, "b": "long_nested_string_val"}, None],
+                    type=pa.struct([("a", pa.int64()), ("b", pa.string())]),
+                ),
+                "kv": pa.array(
+                    [[("k1", 1), ("k2", 2)], [], [("long_map_key_val", 9)]],
+                    type=pa.map_(pa.string(), pa.int64()),
+                ),
+            }
+        )
+        pq.write_table(ntbl, nested_pq)
+        nested_json.write_text(
+            '{"id":1,"user":{"name":"alice","age":30},"tags":["a","b"]}\n'
+            '{"id":2,"user":{"name":"bob_long_name_value","age":40},"tags":["c"]}\n',
+            encoding="utf-8",
+        )
+        sql_nested_1 = (
+            f"CREATE TABLE nt AS SELECT * FROM read_parquet('{nested_pq}');"
+            "SELECT id, info.a, info.b, kv['k1'] FROM nt ORDER BY id;"
+        )
+        _, out_n1, _ = _run_cli(bin_path, ["--db", str(db_dir), "--format", "csv", "-c", sql_nested_1], env, "nested_struct_map")
+        assert "1,100,short,1" in out_n1, f"Unexpected nested output: {out_n1!r}"
+        sql_nested_2 = (
+            "SELECT id, UNNEST(nums) AS x FROM nt ORDER BY id, x NULLS LAST;"
+            "SELECT id, ARRAY_AGG(x) FROM (SELECT id, UNNEST(nums) AS x FROM nt) sub GROUP BY id ORDER BY id;"
+            f"COPY (SELECT id, nums, info, kv FROM nt) TO '{nested_pq_out}' (FORMAT PARQUET);"
+            f"SELECT id, info.a FROM read_parquet('{nested_pq_out}') ORDER BY id;"
+        )
+        _, out_n2, _ = _run_cli(bin_path, ["--db", str(db_dir), "--format", "csv", "-c", sql_nested_2], env, "nested_unnest_parquet_rt")
+        assert "1,100" in out_n2 and "2,200" in out_n2, f"Unexpected nested roundtrip output: {out_n2!r}"
+        _, out_n3, _ = _run_cli(
+            bin_path,
+            ["--db", str(db_dir), "--format", "csv", "-c", f"SELECT id, user.name, user.age FROM read_json('{nested_json}') ORDER BY id;"],
+            env,
+            "nested_json",
+        )
+        assert "alice,30" in out_n3, f"Unexpected nested JSON output: {out_n3!r}"
+        checks_passed.append("nested_types_dremel_json")
+
+        # Check 7: Delta Lake (_delta_log time travel) + Apache Iceberg v2 (Avro OCF deflate manifests)
+        def _avro_zz(v: int) -> bytes:
+            u = (v << 1) ^ (v >> 63)
+            out = bytearray()
+            while u >= 0x80:
+                out.append((u & 0x7F) | 0x80)
+                u >>= 7
+            out.append(u)
+            return bytes(out)
+
+        def _avro_b(b: bytes) -> bytes:
+            return _avro_zz(len(b)) + b
+
+        def _write_avro(p: Path, schema_d: dict, payload: bytes, cnt: int) -> None:
+            sync = b"WARPDB_SAN_SYNC!"
+            hdr = bytearray(b"Obj\x01")
+            meta = {b"avro.schema": json.dumps(schema_d).encode("utf-8"), b"avro.codec": b"deflate"}
+            hdr += _avro_zz(len(meta))
+            for k, v in meta.items():
+                hdr += _avro_b(k) + _avro_b(v)
+            hdr += _avro_zz(0) + sync
+            comp = zlib.compressobj(level=6, wbits=-zlib.MAX_WBITS)
+            blk = comp.compress(payload) + comp.flush()
+            hdr += _avro_zz(cnt) + _avro_zz(len(blk)) + blk + sync
+            p.write_bytes(bytes(hdr))
+
+        dt_root = tmp / "san_delta"
+        (dt_root / "_delta_log").mkdir(parents=True)
+        dt_p0 = dt_root / "part0.parquet"
+        dt_p1 = dt_root / "part1.parquet"
+        pq.write_table(pa.table({"id": pa.array([1, 2], type=pa.int64()), "v": pa.array([10.0, 20.0], type=pa.float64())}), dt_p0)
+        pq.write_table(pa.table({"id": pa.array([3], type=pa.int64()), "v": pa.array([30.0], type=pa.float64())}), dt_p1)
+        (dt_root / "_delta_log" / "00000000000000000000.json").write_text(
+            json.dumps({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}) + "\n"
+            + json.dumps({"metaData": {"id": "san", "format": {"provider": "parquet"}, "schemaString": "{\"type\":\"struct\",\"fields\":[]}", "partitionColumns": []}}) + "\n"
+            + json.dumps({"add": {"path": "part0.parquet", "partitionValues": {}, "size": dt_p0.stat().st_size, "modificationTime": 1, "dataChange": True}}) + "\n",
+            encoding="utf-8",
+        )
+        (dt_root / "_delta_log" / "00000000000000000001.json").write_text(
+            json.dumps({"add": {"path": "part1.parquet", "partitionValues": {}, "size": dt_p1.stat().st_size, "modificationTime": 2, "dataChange": True}}) + "\n",
+            encoding="utf-8",
+        )
+
+        ice_root = tmp / "san_iceberg"
+        (ice_root / "metadata").mkdir(parents=True)
+        (ice_root / "data").mkdir(parents=True)
+        ice_dp = ice_root / "data" / "f0.parquet"
+        pq.write_table(pa.table({"id": pa.array([7, 8], type=pa.int64()), "v": pa.array([70.5, 80.5], type=pa.float64())}), ice_dp)
+        m_schema = {
+            "type": "record",
+            "name": "manifest_entry",
+            "fields": [
+                {"name": "status", "type": "int"},
+                {
+                    "name": "data_file",
+                    "type": {
+                        "type": "record",
+                        "name": "r2",
+                        "fields": [
+                            {"name": "content", "type": "int"},
+                            {"name": "file_path", "type": "string"},
+                            {"name": "file_format", "type": "string"},
+                            {"name": "record_count", "type": "long"},
+                            {"name": "file_size_in_bytes", "type": "long"},
+                        ],
+                    },
+                },
+            ],
+        }
+        m_path = ice_root / "metadata" / "m0.avro"
+        m_payload = (
+            _avro_zz(1)
+            + _avro_zz(0)
+            + _avro_b(str(ice_dp).encode("utf-8"))
+            + _avro_b(b"PARQUET")
+            + _avro_zz(2)
+            + _avro_zz(ice_dp.stat().st_size)
+        )
+        _write_avro(m_path, m_schema, m_payload, 1)
+        ml_schema = {
+            "type": "record",
+            "name": "manifest_file",
+            "fields": [
+                {"name": "manifest_path", "type": "string"},
+                {"name": "manifest_length", "type": "long"},
+                {"name": "partition_spec_id", "type": "int"},
+                {"name": "content", "type": "int"},
+                {"name": "added_files_count", "type": "int"},
+                {"name": "existing_files_count", "type": "int"},
+            ],
+        }
+        ml_path = ice_root / "metadata" / "ml0.avro"
+        ml_payload = (
+            _avro_b(str(m_path).encode("utf-8"))
+            + _avro_zz(m_path.stat().st_size)
+            + _avro_zz(0)
+            + _avro_zz(0)
+            + _avro_zz(1)
+            + _avro_zz(0)
+        )
+        _write_avro(ml_path, ml_schema, ml_payload, 1)
+        (ice_root / "metadata" / "v1.metadata.json").write_text(
+            json.dumps(
+                {
+                    "format-version": 2,
+                    "table-uuid": "00000000-0000-0000-0000-000000000002",
+                    "location": str(ice_root),
+                    "current-snapshot-id": 101,
+                    "schemas": [
+                        {
+                            "schema-id": 0,
+                            "type": "struct",
+                            "fields": [
+                                {"id": 1, "name": "id", "required": False, "type": "long"},
+                                {"id": 2, "name": "v", "required": False, "type": "double"},
+                            ],
+                        }
+                    ],
+                    "current-schema-id": 0,
+                    "snapshots": [{"snapshot-id": 101, "manifest-list": str(ml_path)}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (ice_root / "metadata" / "version-hint.text").write_text("1\n", encoding="utf-8")
+
+        _, out_l1, _ = _run_cli(bin_path, ["--db", str(db_dir), "--format", "csv", "-c", f"SELECT COUNT(*), SUM(v) FROM delta_scan('{dt_root}');"], env, "lakehouse_delta_latest")
+        _, out_l2, _ = _run_cli(bin_path, ["--db", str(db_dir), "--format", "csv", "-c", f"SELECT COUNT(*), SUM(v) FROM delta_scan('{dt_root}') VERSION AS OF 0;"], env, "lakehouse_delta_v0")
+        _, out_l3, _ = _run_cli(bin_path, ["--db", str(db_dir), "--format", "csv", "-c", f"SELECT COUNT(*), SUM(v) FROM iceberg_scan('{ice_root}') SNAPSHOT AS OF 101;"], env, "lakehouse_iceberg_avro")
+        assert "3,60" in out_l1 and "2,30" in out_l2 and "2,151" in out_l3, f"Unexpected lakehouse outputs: {out_l1!r} / {out_l2!r} / {out_l3!r}"
+        checks_passed.append("lakehouse_delta_iceberg_avro")
+
+        # Check 8: Standard C ADBC 1.1.0 driver (`libwarpdb_adbc_{mode}`) under sanitizer
+        lib_ext = "dylib" if platform.system() == "Darwin" else "so"
+        adbc_lib = REPO_ROOT / "build" / f"libwarpdb_adbc_{mode}.{lib_ext}"
+        if adbc_lib.is_file():
+            cxx = os.environ.get("WARPDB_SAN_CXX") or ("clang++" if platform.system() == "Darwin" else "g++")
+            adbc_src = tmp / "adbc_san_smoke.cpp"
+            adbc_bin = tmp / "adbc_san_smoke"
+            adbc_src.write_text(
+                """#include <cassert>
+#include <cstring>
+#include <cstdio>
+#include "warpdb/adbc.h"
+
+extern "C" AdbcStatusCode WarpdbAdbcDriverInit(int version, void* raw_driver, struct AdbcError* error);
+
+static void drain_stream(struct ArrowArrayStream* st) {
+    struct ArrowSchema sc{};
+    assert(st->get_schema(st, &sc) == 0);
+    if (sc.release) sc.release(&sc);
+    while (true) {
+        struct ArrowArray ar{};
+        assert(st->get_next(st, &ar) == 0);
+        if (!ar.release) break;
+        ar.release(&ar);
+    }
+    if (st->release) st->release(st);
+}
+
+int main() {
+    struct AdbcDriver drv{};
+    struct AdbcError err{};
+    assert(WarpdbAdbcDriverInit(ADBC_VERSION_1_1_0, &drv, &err) == ADBC_STATUS_OK);
+
+    struct AdbcDatabase db{};
+    assert(drv.DatabaseNew(&db, &err) == ADBC_STATUS_OK);
+    assert(drv.DatabaseInit(&db, &err) == ADBC_STATUS_OK);
+
+    struct AdbcConnection conn{};
+    assert(drv.ConnectionNew(&conn, &err) == ADBC_STATUS_OK);
+    assert(drv.ConnectionInit(&conn, &db, &err) == ADBC_STATUS_OK);
+
+    struct ArrowArrayStream info_s{};
+    assert(drv.ConnectionGetInfo(&conn, nullptr, 0, &info_s, &err) == ADBC_STATUS_OK);
+    drain_stream(&info_s);
+
+    struct ArrowArrayStream tt_s{};
+    assert(drv.ConnectionGetTableTypes(&conn, &tt_s, &err) == ADBC_STATUS_OK);
+    drain_stream(&tt_s);
+
+    struct AdbcStatement stmt{};
+    assert(drv.StatementNew(&conn, &stmt, &err) == ADBC_STATUS_OK);
+    assert(drv.StatementSetSqlQuery(&stmt, "CREATE TABLE t_adbc (id BIGINT, v DOUBLE, s VARCHAR)", &err) == ADBC_STATUS_OK);
+    int64_t rows_aff = -1;
+    assert(drv.StatementExecuteQuery(&stmt, nullptr, &rows_aff, &err) == ADBC_STATUS_OK);
+
+    assert(drv.StatementSetSqlQuery(&stmt, "INSERT INTO t_adbc VALUES (1, 12.5, 'alpha'), (2, 27.5, 'long_adbc_string_val')", &err) == ADBC_STATUS_OK);
+    assert(drv.StatementExecuteQuery(&stmt, nullptr, &rows_aff, &err) == ADBC_STATUS_OK);
+
+    assert(drv.StatementSetSqlQuery(&stmt, "SELECT id, v, s FROM t_adbc ORDER BY id", &err) == ADBC_STATUS_OK);
+    assert(drv.StatementPrepare(&stmt, &err) == ADBC_STATUS_OK);
+    struct ArrowArrayStream q_s{};
+    assert(drv.StatementExecuteQuery(&stmt, &q_s, &rows_aff, &err) == ADBC_STATUS_OK);
+    drain_stream(&q_s);
+
+    struct ArrowArrayStream obj_s{};
+    assert(drv.ConnectionGetObjects(&conn, ADBC_OBJECT_DEPTH_ALL, nullptr, nullptr, nullptr, nullptr, nullptr, &obj_s, &err) == ADBC_STATUS_OK);
+    drain_stream(&obj_s);
+
+    assert(drv.StatementRelease(&stmt, &err) == ADBC_STATUS_OK);
+    assert(drv.ConnectionRelease(&conn, &err) == ADBC_STATUS_OK);
+    assert(drv.DatabaseRelease(&db, &err) == ADBC_STATUS_OK);
+    if (drv.release) assert(drv.release(&drv, &err) == ADBC_STATUS_OK);
+    if (err.release) err.release(&err);
+    std::puts("ADBC_SAN_OK");
+    return 0;
+}
+""",
+                encoding="utf-8",
+            )
+            san_flags = (
+                ["-fsanitize=address,undefined"]
+                if mode == "asan"
+                else ["-fsanitize=undefined", "-fno-sanitize-recover=all"]
+            )
+            cmd = [
+                cxx,
+                "-std=c++23",
+                "-O1",
+                "-g",
+                "-fno-omit-frame-pointer",
+                *san_flags,
+                f"-I{REPO_ROOT / 'cpp' / 'include'}",
+                str(adbc_src),
+                str(adbc_lib),
+                f"-Wl,-rpath,{REPO_ROOT / 'build'}",
+                "-o",
+                str(adbc_bin),
+                "-pthread",
+            ]
+            subprocess.run(cmd, check=True, capture_output=True, text=True)
+            proc_adbc = subprocess.run([str(adbc_bin)], capture_output=True, text=True, env=env, timeout=60)
+            _check_san_output("adbc_driver_sanitizer", proc_adbc.stderr, proc_adbc.returncode, expect_zero=True)
+            assert "ADBC_SAN_OK" in proc_adbc.stdout, proc_adbc.stdout
+            checks_passed.append("adbc_driver_sanitizer")
 
     return {
         "mode": mode,

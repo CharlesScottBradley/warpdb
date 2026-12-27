@@ -52,6 +52,10 @@ double cv_as_double(const ConstVal& v) {
         case WarpType::GERMAN_STRING:
         case WarpType::DICT_STRING:
             return std::stod(v.sval);
+        case WarpType::LIST:
+        case WarpType::STRUCT:
+        case WarpType::MAP:
+            return 0.0;
     }
     return 0.0;
 }
@@ -77,6 +81,10 @@ int64_t cv_as_int64(const ConstVal& v) {
         case WarpType::GERMAN_STRING:
         case WarpType::DICT_STRING:
             return std::stoll(v.sval);
+        case WarpType::LIST:
+        case WarpType::STRUCT:
+        case WarpType::MAP:
+            return 0;
     }
     return 0;
 }
@@ -109,6 +117,10 @@ std::string cv_as_string(const ConstVal& v) {
             return format_decimal_i128(static_cast<__int128>(v.ival), v.dec_scale);
         case WarpType::DECIMAL128:
             return format_decimal_i128(v.i128val, v.dec_scale);
+        case WarpType::LIST:
+        case WarpType::STRUCT:
+        case WarpType::MAP:
+            return "";
     }
     return "";
 }
@@ -523,6 +535,10 @@ ResultColumn const_val_to_column(const std::string& name, const ConstVal& cv) {
             rc.data.assign(reinterpret_cast<const uint8_t*>(&gs), reinterpret_cast<const uint8_t*>(&gs) + sizeof(GermanString));
             break;
         }
+        case WarpType::LIST:
+        case WarpType::STRUCT:
+        case WarpType::MAP:
+            break;
     }
     return rc;
 }
@@ -545,6 +561,7 @@ bool slice_disk_column(
     int64_t count,
     const std::string& out_name,
     ResultColumn& rc) {
+    if (is_nested(cm.dtype)) return false;
     rc = ResultColumn{};
     rc.name = out_name;
     rc.dtype = cm.dtype;
@@ -806,6 +823,7 @@ bool slice_shm_column(
     int64_t count,
     const std::string& out_name,
     ResultColumn& rc) {
+    if (is_nested(cm.dtype)) return false;
     if (shm_len < 16) return false;
     const auto* hdr = reinterpret_cast<const uint64_t*>(shm_base);
     if (hdr[0] != kWarpShmMagicFast) return false;
@@ -870,7 +888,7 @@ std::optional<ExecResult> Session::try_execute_fastpath(
     if (opts.emit_facts) return std::nullopt;
     if (!stmt.joins.empty() || !stmt.group_by.empty() || !stmt.grouping_sets.empty() ||
         stmt.group_by_all || stmt.order_by_all || stmt.having_expr || stmt.qualify_expr ||
-        !stmt.order_by.empty() || stmt.distinct || stmt.from.subquery) {
+        !stmt.order_by.empty() || stmt.distinct || stmt.from.subquery || stmt.from.unnest_expr != nullptr) {
         return std::nullopt;
     }
 

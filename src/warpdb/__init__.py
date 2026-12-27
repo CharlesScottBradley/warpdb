@@ -29,7 +29,7 @@ from .dbapi import (
     paramstyle,
     threadsafety,
 )
-from .native import native_cli_path, native_lib_path
+from .native import native_adbc_lib_path, native_cli_path, native_lib_path
 from .relation import WarpRelation
 from .runtime import (
     Connection,
@@ -51,7 +51,7 @@ from .runtime import (
 from .storage import ROW_GROUP_SIZE, TableHandle, ingest_object, open_table, write_arrow_table, write_numpy_columns
 from .types import ColumnMeta, WarpType
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 __all__ = [
     "BINARY",
@@ -98,6 +98,7 @@ __all__ = [
     "from_json",
     "from_parquet",
     "ingest_object",
+    "native_adbc_lib_path",
     "native_cli_path",
     "native_lib_path",
     "open_table",

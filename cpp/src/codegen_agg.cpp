@@ -3,7 +3,7 @@
 namespace warpdb::codegen_detail {
 
 bool Codegen::can_use_fast_4way_global_agg() const {
-    if (!p_.probe_table->tombstone_file.empty()) return false;
+    if (!p_.probe_table->tombstone_file.empty() || p_.has_unnest || uses_nested_) return false;
     if (!p_.is_aggregate || !p_.group_keys.empty() || !p_.joins.empty() || p_.has_windows || p_.aggregates.empty()) return false;
     for (const auto& a : p_.aggregates) {
         if (a.filter != nullptr) return false;
@@ -123,7 +123,7 @@ void Codegen::emit_agg_structs() {
 
     bool has_fin = false;
     for (const auto& a : p_.aggregates) {
-        if (a.func == "COUNT_DISTINCT" || a.func == "STRING_AGG" || a.func == "QUANTILE") has_fin = true;
+        if (a.func == "COUNT_DISTINCT" || a.func == "STRING_AGG" || a.func == "QUANTILE" || a.func == "ARRAY_AGG") has_fin = true;
     }
 
     out_ << "struct AggState {\n";
@@ -177,6 +177,8 @@ void Codegen::emit_agg_structs() {
             }
         } else if (a.func == "STRING_AGG") {
             out_ << "    std::vector<GSView> a" << ai << "_parts;\n    GSView a" << ai << "_sep{};\n    GSView a" << ai << "{};\n    int32_t a" << ai << "_has = 0;\n";
+        } else if (a.func == "ARRAY_AGG") {
+            out_ << "    std::vector<WarpNested> a" << ai << "_items;\n    WarpNested a" << ai << "{};\n    int32_t a" << ai << "_has = 0;\n";
         } else if (a.func == "STDDEV_SAMP" || a.func == "STDDEV_POP" || a.func == "VAR_SAMP" || a.func == "VAR_POP") {
             out_ << "    int64_t a" << ai << "_cnt = 0;\n    double a" << ai << "_mean = 0.0;\n    double a" << ai << "_m2 = 0.0;\n";
         } else if (a.func == "QUANTILE") {
@@ -237,6 +239,8 @@ void Codegen::emit_agg_structs() {
             }
         } else if (a.func == "STRING_AGG") {
             out_ << "        if (!o.a" << id << "_parts.empty()) { a" << id << "_parts.insert(a" << id << "_parts.end(), o.a" << id << "_parts.begin(), o.a" << id << "_parts.end()); if (!a" << id << "_has) a" << id << "_sep = o.a" << id << "_sep; a" << id << "_has = 1; }\n";
+        } else if (a.func == "ARRAY_AGG") {
+            out_ << "        if (o.a" << id << "_has) { a" << id << "_items.insert(a" << id << "_items.end(), o.a" << id << "_items.begin(), o.a" << id << "_items.end()); a" << id << "_has = 1; }\n";
         } else if (a.func == "STDDEV_SAMP" || a.func == "STDDEV_POP" || a.func == "VAR_SAMP" || a.func == "VAR_POP") {
             out_ << "        if (o.a" << id << "_cnt > 0) {\n"
                  << "            if (a" << id << "_cnt == 0) { a" << id << "_cnt = o.a" << id << "_cnt; a" << id << "_mean = o.a" << id << "_mean; a" << id << "_m2 = o.a" << id << "_m2; }\n"
@@ -297,6 +301,8 @@ void Codegen::emit_agg_structs() {
                      << "            a" << ai << " = gs_make_owned(buf.data(), static_cast<uint32_t>(buf.size()));\n"
                      << "            a" << ai << "_has = 1;\n"
                      << "        }\n";
+            } else if (a.func == "ARRAY_AGG") {
+                out_ << "        if (a" << ai << "_has) { a" << ai << ".tag = 5; a" << ai << ".elems = a" << ai << "_items; }\n";
             } else if (a.func == "QUANTILE") {
                 out_ << "        auto& qv" << ai << " = a" << ai << "_vals;\n"
                      << "        if (!qv" << ai << ".empty()) {\n"
@@ -525,6 +531,20 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
                 }
                 if (agg_has_own_cnt(ai)) stmts.push_back(cur_ind + target_var + ".a" + aid + "_cnt += 1;");
             }
+            if (a.filter) stmts.push_back(ind + "}");
+            continue;
+        }
+        if (a.func == "ARRAY_AGG") {
+            std::vector<std::string> sub;
+            auto [av, aok] = emit_expr(a.arg, sub, "i", "st", "gk", "wr", use_row_cse);
+            for (const auto& s : sub) stmts.push_back(cur_ind + s);
+            std::string dref;
+            if (a.arg->dtype == WarpType::DICT_STRING) {
+                std::string dk = std::to_string(a.arg->table_slot) + "." + std::to_string(a.arg->col_index);
+                auto dit = col_dict_table_id_.find(dk);
+                if (dit != col_dict_table_id_.end()) dref = "kColDictStr_" + std::to_string(dit->second);
+            }
+            stmts.push_back(cur_ind + target_var + ".a" + aid + "_items.push_back(" + emit_wrap_to_wn(av, aok, a.arg->dtype, dref) + "); " + target_var + ".a" + aid + "_has = 1;");
             if (a.filter) stmts.push_back(ind + "}");
             continue;
         }
@@ -829,7 +849,7 @@ void Codegen::emit_general_global_agg() {
     bool any_morsel_i64 = false;
     for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
         const auto& a = p_.aggregates[ai];
-        if (a.func == "COUNT_DISTINCT" || a.func == "STRING_AGG" || a.func == "QUANTILE") has_cd = true;
+        if (a.func == "COUNT_DISTINCT" || a.func == "STRING_AGG" || a.func == "QUANTILE" || a.func == "ARRAY_AGG") has_cd = true;
         if ((a.func == "SUM" || a.func == "AVG") && agg_has_own_sum(ai) && is_scaled_morsel_i64_agg(ai)) {
             any_morsel_i64 = true;
         }
@@ -1047,8 +1067,8 @@ void Codegen::emit_dense_array_group_agg() {
         if (!is_branchless_safe(std::get<1>(p_.group_keys[k]))) all_keys_bl = false;
     }
     for (const auto& a : p_.aggregates) {
-        if (a.func == "COUNT_DISTINCT") has_cd = true;
-        if (a.func == "CPP_UDAF" || a.filter != nullptr) all_agg_bl = false;
+        if (a.func == "COUNT_DISTINCT" || a.func == "STRING_AGG" || a.func == "QUANTILE" || a.func == "ARRAY_AGG") has_cd = true;
+        if (a.func == "CPP_UDAF" || a.func == "ARRAY_AGG" || a.filter != nullptr) all_agg_bl = false;
         if (a.arg && !is_branchless_safe(a.arg)) all_agg_bl = false;
     }
     auto count_and_d = [](auto&& self, const ExprIRPtr& e) -> int {
@@ -1383,6 +1403,7 @@ void Codegen::emit_dense_array_group_agg() {
              << "            uint8_t any = 0; AggState st{};\n"
              << "            for (unsigned t = 0; t < nthreads; ++t) if (d_seen[t][s]) { st.merge(d_aggs[t][s]); any = 1; }\n"
              << "            if (!any) continue;\n";
+        if (has_cd) out_ << "            st.finalize();\n";
         emit_unpack_gk("            ");
         emit_group_entry_to_row("            ", dense_topk);
         out_ << "        }\n    };\n"
@@ -1396,6 +1417,7 @@ void Codegen::emit_dense_array_group_agg() {
              << "        uint8_t any = 0; AggState st{};\n"
              << "        for (unsigned t = 0; t < nthreads; ++t) if (d_seen[t][s]) { st.merge(d_aggs[t][s]); any = 1; }\n"
              << "        if (!any) continue;\n";
+        if (has_cd) out_ << "        st.finalize();\n";
         emit_unpack_gk("        ");
         emit_group_entry_to_row("        ");
         out_ << "    }\n";
@@ -1421,7 +1443,7 @@ void Codegen::emit_group_key_extract(std::vector<std::string>& stmts) {
 void Codegen::emit_thread_local_group_agg() {
     bool has_cd = false;
     for (const auto& a : p_.aggregates) {
-        if (a.func == "COUNT_DISTINCT" || a.func == "STRING_AGG" || a.func == "QUANTILE") has_cd = true;
+        if (a.func == "COUNT_DISTINCT" || a.func == "STRING_AGG" || a.func == "QUANTILE" || a.func == "ARRAY_AGG") has_cd = true;
     }
     int64_t init_cap = std::max<int64_t>(256, std::min<int64_t>(32768, p_.est_groups * 2));
     out_ << "    std::vector<FlatGroupMap> maps; maps.reserve(nthreads);\n"

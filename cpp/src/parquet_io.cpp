@@ -544,6 +544,8 @@ struct PqSchemaElem {
     bool logical_is_time = false;
     bool logical_is_timestamp = false;
     bool logical_is_utc = false;
+    bool logical_is_list = false;
+    bool logical_is_map = false;
 };
 
 struct PqStats {
@@ -593,6 +595,8 @@ PqSchemaElem parse_schema_elem(ThriftReader& tr) {
             int16_t llast = 0, lfid = 0; uint8_t lft = 0;
             while (tr.read_field_header(llast, lfid, lft)) {
                 if (lfid == 1) { se.logical_is_string = true; tr.skip(lft); }
+                else if (lfid == 2) { se.logical_is_map = true; tr.skip(lft); }
+                else if (lfid == 3) { se.logical_is_list = true; tr.skip(lft); }
                 else if (lfid == 6) { se.logical_is_date = true; tr.skip(lft); }
                 else if (lfid == 5 && lft == T_STRUCT) {
                     se.logical_is_decimal = true;
@@ -1065,13 +1069,143 @@ void append_pod(std::vector<uint8_t>& data, T v) {
     data.insert(data.end(), p, p + sizeof(T));
 }
 
+struct PqNode {
+    PqSchemaElem elem;
+    int32_t leaf_idx = -1;
+    int32_t max_def = 0;
+    int32_t max_rep = 0;
+    std::vector<PqNode> children;
+};
+
+uint8_t pq_bits_needed(int32_t max_val) {
+    if (max_val <= 0) return 0;
+    uint8_t bw = 0;
+    while ((1 << bw) <= max_val) ++bw;
+    return bw;
+}
+
+PqNode build_pq_tree_rec(const std::vector<PqSchemaElem>& schema, size_t& idx, int32_t p_def, int32_t p_rep, int32_t& next_leaf, bool is_root) {
+    PqNode n;
+    n.elem = schema[idx++];
+    if (is_root) {
+        n.max_def = 0;
+        n.max_rep = 0;
+    } else {
+        n.max_def = p_def + ((n.elem.repetition == 1 || n.elem.repetition == 2) ? 1 : 0);
+        n.max_rep = p_rep + ((n.elem.repetition == 2) ? 1 : 0);
+    }
+    if (n.elem.num_children == 0 && n.elem.phys_type >= 0 && !is_root) {
+        n.leaf_idx = next_leaf++;
+    } else {
+        n.children.reserve(static_cast<size_t>(std::max<int32_t>(0, n.elem.num_children)));
+        for (int32_t k = 0; k < n.elem.num_children && idx < schema.size(); ++k) {
+            n.children.push_back(build_pq_tree_rec(schema, idx, n.max_def, n.max_rep, next_leaf, false));
+        }
+    }
+    return n;
+}
+
+bool pq_is_list_node(const PqNode& n, bool is_list_elem, const PqNode*& rep_group, const PqNode*& elem_node, bool& bare_repeated) {
+    bare_repeated = false;
+    bool annotated_list = (n.elem.converted_type == 3 || n.elem.logical_is_list);
+    if (annotated_list && n.children.size() == 1 && n.children[0].elem.repetition == 2) {
+        const PqNode& c0 = n.children[0];
+        bool is_3level = (c0.leaf_idx < 0 && c0.children.size() == 1 &&
+                          c0.elem.converted_type < 0 && !c0.elem.logical_is_list && !c0.elem.logical_is_map &&
+                          (c0.elem.name == "list" || c0.elem.name == "bag" ||
+                           c0.children[0].elem.name == "element" || c0.children[0].elem.name == "item"));
+        rep_group = &c0;
+        elem_node = is_3level ? &c0.children[0] : &c0;
+        return true;
+    }
+    if (!is_list_elem && n.elem.repetition == 2 && n.elem.converted_type != 1 && n.elem.converted_type != 2 && !n.elem.logical_is_map) {
+        bare_repeated = true;
+        rep_group = &n;
+        elem_node = &n;
+        return true;
+    }
+    return false;
+}
+
+bool pq_is_map_node(const PqNode& n, const PqNode*& kv_group, const PqNode*& key_node, const PqNode*& val_node) {
+    bool annotated_map = (n.elem.converted_type == 1 || n.elem.converted_type == 2 || n.elem.logical_is_map);
+    if (annotated_map && n.children.size() == 1 && n.children[0].elem.repetition == 2 && n.children[0].children.size() == 2) {
+        kv_group = &n.children[0];
+        key_node = &kv_group->children[0];
+        val_node = &kv_group->children[1];
+        return true;
+    }
+    return false;
+}
+
+TypeDesc pq_node_to_typedesc(const PqNode& n, bool is_list_elem = false) {
+    const PqNode* rg = nullptr;
+    const PqNode* el = nullptr;
+    bool bare = false;
+    if (pq_is_list_node(n, is_list_elem, rg, el, bare)) {
+        return TypeDesc::list_of(pq_node_to_typedesc(*el, true));
+    }
+    const PqNode* kv = nullptr;
+    const PqNode* kn = nullptr;
+    const PqNode* vn = nullptr;
+    if (pq_is_map_node(n, kv, kn, vn)) {
+        return TypeDesc::map_of(pq_node_to_typedesc(*kn, false), pq_node_to_typedesc(*vn, false));
+    }
+    if (n.leaf_idx < 0 && !n.children.empty()) {
+        std::vector<TypeDesc> ftds;
+        ftds.reserve(n.children.size());
+        for (const auto& ch : n.children) {
+            TypeDesc ftd = pq_node_to_typedesc(ch, false);
+            ftd.field_name = ch.elem.name;
+            ftds.push_back(std::move(ftd));
+        }
+        return TypeDesc::struct_of(std::move(ftds));
+    }
+    WarpType wt = map_parquet_to_warp(n.elem);
+    int32_t dp = is_decimal(wt) ? (n.elem.precision > 0 ? n.elem.precision : (wt == WarpType::DECIMAL128 ? 38 : 18)) : 0;
+    int32_t ds = is_decimal(wt) ? n.elem.scale : 0;
+    return TypeDesc::scalar(wt, dp, ds);
+}
+
+void collect_pq_leaves(const PqNode& n, std::vector<const PqNode*>& out) {
+    if (n.leaf_idx >= 0) {
+        out.push_back(&n);
+        return;
+    }
+    for (const auto& ch : n.children) collect_pq_leaves(ch, out);
+}
+
 struct MappedParquet {
     const uint8_t* base = nullptr;
     size_t fbytes = 0;
-    bool is_remote = false;
     RemoteRangeReader remote;
     PqFileMeta fm;
     std::vector<PqSchemaElem> leaves;
+    PqNode root;
+    bool is_remote = false;
+    bool has_nested_top = false;
+
+    void build_schema_tree() {
+        leaves.clear();
+        for (size_t i = 1; i < fm.schema.size(); ++i) {
+            if (fm.schema[i].num_children == 0 && fm.schema[i].phys_type >= 0) {
+                leaves.push_back(fm.schema[i]);
+            }
+        }
+        root = PqNode{};
+        has_nested_top = false;
+        if (!fm.schema.empty()) {
+            size_t idx = 0;
+            int32_t next_leaf = 0;
+            root = build_pq_tree_rec(fm.schema, idx, 0, 0, next_leaf, true);
+            for (const auto& ch : root.children) {
+                if (ch.leaf_idx < 0 || ch.elem.repetition == 2) {
+                    has_nested_top = true;
+                    break;
+                }
+            }
+        }
+    }
 
     void open_file(const std::string& path, const HttpSessionContext* http_ctx = nullptr) {
         close();
@@ -1111,12 +1245,7 @@ struct MappedParquet {
                 fbuf.insert(fbuf.end(), tail.begin(), tail.end() - 8);
                 fm = parse_file_meta(fbuf.data(), footer_len);
             }
-            leaves.clear();
-            for (size_t i = 1; i < fm.schema.size(); ++i) {
-                if (fm.schema[i].num_children == 0 && fm.schema[i].phys_type >= 0) {
-                    leaves.push_back(fm.schema[i]);
-                }
-            }
+            build_schema_tree();
             return;
         }
 
@@ -1141,12 +1270,7 @@ struct MappedParquet {
             throw std::runtime_error("Corrupt Parquet footer length: " + path);
         }
         fm = parse_file_meta(base + fbytes - 8 - footer_len, footer_len);
-        leaves.clear();
-        for (size_t i = 1; i < fm.schema.size(); ++i) {
-            if (fm.schema[i].num_children == 0 && fm.schema[i].phys_type >= 0) {
-                leaves.push_back(fm.schema[i]);
-            }
-        }
+        build_schema_tree();
     }
 
     void close() {
@@ -1410,6 +1534,846 @@ void decode_parquet_col_rg(
     }
 }
 
+struct PqLeafStream {
+    std::vector<uint32_t> reps;
+    std::vector<uint32_t> defs;
+    std::vector<int32_t> val_idx;
+    ResultColumn vals;
+    int32_t max_def = 0;
+    int32_t max_rep = 0;
+};
+
+void decode_parquet_leaf_dremel(
+    MappedParquet& mp,
+    const PqRowGroup& rg,
+    size_t ci,
+    const PqSchemaElem& se,
+    int32_t max_def,
+    int32_t max_rep,
+    WarpType wt,
+    PqLeafStream& out,
+    std::vector<uint8_t>& page_buf,
+    std::vector<uint32_t>& dict_idxs) {
+    out = PqLeafStream{};
+    out.max_def = max_def;
+    out.max_rep = max_rep;
+    out.vals.dtype = wt;
+    if (ci >= rg.cols.size()) return;
+    const PqColMeta& cm = rg.cols[ci];
+    int64_t start_off = (cm.dict_page_offset >= 0 && cm.dict_page_offset < cm.data_page_offset)
+                            ? cm.dict_page_offset
+                            : cm.data_page_offset;
+    int64_t end_off = start_off + cm.total_compressed_size;
+    if (end_off > static_cast<int64_t>(mp.fbytes)) end_off = static_cast<int64_t>(mp.fbytes);
+    if (end_off <= start_off) return;
+
+    std::vector<uint8_t> remote_chunk;
+    const uint8_t* chunk_ptr = mp.base;
+    size_t chunk_len = mp.fbytes;
+    size_t cur_off = static_cast<size_t>(start_off);
+    size_t limit_off = static_cast<size_t>(end_off);
+    if (mp.is_remote) {
+        size_t req_len = static_cast<size_t>(end_off - start_off);
+        mp.remote.read_range(static_cast<uint64_t>(start_off), req_len, remote_chunk);
+        chunk_ptr = remote_chunk.data();
+        chunk_len = remote_chunk.size();
+        cur_off = 0;
+        limit_off = chunk_len;
+    }
+
+    DictValues dict;
+    int64_t vals_read = 0;
+    int32_t next_v = 0;
+    std::vector<uint32_t> p_reps, p_defs;
+    uint8_t rep_bw = pq_bits_needed(max_rep);
+    uint8_t def_bw = pq_bits_needed(max_def);
+
+    while (vals_read < cm.num_values && cur_off < limit_off) {
+        ThriftReader htr{chunk_ptr, chunk_len, cur_off};
+        PqPageHeader ph = parse_page_header(htr);
+        size_t body_off = htr.pos;
+        cur_off = body_off + static_cast<size_t>(ph.comp_size);
+
+        if (ph.type == 2) {
+            decompress_page(cm.codec, chunk_ptr + body_off, static_cast<size_t>(ph.comp_size),
+                            static_cast<size_t>(ph.uncomp_size), page_buf);
+            decode_dict_page(se, wt, page_buf.data(), page_buf.size(), ph.num_values, dict);
+            continue;
+        }
+        if (ph.type != 0 && ph.type != 3) continue;
+
+        size_t nvals = static_cast<size_t>(ph.num_values);
+        const uint8_t* val_ptr = nullptr;
+        size_t val_len = 0;
+        p_reps.clear();
+        p_defs.clear();
+
+        if (ph.type == 0) {
+            decompress_page(cm.codec, chunk_ptr + body_off, static_cast<size_t>(ph.comp_size),
+                            static_cast<size_t>(ph.uncomp_size), page_buf);
+            size_t ppos = 0;
+            if (max_rep > 0) {
+                uint32_t rl_len = 0;
+                if (ppos + 4 > page_buf.size()) throw std::runtime_error("Parquet v1 rep_levels EOF");
+                std::memcpy(&rl_len, page_buf.data() + ppos, 4);
+                ppos += 4;
+                decode_rle_hybrid(page_buf.data() + ppos, rl_len, rep_bw, nvals, p_reps);
+                ppos += rl_len;
+            }
+            if (max_def > 0) {
+                uint32_t dl_len = 0;
+                if (ppos + 4 > page_buf.size()) throw std::runtime_error("Parquet v1 def_levels EOF");
+                std::memcpy(&dl_len, page_buf.data() + ppos, 4);
+                ppos += 4;
+                decode_rle_hybrid(page_buf.data() + ppos, dl_len, def_bw, nvals, p_defs);
+                ppos += dl_len;
+            }
+            val_ptr = page_buf.data() + ppos;
+            val_len = page_buf.size() - ppos;
+        } else {
+            if (max_rep > 0 && ph.rep_levels_byte_len > 0) {
+                decode_rle_hybrid(chunk_ptr + body_off, static_cast<size_t>(ph.rep_levels_byte_len), rep_bw, nvals, p_reps);
+            }
+            size_t lvl_off = body_off + static_cast<size_t>(ph.rep_levels_byte_len);
+            if (max_def > 0 && ph.def_levels_byte_len > 0) {
+                decode_rle_hybrid(chunk_ptr + lvl_off, static_cast<size_t>(ph.def_levels_byte_len), def_bw, nvals, p_defs);
+            }
+            size_t data_off = lvl_off + static_cast<size_t>(ph.def_levels_byte_len);
+            size_t data_comp = static_cast<size_t>(ph.comp_size) -
+                               static_cast<size_t>(ph.rep_levels_byte_len) -
+                               static_cast<size_t>(ph.def_levels_byte_len);
+            size_t data_uncomp = static_cast<size_t>(ph.uncomp_size) -
+                                 static_cast<size_t>(ph.rep_levels_byte_len) -
+                                 static_cast<size_t>(ph.def_levels_byte_len);
+            if (ph.is_compressed_v2) {
+                decompress_page(cm.codec, chunk_ptr + data_off, data_comp, data_uncomp, page_buf);
+                val_ptr = page_buf.data();
+                val_len = page_buf.size();
+            } else {
+                val_ptr = chunk_ptr + data_off;
+                val_len = data_comp;
+            }
+        }
+
+        if (p_reps.size() < nvals) p_reps.resize(nvals, 0);
+        if (p_defs.size() < nvals) p_defs.resize(nvals, static_cast<uint32_t>(max_def));
+        size_t non_null_cnt = 0;
+        for (size_t k = 0; k < nvals; ++k) {
+            out.reps.push_back(p_reps[k]);
+            out.defs.push_back(p_defs[k]);
+            if (p_defs[k] == static_cast<uint32_t>(max_def)) {
+                out.val_idx.push_back(next_v++);
+                ++non_null_cnt;
+            } else {
+                out.val_idx.push_back(-1);
+            }
+        }
+
+        if (non_null_cnt == 0) {
+            vals_read += ph.num_values;
+            continue;
+        }
+
+        if (ph.encoding == 8 || ph.encoding == 2) {
+            dict_idxs.clear();
+            if (val_len > 0) {
+                uint8_t bw = val_ptr[0];
+                decode_rle_hybrid(val_ptr + 1, val_len - 1, bw, non_null_cnt, dict_idxs);
+            }
+            for (size_t di = 0; di < non_null_cnt; ++di) {
+                uint32_t idx = dict_idxs[di];
+                if (wt == WarpType::INT32 || wt == WarpType::DATE32) append_pod(out.vals.data, dict.i32[idx]);
+                else if (wt == WarpType::INT64 || wt == WarpType::TIMESTAMP || wt == WarpType::TIMESTAMPTZ || wt == WarpType::TIME || wt == WarpType::DECIMAL64) append_pod(out.vals.data, dict.i64[idx]);
+                else if (wt == WarpType::DECIMAL128) append_pod(out.vals.data, dict.i128[idx]);
+                else if (wt == WarpType::FLOAT32) append_pod(out.vals.data, dict.f32[idx]);
+                else if (wt == WarpType::FLOAT64) append_pod(out.vals.data, dict.f64[idx]);
+                else if (wt == WarpType::GERMAN_STRING) append_pod(out.vals.data, gs_encode(dict.str[idx], out.vals.blob));
+            }
+        } else if (ph.encoding == 0) {
+            size_t vp = 0;
+            size_t bool_bit = 0;
+            for (size_t di = 0; di < non_null_cnt; ++di) {
+                if (se.phys_type == 0) {
+                    uint8_t b = (val_ptr[bool_bit >> 3] >> (bool_bit & 7)) & 1U;
+                    ++bool_bit;
+                    out.vals.data.push_back(b);
+                } else if (se.phys_type == 1) {
+                    int32_t v = 0; std::memcpy(&v, val_ptr + vp, 4); vp += 4;
+                    if (wt == WarpType::DECIMAL64) append_pod(out.vals.data, static_cast<int64_t>(v));
+                    else if (wt == WarpType::DECIMAL128) append_pod(out.vals.data, static_cast<__int128>(v));
+                    else if (wt == WarpType::TIME) append_pod(out.vals.data, scale_parquet_temporal_to_us(v, se));
+                    else append_pod(out.vals.data, v);
+                } else if (se.phys_type == 2) {
+                    int64_t v = 0; std::memcpy(&v, val_ptr + vp, 8); vp += 8;
+                    if (wt == WarpType::DECIMAL128) append_pod(out.vals.data, static_cast<__int128>(v));
+                    else if (wt == WarpType::TIMESTAMP || wt == WarpType::TIMESTAMPTZ || wt == WarpType::TIME) append_pod(out.vals.data, scale_parquet_temporal_to_us(v, se));
+                    else append_pod(out.vals.data, v);
+                } else if (se.phys_type == 4) {
+                    float v = 0; std::memcpy(&v, val_ptr + vp, 4); vp += 4;
+                    append_pod(out.vals.data, v);
+                } else if (se.phys_type == 5) {
+                    double v = 0; std::memcpy(&v, val_ptr + vp, 8); vp += 8;
+                    append_pod(out.vals.data, v);
+                } else if (se.phys_type == 6) {
+                    uint32_t sl = 0; std::memcpy(&sl, val_ptr + vp, 4); vp += 4;
+                    std::string_view sv(reinterpret_cast<const char*>(val_ptr + vp), sl);
+                    vp += sl;
+                    append_pod(out.vals.data, gs_encode(sv, out.vals.blob));
+                } else if (se.phys_type == 7) {
+                    size_t fl = static_cast<size_t>(se.type_length);
+                    if (wt == WarpType::DECIMAL64) append_pod(out.vals.data, static_cast<int64_t>(decode_be_decimal_i128(val_ptr + vp, fl)));
+                    else if (wt == WarpType::DECIMAL128) append_pod(out.vals.data, decode_be_decimal_i128(val_ptr + vp, fl));
+                    else append_pod(out.vals.data, gs_encode(std::string_view(reinterpret_cast<const char*>(val_ptr + vp), fl), out.vals.blob));
+                    vp += fl;
+                }
+            }
+        } else if (ph.encoding == 3 && se.phys_type == 0) {
+            size_t vp = 0;
+            uint32_t rlen = static_cast<uint32_t>(val_len);
+            if (val_len >= 4) { std::memcpy(&rlen, val_ptr, 4); vp = 4; }
+            std::vector<uint32_t> bvals;
+            decode_rle_hybrid(val_ptr + vp, std::min<size_t>(rlen, val_len - vp), 1, non_null_cnt, bvals);
+            for (size_t bi = 0; bi < non_null_cnt; ++bi) out.vals.data.push_back(static_cast<uint8_t>(bvals[bi]));
+        } else if (ph.encoding == 5) {
+            size_t vp = 0;
+            std::vector<int64_t> dvals;
+            decode_delta_binary_packed(val_ptr, val_len, vp, dvals);
+            for (size_t di = 0; di < non_null_cnt; ++di) {
+                int64_t v = dvals[di];
+                if (wt == WarpType::DECIMAL128) append_pod(out.vals.data, static_cast<__int128>(v));
+                else if (wt == WarpType::TIMESTAMP || wt == WarpType::TIMESTAMPTZ || wt == WarpType::TIME) append_pod(out.vals.data, scale_parquet_temporal_to_us(v, se));
+                else if (wt == WarpType::INT32 || wt == WarpType::DATE32) append_pod(out.vals.data, static_cast<int32_t>(v));
+                else append_pod(out.vals.data, v);
+            }
+        } else if (ph.encoding == 6) {
+            size_t vp = 0;
+            std::vector<int64_t> lens;
+            decode_delta_binary_packed(val_ptr, val_len, vp, lens);
+            for (size_t di = 0; di < non_null_cnt; ++di) {
+                size_t sl = static_cast<size_t>(lens[di]);
+                std::string_view sv(reinterpret_cast<const char*>(val_ptr + vp), sl);
+                vp += sl;
+                append_pod(out.vals.data, gs_encode(sv, out.vals.blob));
+            }
+        } else if (ph.encoding == 7) {
+            size_t vp = 0;
+            std::vector<int64_t> pfx_lens, suf_lens;
+            decode_delta_binary_packed(val_ptr, val_len, vp, pfx_lens);
+            decode_delta_binary_packed(val_ptr, val_len, vp, suf_lens);
+            std::string prev;
+            for (size_t di = 0; di < non_null_cnt; ++di) {
+                size_t pl = static_cast<size_t>(pfx_lens[di]);
+                size_t sl = static_cast<size_t>(suf_lens[di]);
+                std::string cur = prev.substr(0, pl);
+                cur.append(reinterpret_cast<const char*>(val_ptr + vp), sl);
+                vp += sl;
+                append_pod(out.vals.data, gs_encode(cur, out.vals.blob));
+                prev = std::move(cur);
+            }
+        } else {
+            throw std::runtime_error("Unsupported Parquet page encoding: " + std::to_string(ph.encoding));
+        }
+
+        vals_read += ph.num_values;
+    }
+}
+
+void init_pq_result_col(ResultColumn& rc, const std::string& name, const TypeDesc& td) {
+    rc = ResultColumn{};
+    rc.name = name;
+    rc.dtype = td.dtype;
+    rc.decimal_precision = td.decimal_precision;
+    rc.decimal_scale = td.decimal_scale;
+    rc.nullable = true;
+    rc.num_values = 0;
+    if (td.dtype == WarpType::LIST) {
+        append_pod<int32_t>(rc.data, 0);
+        rc.children.resize(1);
+        TypeDesc etd = td.children.empty() ? TypeDesc::scalar(WarpType::INT64) : td.children[0];
+        init_pq_result_col(rc.children[0], "item", etd);
+    } else if (td.dtype == WarpType::MAP) {
+        append_pod<int32_t>(rc.data, 0);
+        rc.children.resize(1);
+        auto& ent = rc.children[0];
+        ent.name = "entries";
+        ent.dtype = WarpType::STRUCT;
+        ent.nullable = false;
+        ent.num_values = 0;
+        ent.children.resize(2);
+        TypeDesc ktd = TypeDesc::scalar(WarpType::GERMAN_STRING);
+        TypeDesc vtd = TypeDesc::scalar(WarpType::INT64);
+        if (!td.children.empty() && td.children[0].children.size() >= 2) {
+            ktd = td.children[0].children[0];
+            vtd = td.children[0].children[1];
+        } else if (td.children.size() >= 2) {
+            ktd = td.children[0];
+            vtd = td.children[1];
+        }
+        init_pq_result_col(ent.children[0], "key", ktd);
+        init_pq_result_col(ent.children[1], "value", vtd);
+    } else if (td.dtype == WarpType::STRUCT) {
+        rc.children.resize(td.children.size());
+        for (size_t k = 0; k < td.children.size(); ++k) {
+            std::string fn = !td.children[k].field_name.empty() ? td.children[k].field_name : ("f" + std::to_string(k));
+            init_pq_result_col(rc.children[k], fn, td.children[k]);
+        }
+    }
+}
+
+void finalize_pq_col_validity(ResultColumn& rc) {
+    bool any_n = false;
+    for (uint8_t v : rc.valid) { if (v == 0) { any_n = true; break; } }
+    if (!any_n) {
+        rc.valid.clear();
+        rc.nullable = false;
+    } else {
+        rc.nullable = true;
+    }
+    for (auto& ch : rc.children) finalize_pq_col_validity(ch);
+}
+
+void assemble_pq_node(
+    const PqNode& node,
+    bool is_list_elem,
+    int32_t parent_rep,
+    int64_t count,
+    const std::unordered_map<int32_t, PqLeafStream>& streams,
+    const std::unordered_map<int32_t, std::vector<size_t>>& active,
+    ResultColumn& dst) {
+    const PqNode* rg_node = nullptr;
+    const PqNode* el_node = nullptr;
+    bool bare_rep = false;
+    const PqNode* kv_node = nullptr;
+    const PqNode* key_node = nullptr;
+    const PqNode* val_node = nullptr;
+
+    bool is_list = pq_is_list_node(node, is_list_elem, rg_node, el_node, bare_rep);
+    bool is_map = !is_list && pq_is_map_node(node, kv_node, key_node, val_node);
+
+    if (is_list || is_map) {
+        int32_t list_def = bare_rep ? (node.max_def - 1) : node.max_def;
+        int32_t rep_group_def = is_list ? rg_node->max_def : kv_node->max_def;
+        int32_t rep_r = is_list ? rg_node->max_rep : kv_node->max_rep;
+        bool outer_opt = (!bare_rep && node.elem.repetition == 1);
+
+        std::vector<const PqNode*> dleaves;
+        if (is_list) collect_pq_leaves(*el_node, dleaves);
+        else { collect_pq_leaves(*key_node, dleaves); collect_pq_leaves(*val_node, dleaves); }
+        if (dleaves.empty()) return;
+
+        std::unordered_map<int32_t, size_t> cur;
+        std::unordered_map<int32_t, std::vector<size_t>> child_act;
+        for (const auto* ln : dleaves) {
+            cur[ln->leaf_idx] = 0;
+            child_act[ln->leaf_idx] = {};
+        }
+
+        int32_t start_off = static_cast<int32_t>(dst.children[0].num_values);
+        int32_t cur_off = start_off;
+        int32_t l0_id = dleaves[0]->leaf_idx;
+        const auto& st0 = streams.at(l0_id);
+        const auto& act0 = active.at(l0_id);
+
+        for (int64_t i = 0; i < count; ++i) {
+            std::unordered_map<int32_t, std::pair<size_t, size_t>> slices;
+            for (const auto* ln : dleaves) {
+                int32_t lid = ln->leaf_idx;
+                const auto& st = streams.at(lid);
+                const auto& act = active.at(lid);
+                size_t s = cur[lid];
+                size_t e = s;
+                if (s < act.size()) {
+                    e = s + 1;
+                    while (e < act.size() && static_cast<int32_t>(st.reps[act[e]]) > parent_rep) ++e;
+                }
+                slices[lid] = {s, e};
+                cur[lid] = e;
+            }
+            auto [s0, e0] = slices[l0_id];
+            if (s0 >= act0.size()) {
+                dst.valid.push_back(0);
+                ++dst.num_values;
+                append_pod<int32_t>(dst.data, cur_off);
+                continue;
+            }
+            uint32_t def0 = st0.defs[act0[s0]];
+            if (outer_opt && static_cast<int32_t>(def0) < list_def) {
+                dst.valid.push_back(0);
+                ++dst.num_values;
+                append_pod<int32_t>(dst.data, cur_off);
+            } else if (static_cast<int32_t>(def0) < rep_group_def) {
+                dst.valid.push_back(1);
+                ++dst.num_values;
+                append_pod<int32_t>(dst.data, cur_off);
+            } else {
+                int32_t m = 1;
+                for (size_t idx = s0 + 1; idx < e0; ++idx) {
+                    if (static_cast<int32_t>(st0.reps[act0[idx]]) == rep_r) ++m;
+                }
+                dst.valid.push_back(1);
+                ++dst.num_values;
+                cur_off += m;
+                append_pod<int32_t>(dst.data, cur_off);
+                for (const auto* ln : dleaves) {
+                    int32_t lid = ln->leaf_idx;
+                    auto [sl, el] = slices[lid];
+                    const auto& act = active.at(lid);
+                    auto& ca = child_act[lid];
+                    ca.insert(ca.end(), act.begin() + static_cast<ptrdiff_t>(sl), act.begin() + static_cast<ptrdiff_t>(el));
+                }
+            }
+        }
+        int64_t total_elems = static_cast<int64_t>(cur_off - start_off);
+        if (total_elems > 0) {
+            if (is_list) {
+                assemble_pq_node(*el_node, true, rep_r, total_elems, streams, child_act, dst.children[0]);
+            } else {
+                dst.children[0].valid.insert(dst.children[0].valid.end(), static_cast<size_t>(total_elems), 1);
+                dst.children[0].num_values += total_elems;
+                assemble_pq_node(*key_node, false, rep_r, total_elems, streams, child_act, dst.children[0].children[0]);
+                assemble_pq_node(*val_node, false, rep_r, total_elems, streams, child_act, dst.children[0].children[1]);
+            }
+        }
+        return;
+    }
+
+    if (node.leaf_idx < 0 && !node.children.empty()) {
+        // STRUCT
+        std::vector<const PqNode*> dleaves;
+        collect_pq_leaves(node, dleaves);
+        if (dleaves.empty()) return;
+        int32_t l0_id = dleaves[0]->leaf_idx;
+        const auto& st0 = streams.at(l0_id);
+        const auto& act0 = active.at(l0_id);
+        size_t pos = 0;
+        for (int64_t i = 0; i < count; ++i) {
+            if (pos >= act0.size()) {
+                dst.valid.push_back(0);
+                ++dst.num_values;
+                continue;
+            }
+            bool is_null = (node.elem.repetition == 1 && static_cast<int32_t>(st0.defs[act0[pos]]) < node.max_def);
+            dst.valid.push_back(is_null ? 0 : 1);
+            ++dst.num_values;
+            ++pos;
+            while (pos < act0.size() && static_cast<int32_t>(st0.reps[act0[pos]]) > parent_rep) ++pos;
+        }
+        for (size_t k = 0; k < node.children.size(); ++k) {
+            assemble_pq_node(node.children[k], false, parent_rep, count, streams, active, dst.children[k]);
+        }
+        return;
+    }
+
+    // Scalar leaf
+    const auto& st = streams.at(node.leaf_idx);
+    const auto& act = active.at(node.leaf_idx);
+    size_t isz = warp_type_itemsize(dst.dtype);
+    for (int64_t i = 0; i < count; ++i) {
+        int32_t vi = (static_cast<size_t>(i) < act.size()) ? st.val_idx[act[static_cast<size_t>(i)]] : -1;
+        if (vi < 0) {
+            dst.valid.push_back(0);
+            if (dst.dtype == WarpType::GERMAN_STRING) append_pod(dst.data, GermanString{});
+            else if (dst.dtype == WarpType::BOOL) dst.data.push_back(0);
+            else if (dst.dtype == WarpType::DECIMAL128) append_pod(dst.data, __int128(0));
+            else if (isz == 4) append_pod(dst.data, int32_t(0));
+            else append_pod(dst.data, int64_t(0));
+        } else {
+            dst.valid.push_back(1);
+            if (dst.dtype == WarpType::GERMAN_STRING) {
+                const auto& g = reinterpret_cast<const GermanString*>(st.vals.data.data())[vi];
+                std::string sv = gs_decode(g, st.vals.blob.data());
+                append_pod(dst.data, gs_encode(sv, dst.blob));
+            } else {
+                const uint8_t* p = st.vals.data.data() + static_cast<size_t>(vi) * isz;
+                dst.data.insert(dst.data.end(), p, p + isz);
+            }
+        }
+        ++dst.num_values;
+    }
+}
+
+void write_rle_bitpacked_levels(const std::vector<uint32_t>& levels, uint8_t bit_width, std::vector<uint8_t>& out_body) {
+    if (bit_width == 0 || levels.empty()) return;
+    size_t n = levels.size();
+    size_t ngroups = (n + 7) / 8;
+    std::vector<uint8_t> enc;
+    uint64_t hdr = (ngroups << 1) | 1ULL;
+    while (hdr >= 0x80ULL) { enc.push_back(static_cast<uint8_t>((hdr & 0x7FU) | 0x80U)); hdr >>= 7; }
+    enc.push_back(static_cast<uint8_t>(hdr));
+    uint64_t bitbuf = 0;
+    int bits = 0;
+    for (size_t i = 0; i < ngroups * 8; ++i) {
+        uint32_t v = (i < n) ? levels[i] : 0U;
+        bitbuf |= static_cast<uint64_t>(v) << bits;
+        bits += bit_width;
+        while (bits >= 8) {
+            enc.push_back(static_cast<uint8_t>(bitbuf & 0xFFU));
+            bitbuf >>= 8;
+            bits -= 8;
+        }
+    }
+    if (bits > 0) enc.push_back(static_cast<uint8_t>(bitbuf & 0xFFU));
+    uint32_t elen = static_cast<uint32_t>(enc.size());
+    append_pod(out_body, elen);
+    out_body.insert(out_body.end(), enc.begin(), enc.end());
+}
+
+struct PqSchemaEmit {
+    std::string name;
+    int32_t phys_type = -1;
+    int32_t type_length = 0;
+    int32_t repetition = 1;
+    int32_t num_children = 0;
+    int32_t converted_type = -1;
+    int32_t decimal_precision = 0;
+    int32_t decimal_scale = 0;
+    WarpType wtype = WarpType::INT64;
+    bool is_leaf = false;
+};
+
+struct PqLeafWriteAcc {
+    std::vector<std::string> path;
+    int32_t phys_type = 0;
+    int32_t type_length = 0;
+    int32_t converted_type = -1;
+    int32_t decimal_precision = 0;
+    int32_t decimal_scale = 0;
+    WarpType wtype = WarpType::INT64;
+    int32_t max_def = 0;
+    int32_t max_rep = 0;
+    std::vector<uint32_t> reps;
+    std::vector<uint32_t> defs;
+    std::vector<uint8_t> plain_vals;
+    int64_t data_page_offset = 0;
+    int64_t total_size = 0;
+};
+
+void build_write_schema_rec(
+    const ResultColumn& col,
+    const std::string& name,
+    int32_t repetition,
+    int32_t p_def,
+    int32_t p_rep,
+    std::vector<std::string> path,
+    std::vector<PqSchemaEmit>& elems,
+    std::vector<PqLeafWriteAcc>& leaves) {
+    path.push_back(name);
+    int32_t my_def = p_def + ((repetition == 1 || repetition == 2) ? 1 : 0);
+    int32_t my_rep = p_rep + ((repetition == 2) ? 1 : 0);
+    if (col.dtype == WarpType::LIST) {
+        PqSchemaEmit se; se.name = name; se.repetition = repetition; se.num_children = 1; se.converted_type = 3;
+        elems.push_back(se);
+        PqSchemaEmit rg; rg.name = "list"; rg.repetition = 2; rg.num_children = 1;
+        elems.push_back(rg);
+        auto p2 = path; p2.push_back("list");
+        build_write_schema_rec(col.children[0], "element", 1, my_def + 1, my_rep + 1, std::move(p2), elems, leaves);
+        return;
+    }
+    if (col.dtype == WarpType::MAP) {
+        PqSchemaEmit se; se.name = name; se.repetition = repetition; se.num_children = 1; se.converted_type = 1;
+        elems.push_back(se);
+        PqSchemaEmit kv; kv.name = "key_value"; kv.repetition = 2; kv.num_children = 2;
+        elems.push_back(kv);
+        auto p2 = path; p2.push_back("key_value");
+        build_write_schema_rec(col.children[0].children[0], "key", 0, my_def + 1, my_rep + 1, p2, elems, leaves);
+        build_write_schema_rec(col.children[0].children[1], "value", 1, my_def + 1, my_rep + 1, p2, elems, leaves);
+        return;
+    }
+    if (col.dtype == WarpType::STRUCT) {
+        PqSchemaEmit se; se.name = name; se.repetition = repetition; se.num_children = static_cast<int32_t>(col.children.size());
+        elems.push_back(se);
+        for (const auto& ch : col.children) {
+            build_write_schema_rec(ch, ch.name, 1, my_def, my_rep, path, elems, leaves);
+        }
+        return;
+    }
+    PqSchemaEmit se;
+    se.name = name;
+    se.repetition = repetition;
+    se.wtype = col.dtype;
+    se.decimal_precision = col.decimal_precision;
+    se.decimal_scale = col.decimal_scale;
+    se.is_leaf = true;
+    switch (col.dtype) {
+        case WarpType::BOOL: se.phys_type = 0; break;
+        case WarpType::INT32: se.phys_type = 1; break;
+        case WarpType::DATE32: se.phys_type = 1; se.converted_type = 6; break;
+        case WarpType::INT64: se.phys_type = 2; break;
+        case WarpType::TIMESTAMP:
+        case WarpType::TIMESTAMPTZ: se.phys_type = 2; se.converted_type = 10; break;
+        case WarpType::TIME: se.phys_type = 2; se.converted_type = 8; break;
+        case WarpType::DECIMAL64: se.phys_type = 2; se.converted_type = 5; break;
+        case WarpType::DECIMAL128: se.phys_type = 7; se.type_length = 16; se.converted_type = 5; break;
+        case WarpType::FLOAT32: se.phys_type = 4; break;
+        case WarpType::FLOAT64: se.phys_type = 5; break;
+        case WarpType::DICT_STRING:
+        case WarpType::GERMAN_STRING: se.phys_type = 6; se.converted_type = 0; break;
+        case WarpType::LIST:
+        case WarpType::STRUCT:
+        case WarpType::MAP: break;
+    }
+    elems.push_back(se);
+    PqLeafWriteAcc acc;
+    acc.path = std::move(path);
+    acc.phys_type = se.phys_type;
+    acc.type_length = se.type_length;
+    acc.converted_type = se.converted_type;
+    acc.decimal_precision = se.decimal_precision;
+    acc.decimal_scale = se.decimal_scale;
+    acc.wtype = se.wtype;
+    acc.max_def = my_def;
+    acc.max_rep = my_rep;
+    leaves.push_back(std::move(acc));
+}
+
+size_t count_result_leaves(const ResultColumn& col) {
+    if (col.dtype == WarpType::LIST) return count_result_leaves(col.children[0]);
+    if (col.dtype == WarpType::MAP) return count_result_leaves(col.children[0].children[0]) + count_result_leaves(col.children[0].children[1]);
+    if (col.dtype == WarpType::STRUCT) {
+        size_t s = 0;
+        for (const auto& ch : col.children) s += count_result_leaves(ch);
+        return s;
+    }
+    return 1;
+}
+
+void emit_null_for_subtree(const ResultColumn& col, size_t leaf_base, uint32_t rep, uint32_t def, std::vector<PqLeafWriteAcc>& leaves) {
+    size_t nl = count_result_leaves(col);
+    for (size_t k = 0; k < nl; ++k) {
+        leaves[leaf_base + k].reps.push_back(rep);
+        leaves[leaf_base + k].defs.push_back(def);
+    }
+}
+
+void emit_dremel_value_rec(
+    const ResultColumn& col,
+    int64_t row,
+    size_t leaf_base,
+    uint32_t cur_rep,
+    uint32_t p_def,
+    uint32_t p_rep,
+    int32_t repetition,
+    std::vector<PqLeafWriteAcc>& leaves) {
+    bool is_null = (col.nullable && static_cast<size_t>(row) < col.valid.size() && col.valid[static_cast<size_t>(row)] == 0);
+    uint32_t my_def = p_def + ((repetition == 1 || repetition == 2) ? 1U : 0U);
+    if (is_null) {
+        emit_null_for_subtree(col, leaf_base, cur_rep, p_def, leaves);
+        return;
+    }
+    if (col.dtype == WarpType::LIST) {
+        const auto* offs = reinterpret_cast<const int32_t*>(col.data.data());
+        int32_t a = offs[row], b = offs[row + 1];
+        if (b <= a) {
+            emit_null_for_subtree(col.children[0], leaf_base, cur_rep, my_def, leaves);
+            return;
+        }
+        for (int32_t k = a; k < b; ++k) {
+            uint32_t er = (k == a) ? cur_rep : (p_rep + 1U);
+            emit_dremel_value_rec(col.children[0], k, leaf_base, er, my_def + 1U, p_rep + 1U, 1, leaves);
+        }
+        return;
+    }
+    if (col.dtype == WarpType::MAP) {
+        const auto* offs = reinterpret_cast<const int32_t*>(col.data.data());
+        int32_t a = offs[row], b = offs[row + 1];
+        size_t kl = count_result_leaves(col.children[0].children[0]);
+        if (b <= a) {
+            emit_null_for_subtree(col, leaf_base, cur_rep, my_def, leaves);
+            return;
+        }
+        for (int32_t k = a; k < b; ++k) {
+            uint32_t er = (k == a) ? cur_rep : (p_rep + 1U);
+            emit_dremel_value_rec(col.children[0].children[0], k, leaf_base, er, my_def + 1U, p_rep + 1U, 0, leaves);
+            emit_dremel_value_rec(col.children[0].children[1], k, leaf_base + kl, er, my_def + 1U, p_rep + 1U, 1, leaves);
+        }
+        return;
+    }
+    if (col.dtype == WarpType::STRUCT) {
+        size_t off = leaf_base;
+        for (const auto& ch : col.children) {
+            emit_dremel_value_rec(ch, row, off, cur_rep, my_def, p_rep, 1, leaves);
+            off += count_result_leaves(ch);
+        }
+        return;
+    }
+    auto& acc = leaves[leaf_base];
+    acc.reps.push_back(cur_rep);
+    acc.defs.push_back(my_def);
+    if (col.dtype == WarpType::BOOL) {
+        acc.plain_vals.push_back(col.data[static_cast<size_t>(row)] ? 1 : 0);
+    } else if (col.dtype == WarpType::INT32 || col.dtype == WarpType::DATE32 || col.dtype == WarpType::FLOAT32) {
+        acc.plain_vals.insert(acc.plain_vals.end(), col.data.begin() + row * 4, col.data.begin() + (row + 1) * 4);
+    } else if (col.dtype == WarpType::INT64 || col.dtype == WarpType::FLOAT64 ||
+               col.dtype == WarpType::TIMESTAMP || col.dtype == WarpType::TIMESTAMPTZ ||
+               col.dtype == WarpType::TIME || col.dtype == WarpType::DECIMAL64) {
+        acc.plain_vals.insert(acc.plain_vals.end(), col.data.begin() + row * 8, col.data.begin() + (row + 1) * 8);
+    } else if (col.dtype == WarpType::DECIMAL128) {
+        __int128 v = reinterpret_cast<const __int128*>(col.data.data())[row];
+        unsigned __int128 u = static_cast<unsigned __int128>(v);
+        for (int b = 15; b >= 0; --b) acc.plain_vals.push_back(static_cast<uint8_t>((u >> (b * 8)) & 0xFFU));
+    } else if (col.dtype == WarpType::DICT_STRING) {
+        int32_t code = reinterpret_cast<const int32_t*>(col.data.data())[row];
+        std::string_view sv = (code >= 0 && static_cast<size_t>(code) < col.dict_values.size()) ? std::string_view(col.dict_values[static_cast<size_t>(code)]) : std::string_view();
+        uint32_t sl = static_cast<uint32_t>(sv.size());
+        append_pod(acc.plain_vals, sl);
+        acc.plain_vals.insert(acc.plain_vals.end(), reinterpret_cast<const uint8_t*>(sv.data()), reinterpret_cast<const uint8_t*>(sv.data()) + sl);
+    } else if (col.dtype == WarpType::GERMAN_STRING) {
+        std::string sv = gs_decode(reinterpret_cast<const GermanString*>(col.data.data())[row], col.blob.data());
+        uint32_t sl = static_cast<uint32_t>(sv.size());
+        append_pod(acc.plain_vals, sl);
+        acc.plain_vals.insert(acc.plain_vals.end(), reinterpret_cast<const uint8_t*>(sv.data()), reinterpret_cast<const uint8_t*>(sv.data()) + sl);
+    }
+}
+
+void write_nested_result_to_parquet(const ResultTable& rt, const std::string& parquet_path) {
+    std::vector<PqSchemaEmit> schema_elems;
+    std::vector<PqLeafWriteAcc> leaves;
+    std::vector<size_t> col_leaf_base;
+    col_leaf_base.reserve(rt.columns.size());
+    for (const auto& col : rt.columns) {
+        col_leaf_base.push_back(leaves.size());
+        int32_t top_rep = (col.nullable || is_nested(col.dtype)) ? 1 : 0;
+        build_write_schema_rec(col, col.name, top_rep, 0, 0, {}, schema_elems, leaves);
+    }
+    for (size_t ci = 0; ci < rt.columns.size(); ++ci) {
+        const auto& col = rt.columns[ci];
+        int32_t top_rep = (col.nullable || is_nested(col.dtype)) ? 1 : 0;
+        for (int64_t r = 0; r < rt.num_rows; ++r) {
+            emit_dremel_value_rec(col, r, col_leaf_base[ci], 0, 0, 0, top_rep, leaves);
+        }
+    }
+
+    FILE* f = std::fopen(parquet_path.c_str(), "wb");
+    if (!f) throw std::runtime_error("Failed to open Parquet output: " + parquet_path);
+    std::fwrite("PAR1", 1, 4, f);
+    int64_t file_pos = 4;
+
+    for (auto& acc : leaves) {
+        std::vector<uint8_t> body;
+        int32_t num_page_vals = static_cast<int32_t>(acc.defs.size());
+        if (acc.max_rep > 0 && num_page_vals > 0) {
+            write_rle_bitpacked_levels(acc.reps, pq_bits_needed(acc.max_rep), body);
+        }
+        if (acc.max_def > 0 && num_page_vals > 0) {
+            write_rle_bitpacked_levels(acc.defs, pq_bits_needed(acc.max_def), body);
+        }
+        if (acc.wtype == WarpType::BOOL) {
+            uint8_t cur = 0;
+            int bit = 0;
+            for (uint8_t b : acc.plain_vals) {
+                if (b) cur |= static_cast<uint8_t>(1U << bit);
+                if (++bit == 8) { body.push_back(cur); cur = 0; bit = 0; }
+            }
+            if (bit > 0) body.push_back(cur);
+        } else {
+            body.insert(body.end(), acc.plain_vals.begin(), acc.plain_vals.end());
+        }
+
+        ThriftWriter ph;
+        int16_t last = 0;
+        ph.write_i32_field(last, 1, 0); // DATA_PAGE
+        ph.write_i32_field(last, 2, static_cast<int32_t>(body.size()));
+        ph.write_i32_field(last, 3, static_cast<int32_t>(body.size()));
+        ph.write_field_header(last, 5, T_STRUCT);
+        {
+            int16_t dlast = 0;
+            ph.write_i32_field(dlast, 1, num_page_vals);
+            ph.write_i32_field(dlast, 2, 0); // PLAIN
+            ph.write_i32_field(dlast, 3, 3); // RLE def
+            ph.write_i32_field(dlast, 4, 3); // RLE rep
+            ph.write_stop();
+        }
+        ph.write_stop();
+
+        acc.data_page_offset = file_pos;
+        acc.total_size = static_cast<int64_t>(ph.buf.size() + body.size());
+        std::fwrite(ph.buf.data(), 1, ph.buf.size(), f);
+        if (!body.empty()) std::fwrite(body.data(), 1, body.size(), f);
+        file_pos += acc.total_size;
+    }
+
+    ThriftWriter fm;
+    int16_t flast = 0;
+    fm.write_i32_field(flast, 1, 1);
+    fm.write_field_header(flast, 2, T_LIST);
+    fm.write_list_header(T_STRUCT, static_cast<uint32_t>(1 + schema_elems.size()));
+    {
+        int16_t rlast = 0;
+        fm.write_string_field(rlast, 4, "schema");
+        fm.write_i32_field(rlast, 5, static_cast<int32_t>(rt.columns.size()));
+        fm.write_stop();
+    }
+    for (const auto& se : schema_elems) {
+        int16_t clast = 0;
+        if (se.is_leaf) {
+            fm.write_i32_field(clast, 1, se.phys_type);
+            if (se.type_length > 0) fm.write_i32_field(clast, 2, se.type_length);
+        }
+        fm.write_i32_field(clast, 3, se.repetition);
+        fm.write_string_field(clast, 4, se.name);
+        if (!se.is_leaf) fm.write_i32_field(clast, 5, se.num_children);
+        if (se.converted_type >= 0) fm.write_i32_field(clast, 6, se.converted_type);
+        if (se.is_leaf && se.converted_type == 5) {
+            fm.write_i32_field(clast, 7, se.decimal_scale);
+            fm.write_i32_field(clast, 8, se.decimal_precision > 0 ? se.decimal_precision : 18);
+        }
+        if (se.is_leaf && (se.wtype == WarpType::TIMESTAMP || se.wtype == WarpType::TIMESTAMPTZ || se.wtype == WarpType::TIME)) {
+            fm.write_field_header(clast, 10, T_STRUCT);
+            int16_t llast = 0;
+            fm.write_field_header(llast, se.wtype == WarpType::TIME ? 7 : 8, T_STRUCT);
+            int16_t tlast = 0;
+            fm.write_field_header(tlast, 1, se.wtype == WarpType::TIMESTAMPTZ ? T_BOOL_TRUE : T_BOOL_FALSE);
+            fm.write_field_header(tlast, 2, T_STRUCT);
+            int16_t ulast = 0;
+            fm.write_field_header(ulast, 2, T_STRUCT);
+            fm.write_stop(); fm.write_stop(); fm.write_stop(); fm.write_stop();
+        }
+        fm.write_stop();
+    }
+    fm.write_i64_field(flast, 3, rt.num_rows);
+    fm.write_field_header(flast, 4, T_LIST);
+    fm.write_list_header(T_STRUCT, 1);
+    {
+        int16_t rglast = 0;
+        fm.write_field_header(rglast, 1, T_LIST);
+        fm.write_list_header(T_STRUCT, static_cast<uint32_t>(leaves.size()));
+        int64_t total_rg_bytes = 0;
+        for (const auto& acc : leaves) {
+            total_rg_bytes += acc.total_size;
+            int16_t cclast = 0;
+            fm.write_i64_field(cclast, 2, acc.data_page_offset);
+            fm.write_field_header(cclast, 3, T_STRUCT);
+            {
+                int16_t mlast = 0;
+                fm.write_i32_field(mlast, 1, acc.phys_type);
+                fm.write_field_header(mlast, 2, T_LIST);
+                fm.write_list_header(T_I32, 1);
+                fm.write_zigzag(0);
+                fm.write_field_header(mlast, 3, T_LIST);
+                fm.write_list_header(T_BINARY, static_cast<uint32_t>(acc.path.size()));
+                for (const auto& seg : acc.path) fm.write_binary(seg);
+                fm.write_i32_field(mlast, 4, 0);
+                fm.write_i64_field(mlast, 5, static_cast<int64_t>(acc.defs.size()));
+                fm.write_i64_field(mlast, 6, acc.total_size);
+                fm.write_i64_field(mlast, 7, acc.total_size);
+                fm.write_i64_field(mlast, 9, acc.data_page_offset);
+                fm.write_stop();
+            }
+            fm.write_stop();
+        }
+        fm.write_i64_field(rglast, 2, total_rg_bytes);
+        fm.write_i64_field(rglast, 3, rt.num_rows);
+        fm.write_stop();
+    }
+    fm.write_stop();
+
+    std::fwrite(fm.buf.data(), 1, fm.buf.size(), f);
+    uint32_t flen = static_cast<uint32_t>(fm.buf.size());
+    std::fwrite(&flen, 4, 1, f);
+    std::fwrite("PAR1", 1, 4, f);
+    std::fclose(f);
+}
+
 std::vector<HiveColSpec> infer_hive_specs(
     const std::vector<std::map<std::string, std::string>>& file_hives,
     const std::set<std::string>& existing_cols_lower) {
@@ -1470,22 +2434,133 @@ int64_t parquet_count_rows_fast(
     return total;
 }
 
-std::shared_ptr<TableMeta> import_parquet_to_warpdb(
-    const std::string& parquet_path_or_glob,
-    const std::string& dest_dir,
-    const std::string& table_name,
+ResultTable read_parquet_files_to_result(
+    const std::vector<std::string>& files,
+    const std::vector<std::map<std::string, std::string>>& extra_partitions,
     const std::set<std::string>& projected_cols_lower,
     const std::vector<PqFilterPred>& preds,
     ParquetReadStats* out_stats,
     const HttpSessionContext* http_ctx) {
-    std::vector<std::string> files = expand_file_glob(parquet_path_or_glob);
+    if (files.empty()) {
+        if (out_stats) *out_stats = ParquetReadStats{};
+        return ResultTable{};
+    }
     std::vector<std::map<std::string, std::string>> file_hives;
     file_hives.reserve(files.size());
-    for (const auto& f : files) file_hives.push_back(parse_hive_partitions(f));
+    for (size_t fi = 0; fi < files.size(); ++fi) {
+        auto h = parse_hive_partitions(files[fi]);
+        if (fi < extra_partitions.size()) {
+            for (const auto& kv : extra_partitions[fi]) {
+                h[to_lower(kv.first)] = kv.second;
+            }
+        }
+        file_hives.push_back(std::move(h));
+    }
 
     // Open first file once and reuse its handle/keep-alive socket for fi == 0
     MappedParquet mp0;
     mp0.open_file(files[0], http_ctx);
+
+    if (mp0.has_nested_top) {
+        std::set<std::string> base_cols_lower;
+        for (const auto& tc : mp0.root.children) base_cols_lower.insert(to_lower(tc.elem.name));
+        std::vector<HiveColSpec> hive_specs = infer_hive_specs(file_hives, base_cols_lower);
+
+        std::vector<size_t> top_indices;
+        for (size_t ci = 0; ci < mp0.root.children.size(); ++ci) {
+            if (projected_cols_lower.empty() || projected_cols_lower.contains(to_lower(mp0.root.children[ci].elem.name))) {
+                top_indices.push_back(ci);
+            }
+        }
+        std::vector<HiveColSpec> active_hives;
+        for (const auto& hs : hive_specs) {
+            if (projected_cols_lower.empty() || projected_cols_lower.contains(hs.name)) active_hives.push_back(hs);
+        }
+        if (top_indices.empty() && active_hives.empty() && !mp0.root.children.empty()) top_indices.push_back(0);
+
+        ParquetReadStats stats;
+        stats.files_total = static_cast<int32_t>(files.size());
+        ResultTable rt;
+        rt.num_rows = 0;
+        size_t n_base = top_indices.size();
+        rt.columns.resize(n_base + active_hives.size());
+        std::vector<TypeDesc> top_tds(n_base);
+        for (size_t out_ci = 0; out_ci < n_base; ++out_ci) {
+            const auto& tn = mp0.root.children[top_indices[out_ci]];
+            top_tds[out_ci] = pq_node_to_typedesc(tn, false);
+            init_pq_result_col(rt.columns[out_ci], tn.elem.name, top_tds[out_ci]);
+        }
+        for (size_t hi = 0; hi < active_hives.size(); ++hi) {
+            init_pq_result_col(rt.columns[n_base + hi], active_hives[hi].name, TypeDesc::scalar(active_hives[hi].dtype));
+        }
+
+        std::vector<uint8_t> page_buf;
+        std::vector<uint32_t> dict_idxs;
+
+        for (size_t fi = 0; fi < files.size(); ++fi) {
+            if (!hive_file_matches_preds(file_hives[fi], hive_specs, preds)) { ++stats.files_pruned; continue; }
+            MappedParquet mp_other;
+            if (fi > 0) mp_other.open_file(files[fi], http_ctx);
+            MappedParquet& mp = (fi == 0) ? mp0 : mp_other;
+
+            int64_t file_kept_rows = 0;
+            for (const auto& rg : mp.fm.row_groups) {
+                ++stats.row_groups_total;
+                if (!rg_matches_preds(rg, mp.leaves, preds)) { ++stats.row_groups_pruned; continue; }
+                file_kept_rows += rg.num_rows;
+                for (size_t out_ci = 0; out_ci < n_base; ++out_ci) {
+                    std::string target_l = to_lower(mp0.root.children[top_indices[out_ci]].elem.name);
+                    const PqNode* fnode = nullptr;
+                    for (const auto& cand : mp.root.children) {
+                        if (to_lower(cand.elem.name) == target_l) { fnode = &cand; break; }
+                    }
+                    if (!fnode) continue;
+                    std::vector<const PqNode*> dleaves;
+                    collect_pq_leaves(*fnode, dleaves);
+                    std::unordered_map<int32_t, PqLeafStream> streams;
+                    std::unordered_map<int32_t, std::vector<size_t>> active;
+                    for (const auto* ln : dleaves) {
+                        PqLeafStream st;
+                        WarpType wt = map_parquet_to_warp(ln->elem);
+                        decode_parquet_leaf_dremel(mp, rg, static_cast<size_t>(ln->leaf_idx), ln->elem, ln->max_def, ln->max_rep, wt, st, page_buf, dict_idxs);
+                        std::vector<size_t> idxs(st.defs.size());
+                        for (size_t k = 0; k < idxs.size(); ++k) idxs[k] = k;
+                        active[ln->leaf_idx] = std::move(idxs);
+                        streams[ln->leaf_idx] = std::move(st);
+                    }
+                    assemble_pq_node(*fnode, false, 0, rg.num_rows, streams, active, rt.columns[out_ci]);
+                }
+            }
+            if (file_kept_rows > 0) {
+                rt.num_rows += file_kept_rows;
+                for (size_t hi = 0; hi < active_hives.size(); ++hi) {
+                    auto& rc = rt.columns[n_base + hi];
+                    auto hit = file_hives[fi].find(active_hives[hi].name);
+                    if (hit == file_hives[fi].end()) {
+                        rc.valid.insert(rc.valid.end(), static_cast<size_t>(file_kept_rows), 0);
+                        rc.data.insert(rc.data.end(), static_cast<size_t>(file_kept_rows) * warp_type_itemsize(rc.dtype), 0);
+                    } else {
+                        rc.valid.insert(rc.valid.end(), static_cast<size_t>(file_kept_rows), 1);
+                        if (rc.dtype == WarpType::INT64) {
+                            int64_t v = 0; str_is_int64(hit->second, v);
+                            for (int64_t r = 0; r < file_kept_rows; ++r) append_pod(rc.data, v);
+                        } else if (rc.dtype == WarpType::DATE32) {
+                            int32_t d = 0; str_is_date32(hit->second, d);
+                            for (int64_t r = 0; r < file_kept_rows; ++r) append_pod(rc.data, d);
+                        } else {
+                            GermanString gs = gs_encode(hit->second, rc.blob);
+                            for (int64_t r = 0; r < file_kept_rows; ++r) append_pod(rc.data, gs);
+                        }
+                    }
+                    rc.num_values += file_kept_rows;
+                }
+            }
+        }
+        for (auto& col : rt.columns) finalize_pq_col_validity(col);
+        if (out_stats) *out_stats = stats;
+        return rt;
+    }
+
     std::vector<PqSchemaElem> schema_leaves = mp0.leaves;
     std::set<std::string> base_cols_lower;
     for (const auto& se : schema_leaves) base_cols_lower.insert(to_lower(se.name));
@@ -1631,10 +2706,39 @@ std::shared_ptr<TableMeta> import_parquet_to_warpdb(
     }
 
     if (out_stats) *out_stats = stats;
+    return rt;
+}
+
+std::shared_ptr<TableMeta> import_parquet_files_to_warpdb(
+    const std::vector<std::string>& files,
+    const std::vector<std::map<std::string, std::string>>& extra_partitions,
+    const std::string& dest_dir,
+    const std::string& table_name,
+    const std::set<std::string>& projected_cols_lower,
+    const std::vector<PqFilterPred>& preds,
+    ParquetReadStats* out_stats,
+    const HttpSessionContext* http_ctx) {
+    ResultTable rt = read_parquet_files_to_result(files, extra_partitions, projected_cols_lower, preds, out_stats, http_ctx);
     return write_result_as_table(rt, dest_dir, table_name);
 }
 
+std::shared_ptr<TableMeta> import_parquet_to_warpdb(
+    const std::string& parquet_path_or_glob,
+    const std::string& dest_dir,
+    const std::string& table_name,
+    const std::set<std::string>& projected_cols_lower,
+    const std::vector<PqFilterPred>& preds,
+    ParquetReadStats* out_stats,
+    const HttpSessionContext* http_ctx) {
+    std::vector<std::string> files = expand_file_glob(parquet_path_or_glob);
+    return import_parquet_files_to_warpdb(files, {}, dest_dir, table_name, projected_cols_lower, preds, out_stats, http_ctx);
+}
+
 void write_result_to_parquet(const ResultTable& rt, const std::string& parquet_path) {
+    if (result_has_nested_cols(rt)) {
+        write_nested_result_to_parquet(rt, parquet_path);
+        return;
+    }
     FILE* f = std::fopen(parquet_path.c_str(), "wb");
     if (!f) throw std::runtime_error("Failed to open Parquet output: " + parquet_path);
     std::fwrite("PAR1", 1, 4, f);
@@ -1677,6 +2781,10 @@ void write_result_to_parquet(const ResultTable& rt, const std::string& parquet_p
             case WarpType::DICT_STRING:
             case WarpType::GERMAN_STRING:
                 wc.phys_type = 6; wc.converted_type = 0; break;
+            case WarpType::LIST:
+            case WarpType::STRUCT:
+            case WarpType::MAP:
+                break;
         }
 
         std::vector<uint8_t> body;

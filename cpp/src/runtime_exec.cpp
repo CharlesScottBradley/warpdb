@@ -178,6 +178,14 @@ ResultTable read_result_shm(
         uint64_t v_len = hdr[6 + vis_i * 6 + 3];
         uint64_t b_off = hdr[6 + vis_i * 6 + 4];
         uint64_t b_len = hdr[6 + vis_i * 6 + 5];
+        if (is_nested(oc.expr->dtype)) {
+            const uint8_t* ptr = (n_rows > 0 && d_len > 0 && d_off + d_len <= shm_cap) ? (shm_base + d_off) : nullptr;
+            size_t len = ptr ? static_cast<size_t>(d_len) : 0;
+            TypeDesc td = oc.nested_type.dtype == oc.expr->dtype ? oc.nested_type : oc.expr->nested_type;
+            rt.columns.push_back(unpack_nested_column(ptr, len, n_rows, oc.name, td, oc.expr->nullable));
+            ++vis_i;
+            continue;
+        }
         if (n_rows > 0) {
             if (d_len > 0 && d_off + d_len <= shm_cap) {
                 rc.data.assign(shm_base + d_off, shm_base + d_off + d_len);
@@ -221,6 +229,18 @@ ResultTable read_result_dir(
         rc.decimal_scale = oc.decimal_scale > 0 ? oc.decimal_scale : oc.expr->decimal_scale;
         rc.nullable = oc.expr->nullable;
         rc.dict_values = oc.dict_values;
+        if (is_nested(oc.expr->dtype)) {
+            std::vector<char> raw;
+            if (n_rows > 0) {
+                raw = read_blob_vec(out_dir + "/out_" + std::to_string(vis_i) + ".data.bin");
+            }
+            TypeDesc td = oc.nested_type.dtype == oc.expr->dtype ? oc.nested_type : oc.expr->nested_type;
+            rt.columns.push_back(unpack_nested_column(
+                raw.empty() ? nullptr : reinterpret_cast<const uint8_t*>(raw.data()),
+                raw.size(), n_rows, oc.name, td, oc.expr->nullable));
+            ++vis_i;
+            continue;
+        }
         if (n_rows > 0) {
             size_t item_sz = warp_type_itemsize(rc.dtype);
             rc.data = read_bin_vec(out_dir + "/out_" + std::to_string(vis_i) + ".data.bin", static_cast<size_t>(n_rows) * item_sz);
@@ -489,6 +509,10 @@ ExprAstPtr result_cell_to_lit(const ResultColumn& col, int64_t row) {
             n->sval = gs_decode(gs, col.blob.data());
             return n;
         }
+        case WarpType::LIST:
+        case WarpType::STRUCT:
+        case WarpType::MAP:
+            throw std::runtime_error("Nested scalar subquery literal conversion is not supported");
     }
     return n;
 }
@@ -1392,7 +1416,10 @@ ExecResult Session::execute_select_stmt(
         ts.subquery.reset();
     };
 
-    if (!resolved.has_from) {
+    if (!resolved.has_from || resolved.from.unnest_expr != nullptr) {
+        TableSourceAst orig_unnest;
+        bool had_from_unnest = (resolved.has_from && resolved.from.unnest_expr != nullptr);
+        if (had_from_unnest) orig_unnest = resolved.from;
         ResultTable dummy;
         dummy.num_rows = 1;
         ResultColumn dc; dc.name = "_one"; dc.dtype = WarpType::INT32; dc.data.assign(4, static_cast<uint8_t>(0));
@@ -1402,8 +1429,16 @@ ExecResult Session::execute_select_stmt(
         temp_dirs.push_back(tdir);
         scope_tables[tname] = write_result_as_table(dummy, tdir, tname);
         resolved.has_from = true;
+        resolved.from = TableSourceAst{};
         resolved.from.table_name = tname;
         resolved.from.alias = tname;
+        if (had_from_unnest) {
+            JoinAst jc;
+            jc.join_type = "CROSS";
+            jc.right = std::move(orig_unnest);
+            resolved.joins.insert(resolved.joins.begin(), std::move(jc));
+            for (auto& j : resolved.joins) materialize_source(j.right);
+        }
     } else {
         while (try_merge_simple_derived_table(resolved)) {}
         materialize_source(resolved.from);
@@ -1430,10 +1465,10 @@ ExecResult Session::execute_select_stmt(
         if (!qp.group_keys.empty() && !qp.use_sorted_streaming_agg && !qp.dense_agg_range.has_value()) {
             bool pod_ok = true;
             for (const auto& gk : qp.group_keys) {
-                if (std::get<1>(gk)->dtype == WarpType::GERMAN_STRING) pod_ok = false;
+                if (std::get<1>(gk)->dtype == WarpType::GERMAN_STRING || is_nested(std::get<1>(gk)->dtype)) pod_ok = false;
             }
             for (const auto& ag : qp.aggregates) {
-                if (ag.filter || (ag.arg && ag.arg->dtype == WarpType::GERMAN_STRING) ||
+                if (ag.filter || (ag.arg && (ag.arg->dtype == WarpType::GERMAN_STRING || is_nested(ag.arg->dtype))) ||
                     (ag.func != "COUNT_STAR" && ag.func != "COUNT" && ag.func != "SUM" && ag.func != "AVG" &&
                      ag.func != "MIN" && ag.func != "MAX")) {
                     pod_ok = false;
@@ -1995,7 +2030,7 @@ bool Session::try_build_multistage_plan(
                        bool single_in_key_col,
                        int32_t& out_stage_id,
                        std::shared_ptr<TableMeta>& out_vmeta) -> bool {
-        if (!stmt.has_from) return false;
+        if (!stmt.has_from || stmt.from.unnest_expr != nullptr) return false;
         SelectStmt resolved = stmt;
 
         auto expand_view = [&](TableSourceAst& ts) {
@@ -2048,6 +2083,16 @@ bool Session::try_build_multistage_plan(
 
         SQLPlanner planner(local_tables, udfs_);
         QueryPlan plan = planner.plan_select(resolved, opts.params);
+        if (plan.has_unnest || (plan.probe_table && table_has_nested_cols(*plan.probe_table))) return false;
+        for (const auto& oc : plan.outputs) {
+            if (oc.expr && is_nested(oc.expr->dtype)) return false;
+        }
+        for (const auto& ag : plan.aggregates) {
+            if (ag.func == "ARRAY_AGG" || (ag.arg && is_nested(ag.arg->dtype))) return false;
+        }
+        for (const auto& js : plan.joins) {
+            if (js.build_table && table_has_nested_cols(*js.build_table)) return false;
+        }
         bool need_vmeta = !vname.empty() && !is_scalar && !is_exists;
         out_stage_id = add_stage(
             std::move(plan), is_scalar, is_exists, scalar_negated,
@@ -2395,6 +2440,12 @@ static std::string row_key_string(const ResultTable& rt, int64_t r) {
             }
             case WarpType::GERMAN_STRING: {
                 k += gs_decode(reinterpret_cast<const GermanString*>(col.data.data())[r], col.blob.data());
+                break;
+            }
+            case WarpType::LIST:
+            case WarpType::STRUCT:
+            case WarpType::MAP: {
+                k += format_nested_cell(col, r, true);
                 break;
             }
         }
@@ -3135,6 +3186,10 @@ static void push_dml_val_to_col(ResultColumn& rc, const DmlLitVal& v, size_t row
             append_pod(g);
             break;
         }
+        case WarpType::LIST:
+        case WarpType::STRUCT:
+        case WarpType::MAP:
+            throw std::runtime_error("INSERT VALUES into nested columns requires INSERT INTO ... SELECT");
     }
 }
 
@@ -3306,7 +3361,7 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             if (!arg.empty()) { temp_directory_ = arg; ensure_dir(temp_directory_); }
             er.table = make_status_table("temp_directory", temp_directory_);
         } else if (pn == "version") {
-            er.table = make_status_table("version", "1.2.0");
+            er.table = make_status_table("version", "1.3.0");
         } else if (pn == "secrets") {
             // Never return key_id, secret, or session_token values
             ResultTable rt;

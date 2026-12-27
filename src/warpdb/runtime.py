@@ -266,6 +266,20 @@ class Connection:
         p_esc = str(path).replace("'", "''")
         return WarpRelation(self, f"SELECT * FROM read_json('{p_esc}')")
 
+    def from_delta(self, path: Union[str, Path], *, version: Optional[int] = None) -> WarpRelation:
+        """Return a lazy `WarpRelation` over a local or remote Delta Lake table."""
+        p_esc = str(path).replace("'", "''")
+        if version is not None:
+            return WarpRelation(self, f"SELECT * FROM delta_scan('{p_esc}', version => {int(version)})")
+        return WarpRelation(self, f"SELECT * FROM delta_scan('{p_esc}')")
+
+    def from_iceberg(self, path: Union[str, Path], *, snapshot_id: Optional[int] = None) -> WarpRelation:
+        """Return a lazy `WarpRelation` over a local or remote Apache Iceberg table."""
+        p_esc = str(path).replace("'", "''")
+        if snapshot_id is not None:
+            return WarpRelation(self, f"SELECT * FROM iceberg_scan('{p_esc}', snapshot_id => {int(snapshot_id)})")
+        return WarpRelation(self, f"SELECT * FROM iceberg_scan('{p_esc}')")
+
     def from_arrow(self, obj: Any, name: Optional[str] = None) -> WarpRelation:
         """Register an Arrow/Polars/Pandas/NumPy object zero-disk via SHM and return a lazy `WarpRelation`."""
         if name is None:
@@ -302,6 +316,36 @@ class Connection:
         self.close()
 
     def register(self, name: str, obj: Any, *, string_mode: str = "auto", compress: bool = True) -> TableHandle:
+        # Check if object has Arrow nested columns (LIST / STRUCT / MAP) and persist cleanly as .warpdb v5 via native engine
+        tbl = _to_arrow_for_shm(obj)
+        if tbl is None and isinstance(obj, Mapping) and not all(isinstance(v, np.ndarray) for v in obj.values()):
+            try:
+                tbl = pa.table(dict(obj))
+            except Exception:
+                tbl = None
+        if tbl is not None and any(
+            pa.types.is_nested(f.type) for f in tbl.schema
+        ):
+            tmp_shm = f"__reg_nested_{name.lower()}"
+            register_arrow_native(self._lib, self._sess, tmp_shm, tbl)
+            self.sql(f"CREATE OR REPLACE TABLE {name} AS SELECT * FROM {tmp_shm}")
+            self._shm_registry.pop(name.lower(), None)
+            dest = self.db_dir / name.lower()
+            if (dest / "table.meta.json").exists():
+                handle = open_table(dest, name=name)
+                dict.__setitem__(self.tables, name.lower(), handle)
+                return handle
+            # Fallback to SHM registration if persisted directory is managed in v4 segments
+            self.register_arrow(name, tbl)
+            return TableHandle(
+                name=name,
+                path=dest,
+                num_rows=int(tbl.num_rows),
+                row_group_size=65536,
+                columns=[],
+                _col_by_name={},
+                format_version=5,
+            )
         dest = self.db_dir / name.lower()
         handle = ingest_object(obj, dest, name, string_mode=string_mode, compress=compress)
         self._shm_registry.pop(name.lower(), None)

@@ -7,6 +7,8 @@
 #include <utility>
 #include <vector>
 
+#include "warpdb/types.hpp"
+
 namespace warpdb {
 
 struct ExprAst;
@@ -66,6 +68,11 @@ struct ExprAst {
         Extract,
         FuncCall,
         StageScalar,
+        ListLit,
+        StructLit,
+        MapLit,
+        Subscript,
+        FieldAccess,
     };
 
     int64_t ival = 0;
@@ -77,11 +84,13 @@ struct ExprAst {
     ExprAstPtr third;
     ExprAstPtr filter_expr; // AGG(...) FILTER (WHERE pred)
     std::vector<ExprAstPtr> args;
+    std::vector<std::string> field_names; // StructLit field names
     std::vector<std::pair<ExprAstPtr, ExprAstPtr>> whens;
     std::vector<std::string> star_exclude; // * EXCLUDE (c1, c2)
     std::vector<std::pair<ExprAstPtr, std::string>> star_replace; // * REPLACE (expr AS c1, ...)
     QueryStmtPtr subquery;
     std::optional<WindowSpecAst> window;
+    TypeDesc cast_type_desc;
     Kind kind = Kind::LitNull;
     int32_t cast_precision = 0;
     int32_t cast_scale = 0;
@@ -98,11 +107,14 @@ struct SelectItemAst {
 
 struct TableSourceAst {
     std::string table_name;
-    std::string file_path;   // non-empty for FROM 'file.parquet' / read_parquet(...) / read_csv(...)
-    std::string file_format; // "parquet", "csv", or ""
+    std::string file_path;   // non-empty for FROM 'file.parquet' / read_parquet(...) / read_csv(...) / delta_scan(...) / iceberg_scan(...)
+    std::string file_format; // "parquet", "csv", "json", "delta", "iceberg", or ""
     QueryStmtPtr subquery;
+    ExprAstPtr unnest_expr;  // non-null for FROM UNNEST(...) / CROSS JOIN UNNEST(...)
     std::string alias;
     std::vector<std::string> col_aliases;
+    int64_t time_travel_version = -1;  // Delta VERSION AS OF / version => N
+    int64_t time_travel_snapshot = -1; // Iceberg SNAPSHOT AS OF / snapshot_id => ID
 };
 
 struct JoinAst {
@@ -185,6 +197,7 @@ struct CopyToStmt {
 struct ColumnDefAst {
     std::string name;
     std::string type_name;
+    TypeDesc type_desc;
     ExprAstPtr default_expr;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;

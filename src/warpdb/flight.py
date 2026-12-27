@@ -1,0 +1,189 @@
+"""Arrow Flight SQL / Flight RPC server backed by WarpDB native zero-copy Arrow engine."""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from typing import Any, Iterator, Optional, Union
+
+import pyarrow as pa
+import pyarrow.flight as pa_flight
+
+from .runtime import Connection, connect
+
+
+class WarpFlightServer(pa_flight.FlightServerBase):
+    """High-throughput Arrow Flight server exposing WarpDB over gRPC zero-copy RecordBatch streams."""
+
+    def __init__(
+        self,
+        location: str = "grpc://127.0.0.1:8815",
+        *,
+        db_dir: Optional[Union[str, Path]] = None,
+        backend: Optional[str] = None,
+        threads: Optional[int] = None,
+        connection: Optional[Connection] = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(location, **kwargs)
+        self._location_uri = location
+        self._lock = threading.RLock()
+        self._owns_con = connection is None
+        self._con: Connection = (
+            connection
+            if connection is not None
+            else connect(db_dir=db_dir, backend=backend, threads=threads)
+        )
+
+    @property
+    def connection(self) -> Connection:
+        return self._con
+
+    def _descriptor_to_sql(self, descriptor: pa_flight.FlightDescriptor) -> str:
+        if descriptor.descriptor_type == pa_flight.DescriptorType.CMD:
+            raw = descriptor.command.decode("utf-8").strip()
+            if raw.startswith("{"):
+                try:
+                    obj = json.loads(raw)
+                    if isinstance(obj, dict) and "sql" in obj:
+                        return str(obj["sql"])
+                except Exception:
+                    pass
+            return raw
+        if descriptor.descriptor_type == pa_flight.DescriptorType.PATH and descriptor.path:
+            tname = descriptor.path[0].decode("utf-8")
+            q_ident = '"' + tname.replace('"', '""') + '"'
+            return f"SELECT * FROM {q_ident}"
+        raise pa_flight.FlightServerError("Unsupported FlightDescriptor; supply SQL command or table path")
+
+    def get_flight_info(
+        self,
+        context: pa_flight.ServerCallContext,
+        descriptor: pa_flight.FlightDescriptor,
+    ) -> pa_flight.FlightInfo:
+        sql = self._descriptor_to_sql(descriptor)
+        with self._lock:
+            res = self._con.sql(sql)
+            tbl = res.arrow()
+        ticket = pa_flight.Ticket(json.dumps({"sql": sql}).encode("utf-8"))
+        endpoints = [pa_flight.FlightEndpoint(ticket, [f"grpc://127.0.0.1:{self.port}"])]
+        return pa_flight.FlightInfo(
+            tbl.schema,
+            descriptor,
+            endpoints,
+            int(tbl.num_rows),
+            int(tbl.nbytes),
+        )
+
+    def do_get(
+        self,
+        context: pa_flight.ServerCallContext,
+        ticket: pa_flight.Ticket,
+    ) -> pa_flight.FlightDataStream:
+        raw = ticket.ticket.decode("utf-8").strip()
+        sql = raw
+        if raw.startswith("{"):
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, dict) and "sql" in obj:
+                    sql = str(obj["sql"])
+            except Exception:
+                pass
+        with self._lock:
+            tbl = self._con.sql(sql).arrow()
+        return pa_flight.RecordBatchStream(tbl)
+
+    def do_put(
+        self,
+        context: pa_flight.ServerCallContext,
+        descriptor: pa_flight.FlightDescriptor,
+        reader: pa_flight.MetadataRecordBatchReader,
+        writer: pa_flight.FlightMetadataWriter,
+    ) -> None:
+        table_name = ""
+        mode = "replace"
+        if descriptor.descriptor_type == pa_flight.DescriptorType.PATH and descriptor.path:
+            table_name = descriptor.path[0].decode("utf-8")
+        elif descriptor.descriptor_type == pa_flight.DescriptorType.CMD:
+            raw = descriptor.command.decode("utf-8").strip()
+            if raw.startswith("{"):
+                obj = json.loads(raw)
+                table_name = str(obj.get("table", ""))
+                mode = str(obj.get("mode", "replace")).lower()
+            else:
+                table_name = raw
+        if not table_name:
+            raise pa_flight.FlightServerError("do_put requires target table name in descriptor path or command")
+        tbl = reader.read_all()
+        q_ident = '"' + table_name.replace('"', '""') + '"'
+        with self._lock:
+            self._con.register_arrow("__flight_put_tmp", tbl)
+            if mode == "append":
+                self._con.sql(f"INSERT INTO {q_ident} SELECT * FROM __flight_put_tmp")
+            else:
+                self._con.sql(f"CREATE OR REPLACE TABLE {q_ident} AS SELECT * FROM __flight_put_tmp")
+        writer.write(json.dumps({"table": table_name, "rows": int(tbl.num_rows)}).encode("utf-8"))
+
+    def list_flights(
+        self,
+        context: pa_flight.ServerCallContext,
+        criteria: bytes,
+    ) -> Iterator[pa_flight.FlightInfo]:
+        with self._lock:
+            rows = self._con.sql("SHOW TABLES").fetchall()
+        for row in rows:
+            tname = str(row[0])
+            desc = pa_flight.FlightDescriptor.for_path(tname)
+            yield self.get_flight_info(context, desc)
+
+    def do_action(
+        self,
+        context: pa_flight.ServerCallContext,
+        action: pa_flight.Action,
+    ) -> Iterator[pa_flight.Result]:
+        if action.type == "health":
+            yield pa_flight.Result(b"ok")
+            return
+        if action.type == "tables":
+            with self._lock:
+                names = [str(r[0]) for r in self._con.sql("SHOW TABLES").fetchall()]
+            yield pa_flight.Result(json.dumps(names).encode("utf-8"))
+            return
+        if action.type == "execute":
+            sql = action.body.to_pybytes().decode("utf-8")
+            with self._lock:
+                res = self._con.sql(sql)
+            payload = {"rows": int(res.num_rows), "exec_ms": float(res.stats.exec_ms)}
+            yield pa_flight.Result(json.dumps(payload).encode("utf-8"))
+            return
+        if action.type == "shutdown":
+            yield pa_flight.Result(b"shutting_down")
+            threading.Thread(target=self.shutdown, daemon=True).start()
+            return
+        raise pa_flight.FlightServerError(f"Unknown Flight action: {action.type}")
+
+    def close(self) -> None:
+        self.shutdown()
+        if self._owns_con:
+            self._con.close()
+
+
+def serve_flight(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8815,
+    db_dir: Optional[Union[str, Path]] = None,
+    backend: Optional[str] = None,
+    threads: Optional[int] = None,
+) -> None:
+    """Start a blocking WarpDB Arrow Flight server until interrupted."""
+    uri = f"grpc://{host}:{int(port)}"
+    server = WarpFlightServer(uri, db_dir=db_dir, backend=backend, threads=threads)
+    try:
+        print(f"WarpDB Arrow Flight server listening on grpc://{host}:{server.port}", flush=True)
+        server.serve()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.close()

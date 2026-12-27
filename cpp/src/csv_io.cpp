@@ -376,6 +376,13 @@ void write_result_to_csv(const ResultTable& rt, const std::string& csv_path) {
                     write_csv_escaped(f, s);
                     break;
                 }
+                case WarpType::LIST:
+                case WarpType::STRUCT:
+                case WarpType::MAP: {
+                    std::string s = format_nested_cell(col, r, false);
+                    write_csv_escaped(f, s);
+                    break;
+                }
             }
         }
         std::fputc('\n', f);

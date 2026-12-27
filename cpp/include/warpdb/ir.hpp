@@ -79,6 +79,8 @@ struct ExprIR {
         StringFunc,
         DateFunc,
         StageScalarRef,
+        NestedFunc,
+        UnnestElemRef,
     };
 
     __int128 i128val = 0;
@@ -89,6 +91,9 @@ struct ExprIR {
     std::vector<std::string> dict_values;
     std::string op;
     std::vector<int32_t> matched_dict_codes; // pre-matched codes for dict_string LIKE
+    std::vector<std::string> field_names;    // STRUCT_LIT field names
+    std::vector<int32_t> struct_field_path;  // non-empty when ColRef is a pushed-down STRUCT child
+    TypeDesc nested_type;
     ExprIRPtr left;
     ExprIRPtr right;
     std::vector<ExprIRPtr> args;
@@ -118,6 +123,7 @@ struct AggSpec {
     std::vector<ExprIRPtr> udaf_args;
     std::shared_ptr<UdfSpec> udaf;
     double quantile_p = 0.5;
+    TypeDesc nested_type;
     WarpType dtype = WarpType::INT64;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
@@ -139,6 +145,7 @@ struct WindowSpec {
     std::vector<WindowOrderKey> order_by;
     FrameBoundAst frame_start{FrameBoundAst::Kind::UnboundedPreceding, 0};
     FrameBoundAst frame_end{FrameBoundAst::Kind::CurrentRow, 0};
+    TypeDesc nested_type;
     WarpType dtype = WarpType::INT64;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
@@ -175,6 +182,7 @@ struct JoinStep {
 struct OutputCol {
     std::string name;
     ExprIRPtr expr;
+    TypeDesc nested_type;
     std::vector<std::string> dict_values;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
@@ -242,13 +250,17 @@ struct QueryPlan {
     int64_t est_groups = 1;
     std::optional<std::pair<int64_t, int64_t>> dense_agg_range;
     std::vector<std::pair<int64_t, int64_t>> dense_agg_key_ranges;
+    uint64_t memory_limit_bytes = 0;
+    std::string spill_dir;
+    ExprIRPtr unnest_expr;
+    TypeDesc unnest_elem_type;
     bool is_aggregate = false;
     bool has_windows = false;
     bool distinct = false;
     bool use_radix_agg = false;
     bool use_sorted_streaming_agg = false;
-    uint64_t memory_limit_bytes = 0;
-    std::string spill_dir;
+    bool has_unnest = false;
+    bool unnest_elem_nullable = true;
 };
 
 struct DiskTableRef {
@@ -281,6 +293,10 @@ struct MultiStagePlan {
     ZoneMapStats root_zone_maps;
     uint64_t memory_limit_bytes = 0;
     std::string spill_dir;
+    ExprIRPtr unnest_expr;
+    TypeDesc unnest_elem_type;
+    bool has_unnest = false;
+    bool unnest_elem_nullable = true;
 };
 
 }  // namespace warpdb

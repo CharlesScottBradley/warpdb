@@ -42,6 +42,13 @@ enum class TokKind {
     DoubleArrow,// ->>
     Tilde,      // ~
     NotTilde,   // !~
+    LBracket,   // [
+    RBracket,   // ]
+    LBrace,     // {
+    RBrace,     // }
+    Colon,      // :
+    ColonEq,    // :=
+    FatArrow,   // =>
 };
 
 struct Token {
@@ -66,6 +73,10 @@ public:
 
             if (c == '(') { adv(); toks.push_back({TokKind::LParen, "(", "(", ln, cl}); continue; }
             if (c == ')') { adv(); toks.push_back({TokKind::RParen, ")", ")", ln, cl}); continue; }
+            if (c == '[') { adv(); toks.push_back({TokKind::LBracket, "[", "[", ln, cl}); continue; }
+            if (c == ']') { adv(); toks.push_back({TokKind::RBracket, "]", "]", ln, cl}); continue; }
+            if (c == '{') { adv(); toks.push_back({TokKind::LBrace, "{", "{", ln, cl}); continue; }
+            if (c == '}') { adv(); toks.push_back({TokKind::RBrace, "}", "}", ln, cl}); continue; }
             if (c == ',') { adv(); toks.push_back({TokKind::Comma, ",", ",", ln, cl}); continue; }
             if (c == '.') { adv(); toks.push_back({TokKind::Dot, ".", ".", ln, cl}); continue; }
             if (c == ';') { adv(); toks.push_back({TokKind::Semicolon, ";", ";", ln, cl}); continue; }
@@ -80,7 +91,10 @@ public:
             }
             if (c == '/') { adv(); toks.push_back({TokKind::Slash, "/", "/", ln, cl}); continue; }
             if (c == '%') { adv(); toks.push_back({TokKind::Percent, "%", "%", ln, cl}); continue; }
-            if (c == '=') { adv(); toks.push_back({TokKind::Eq, "=", "=", ln, cl}); continue; }
+            if (c == '=') {
+                if (peek(1) == '>') { adv(); adv(); toks.push_back({TokKind::FatArrow, "=>", "=>", ln, cl}); continue; }
+                adv(); toks.push_back({TokKind::Eq, "=", "=", ln, cl}); continue;
+            }
             if (c == '!' && peek(1) == '=') { adv(); adv(); toks.push_back({TokKind::Neq, "!=", "!=", ln, cl}); continue; }
             if (c == '!' && peek(1) == '~') { adv(); adv(); toks.push_back({TokKind::NotTilde, "!~", "!~", ln, cl}); continue; }
             if (c == '~') { adv(); toks.push_back({TokKind::Tilde, "~", "~", ln, cl}); continue; }
@@ -94,7 +108,11 @@ public:
                 adv(); toks.push_back({TokKind::Gt, ">", ">", ln, cl}); continue;
             }
             if (c == '|' && peek(1) == '|') { adv(); adv(); toks.push_back({TokKind::Concat, "||", "||", ln, cl}); continue; }
-            if (c == ':' && peek(1) == ':') { adv(); adv(); toks.push_back({TokKind::DoubleColon, "::", "::", ln, cl}); continue; }
+            if (c == ':') {
+                if (peek(1) == ':') { adv(); adv(); toks.push_back({TokKind::DoubleColon, "::", "::", ln, cl}); continue; }
+                if (peek(1) == '=') { adv(); adv(); toks.push_back({TokKind::ColonEq, ":=", ":=", ln, cl}); continue; }
+                adv(); toks.push_back({TokKind::Colon, ":", ":", ln, cl}); continue;
+            }
 
             if (c == '$') {
                 if (peek(1) == '$') {
@@ -623,43 +641,125 @@ private:
         return "";
     }
 
-    std::string parse_type_name(int32_t* out_prec = nullptr, int32_t* out_scale = nullptr) {
+    std::string parse_type_name(int32_t* out_prec = nullptr, int32_t* out_scale = nullptr, TypeDesc* out_td = nullptr) {
         std::string t = parse_ident_name();
         std::string u = to_upper(t);
-        if (u == "DOUBLE" && match_kw("PRECISION")) return "DOUBLE";
-        if (u == "TIMESTAMP") {
+        TypeDesc td;
+        if (u == "LIST" || u == "ARRAY") {
+            TypeDesc elem = TypeDesc::scalar(WarpType::INT64);
+            if (match(TokKind::Lt)) {
+                int32_t ep = 0, es = 0;
+                parse_type_name(&ep, &es, &elem);
+                expect(TokKind::Gt, "'>'");
+            } else if (match(TokKind::LParen)) {
+                int32_t ep = 0, es = 0;
+                parse_type_name(&ep, &es, &elem);
+                expect(TokKind::RParen, "')'");
+            }
+            td = TypeDesc::list_of(std::move(elem));
+            while (match(TokKind::LBracket)) {
+                expect(TokKind::RBracket, "']'");
+                td = TypeDesc::list_of(std::move(td));
+            }
+            if (out_td) *out_td = std::move(td);
+            return "LIST";
+        }
+        if (u == "STRUCT") {
+            std::vector<TypeDesc> fields;
+            bool angle = match(TokKind::Lt);
+            bool paren = !angle && match(TokKind::LParen);
+            if (angle || paren) {
+                TokKind end_k = angle ? TokKind::Gt : TokKind::RParen;
+                if (!check(end_k)) {
+                    for (;;) {
+                        std::string fname = parse_ident_name();
+                        match(TokKind::Colon);
+                        TypeDesc ftd;
+                        int32_t fp = 0, fs = 0;
+                        parse_type_name(&fp, &fs, &ftd);
+                        ftd.field_name = fname;
+                        fields.push_back(std::move(ftd));
+                        if (!match(TokKind::Comma)) break;
+                    }
+                }
+                expect(end_k, angle ? "'>'" : "')'");
+            }
+            td = TypeDesc::struct_of(std::move(fields));
+            while (match(TokKind::LBracket)) {
+                expect(TokKind::RBracket, "']'");
+                td = TypeDesc::list_of(std::move(td));
+            }
+            if (out_td) *out_td = std::move(td);
+            return td.dtype == WarpType::LIST ? "LIST" : "STRUCT";
+        }
+        if (u == "MAP") {
+            TypeDesc kt = TypeDesc::scalar(WarpType::GERMAN_STRING);
+            TypeDesc vt = TypeDesc::scalar(WarpType::INT64);
+            bool angle = match(TokKind::Lt);
+            bool paren = !angle && match(TokKind::LParen);
+            if (angle || paren) {
+                TokKind end_k = angle ? TokKind::Gt : TokKind::RParen;
+                int32_t p1 = 0, s1 = 0, p2 = 0, s2 = 0;
+                parse_type_name(&p1, &s1, &kt);
+                expect(TokKind::Comma, "','");
+                parse_type_name(&p2, &s2, &vt);
+                expect(end_k, angle ? "'>'" : "')'");
+            }
+            td = TypeDesc::map_of(std::move(kt), std::move(vt));
+            while (match(TokKind::LBracket)) {
+                expect(TokKind::RBracket, "']'");
+                td = TypeDesc::list_of(std::move(td));
+            }
+            if (out_td) *out_td = std::move(td);
+            return td.dtype == WarpType::LIST ? "LIST" : "MAP";
+        }
+
+        int32_t loc_prec = 0, loc_scale = 0;
+        std::string res = t;
+        if (u == "DOUBLE" && match_kw("PRECISION")) {
+            res = "DOUBLE";
+        } else if (u == "TIMESTAMP") {
             if (check_kw("WITH") && check_kw("TIME", 1) && check_kw("ZONE", 2)) {
                 next(); next(); next();
-                return "TIMESTAMPTZ";
-            }
-            if (check_kw("WITHOUT") && check_kw("TIME", 1) && check_kw("ZONE", 2)) {
+                res = "TIMESTAMPTZ";
+            } else if (check_kw("WITHOUT") && check_kw("TIME", 1) && check_kw("ZONE", 2)) {
                 next(); next(); next();
-                return "TIMESTAMP";
+                res = "TIMESTAMP";
             }
         }
         if (match(TokKind::LParen)) {
             if ((u == "DECIMAL" || u == "NUMERIC") && check(TokKind::IntLit)) {
-                int32_t p = static_cast<int32_t>(std::strtol(next().text.c_str(), nullptr, 10));
-                int32_t s = 0;
+                loc_prec = static_cast<int32_t>(std::strtol(next().text.c_str(), nullptr, 10));
                 if (match(TokKind::Comma) && check(TokKind::IntLit)) {
-                    s = static_cast<int32_t>(std::strtol(next().text.c_str(), nullptr, 10));
+                    loc_scale = static_cast<int32_t>(std::strtol(next().text.c_str(), nullptr, 10));
                 }
-                if (out_prec) *out_prec = p;
-                if (out_scale) *out_scale = s;
             }
             while (!check(TokKind::RParen) && !check(TokKind::Eof)) next();
             expect(TokKind::RParen, "')'");
         } else if (u == "DECIMAL" || u == "NUMERIC") {
-            if (out_prec) *out_prec = 18;
-            if (out_scale) *out_scale = 3;
+            loc_prec = 18;
+            loc_scale = 3;
         }
-        return t;
+        if (out_prec) *out_prec = loc_prec;
+        if (out_scale) *out_scale = loc_scale;
+
+        WarpType base_wt = sql_type_to_warp(res);
+        if (base_wt == WarpType::DECIMAL64 && loc_prec > 18) base_wt = WarpType::DECIMAL128;
+        td = TypeDesc::scalar(base_wt, loc_prec, loc_scale);
+        bool became_list = false;
+        while (match(TokKind::LBracket)) {
+            expect(TokKind::RBracket, "']'");
+            td = TypeDesc::list_of(std::move(td));
+            became_list = true;
+        }
+        if (out_td) *out_td = std::move(td);
+        return became_list ? "LIST" : res;
     }
 
     ColumnDefAst parse_column_def() {
         ColumnDefAst cd;
         cd.name = parse_ident_name();
-        cd.type_name = parse_type_name(&cd.decimal_precision, &cd.decimal_scale);
+        cd.type_name = parse_type_name(&cd.decimal_precision, &cd.decimal_scale, &cd.type_desc);
         for (;;) {
             if (match_kw("NOT")) {
                 expect_kw("NULL");
@@ -913,18 +1013,58 @@ private:
             if (ts.alias.empty()) ts.alias = file_stem_alias(ts.file_path);
             return ts;
         }
+        if (check_kw("UNNEST") && cur(1).kind == TokKind::LParen) {
+            next();
+            expect(TokKind::LParen, "'('");
+            ts.unnest_expr = parse_expr();
+            expect(TokKind::RParen, "')'");
+            ts.alias = parse_optional_alias();
+            if (ts.alias.empty()) ts.alias = "_unnest";
+            if (match(TokKind::LParen)) {
+                for (;;) {
+                    ts.col_aliases.push_back(parse_ident_name());
+                    if (!match(TokKind::Comma)) break;
+                }
+                expect(TokKind::RParen, "')'");
+            }
+            return ts;
+        }
         if ((check_kw("READ_PARQUET") || check_kw("READ_CSV") || check_kw("READ_CSV_AUTO") ||
-             check_kw("READ_JSON") || check_kw("READ_NDJSON") || check_kw("READ_JSON_AUTO") || check_kw("READ_NDJSON_AUTO")) &&
+             check_kw("READ_JSON") || check_kw("READ_NDJSON") || check_kw("READ_JSON_AUTO") || check_kw("READ_NDJSON_AUTO") ||
+             check_kw("DELTA_SCAN") || check_kw("ICEBERG_SCAN")) &&
             cur(1).kind == TokKind::LParen) {
             std::string fn = next().upper;
             expect(TokKind::LParen, "'('");
             if (!check(TokKind::StrLit)) err("Expected file path string inside " + fn + "(...)");
             ts.file_path = next().text;
             if (fn == "READ_PARQUET") ts.file_format = "parquet";
+            else if (fn == "DELTA_SCAN") ts.file_format = "delta";
+            else if (fn == "ICEBERG_SCAN") ts.file_format = "iceberg";
             else if (fn == "READ_JSON" || fn == "READ_NDJSON" || fn == "READ_JSON_AUTO" || fn == "READ_NDJSON_AUTO") ts.file_format = "json";
             else ts.file_format = "csv";
+            while (match(TokKind::Comma)) {
+                std::string k = to_lower(parse_ident_name());
+                if (match(TokKind::FatArrow) || match(TokKind::ColonEq) || match(TokKind::Eq)) {
+                    if (k == "version" && check(TokKind::IntLit)) {
+                        ts.time_travel_version = std::strtoll(next().text.c_str(), nullptr, 10);
+                    } else if ((k == "snapshot_id" || k == "snapshot") && check(TokKind::IntLit)) {
+                        ts.time_travel_snapshot = std::strtoll(next().text.c_str(), nullptr, 10);
+                    } else {
+                        (void)parse_expr();
+                    }
+                }
+            }
             while (!check(TokKind::RParen) && !check(TokKind::Eof)) next();
             expect(TokKind::RParen, "')'");
+            if (check_kw("VERSION") && check_kw("AS", 1) && check_kw("OF", 2)) {
+                next(); next(); next();
+                if (!check(TokKind::IntLit)) err("Expected integer version after VERSION AS OF");
+                ts.time_travel_version = std::strtoll(next().text.c_str(), nullptr, 10);
+            } else if (check_kw("SNAPSHOT") && check_kw("AS", 1) && check_kw("OF", 2)) {
+                next(); next(); next();
+                if (!check(TokKind::IntLit)) err("Expected integer snapshot id after SNAPSHOT AS OF");
+                ts.time_travel_snapshot = std::strtoll(next().text.c_str(), nullptr, 10);
+            }
             ts.alias = parse_optional_alias();
             if (ts.alias.empty()) ts.alias = file_stem_alias(ts.file_path);
             return ts;
@@ -1426,8 +1566,22 @@ private:
                 auto c = std::make_shared<ExprAst>();
                 c->kind = ExprAst::Kind::Cast;
                 c->left = e;
-                c->sval = parse_type_name(&c->cast_precision, &c->cast_scale);
+                c->sval = parse_type_name(&c->cast_precision, &c->cast_scale, &c->cast_type_desc);
                 e = c;
+            } else if (match(TokKind::LBracket)) {
+                auto idx = parse_expr();
+                expect(TokKind::RBracket, "']'");
+                auto sub = std::make_shared<ExprAst>();
+                sub->kind = ExprAst::Kind::Subscript;
+                sub->left = e;
+                sub->right = idx;
+                e = sub;
+            } else if (match(TokKind::Dot)) {
+                auto fa = std::make_shared<ExprAst>();
+                fa->kind = ExprAst::Kind::FieldAccess;
+                fa->left = e;
+                fa->sval = parse_ident_name();
+                e = fa;
             } else if (match(TokKind::Arrow) || match(TokKind::DoubleArrow)) {
                 bool is_str = (toks_[i_ - 1].kind == TokKind::DoubleArrow);
                 auto rhs = parse_primary();
@@ -1518,6 +1672,68 @@ private:
     }
 
     ExprAstPtr parse_primary() {
+        if (match(TokKind::LBracket)) {
+            auto n = std::make_shared<ExprAst>();
+            n->kind = ExprAst::Kind::ListLit;
+            if (!check(TokKind::RBracket)) {
+                for (;;) {
+                    n->args.push_back(parse_expr());
+                    if (!match(TokKind::Comma)) break;
+                }
+            }
+            expect(TokKind::RBracket, "']'");
+            return n;
+        }
+        if (match(TokKind::LBrace)) {
+            auto n = std::make_shared<ExprAst>();
+            n->kind = ExprAst::Kind::StructLit;
+            if (!check(TokKind::RBrace)) {
+                for (;;) {
+                    std::string fname;
+                    if (check(TokKind::StrLit)) fname = next().text;
+                    else fname = parse_ident_name();
+                    expect(TokKind::Colon, "':'");
+                    auto val = parse_expr();
+                    n->field_names.push_back(std::move(fname));
+                    n->args.push_back(std::move(val));
+                    if (!match(TokKind::Comma)) break;
+                }
+            }
+            expect(TokKind::RBrace, "'}'");
+            return n;
+        }
+        if (check_kw("ARRAY") && cur(1).kind == TokKind::LBracket) {
+            next();
+            expect(TokKind::LBracket, "'['");
+            auto n = std::make_shared<ExprAst>();
+            n->kind = ExprAst::Kind::ListLit;
+            if (!check(TokKind::RBracket)) {
+                for (;;) {
+                    n->args.push_back(parse_expr());
+                    if (!match(TokKind::Comma)) break;
+                }
+            }
+            expect(TokKind::RBracket, "']'");
+            return n;
+        }
+        if (check_kw("MAP") && cur(1).kind == TokKind::LBrace) {
+            next();
+            expect(TokKind::LBrace, "'{'");
+            auto n = std::make_shared<ExprAst>();
+            n->kind = ExprAst::Kind::MapLit;
+            if (!check(TokKind::RBrace)) {
+                for (;;) {
+                    auto k = parse_expr();
+                    expect(TokKind::Colon, "':'");
+                    auto v = parse_expr();
+                    n->args.push_back(std::move(k));
+                    n->args.push_back(std::move(v));
+                    if (!match(TokKind::Comma)) break;
+                }
+            }
+            expect(TokKind::RBrace, "'}'");
+            return n;
+        }
         if (match(TokKind::Star)) {
             auto n = std::make_shared<ExprAst>();
             n->kind = ExprAst::Kind::Star;
@@ -1633,7 +1849,8 @@ private:
             auto arg = parse_expr();
             expect_kw("AS");
             int32_t prec = 0, scale = 0;
-            std::string tname = parse_type_name(&prec, &scale);
+            TypeDesc ctd;
+            std::string tname = parse_type_name(&prec, &scale, &ctd);
             expect(TokKind::RParen, "')'");
             auto n = std::make_shared<ExprAst>();
             n->kind = ExprAst::Kind::Cast;
@@ -1641,6 +1858,7 @@ private:
             n->sval = tname;
             n->cast_precision = prec;
             n->cast_scale = scale;
+            n->cast_type_desc = std::move(ctd);
             n->bval = is_try;
             return n;
         }
@@ -1694,9 +1912,36 @@ private:
         if (check(TokKind::Ident) || check(TokKind::QuotedIdent)) {
             std::string name = next().text;
             if (match(TokKind::LParen)) {
+                std::string ufn = to_upper(name);
+                if (ufn == "STRUCT_PACK") {
+                    auto st = std::make_shared<ExprAst>();
+                    st->kind = ExprAst::Kind::StructLit;
+                    if (!check(TokKind::RParen)) {
+                        for (;;) {
+                            if ((check(TokKind::Ident) || check(TokKind::QuotedIdent)) &&
+                                (cur(1).kind == TokKind::ColonEq || cur(1).kind == TokKind::FatArrow)) {
+                                std::string fname = next().text;
+                                next(); // := or =>
+                                st->field_names.push_back(std::move(fname));
+                                st->args.push_back(parse_expr());
+                            } else {
+                                auto val = parse_expr();
+                                std::string fname;
+                                if (match_kw("AS")) fname = parse_ident_name();
+                                else if (val->kind == ExprAst::Kind::Column) fname = val->sval;
+                                else fname = "f" + std::to_string(st->args.size());
+                                st->field_names.push_back(std::move(fname));
+                                st->args.push_back(std::move(val));
+                            }
+                            if (!match(TokKind::Comma)) break;
+                        }
+                    }
+                    expect(TokKind::RParen, "')'");
+                    return st;
+                }
                 auto fn = std::make_shared<ExprAst>();
                 fn->kind = ExprAst::Kind::FuncCall;
-                fn->sval = to_upper(name);
+                fn->sval = ufn;
                 if (!check(TokKind::RParen)) {
                     if (match_kw("DISTINCT")) fn->distinct = true;
                     if ((fn->sval == "SUBSTRING" || fn->sval == "SUBSTR")) {
@@ -1745,7 +1990,69 @@ private:
                 return fn;
             }
             if (match(TokKind::Dot)) {
-                if (match(TokKind::Star)) {
+                if (match(TokKind::LBracket)) {
+            auto n = std::make_shared<ExprAst>();
+            n->kind = ExprAst::Kind::ListLit;
+            if (!check(TokKind::RBracket)) {
+                for (;;) {
+                    n->args.push_back(parse_expr());
+                    if (!match(TokKind::Comma)) break;
+                }
+            }
+            expect(TokKind::RBracket, "']'");
+            return n;
+        }
+        if (match(TokKind::LBrace)) {
+            auto n = std::make_shared<ExprAst>();
+            n->kind = ExprAst::Kind::StructLit;
+            if (!check(TokKind::RBrace)) {
+                for (;;) {
+                    std::string fname;
+                    if (check(TokKind::StrLit)) fname = next().text;
+                    else fname = parse_ident_name();
+                    expect(TokKind::Colon, "':'");
+                    auto val = parse_expr();
+                    n->field_names.push_back(std::move(fname));
+                    n->args.push_back(std::move(val));
+                    if (!match(TokKind::Comma)) break;
+                }
+            }
+            expect(TokKind::RBrace, "'}'");
+            return n;
+        }
+        if (check_kw("ARRAY") && cur(1).kind == TokKind::LBracket) {
+            next();
+            expect(TokKind::LBracket, "'['");
+            auto n = std::make_shared<ExprAst>();
+            n->kind = ExprAst::Kind::ListLit;
+            if (!check(TokKind::RBracket)) {
+                for (;;) {
+                    n->args.push_back(parse_expr());
+                    if (!match(TokKind::Comma)) break;
+                }
+            }
+            expect(TokKind::RBracket, "']'");
+            return n;
+        }
+        if (check_kw("MAP") && cur(1).kind == TokKind::LBrace) {
+            next();
+            expect(TokKind::LBrace, "'{'");
+            auto n = std::make_shared<ExprAst>();
+            n->kind = ExprAst::Kind::MapLit;
+            if (!check(TokKind::RBrace)) {
+                for (;;) {
+                    auto k = parse_expr();
+                    expect(TokKind::Colon, "':'");
+                    auto v = parse_expr();
+                    n->args.push_back(std::move(k));
+                    n->args.push_back(std::move(v));
+                    if (!match(TokKind::Comma)) break;
+                }
+            }
+            expect(TokKind::RBrace, "'}'");
+            return n;
+        }
+        if (match(TokKind::Star)) {
                     auto st = std::make_shared<ExprAst>();
                     st->kind = ExprAst::Kind::Star;
                     st->table_name = name;

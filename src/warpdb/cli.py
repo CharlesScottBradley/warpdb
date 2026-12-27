@@ -27,6 +27,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     cli_bin = native_cli_path()
 
+    # Handle Python-hosted Arrow Flight server subcommand
+    if raw_args and raw_args[0] == "flight":
+        fp = argparse.ArgumentParser(prog="warpdb flight", description="Start WarpDB Arrow Flight gRPC server.")
+        fp.add_argument("--host", default="127.0.0.1")
+        fp.add_argument("--port", type=int, default=8815)
+        fp.add_argument("--db", default=None, help="Persistent WarpDB directory (omit for temporary in-memory DB)")
+        fp.add_argument("--backend", default=None, choices=["ftlc", "warpcc", "clang", "gcc"])
+        fp.add_argument("--threads", type=int, default=None)
+        fargs = fp.parse_args(raw_args[1:])
+        from .flight import serve_flight
+
+        serve_flight(host=fargs.host, port=fargs.port, db_dir=fargs.db, backend=fargs.backend, threads=fargs.threads)
+        return 0
+
     # Delegate directly to the native C++23 binary unless invoking the Python `run` subcommand
     if cli_bin.is_file() and (not raw_args or raw_args[0] != "run"):
         proc = subprocess.run([str(cli_bin), *raw_args], env=os.environ.copy())

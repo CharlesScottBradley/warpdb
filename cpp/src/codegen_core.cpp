@@ -14,13 +14,14 @@ std::string Codegen::generate() {
     return out_.str();
 }
 
-std::string Codegen::generate_preamble_only(bool u_gs, bool u_date, bool u_lz4, bool u_json, bool u_regex, bool u_spill) {
+std::string Codegen::generate_preamble_only(bool u_gs, bool u_date, bool u_lz4, bool u_json, bool u_regex, bool u_spill, bool u_nested) {
     uses_gs_ = u_gs;
     uses_date_ = u_date;
     uses_str_lz4_ = u_lz4;
     uses_json_ = u_json;
     uses_regex_ = u_regex;
     uses_spill_ = u_spill;
+    uses_nested_ = u_nested;
     emit_headers_and_runtime();
     return out_.str();
 }
@@ -1548,6 +1549,321 @@ __attribute__((noinline)) void load_parallel(const uint8_t* raw_file, int64_t n_
 };
 )";
     }
+    if (uses_nested_) {
+        out_ << R"(
+#include <string>
+struct WarpNested {
+    uint8_t tag = 0; // 0=NULL, 1=BOOL, 2=I64, 3=F64, 4=STR, 5=LIST, 6=STRUCT, 7=MAP, 8=DEC128
+    int64_t ival = 0;
+    double dval = 0.0;
+    __int128 i128 = 0;
+    std::string sval;
+    std::vector<WarpNested> elems;
+    std::vector<std::string> keys;
+};
+static inline WarpNested wn_null() { return WarpNested{}; }
+static inline WarpNested wn_bool(uint8_t b) { WarpNested w; w.tag = 1; w.ival = b ? 1 : 0; return w; }
+static inline WarpNested wn_i64(int64_t v) { WarpNested w; w.tag = 2; w.ival = v; w.dval = static_cast<double>(v); return w; }
+static inline WarpNested wn_f64(double v) { WarpNested w; w.tag = 3; w.dval = v; w.ival = static_cast<int64_t>(v); return w; }
+static inline WarpNested wn_i128(__int128 v) { WarpNested w; w.tag = 8; w.i128 = v; w.ival = static_cast<int64_t>(v); w.dval = static_cast<double>(v); return w; }
+static inline WarpNested wn_str(const GSView& g) {
+    WarpNested w; w.tag = 4;
+    char tb[12]; const char* p = gs_bytes(g, tb);
+    w.sval.assign(p, g.len);
+    return w;
+}
+static inline WarpNested wn_cstr(const char* s) { WarpNested w; w.tag = 4; if (s) w.sval = s; return w; }
+static inline int64_t wn_as_i64(const WarpNested& w) {
+    if (w.tag == 2 || w.tag == 1) return w.ival;
+    if (w.tag == 3) return static_cast<int64_t>(w.dval);
+    if (w.tag == 8) return static_cast<int64_t>(w.i128);
+    if (w.tag == 4) return std::strtoll(w.sval.c_str(), nullptr, 10);
+    return 0;
+}
+static inline double wn_as_f64(const WarpNested& w) {
+    if (w.tag == 3) return w.dval;
+    if (w.tag == 2 || w.tag == 1) return static_cast<double>(w.ival);
+    if (w.tag == 8) return static_cast<double>(w.i128);
+    if (w.tag == 4) return std::strtod(w.sval.c_str(), nullptr);
+    return 0.0;
+}
+static inline __int128 wn_as_i128(const WarpNested& w) {
+    if (w.tag == 8) return w.i128;
+    return static_cast<__int128>(wn_as_i64(w));
+}
+static inline GSView wn_as_gs(const WarpNested& w) {
+    if (w.tag != 4) return GSView{};
+    return gs_make_owned(w.sval.data(), static_cast<uint32_t>(w.sval.size()));
+}
+static bool wn_eq(const WarpNested& a, const WarpNested& b) {
+    if (a.tag != b.tag) {
+        if ((a.tag == 2 && b.tag == 3) || (a.tag == 3 && b.tag == 2)) return wn_as_f64(a) == wn_as_f64(b);
+        return false;
+    }
+    switch (a.tag) {
+        case 0: return true;
+        case 1: case 2: return a.ival == b.ival;
+        case 3: return a.dval == b.dval;
+        case 4: return a.sval == b.sval;
+        case 8: return a.i128 == b.i128;
+        case 5: case 6: case 7:
+            if (a.elems.size() != b.elems.size()) return false;
+            for (size_t i = 0; i < a.elems.size(); ++i) if (!wn_eq(a.elems[i], b.elems[i])) return false;
+            return true;
+    }
+    return false;
+}
+static bool wn_lt(const WarpNested& a, const WarpNested& b) {
+    if (a.tag != b.tag) {
+        if ((a.tag == 2 && b.tag == 3) || (a.tag == 3 && b.tag == 2)) return wn_as_f64(a) < wn_as_f64(b);
+        if (a.tag == 0) return false;
+        if (b.tag == 0) return true;
+        return a.tag < b.tag;
+    }
+    switch (a.tag) {
+        case 0: return false;
+        case 1: case 2: return a.ival < b.ival;
+        case 3: return a.dval < b.dval;
+        case 4: return a.sval < b.sval;
+        case 8: return a.i128 < b.i128;
+        case 5: case 6: case 7: {
+            size_t n = std::min(a.elems.size(), b.elems.size());
+            for (size_t i = 0; i < n; ++i) {
+                if (wn_lt(a.elems[i], b.elems[i])) return true;
+                if (wn_lt(b.elems[i], a.elems[i])) return false;
+            }
+            return a.elems.size() < b.elems.size();
+        }
+    }
+    return false;
+}
+static uint64_t wn_hash(const WarpNested& w) {
+    uint64_t h = warp_mix64(static_cast<uint64_t>(w.tag) + 0x1337ULL);
+    switch (w.tag) {
+        case 0: break;
+        case 1: case 2: h = warp_mix64(h ^ static_cast<uint64_t>(w.ival)); break;
+        case 3: { uint64_t b = 0; std::memcpy(&b, &w.dval, 8); h = warp_mix64(h ^ b); break; }
+        case 4: { for (unsigned char c : w.sval) h = warp_mix64(h ^ c); break; }
+        case 8: { unsigned __int128 u = static_cast<unsigned __int128>(w.i128); h = warp_mix64(h ^ static_cast<uint64_t>(u)); h = warp_mix64(h ^ static_cast<uint64_t>(u >> 64)); break; }
+        case 5: case 6: case 7:
+            for (const auto& el : w.elems) h = warp_mix64(h ^ wn_hash(el));
+            break;
+    }
+    return h ? h : 1ULL;
+}
+static inline int64_t wn_len(const WarpNested& w) {
+    if (w.tag == 5) return static_cast<int64_t>(w.elems.size());
+    if (w.tag == 7) return static_cast<int64_t>(w.elems.size() / 2);
+    return 0;
+}
+static inline WarpNested wn_list_sub(const WarpNested& w, int64_t idx1) {
+    if (w.tag != 5 || idx1 <= 0 || static_cast<size_t>(idx1) > w.elems.size()) return wn_null();
+    return w.elems[static_cast<size_t>(idx1 - 1)];
+}
+static inline WarpNested wn_field(const WarpNested& w, int64_t fidx) {
+    if (w.tag != 6 || fidx < 0 || static_cast<size_t>(fidx) >= w.elems.size()) return wn_null();
+    return w.elems[static_cast<size_t>(fidx)];
+}
+static inline WarpNested wn_map_sub(const WarpNested& m, const WarpNested& k) {
+    if (m.tag != 7 || k.tag == 0) return wn_null();
+    for (size_t i = 0; i + 1 < m.elems.size(); i += 2) {
+        if (wn_eq(m.elems[i], k)) return m.elems[i + 1];
+    }
+    return wn_null();
+}
+static inline WarpNested wn_map_extract(const WarpNested& m, const WarpNested& k) {
+    WarpNested out; out.tag = 5;
+    if (m.tag != 7 || k.tag == 0) return out;
+    for (size_t i = 0; i + 1 < m.elems.size(); i += 2) {
+        if (wn_eq(m.elems[i], k)) out.elems.push_back(m.elems[i + 1]);
+    }
+    return out;
+}
+static inline WarpNested wn_map_from_lists(const WarpNested& ks, const WarpNested& vs) {
+    WarpNested out; out.tag = 7;
+    if (ks.tag != 5 || vs.tag != 5) return wn_null();
+    size_t n = std::min(ks.elems.size(), vs.elems.size());
+    out.elems.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) { out.elems.push_back(ks.elems[i]); out.elems.push_back(vs.elems[i]); }
+    return out;
+}
+static inline uint8_t wn_list_contains(const WarpNested& arr, const WarpNested& val) {
+    if (arr.tag != 5) return 0;
+    for (const auto& el : arr.elems) { if (el.tag != 0 && wn_eq(el, val)) return 1; }
+    return 0;
+}
+static inline int64_t wn_list_sum_i64(const WarpNested& arr, bool& ok) {
+    ok = false; if (arr.tag != 5) return 0;
+    int64_t s = 0;
+    for (const auto& el : arr.elems) { if (el.tag != 0) { s += wn_as_i64(el); ok = true; } }
+    return s;
+}
+static inline double wn_list_sum_f64(const WarpNested& arr, bool& ok) {
+    ok = false; if (arr.tag != 5) return 0.0;
+    double s = 0.0;
+    for (const auto& el : arr.elems) { if (el.tag != 0) { s += wn_as_f64(el); ok = true; } }
+    return s;
+}
+static inline double wn_list_avg(const WarpNested& arr, bool& ok) {
+    ok = false; if (arr.tag != 5) return 0.0;
+    double s = 0.0; int64_t c = 0;
+    for (const auto& el : arr.elems) { if (el.tag != 0) { s += wn_as_f64(el); ++c; } }
+    if (c == 0) return 0.0;
+    ok = true;
+    return s / static_cast<double>(c);
+}
+static inline WarpNested wn_list_minmax(const WarpNested& arr, bool is_max) {
+    if (arr.tag != 5) return wn_null();
+    bool has = false; WarpNested best;
+    for (const auto& el : arr.elems) {
+        if (el.tag == 0) continue;
+        if (!has || (is_max ? wn_lt(best, el) : wn_lt(el, best))) { best = el; has = true; }
+    }
+    return has ? best : wn_null();
+}
+static inline WarpNested wn_list_sort(const WarpNested& arr) {
+    if (arr.tag != 5) return wn_null();
+    WarpNested out = arr;
+    std::stable_sort(out.elems.begin(), out.elems.end(), [](const WarpNested& a, const WarpNested& b) {
+        if (a.tag == 0 && b.tag == 0) return false;
+        if (a.tag == 0) return false;
+        if (b.tag == 0) return true;
+        return wn_lt(a, b);
+    });
+    return out;
+}
+static inline WarpNested wn_list_distinct(const WarpNested& arr) {
+    if (arr.tag != 5) return wn_null();
+    WarpNested out; out.tag = 5;
+    for (const auto& el : arr.elems) {
+        if (el.tag == 0) continue;
+        bool seen = false;
+        for (const auto& prev : out.elems) { if (wn_eq(prev, el)) { seen = true; break; } }
+        if (!seen) out.elems.push_back(el);
+    }
+    return out;
+}
+static inline WarpNested wn_list_concat(const WarpNested& a, const WarpNested& b) {
+    WarpNested out; out.tag = 5;
+    if (a.tag == 5) out.elems.insert(out.elems.end(), a.elems.begin(), a.elems.end());
+    if (b.tag == 5) out.elems.insert(out.elems.end(), b.elems.begin(), b.elems.end());
+    return out;
+}
+static void wn_append_json_str(std::string& out, const std::string& s) {
+    out.push_back('"');
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20) {
+            char b[8]; std::snprintf(b, sizeof(b), "\\u%04x", static_cast<unsigned>(c)); out += b;
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    out.push_back('"');
+}
+static void wn_append_json(std::string& out, const WarpNested& w) {
+    char b[64];
+    switch (w.tag) {
+        case 0: out += "null"; break;
+        case 1: out += (w.ival ? "true" : "false"); break;
+        case 2: std::snprintf(b, sizeof(b), "%lld", (long long)w.ival); out += b; break;
+        case 3: std::snprintf(b, sizeof(b), "%.17g", w.dval); out += b; break;
+        case 4: wn_append_json_str(out, w.sval); break;
+        case 5:
+            out.push_back('[');
+            for (size_t i = 0; i < w.elems.size(); ++i) { if (i) out.push_back(','); wn_append_json(out, w.elems[i]); }
+            out.push_back(']');
+            break;
+        case 6:
+            out.push_back('{');
+            for (size_t i = 0; i < w.elems.size(); ++i) {
+                if (i) out.push_back(',');
+                std::string k = (i < w.keys.size()) ? w.keys[i] : ("f" + std::to_string(i));
+                wn_append_json_str(out, k);
+                out.push_back(':');
+                wn_append_json(out, w.elems[i]);
+            }
+            out.push_back('}');
+            break;
+        case 7:
+            out.push_back('{');
+            for (size_t i = 0; i + 1 < w.elems.size(); i += 2) {
+                if (i) out.push_back(',');
+                if (w.elems[i].tag == 4) wn_append_json_str(out, w.elems[i].sval);
+                else { std::string kt; wn_append_json(kt, w.elems[i]); wn_append_json_str(out, kt); }
+                out.push_back(':');
+                wn_append_json(out, w.elems[i + 1]);
+            }
+            out.push_back('}');
+            break;
+        case 8: std::snprintf(b, sizeof(b), "%lld", (long long)w.ival); out += b; break;
+    }
+}
+static inline GSView wn_to_json_gs(const WarpNested& w) {
+    std::string out;
+    wn_append_json(out, w);
+    return gs_make_owned(out.data(), static_cast<uint32_t>(out.size()));
+}
+static void wn_pack(std::vector<uint8_t>& out, const WarpNested& w) {
+    out.push_back(w.tag);
+    auto put_raw = [&](const void* p, size_t n) {
+        size_t o = out.size(); out.resize(o + n); std::memcpy(out.data() + o, p, n);
+    };
+    switch (w.tag) {
+        case 0: break;
+        case 1: { uint8_t b = w.ival ? 1 : 0; out.push_back(b); break; }
+        case 2: put_raw(&w.ival, 8); break;
+        case 3: put_raw(&w.dval, 8); break;
+        case 4: { uint32_t ln = static_cast<uint32_t>(w.sval.size()); put_raw(&ln, 4); if (ln > 0) put_raw(w.sval.data(), ln); break; }
+        case 5: case 6: {
+            uint32_t cnt = static_cast<uint32_t>(w.elems.size()); put_raw(&cnt, 4);
+            for (const auto& el : w.elems) wn_pack(out, el);
+            break;
+        }
+        case 7: {
+            uint32_t np = static_cast<uint32_t>(w.elems.size() / 2); put_raw(&np, 4);
+            for (size_t i = 0; i < np * 2U; ++i) wn_pack(out, w.elems[i]);
+            break;
+        }
+        case 8: put_raw(&w.i128, 16); break;
+    }
+}
+static void wn_print(const WarpNested& w, bool json_mode) {
+    switch (w.tag) {
+        case 0: std::fputs(json_mode ? "null" : "NULL", stdout); break;
+        case 1: std::fputs(w.ival ? "true" : "false", stdout); break;
+        case 2: std::printf("%lld", (long long)w.ival); break;
+        case 3: std::printf("%.6f", w.dval); break;
+        case 4: if (json_mode) warp_print_json_str(w.sval.data(), w.sval.size()); else { std::putchar('\''); std::fwrite(w.sval.data(), 1, w.sval.size(), stdout); std::putchar('\''); } break;
+        case 5:
+            std::putchar('[');
+            for (size_t i = 0; i < w.elems.size(); ++i) { if (i) std::fputs(", ", stdout); wn_print(w.elems[i], json_mode); }
+            std::putchar(']');
+            break;
+        case 6:
+            std::putchar('{');
+            for (size_t i = 0; i < w.elems.size(); ++i) { if (i) std::fputs(", ", stdout); wn_print(w.elems[i], json_mode); }
+            std::putchar('}');
+            break;
+        case 7:
+            std::putchar('{');
+            for (size_t i = 0; i + 1 < w.elems.size(); i += 2) {
+                if (i) std::fputs(", ", stdout);
+                wn_print(w.elems[i], json_mode);
+                std::fputs(json_mode ? ":" : "=", stdout);
+                wn_print(w.elems[i + 1], json_mode);
+            }
+            std::putchar('}');
+            break;
+        case 8: warp_print_dec128(w.i128, 0); break;
+    }
+}
+)";
+    }
 }
 
 void Codegen::emit_udfs_and_dicts(bool emit_udfs) {
@@ -1889,6 +2205,14 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                      << "            for (size_t i = 0; i < n_out; ++i) { uint32_t ln = rows[i].c" << oi << ".len; if (ln > 12U) _blen_" << vi << " += ln; }\n"
                      << "            _need = _align64(_need + _dlen_" << vi << ");\n"
                      << "            _need = _align64(_need + _blen_" << vi << ");\n";
+            } else if (is_nested(oc.expr->dtype)) {
+                out_ << "            std::vector<uint8_t> _nbuf_" << vi << ";\n"
+                     << "            for (size_t i = 0; i < n_out; ++i) {\n"
+                     << "                if (" << (oc.expr->nullable ? ("!rows[i].v" + std::to_string(oi)) : "false") << ") wn_pack(_nbuf_" << vi << ", wn_null());\n"
+                     << "                else wn_pack(_nbuf_" << vi << ", rows[i].c" << oi << ");\n"
+                     << "            }\n"
+                     << "            size_t _dlen_" << vi << " = _nbuf_" << vi << ".size();\n"
+                     << "            _need = _align64(_need + _dlen_" << vi << ");\n";
             } else {
                 std::string ct = cpp_type_name(oc.expr->dtype);
                 out_ << "            size_t _dlen_" << vi << " = n_out * sizeof(" << ct << ");\n"
@@ -1947,6 +2271,9 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                      << "                        else { _dp[i].offset = _bpos; std::memcpy(_bp + _bpos, g.ptr, g.len); _bpos += g.len; }\n"
                      << "                    }\n"
                      << "                    _cur = _align64(_cur + _blen_" << vi << ");\n";
+            } else if (is_nested(oc.expr->dtype)) {
+                out_ << "                    if (_dlen_" << vi << " > 0) std::memcpy(g_out_shm_base + _cur, _nbuf_" << vi << ".data(), _dlen_" << vi << ");\n"
+                     << "                    _cur = _align64(_cur + _dlen_" << vi << ");\n";
             } else {
                 std::string ct = cpp_type_name(oc.expr->dtype);
                 out_ << "                    auto* _dp = reinterpret_cast<" << ct << "*>(g_out_shm_base + _cur);\n"
@@ -2002,6 +2329,13 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                  << "            write_bin_file(out_dir, \"out_" << vi << ".data.bin\", dgs.data(), n_out * sizeof(DiskGS));\n"
                  << "            write_bin_file(out_dir, \"out_" << vi << ".blob.bin\", blob.data(), blob.size());\n"
                  << "        }\n";
+        } else if (is_nested(oc.expr->dtype)) {
+            out_ << "        { std::vector<uint8_t> _nbuf;\n"
+                 << "          for (size_t i = 0; i < n_out; ++i) {\n"
+                 << "              if (" << (oc.expr->nullable ? ("!rows[i].v" + std::to_string(oi)) : "false") << ") wn_pack(_nbuf, wn_null());\n"
+                 << "              else wn_pack(_nbuf, rows[i].c" << oi << ");\n"
+                 << "          }\n"
+                 << "          write_bin_file(out_dir, \"out_" << vi << ".data.bin\", _nbuf.data(), _nbuf.size()); }\n";
         } else {
             std::string ct = cpp_type_name(oc.expr->dtype);
             out_ << "        { std::vector<" << ct << "> buf(n_out); for (size_t i = 0; i < n_out; ++i) buf[i] = rows[i].c" << oi
@@ -2063,6 +2397,8 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
             out_ << ind << "warp_print_dec128(static_cast<__int128>(rows[i].c" << oi << "), " << oc.expr->decimal_scale << ");\n";
         } else if (dt == WarpType::INT32 || dt == WarpType::DATE32) {
             out_ << ind << "std::printf(\"%d\", (int)rows[i].c" << oi << ");\n";
+        } else if (is_nested(dt)) {
+            out_ << ind << "wn_print(rows[i].c" << oi << ", true);\n";
         } else if (dt == WarpType::BOOL) {
             out_ << ind << "std::fputs(rows[i].c" << oi << " ? \"true\" : \"false\", stdout);\n";
         } else {
@@ -2110,6 +2446,8 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                 out_ << ind << "{ __int128 _v = static_cast<__int128>(rows[i].c" << oi << "); bool _ng = (_v < 0); unsigned __int128 _u = _ng ? (static_cast<unsigned __int128>(-(_v + 1)) + 1U) : static_cast<unsigned __int128>(_v); unsigned __int128 _sc = 1U; for (int _k = 0; _k < " << oc.expr->decimal_scale << "; ++_k) _sc *= 10U; unsigned __int128 _wh = _u / _sc, _fr = _u % _sc; std::string _s; if (_ng) _s.push_back('-'); std::string _ws; if (_wh == 0) _ws = \"0\"; else { while (_wh > 0) { _ws.push_back(char('0' + int(_wh % 10U))); _wh /= 10U; } std::reverse(_ws.begin(), _ws.end()); } _s += _ws; if (" << oc.expr->decimal_scale << " > 0) { _s.push_back('.'); std::string _fs(" << oc.expr->decimal_scale << ", '0'); for (int _k = " << oc.expr->decimal_scale << " - 1; _k >= 0; --_k) { _fs[static_cast<size_t>(_k)] = char('0' + int(_fr % 10U)); _fr /= 10U; } _s += _fs; } cells[i][" << vi << "] = _s; }\n";
             } else if (dt == WarpType::INT32 || dt == WarpType::DATE32) {
                 out_ << ind << "{ char _b[32]; std::snprintf(_b, sizeof(_b), \"%d\", (int)rows[i].c" << oi << "); cells[i][" << vi << "] = _b; }\n";
+            } else if (is_nested(dt)) {
+                out_ << ind << "cells[i][" << vi << "] = \"<nested>\";\n";
             } else if (dt == WarpType::BOOL) {
                 out_ << ind << "cells[i][" << vi << "] = rows[i].c" << oi << " ? \"true\" : \"false\";\n";
             } else {
@@ -2159,6 +2497,8 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
             out_ << ind << "warp_print_dec128(static_cast<__int128>(rows[i].c" << oi << "), " << oc.expr->decimal_scale << ");\n";
         } else if (dt == WarpType::INT32 || dt == WarpType::DATE32) {
             out_ << ind << "std::printf(\"%d\", (int)rows[i].c" << oi << ");\n";
+        } else if (is_nested(dt)) {
+            out_ << ind << "wn_print(rows[i].c" << oi << ", false);\n";
         } else if (dt == WarpType::BOOL) {
             out_ << ind << "std::printf(\"%s\", rows[i].c" << oi << " ? \"true\" : \"false\");\n";
         } else {
@@ -2198,10 +2538,10 @@ void Codegen::emit_main() {
          << "    bool serve_mode = false;\n"
          << "    int out_shm_fd = -1;\n"
          << "    size_t out_shm_sz = 0;\n";
-    bool can_stdin = (bake_paths_ && p_.joins.empty() && p_.probe_table->tombstone_file.empty());
+    bool can_stdin = (bake_paths_ && p_.joins.empty() && p_.probe_table->tombstone_file.empty() && !uses_nested_);
     if (can_stdin) {
         for (const auto& cm : p_.cols_used_per_slot[0]) {
-            if (cm.phys_encoding == PhysEncoding::STR_LZ4 || cm.phys_encoding == PhysEncoding::CONSTANT) {
+            if (cm.phys_encoding == PhysEncoding::STR_LZ4 || cm.phys_encoding == PhysEncoding::CONSTANT || !cm.parent_valid_files.empty()) {
                 can_stdin = false;
                 break;
             }
@@ -2470,6 +2810,11 @@ void Codegen::emit_main() {
                 if (cm.phys_encoding == PhysEncoding::CONSTANT) {
                     continue;
                 }
+                if (is_nested(cm.dtype)) {
+                    emit_nested_col_mmap(cm, s, pfx);
+                    emit_nested_col_loader(cm, pfx, "_load_s" + std::to_string(s) + "_c" + std::to_string(cm.index));
+                    continue;
+                }
                 out_ << "    MmapBuf " << pfx << "_mb; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.data_file << "\", t_dirs[" << s << "]); " << pfx << "_mb.open_ro(fpath);\n";
                 if (cm.dtype == WarpType::GERMAN_STRING) {
                     if (cm.phys_encoding == PhysEncoding::STR_LZ4) {
@@ -2492,6 +2837,10 @@ void Codegen::emit_main() {
                 if (cm.has_nulls && !cm.valid_file.empty()) {
                     out_ << "    MmapBuf " << pfx << "_mv; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.valid_file << "\", t_dirs[" << s << "]); " << pfx << "_mv.open_ro(fpath);\n";
                     out_ << "    const uint8_t* __restrict " << pfx << "_v = static_cast<const uint8_t*>(" << pfx << "_mv.ptr);\n";
+                }
+                for (size_t pvi = 0; pvi < cm.parent_valid_files.size(); ++pvi) {
+                    out_ << "    MmapBuf " << pfx << "_pv" << pvi << "_mb; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.parent_valid_files[pvi] << "\", t_dirs[" << s << "]); " << pfx << "_pv" << pvi << "_mb.open_ro(fpath);\n";
+                    out_ << "    const uint8_t* __restrict " << pfx << "_pv" << pvi << " = static_cast<const uint8_t*>(" << pfx << "_pv" << pvi << "_mb.ptr);\n";
                 }
             }
             if (s == 0 && !stbl->tombstone_file.empty()) {
@@ -2607,12 +2956,136 @@ void Codegen::emit_main() {
          << "    std::fflush(nullptr); _exit(0);\n}\n";
 }
 
+void Codegen::emit_nested_col_mmap(const ColumnMeta& cm, size_t slot, const std::string& pfx) {
+    if (cm.dtype == WarpType::LIST || cm.dtype == WarpType::MAP) {
+        out_ << "    MmapBuf " << pfx << "_mb; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.data_file << "\", t_dirs[" << slot << "]); " << pfx << "_mb.open_ro(fpath);\n";
+        out_ << "    const int32_t* __restrict " << pfx << " = static_cast<const int32_t*>(" << pfx << "_mb.ptr);\n";
+    } else if (cm.dtype == WarpType::STRUCT) {
+    } else if (cm.dtype == WarpType::GERMAN_STRING) {
+        out_ << "    MmapBuf " << pfx << "_mb; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.data_file << "\", t_dirs[" << slot << "]); " << pfx << "_mb.open_ro(fpath);\n";
+        out_ << "    const DiskGS* __restrict " << pfx << " = static_cast<const DiskGS*>(" << pfx << "_mb.ptr);\n";
+        out_ << "    MmapBuf " << pfx << "_bb; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.blob_file << "\", t_dirs[" << slot << "]); " << pfx << "_bb.open_ro(fpath);\n";
+        out_ << "    const char* __restrict " << pfx << "_b = static_cast<const char*>(" << pfx << "_bb.ptr);\n";
+    } else if (cm.phys_encoding != PhysEncoding::CONSTANT) {
+        std::string phys_ct = phys_cpp_type(cm);
+        out_ << "    MmapBuf " << pfx << "_mb; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.data_file << "\", t_dirs[" << slot << "]); " << pfx << "_mb.open_ro(fpath);\n";
+        out_ << "    const " << phys_ct << "* __restrict " << pfx << " = static_cast<const " << phys_ct << "*>(" << pfx << "_mb.ptr);\n";
+    }
+    if (cm.has_nulls && !cm.valid_file.empty()) {
+        out_ << "    MmapBuf " << pfx << "_mv; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.valid_file << "\", t_dirs[" << slot << "]); " << pfx << "_mv.open_ro(fpath);\n";
+        out_ << "    const uint8_t* __restrict " << pfx << "_v = static_cast<const uint8_t*>(" << pfx << "_mv.ptr);\n";
+    }
+    for (size_t k = 0; k < cm.children.size(); ++k) {
+        emit_nested_col_mmap(cm.children[k], slot, pfx + "_ch" + std::to_string(k));
+    }
+}
+
+void Codegen::emit_nested_col_loader(const ColumnMeta& cm, const std::string& pfx, const std::string& fn_name) {
+    for (size_t k = 0; k < cm.children.size(); ++k) {
+        if (is_nested(cm.children[k].dtype)) {
+            emit_nested_col_loader(cm.children[k], pfx + "_ch" + std::to_string(k), fn_name + "_ch" + std::to_string(k));
+        }
+    }
+    auto emit_leaf_push = [&](const ColumnMeta& leaf, const std::string& lpfx, const std::string& rvar, const std::string& ind) {
+        if (leaf.has_nulls && !leaf.valid_file.empty()) {
+            out_ << ind << "if (" << lpfx << "_v[" << rvar << "] == 0) return wn_null();\n";
+        }
+        if (leaf.dtype == WarpType::GERMAN_STRING) {
+            out_ << ind << "return wn_str(gs_from_disk(" << lpfx << "[" << rvar << "], " << lpfx << "_b));\n";
+        } else if (leaf.dtype == WarpType::BOOL) {
+            out_ << ind << "return wn_bool(" << lpfx << "[" << rvar << "]);\n";
+        } else if (leaf.dtype == WarpType::FLOAT32 || leaf.dtype == WarpType::FLOAT64) {
+            out_ << ind << "return wn_f64(static_cast<double>(" << lpfx << "[" << rvar << "]));\n";
+        } else if (leaf.dtype == WarpType::DECIMAL128) {
+            out_ << ind << "return wn_i128(" << lpfx << "[" << rvar << "]);\n";
+        } else if (leaf.dtype == WarpType::DICT_STRING && !leaf.dict_values.empty()) {
+            out_ << ind << "static const char* const _ld[] = {";
+            for (size_t di = 0; di < leaf.dict_values.size(); ++di) {
+                if (di) out_ << ",";
+                out_ << "\"" << cpp_escape(leaf.dict_values[di]) << "\"";
+            }
+            out_ << "}; int32_t _c = static_cast<int32_t>(" << lpfx << "[" << rvar << "]); return wn_cstr((_c >= 0 && _c < " << leaf.dict_values.size() << ") ? _ld[_c] : \"\");\n";
+        } else {
+            std::string raw_e;
+            if (leaf.phys_encoding == PhysEncoding::CONSTANT) raw_e = std::to_string(leaf.phys_base) + "LL";
+            else if (leaf.phys_encoding == PhysEncoding::FOR_U8 || leaf.phys_encoding == PhysEncoding::FOR_U16 || leaf.phys_encoding == PhysEncoding::FOR_U32) {
+                raw_e = "(static_cast<int64_t>(" + lpfx + "[" + rvar + "]) + " + std::to_string(leaf.phys_base) + "LL)";
+            } else {
+                raw_e = "static_cast<int64_t>(" + lpfx + "[" + rvar + "])";
+            }
+            out_ << ind << "return wn_i64(" << raw_e << ");\n";
+        }
+    };
+    out_ << "    auto " << fn_name << " = [&](int64_t _r) -> WarpNested {\n";
+    if (cm.has_nulls && !cm.valid_file.empty()) {
+        out_ << "        if (" << pfx << "_v[_r] == 0) return wn_null();\n";
+    }
+    if (cm.dtype == WarpType::LIST) {
+        out_ << "        WarpNested _w; _w.tag = 5;\n"
+             << "        int32_t _a = " << pfx << "[_r], _b = " << pfx << "[_r + 1];\n"
+             << "        if (_b > _a) {\n"
+             << "            _w.elems.reserve(static_cast<size_t>(_b - _a));\n"
+             << "            for (int32_t _k = _a; _k < _b; ++_k) {\n";
+        if (!cm.children.empty()) {
+            const auto& ch = cm.children[0];
+            std::string cpfx = pfx + "_ch0";
+            if (is_nested(ch.dtype)) {
+                out_ << "                _w.elems.push_back(" << fn_name << "_ch0(_k));\n";
+            } else {
+                out_ << "                _w.elems.push_back([&]() -> WarpNested {\n";
+                emit_leaf_push(ch, cpfx, "_k", "                    ");
+                out_ << "                }());\n";
+            }
+        }
+        out_ << "            }\n        }\n        return _w;\n    };\n";
+    } else if (cm.dtype == WarpType::STRUCT) {
+        out_ << "        WarpNested _w; _w.tag = 6; _w.elems.resize(" << cm.children.size() << "ULL); _w.keys = {";
+        for (size_t k = 0; k < cm.children.size(); ++k) {
+            if (k) out_ << ", ";
+            out_ << "\"" << cpp_escape(cm.children[k].name) << "\"";
+        }
+        out_ << "};\n";
+        for (size_t k = 0; k < cm.children.size(); ++k) {
+            const auto& ch = cm.children[k];
+            std::string cpfx = pfx + "_ch" + std::to_string(k);
+            if (is_nested(ch.dtype)) {
+                out_ << "        _w.elems[" << k << "] = " << fn_name << "_ch" << k << "(_r);\n";
+            } else {
+                out_ << "        _w.elems[" << k << "] = [&]() -> WarpNested {\n";
+                emit_leaf_push(ch, cpfx, "_r", "            ");
+                out_ << "        }();\n";
+            }
+        }
+        out_ << "        return _w;\n    };\n";
+    } else if (cm.dtype == WarpType::MAP) {
+        out_ << "        WarpNested _w; _w.tag = 7;\n"
+             << "        int32_t _a = " << pfx << "[_r], _b = " << pfx << "[_r + 1];\n"
+             << "        if (_b > _a) {\n"
+             << "            _w.elems.reserve(static_cast<size_t>((_b - _a) * 2));\n"
+             << "            for (int32_t _k = _a; _k < _b; ++_k) {\n";
+        if (!cm.children.empty() && cm.children[0].children.size() >= 2) {
+            const auto& kch = cm.children[0].children[0];
+            const auto& vch = cm.children[0].children[1];
+            std::string kpfx = pfx + "_ch0_ch0";
+            std::string vpfx = pfx + "_ch0_ch1";
+            if (is_nested(kch.dtype)) out_ << "                _w.elems.push_back(" << fn_name << "_ch0_ch0(_k));\n";
+            else { out_ << "                _w.elems.push_back([&]() -> WarpNested {\n"; emit_leaf_push(kch, kpfx, "_k", "                    "); out_ << "                }());\n"; }
+            if (is_nested(vch.dtype)) out_ << "                _w.elems.push_back(" << fn_name << "_ch0_ch1(_k));\n";
+            else { out_ << "                _w.elems.push_back([&]() -> WarpNested {\n"; emit_leaf_push(vch, vpfx, "_k", "                    "); out_ << "                }());\n"; }
+        }
+        out_ << "            }\n        }\n        return _w;\n    };\n";
+    } else {
+        out_ << "        (void)_r; return wn_null();\n    };\n";
+    }
+}
+
 void Codegen::emit_hoist_worker_ptrs(const std::string& ind, bool include_active_rgs, int32_t only_slot) {
     size_t n_slots = p_.cols_used_per_slot.size();
     for (size_t s = 0; s < n_slots; ++s) {
         if (only_slot >= 0 && static_cast<int32_t>(s) != only_slot) continue;
         for (const auto& cm : p_.cols_used_per_slot[s]) {
             if (cm.phys_encoding == PhysEncoding::CONSTANT) continue;
+            if (is_nested(cm.dtype)) continue;
             std::string pfx = "s" + std::to_string(s) + "_c" + std::to_string(cm.index);
             std::string gpfx = "_g_" + pfx;
             if (cm.dtype == WarpType::GERMAN_STRING) {
@@ -2634,6 +3107,9 @@ void Codegen::emit_hoist_worker_ptrs(const std::string& ind, bool include_active
                 out_ << ind << "[[maybe_unused]] const uint8_t* __restrict " << pfx << "_v = " << gpfx << "_v;\n";
             } else if (cm.has_nulls && (s > 0 ? p_.joins[s - 1].build_table->is_virtual : p_.probe_table->is_virtual)) {
                 out_ << ind << "[[maybe_unused]] const uint8_t* __restrict " << pfx << "_v = " << gpfx << "_v;\n";
+            }
+            for (size_t pvi = 0; pvi < cm.parent_valid_files.size(); ++pvi) {
+                out_ << ind << "[[maybe_unused]] const uint8_t* __restrict " << pfx << "_pv" << pvi << " = " << gpfx << "_pv" << pvi << ";\n";
             }
         }
         if (s == 0 && p_.probe_table && !p_.probe_table->tombstone_file.empty() && !p_.probe_table->is_virtual) {

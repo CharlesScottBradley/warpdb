@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace warpdb {
 
@@ -24,6 +25,9 @@ enum class WarpType : int32_t {
     TIME = 10,
     DECIMAL64 = 11,
     DECIMAL128 = 12,
+    LIST = 13,
+    STRUCT = 14,
+    MAP = 15,
 };
 
 inline std::string to_lower(std::string_view s) {
@@ -57,6 +61,9 @@ inline const char* warp_type_name(WarpType t) {
         case WarpType::TIME: return "time";
         case WarpType::DECIMAL64: return "decimal64";
         case WarpType::DECIMAL128: return "decimal128";
+        case WarpType::LIST: return "list";
+        case WarpType::STRUCT: return "struct";
+        case WarpType::MAP: return "map";
     }
     return "int64";
 }
@@ -76,6 +83,9 @@ inline WarpType parse_warp_type(std::string_view name) {
     if (lo == "time" || lo == "time64") return WarpType::TIME;
     if (lo == "decimal64") return WarpType::DECIMAL64;
     if (lo == "decimal128") return WarpType::DECIMAL128;
+    if (lo == "list" || lo == "array") return WarpType::LIST;
+    if (lo == "struct") return WarpType::STRUCT;
+    if (lo == "map") return WarpType::MAP;
     throw std::runtime_error("Unsupported WarpType: " + std::string(name));
 }
 
@@ -93,6 +103,9 @@ inline WarpType sql_type_to_warp(std::string_view name) {
     if (u == "TIMESTAMPTZ" || u == "TIMESTAMP WITH TIME ZONE") return WarpType::TIMESTAMPTZ;
     if (u == "TIME" || u == "TIME64") return WarpType::TIME;
     if (u == "VARCHAR" || u == "TEXT" || u == "STRING" || u == "CHAR") return WarpType::GERMAN_STRING;
+    if (u == "LIST" || u == "ARRAY" || (u.size() >= 2 && u.substr(u.size() - 2) == "[]") || u.rfind("LIST", 0) == 0 || u.rfind("ARRAY", 0) == 0) return WarpType::LIST;
+    if (u == "STRUCT" || u.rfind("STRUCT", 0) == 0) return WarpType::STRUCT;
+    if (u == "MAP" || u.rfind("MAP", 0) == 0) return WarpType::MAP;
     throw std::runtime_error("Unsupported SQL type: " + std::string(name));
 }
 
@@ -111,6 +124,9 @@ inline const char* cpp_type_name(WarpType t) {
         case WarpType::TIME: return "int64_t";
         case WarpType::DECIMAL64: return "int64_t";
         case WarpType::DECIMAL128: return "__int128";
+        case WarpType::LIST:
+        case WarpType::STRUCT:
+        case WarpType::MAP: return "WarpNested";
     }
     return "int64_t";
 }
@@ -130,8 +146,93 @@ inline size_t warp_type_itemsize(WarpType t) {
         case WarpType::TIME: return 8;
         case WarpType::DECIMAL64: return 8;
         case WarpType::DECIMAL128: return 16;
+        case WarpType::LIST: return 4;
+        case WarpType::STRUCT: return 0;
+        case WarpType::MAP: return 4;
     }
     return 8;
+}
+
+inline bool is_nested(WarpType t) {
+    return t == WarpType::LIST || t == WarpType::STRUCT || t == WarpType::MAP;
+}
+
+struct TypeDesc {
+    WarpType dtype = WarpType::INT64;
+    std::string field_name;
+    int32_t decimal_precision = 0;
+    int32_t decimal_scale = 0;
+    std::vector<TypeDesc> children;
+
+    static TypeDesc scalar(WarpType t, int32_t prec = 0, int32_t sc = 0, std::string fname = "") {
+        TypeDesc d;
+        d.dtype = t;
+        d.field_name = std::move(fname);
+        d.decimal_precision = prec;
+        d.decimal_scale = sc;
+        return d;
+    }
+
+    static TypeDesc list_of(TypeDesc elem, std::string fname = "") {
+        TypeDesc d;
+        d.dtype = WarpType::LIST;
+        d.field_name = std::move(fname);
+        if (elem.field_name.empty()) elem.field_name = "item";
+        d.children.push_back(std::move(elem));
+        return d;
+    }
+
+    static TypeDesc struct_of(std::vector<TypeDesc> fields, std::string fname = "") {
+        TypeDesc d;
+        d.dtype = WarpType::STRUCT;
+        d.field_name = std::move(fname);
+        d.children = std::move(fields);
+        return d;
+    }
+
+    static TypeDesc map_of(TypeDesc key, TypeDesc val, std::string fname = "") {
+        key.field_name = "key";
+        val.field_name = "value";
+        TypeDesc ent;
+        ent.dtype = WarpType::STRUCT;
+        ent.field_name = "entries";
+        ent.children.push_back(std::move(key));
+        ent.children.push_back(std::move(val));
+        TypeDesc d;
+        d.dtype = WarpType::MAP;
+        d.field_name = std::move(fname);
+        d.children.push_back(std::move(ent));
+        return d;
+    }
+
+    bool operator==(const TypeDesc& o) const {
+        return dtype == o.dtype && field_name == o.field_name &&
+               decimal_precision == o.decimal_precision && decimal_scale == o.decimal_scale &&
+               children == o.children;
+    }
+};
+
+inline std::string format_type_desc(const TypeDesc& td) {
+    if (td.dtype == WarpType::LIST) {
+        if (!td.children.empty()) return "list<" + format_type_desc(td.children[0]) + ">";
+        return "list<int64>";
+    }
+    if (td.dtype == WarpType::STRUCT) {
+        std::string out = "struct<";
+        for (size_t i = 0; i < td.children.size(); ++i) {
+            if (i) out += ", ";
+            out += td.children[i].field_name + " " + format_type_desc(td.children[i]);
+        }
+        out += ">";
+        return out;
+    }
+    if (td.dtype == WarpType::MAP) {
+        if (!td.children.empty() && td.children[0].children.size() >= 2) {
+            return "map<" + format_type_desc(td.children[0].children[0]) + ", " + format_type_desc(td.children[0].children[1]) + ">";
+        }
+        return "map<string, int64>";
+    }
+    return warp_type_name(td.dtype);
 }
 
 inline bool is_timestamp(WarpType t) {

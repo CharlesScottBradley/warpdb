@@ -23,7 +23,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import quote as url_quote, urlsplit
 
 import duckdb
 import numpy as np
@@ -59,7 +59,7 @@ def _sigv4_expected(
     canonical_headers = "".join(f"{h}:{headers.get(h, '').strip()}\n" for h in signed_headers)
     signed_hdr_str = ";".join(signed_headers)
     canonical_request = "\n".join(
-        [method, path, query, canonical_headers, signed_hdr_str, payload_hash]
+        [method, url_quote(path, safe="/-_.~"), query, canonical_headers, signed_hdr_str, payload_hash]
     )
     scope = f"{date_stamp}/{region}/{service}/aws4_request"
     string_to_sign = "\n".join(
@@ -90,6 +90,7 @@ class _RangeServer:
         self.files = files
         self.require_sigv4 = require_sigv4  # (access_key, secret_key, region)
         self.requests: List[Tuple[str, str, int]] = []
+        self.paths: List[str] = []
         self.bytes_sent = 0
         self.sigv4_verified = 0
         self.lock = threading.Lock()
@@ -155,6 +156,8 @@ class _RangeServer:
                 if not self._check_sigv4(method):
                     return
                 sp = urlsplit(self.path)
+                with parent.lock:
+                    parent.paths.append(sp.path)
                 blob = parent.files.get(sp.path)
                 if blob is None:
                     self.send_response(404)
