@@ -19,6 +19,7 @@ import pyarrow as pa
 import pytest
 
 import warpdb
+from conftest import default_backend, has_ftlc
 from warpdb.compiler import verify_ftlc_diff_opt
 from warpdb.storage import write_arrow_table
 
@@ -70,7 +71,7 @@ def _assert_parity(
 
 
 def _make_pair(tmp_path: Path, tables: dict[str, pa.Table], *, compress: bool = True):
-    wcon = warpdb.connect(tmp_path / "db", backend="ftlc")
+    wcon = warpdb.connect(tmp_path / "db", backend=default_backend())
     dcon = duckdb.connect(":memory:")
     for name, tbl in tables.items():
         wcon.register(name, tbl, compress=compress)
@@ -133,7 +134,7 @@ def test_timestamptz_and_time_parquet_roundtrip(tmp_path: Path) -> None:
         "tsz": pa.array(tz_vals, type=pa.timestamp("us", tz="UTC")),
         "tm": pa.array(tm_vals, type=pa.time64("us")),
     })
-    wcon = warpdb.connect(tmp_path / "db", backend="ftlc")
+    wcon = warpdb.connect(tmp_path / "db", backend=default_backend())
     wcon.register("t", tbl)
 
     # Query TIME & TIMESTAMPTZ
@@ -262,7 +263,7 @@ def test_decimal64_and_decimal128_arithmetic_and_aggs(tmp_path: Path) -> None:
 
 def test_zero_disk_shm_arrow_and_replacement_scans(tmp_path: Path) -> None:
     db_dir = tmp_path / "shm_db"
-    wcon = warpdb.connect(db_dir, backend="ftlc")
+    wcon = warpdb.connect(db_dir, backend=default_backend())
 
     # 1. PyArrow direct zero-disk register_arrow (with NULLs, Decimal, Timestamp, German strings > 12 bytes)
     t0 = dt.datetime(2026, 4, 1, 12, 0, 0)
@@ -462,7 +463,7 @@ def test_perf_3c_late_build_bushy_join_inversion(tmp_path: Path) -> None:
         "amt": pa.array(np.round(rng.uniform(1.0, 100.0, n_fact), 2), type=pa.float64()),
     })
 
-    wcon = warpdb.connect(tmp_path / "db", backend="ftlc")
+    wcon = warpdb.connect(tmp_path / "db", backend=default_backend())
     dcon = duckdb.connect(":memory:")
     for name, tbl in [("big_orders", big_tbl), ("dim", dim_tbl), ("fact", fact_tbl)]:
         wcon.register_arrow(name, tbl)
@@ -548,6 +549,7 @@ def test_perf_3d_3e_str_lz4_parallel_decode_and_adversarial_like(tmp_path: Path)
     dcon.close()
 
 
+@pytest.mark.skipif(not has_ftlc(), reason="ftlc binary not installed")
 def test_m6a_ftlc_diff_opt_ub_audit(tmp_path: Path) -> None:
     """Verify 0 UB across M6a generated code paths via `ftlc --diff-opt` (-O0 vs -O3)."""
     rng = np.random.default_rng(603)
@@ -562,7 +564,7 @@ def test_m6a_ftlc_diff_opt_ub_audit(tmp_path: Path) -> None:
         "ts": pa.array([t0 + dt.timedelta(minutes=i) for i in range(n)], type=pa.timestamp("us")),
         "txt": pa.array([f"row_{i}_special_val_{i % 7}_requests" if i % 11 == 0 else f"plain_row_{i}_data_xyz" for i in range(n)], type=pa.string()),
     })
-    wcon = warpdb.connect(tmp_path / "db", backend="ftlc")
+    wcon = warpdb.connect(tmp_path / "db", backend=default_backend())
     wcon.register("ub", tbl, compress=True)
     # Audit SWAR + __int128 scaled agg + DECIMAL128 + TIMESTAMP + wild-copy STR_LZ4 + SWAR memmem!
     for idx, sql in enumerate([

@@ -611,6 +611,8 @@ Session::CompileArtifact Session::compile_cpp(
         if (b == "warpcc") cmd.push_back("-ffp-contract=on");
 #if defined(__linux__) && defined(__aarch64__)
         if (b == "warpcc" && explicit_out_path.empty()) cmd.push_back("-march=native");
+#elif defined(__linux__) && defined(__x86_64__)
+        if (explicit_out_path.empty()) cmd.push_back("-march=native");
 #endif
         if (emit_facts) cmd.push_back("--facts=" + tmp_facts);
         cmd.push_back(tmp_src);
@@ -1393,7 +1395,7 @@ ExecResult Session::execute_select_stmt(
     if (!resolved.has_from) {
         ResultTable dummy;
         dummy.num_rows = 1;
-        ResultColumn dc; dc.name = "_one"; dc.dtype = WarpType::INT32; dc.data.resize(4, 0);
+        ResultColumn dc; dc.name = "_one"; dc.dtype = WarpType::INT32; dc.data.assign(4, static_cast<uint8_t>(0));
         dummy.columns.push_back(std::move(dc));
         std::string tname = "_dual_" + std::to_string(++tmp_seq_);
         std::string tdir = db_dir_ + "/" + tname;

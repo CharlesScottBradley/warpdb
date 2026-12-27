@@ -12,7 +12,10 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 
+import pytest
+
 import warpdb
+from conftest import default_backend, has_ftlc
 from warpdb.codegen import generate_query_cpp
 from warpdb.compiler import verify_ftlc_diff_opt
 from warpdb.native import native_cli_path, native_lib_path, repo_root
@@ -109,7 +112,7 @@ def test_standalone_c_program_links_libwarpdb_and_arrow_c_export(tmp_path: Path)
 #include "warpdb/warpdb_c.h"
 
 int main(int argc, char** argv) {
-    warpdb_session_t* s = warpdb_open(argv[1], "ftlc", "", 2, 0);
+    warpdb_session_t* s = warpdb_open(argv[1], "", "", 2, 0);
     assert(s != NULL);
     warpdb_result_t* r = warpdb_execute(s, "SELECT COUNT(*) AS n, SUM(y) AS sy FROM nums WHERE x >= 3", "{}");
     assert(r != NULL);
@@ -151,6 +154,7 @@ int main(int argc, char** argv) {
     assert "C_ABI_OK" in p.stdout
 
 
+@pytest.mark.skipif(not has_ftlc(), reason="ftlc binary not installed")
 def test_m2_operators_ftlc_diff_opt_zero_ub(tmp_path: Path) -> None:
     """Verify M2 German strings, 3-way join, window functions, and ASOF JOIN have 0 UB under `ftlc --diff-opt`."""
     rng = np.random.default_rng(999)
@@ -203,7 +207,7 @@ def test_cpp_parse_plan_codegen_sub_quarter_ms(tmp_path: Path) -> None:
             "disc": pa.array(np.ones(1000, dtype=np.float64) * 0.06),
         }
     )
-    with warpdb.connect(tmp_path / "ppc_db", backend="ftlc") as con:
+    with warpdb.connect(tmp_path / "ppc_db", backend=default_backend()) as con:
         con.register("t", tbl)
         sql = "SELECT cat, COUNT(*) AS n, SUM(price * disc) AS rev FROM t WHERE qty < 24 AND disc >= 0.05 GROUP BY cat ORDER BY rev DESC LIMIT 10"
         _ = con.sql(sql, use_cache=True)

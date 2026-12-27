@@ -1,0 +1,70 @@
+name: WarpDB x86_64 AVX2 Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      ftlc_version:
+        description: "FTLC release tag to benchmark on x86_64 Linux"
+        required: false
+        default: "0.4.24"
+      scales:
+        description: "TPC-H scale factors (comma-separated)"
+        required: false
+        default: "1,10"
+
+jobs:
+  x64-avx2-bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check x86_64 CPU & ISA features
+        run: |
+          uname -a
+          lscpu | grep -E "Model name|CPU\(s\)|Flags" || true
+          free -h
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install numpy pyarrow duckdb polars pytest "psycopg[binary]"
+
+      - name: Install FTLC x64-linux binary
+        env:
+          FTLC_VER: ${{ inputs.ftlc_version || '0.4.24' }}
+        run: |
+          mkdir -p "$HOME/.ftlc/bin"
+          curl -fsSL "https://github.com/rysana-os/ftlc/releases/download/${FTLC_VER}/ftlc-x64-linux" -o "$HOME/.ftlc/bin/ftlc"
+          chmod +x "$HOME/.ftlc/bin/ftlc"
+          echo "$HOME/.ftlc/bin" >> "$GITHUB_PATH"
+          "$HOME/.ftlc/bin/ftlc" --version
+
+      - name: Build WarpDB (FTLC CLI + g++ shared library)
+        run: |
+          make clean
+          make all FTLC="$HOME/.ftlc/bin/ftlc" CXX_SHARED=g++
+          ./build/warpdb --version
+          python -m pip install --no-deps --no-build-isolation -e .
+
+      - name: Verify TPC-H 22/22 parity & FTLC --diff-opt on x86_64
+        run: |
+          pytest -q tests/test_m3_tpch_parity.py
+
+      - name: Run locked x86_64 AVX2 TPC-H Shootout
+        env:
+          SCALES: ${{ inputs.scales || '1,10' }}
+        run: |
+          python bench/run_tpch_shootout.py --scales "$SCALES" --include-polars --out results/v1_3_tpch_linux_x64.json
+
+      - name: Upload locked x86_64 JSON artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: warpdb-x64-avx2-bench
+          path: results/v1_3_tpch_linux_x64.json
+          retention-days: 30

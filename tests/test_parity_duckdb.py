@@ -18,8 +18,10 @@ import pytest
 
 import warpdb
 
+from conftest import available_parity_backends, default_backend
+
 FALLBACK_BACKEND = "clang" if platform.system() == "Darwin" else "gcc"
-BACKENDS = ["ftlc", FALLBACK_BACKEND]
+BACKENDS = available_parity_backends()
 
 
 def _assert_rows_match(
@@ -130,7 +132,7 @@ def parity_env(tmp_path_factory: pytest.TempPathFactory):
         }
     )
 
-    wcon = warpdb.connect(root / "wdb", backend="ftlc")
+    wcon = warpdb.connect(root / "wdb", backend=default_backend())
     wcon.register("sales", sales_tbl)
     wcon.register("dim", dim_tbl)
     wcon.register("empty_t", empty_tbl)
@@ -215,7 +217,7 @@ def test_ingestion_formats_and_return_types(parity_env, tmp_path: Path) -> None:
     pa_parquet.write_table(sales_tbl.slice(0, 200), pq_path)
     pa_csv.write_csv(sales_tbl.select(["id", "cat", "qty", "price", "region"]).slice(0, 200), csv_path)
 
-    with warpdb.connect(tmp_path / "ingest_db", backend="ftlc") as con:
+    with warpdb.connect(tmp_path / "ingest_db", backend=default_backend()) as con:
         con.register("from_pq", pq_path)
         con.register("from_csv", csv_path)
         con.register("from_pl", pl.from_arrow(sales_tbl.slice(0, 200)))

@@ -15,8 +15,10 @@ import pytest
 import warpdb
 from warpdb.types import WarpType
 
+from conftest import available_parity_backends, default_backend
+
 FALLBACK_BACKEND = "clang" if platform.system() == "Darwin" else "gcc"
-BACKENDS = ["ftlc", FALLBACK_BACKEND]
+BACKENDS = available_parity_backends()
 
 
 def _assert_rows_match(got: Sequence[Tuple[Any, ...]], expected: Sequence[Tuple[Any, ...]], tol: float = 1e-6) -> None:
@@ -74,7 +76,7 @@ def gs_env(tmp_path_factory: pytest.TempPathFactory):
         }
     )
 
-    wcon = warpdb.connect(root / "wdb", backend="ftlc")
+    wcon = warpdb.connect(root / "wdb", backend=default_backend())
     h_items = wcon.register("items", items_tbl, string_mode="german")
     h_dim = wcon.register("dim_s", dim_tbl, string_mode="german")
     assert h_items.col("sku").dtype is WarpType.GERMAN_STRING
@@ -129,7 +131,7 @@ def test_german_string_prefix_zone_map_pruning_and_auto_mode(tmp_path: Path) -> 
     dcon = duckdb.connect(":memory:")
     dcon.register("s_tbl", tbl)
 
-    with warpdb.connect(tmp_path / "gs_zm", backend="ftlc") as con:
+    with warpdb.connect(tmp_path / "gs_zm", backend=default_backend()) as con:
         h = con.register("s_tbl", tbl)  # string_mode="auto"
         assert h.col("k").dtype is WarpType.GERMAN_STRING
 

@@ -193,6 +193,8 @@ def compile_cpp_source(
             cmd.append("-ffp-contract=on")
         if b == "warpcc" and output_path is None and sys.platform == "linux" and platform.machine() in ("aarch64", "arm64"):
             cmd.append("-march=native")
+        elif output_path is None and sys.platform == "linux" and platform.machine() in ("x86_64", "amd64"):
+            cmd.append("-march=native")
         if emit_facts:
             cmd.append(f"--facts={facts_path}")
         cmd.extend([str(src_path), "-o", str(bin_path)])

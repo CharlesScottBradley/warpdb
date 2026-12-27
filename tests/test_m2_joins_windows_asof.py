@@ -14,8 +14,10 @@ import pytest
 
 import warpdb
 
+from conftest import available_parity_backends, default_backend
+
 FALLBACK_BACKEND = "clang" if platform.system() == "Darwin" else "gcc"
-BACKENDS = ["ftlc", FALLBACK_BACKEND]
+BACKENDS = available_parity_backends()
 
 
 def _assert_rows_match(got: Sequence[Tuple[Any, ...]], expected: Sequence[Tuple[Any, ...]], tol: float = 1e-6) -> None:
@@ -123,7 +125,7 @@ def m2_env(tmp_path_factory: pytest.TempPathFactory):
         }
     )
 
-    wcon = warpdb.connect(root / "wdb", backend="ftlc")
+    wcon = warpdb.connect(root / "wdb", backend=default_backend())
     wcon.register("fact", fact_tbl)
     wcon.register("dim1", dim1_tbl)
     wcon.register("dim2", dim2_tbl)

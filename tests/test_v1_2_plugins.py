@@ -16,6 +16,7 @@ import pyarrow as pa
 import pytest
 
 import warpdb
+from conftest import fallback_backend, has_ftlc
 from warpdb.compiler import CompileError, resolve_compiler_binary
 from warpdb.native import native_cli_path
 
@@ -110,9 +111,10 @@ def test_compile_time_re_plugin_zero_std_regex_include_and_parity(tmp_path: Path
             got_w = wcon.sql(w_sql, backend="warpcc").fetchall()
             got_d = dcon.execute(d_sql).fetchall()
             assert got_w == got_d, f"Mismatch on {w_sql}: warpcc={got_w} vs duckdb={got_d}"
-            # Also verify static-hoisted std::regex fallback under stock ftlc matches identically.
-            got_f = wcon.sql(w_sql, backend="ftlc").fetchall()
-            assert got_f == got_d, f"Fallback mismatch on {w_sql}: ftlc={got_f} vs duckdb={got_d}"
+            # Also verify static-hoisted std::regex fallback matches identically.
+            fb_bk = "ftlc" if has_ftlc() else fallback_backend()
+            got_f = wcon.sql(w_sql, backend=fb_bk).fetchall()
+            assert got_f == got_d, f"Fallback mismatch on {w_sql}: {fb_bk}={got_f} vs duckdb={got_d}"
 
 
 @pytest.mark.skipif(not _has_warpcc_plugins(), reason="plugin-enabled warpcc required")
@@ -157,9 +159,10 @@ def test_checked_udf_policy_blocks_18_attacks_and_allows_pure_udfs_udafs(tmp_pat
         assert abs(r_udaf[0][1] - 7.75) < 1e-9
         assert abs(r_udaf[1][1] - 20.5) < 1e-9
 
-        # 2. Attempting to bypass checked policy via backend="ftlc" or "clang" must fail.
+        # 2. Attempting to bypass checked policy via non-plugin backend must fail.
+        fb_bk = "ftlc" if has_ftlc() else fallback_backend()
         with pytest.raises(RuntimeError, match="udf_policy=checked"):
-            wcon.sql("SELECT pure_score(x) FROM t", backend="ftlc")
+            wcon.sql("SELECT pure_score(x) FROM t", backend=fb_bk)
 
         # 3. 18 adversarial attack vectors must all be rejected at compile time by [[warpdb::udf]].
         attacks = [

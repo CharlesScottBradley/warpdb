@@ -18,14 +18,14 @@ import pyarrow as pa
 import pytest
 
 import warpdb
-from warpdb.compiler import resolve_compiler_binary
+from conftest import default_backend, has_warpcc
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLI_BIN = REPO_ROOT / "build" / "warpdb"
 
 
 def _has_warpcc() -> bool:
-    return resolve_compiler_binary("warpcc") is not None
+    return has_warpcc()
 
 
 @pytest.mark.skipif(not _has_warpcc(), reason="warpcc binary not installed")
@@ -100,7 +100,7 @@ def test_checked_udf_safe_german_string_helpers(tmp_path: Path) -> None:
 
 def test_small_distinct_and_parallel_count_distinct_parity(tmp_path: Path) -> None:
     """Verify COUNT(DISTINCT) parity across both <= 8 (inline SmallDistinct) and > 8 (overflow) groups."""
-    backends = ["ftlc"] + (["warpcc"] if _has_warpcc() else [])
+    backends = [default_backend()] + (["warpcc"] if _has_warpcc() and default_backend() != "warpcc" else [])
     n = 25000
     grp = []
     val = []
@@ -132,7 +132,7 @@ def test_small_distinct_and_parallel_count_distinct_parity(tmp_path: Path) -> No
 
 def test_morsel_join_identity_pj_and_streaming_having_parity(tmp_path: Path) -> None:
     """Verify multi-way identity PJ, dynamic morsel p1/p3 hash/semi joins, and streaming GROUP BY HAVING."""
-    backends = ["ftlc"] + (["warpcc"] if _has_warpcc() else [])
+    backends = [default_backend()] + (["warpcc"] if _has_warpcc() and default_backend() != "warpcc" else [])
     n_dim = 5000
     n_fact = 120000
     dim_a = pa.table({

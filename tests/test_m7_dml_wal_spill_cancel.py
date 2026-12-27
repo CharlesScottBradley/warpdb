@@ -29,6 +29,7 @@ import pyarrow as pa
 import pytest
 
 import warpdb
+from conftest import default_backend, has_ftlc
 
 CLI_BIN = Path(__file__).resolve().parent.parent / "build" / "warpdb"
 
@@ -392,7 +393,7 @@ def test_out_of_core_radix_agg_spill_parity(tmp_path: Path) -> None:
         "v": pa.array(rng.uniform(-50.0, 150.0, size=n).astype(np.float64)),
     })
     spill_dir = tmp_path / "spill"
-    con = warpdb.connect(db_dir=tmp_path / "db", backend="ftlc")
+    con = warpdb.connect(db_dir=tmp_path / "db", backend=default_backend())
     con.register_arrow("t", tbl)
     con.sql(f"SET temp_directory = '{spill_dir}'")
     con.sql("SET memory_limit = '2MB'")
@@ -424,7 +425,7 @@ def test_out_of_core_grace_hash_join_spill_parity(join_kind: str, tmp_path: Path
         "y": pa.array(rng.uniform(0.5, 4.0, size=n_b).astype(np.float64)),
     })
     spill_dir = tmp_path / "spill"
-    con = warpdb.connect(db_dir=tmp_path / "db", backend="ftlc")
+    con = warpdb.connect(db_dir=tmp_path / "db", backend=default_backend())
     con.register_arrow("p", probe)
     con.register_arrow("b", build)
     con.sql(f"SET temp_directory = '{spill_dir}'")
@@ -452,7 +453,7 @@ def test_out_of_core_external_merge_sort_spill_parity(tmp_path: Path) -> None:
         "v": pa.array(rng.uniform(-1000.0, 1000.0, size=n).astype(np.float64)),
     })
     spill_dir = tmp_path / "spill"
-    con = warpdb.connect(db_dir=tmp_path / "db", backend="ftlc")
+    con = warpdb.connect(db_dir=tmp_path / "db", backend=default_backend())
     con.register_arrow("t", tbl)
     con.sql(f"SET temp_directory = '{spill_dir}'")
     con.sql("SET memory_limit = '4MB'")
@@ -488,7 +489,7 @@ def test_out_of_core_grace_join_plus_radix_agg_combined(tmp_path: Path) -> None:
         "w": pa.array(rng.uniform(1.0, 3.0, size=n_b).astype(np.float64)),
     })
     spill_dir = tmp_path / "spill"
-    con = warpdb.connect(db_dir=tmp_path / "db", backend="ftlc")
+    con = warpdb.connect(db_dir=tmp_path / "db", backend=default_backend())
     con.register_arrow("p", probe)
     con.register_arrow("b", build)
     con.sql(f"SET temp_directory = '{spill_dir}'")
@@ -519,9 +520,13 @@ def test_cooperative_query_cancellation_and_worker_recovery(use_worker: bool, tm
         "k": pa.array(rng.integers(0, 200_000, size=n, dtype=np.int64)),
         "v": pa.array(rng.uniform(0.5, 100.0, size=n).astype(np.float64)),
     })
-    con = warpdb.connect(db_dir=tmp_path / "db", backend="ftlc", persistent_workers=use_worker)
+    con = warpdb.connect(db_dir=tmp_path / "db", backend=default_backend(), persistent_workers=use_worker)
     con.register_arrow("big", big)
-    q = "SELECT k, COUNT(*) AS c, SUM(EXP(v * 0.01) + LOG(v + 1.0) + SQRT(v)) AS s FROM big GROUP BY k"
+    q = (
+        "SELECT k, COUNT(*) AS c, "
+        "SUM(EXP(v * 0.01) + LOG(v + 1.0) + SQRT(v) + POW(v + 1.0, 0.37) + POW(v + 2.0, 0.73)) AS s "
+        "FROM big GROUP BY k"
+    )
 
     # Pre-compile once (multi-threaded) so cancellation targets active execution
     warm = con.sql(q, use_worker=use_worker)
@@ -537,7 +542,7 @@ def test_cooperative_query_cancellation_and_worker_recovery(use_worker: bool, tm
 
     th = threading.Thread(target=_run)
     th.start()
-    time.sleep(0.03)
+    time.sleep(0.02)
     t0 = time.perf_counter()
     con.cancel()
     th.join(timeout=5.0)
@@ -562,7 +567,7 @@ def test_cli_sigint_cancellation(tmp_path: Path) -> None:
         "v": pa.array(rng.uniform(0.5, 100.0, size=n).astype(np.float64)),
     })
     db_dir = tmp_path / "db"
-    con = warpdb.connect(db_dir=db_dir, backend="ftlc")
+    con = warpdb.connect(db_dir=db_dir, backend=default_backend())
     con.register_arrow("big", big)
     con.sql("CREATE TABLE big_p AS SELECT * FROM big")
     con.close()
@@ -687,7 +692,7 @@ def test_explain_analyze_reports_spill_telemetry(tmp_path: Path) -> None:
         "v": pa.array(rng.uniform(0.0, 50.0, size=n).astype(np.float64)),
     })
     spill_dir = tmp_path / "spill"
-    con = warpdb.connect(db_dir=tmp_path / "db", backend="ftlc")
+    con = warpdb.connect(db_dir=tmp_path / "db", backend=default_backend())
     con.register_arrow("t", tbl)
     con.sql(f"SET temp_directory = '{spill_dir}'")
     con.sql("SET memory_limit = '2MB'")
@@ -709,7 +714,7 @@ def test_shared_atomic_dense_i64_scaled_sum_parity(tmp_path: Path) -> None:
         "l_extendedprice": pa.array(price, type=pa.float64()),
         "l_discount": pa.array(disc, type=pa.float64()),
     })
-    con = warpdb.connect(db_dir=tmp_path / "db", backend="ftlc")
+    con = warpdb.connect(db_dir=tmp_path / "db", backend=default_backend())
     con.register_arrow("li", tbl)
     # Persist into v3 compressed format so SCALED_I32 / SCALED_U8 encodings activate
     con.sql("CREATE TABLE li_v3 AS SELECT * FROM li")
@@ -728,8 +733,9 @@ def test_shared_atomic_dense_i64_scaled_sum_parity(tmp_path: Path) -> None:
 # 6. FTLC --diff-opt Zero-UB Audit on M7 Tombstone, Spill, & Atomic Dense Code
 # =========================================================================
 
+@pytest.mark.skipif(not has_ftlc(), reason="ftlc binary not installed")
 def test_m7_ftlc_diff_opt_tombstone_and_spill(tmp_path: Path) -> None:
-    con = warpdb.connect(db_dir=tmp_path / "db", backend="ftlc")
+    con = warpdb.connect(db_dir=tmp_path / "db", backend=default_backend())
     con.sql("CREATE TABLE td (id BIGINT, grp BIGINT, v DOUBLE)")
     vals = ", ".join(f"({i}, {i % 5}, {i * 1.25})" for i in range(1, 201))
     con.sql(f"INSERT INTO td VALUES {vals}")
