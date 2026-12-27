@@ -3015,6 +3015,64 @@ ExecResult Session::execute_query_stmt(
     const QueryStmt& qstmt_in,
     const ExecOptions& opts,
     std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables) {
+    // Acquire per-table shared transaction locks (sorted order) on referenced v4 disk tables
+    // so concurrent readers never observe uncommitted writes prior to COMMIT or ROLLBACK,
+    // without blocking unrelated tables in concurrent transactions.
+    std::vector<std::string> ref_dirs;
+    {
+        auto add_table_name = [&](const std::string& nm) {
+            if (nm.empty()) return;
+            auto it = scope_tables.find(to_lower(nm));
+            if (it != scope_tables.end() && it->second && !it->second->is_inmem_shm) {
+                std::string d = it->second->v4_root_dir.empty() ? it->second->path : it->second->v4_root_dir;
+                if (!d.empty()) ref_dirs.push_back(std::move(d));
+            }
+        };
+        std::function<void(const ExprAstPtr&)> collect_expr;
+        std::function<void(const QueryStmt&)> collect_q;
+        auto collect_src = [&](const TableSourceAst& src) {
+            if (!src.table_name.empty()) add_table_name(src.table_name);
+            if (src.subquery) collect_q(*src.subquery);
+        };
+        collect_expr = [&](const ExprAstPtr& e) {
+            if (!e) return;
+            if (e->subquery) collect_q(*e->subquery);
+            collect_expr(e->left);
+            collect_expr(e->right);
+            collect_expr(e->third);
+            for (const auto& a : e->args) collect_expr(a);
+            for (const auto& wb : e->whens) { collect_expr(wb.first); collect_expr(wb.second); }
+            collect_expr(e->filter_expr);
+        };
+        collect_q = [&](const QueryStmt& qs) {
+            if (qs.pivot.has_value()) collect_src(qs.pivot->source);
+            if (qs.unpivot.has_value()) collect_src(qs.unpivot->source);
+            for (const auto& c : qs.ctes) if (c.query) collect_q(*c.query);
+            for (const auto& br : qs.branches) {
+                if (!br) continue;
+                if (br->has_from) collect_src(br->from);
+                for (const auto& j : br->joins) {
+                    collect_src(j.right);
+                    collect_expr(j.on_expr);
+                }
+                collect_expr(br->where_expr);
+                collect_expr(br->having_expr);
+                collect_expr(br->qualify_expr);
+                for (const auto& it : br->items) collect_expr(it.expr);
+            }
+        };
+        collect_q(qstmt_in);
+    }
+    struct ScopedTableReadLocks {
+        Session* s = nullptr;
+        std::vector<std::string> held;
+        ScopedTableReadLocks(Session* sess, std::vector<std::string> dirs)
+            : s(sess), held(sess->tx_lock_tables_shared(std::move(dirs))) {}
+        ~ScopedTableReadLocks() {
+            if (s && !held.empty()) s->tx_unlock_tables_shared(held);
+        }
+    } tx_read_guard(this, std::move(ref_dirs));
+
     // High-level SQL rewrites: PIVOT, UNPIVOT, GROUPING SETS/ROLLUP/CUBE, QUALIFY
     QueryStmt qstmt = qstmt_in;
     if (qstmt.pivot.has_value()) {

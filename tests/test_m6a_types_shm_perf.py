@@ -70,8 +70,10 @@ def _assert_parity(
                 assert str(a) == str(b), f"Row {i} col {j} value mismatch: {a!r} vs {b!r}"
 
 
-def _make_pair(tmp_path: Path, tables: dict[str, pa.Table], *, compress: bool = True):
+def _make_pair(tmp_path: Path, tables: dict[str, pa.Table], *, compress: bool = True, force_compile: bool = True):
     wcon = warpdb.connect(tmp_path / "db", backend=default_backend())
+    if force_compile:
+        wcon.sql("SET jit_threshold = 0")
     dcon = duckdb.connect(":memory:")
     for name, tbl in tables.items():
         wcon.register(name, tbl, compress=compress)
@@ -111,7 +113,9 @@ def test_timestamp_extract_trunc_diff_interval(tmp_path: Path) -> None:
         "FROM ev WHERE ts IS NOT NULL ORDER BY id LIMIT 12",
     ]
     for sql in queries:
-        _assert_parity(dcon.execute(sql).fetchall(), wcon.sql(sql).fetchall())
+        res = wcon.sql(sql)
+        assert res.stats.backend != "eval", f"Expected compiled execution for {sql}"
+        _assert_parity(dcon.execute(sql).fetchall(), res.fetchall())
     wcon.close()
     dcon.close()
 
@@ -135,6 +139,7 @@ def test_timestamptz_and_time_parquet_roundtrip(tmp_path: Path) -> None:
         "tm": pa.array(tm_vals, type=pa.time64("us")),
     })
     wcon = warpdb.connect(tmp_path / "db", backend=default_backend())
+    wcon.sql("SET jit_threshold = 0")
     wcon.register("t", tbl)
 
     # Query TIME & TIMESTAMPTZ
@@ -237,6 +242,7 @@ def test_decimal64_and_decimal128_arithmetic_and_aggs(tmp_path: Path) -> None:
     ]
     for sql in queries:
         res = wcon.sql(sql)
+        assert res.stats.backend != "eval", f"Expected compiled execution for {sql}"
         _assert_parity(dcon.execute(sql).fetchall(), res.fetchall())
 
     # Verify SUM(decimal64) returns exact Python Decimal (DECIMAL128 arrow output)
@@ -327,10 +333,13 @@ def test_zero_disk_shm_arrow_and_replacement_scans(tmp_path: Path) -> None:
     assert r_mix == [("d1", decimal.Decimal("10.25")), ("d2", decimal.Decimal("20.50")), ("d5", decimal.Decimal("5.25"))]
 
     # 5. Cache reuse across different SHM tables with identical schema + overwrite/DROP FD cleanup
+    wcon.sql("SET jit_threshold = 0")
     t_a = pa.table({"a": pa.array(np.arange(100, dtype=np.int64)), "b": pa.array(np.arange(100, dtype=np.float64))})
     t_b = pa.table({"a": pa.array(np.arange(100, 200, dtype=np.int64)), "b": pa.array(np.ones(100, dtype=np.float64))})
     wcon.register_arrow("reuse_t", t_a)
     r1 = wcon.sql("SELECT SUM(a), SUM(b) FROM reuse_t WHERE a >= 50", use_cache=True)
+    assert r1.stats.backend != "eval"
+    assert r1.stats.cache_hit is False
     assert r1.fetchall() == [(sum(range(50, 100)), float(sum(range(50, 100))))]
 
     for rep in range(15):
@@ -341,6 +350,7 @@ def test_zero_disk_shm_arrow_and_replacement_scans(tmp_path: Path) -> None:
         wcon.register_arrow("reuse_t", t_rep)
     wcon.register_arrow("reuse_t", t_b)
     r2 = wcon.sql("SELECT SUM(a), SUM(b) FROM reuse_t WHERE a >= 50", use_cache=True)
+    assert r2.stats.backend != "eval"
     assert r2.fetchall() == [(sum(range(100, 200)), 100.0)]
     assert r2.stats.cache_hit is True
     assert r2.stats.compile_ms == 0.0
@@ -435,7 +445,9 @@ def test_perf_3b_swar_u8_u16_exhaustive_boundaries(tmp_path: Path) -> None:
         "GROUP BY dc8 ORDER BY dc8",
     ]
     for sql in boundary_queries:
-        _assert_parity(dcon.execute(sql).fetchall(), wcon.sql(sql).fetchall(), tol=1e-9)
+        res = wcon.sql(sql)
+        assert res.stats.backend != "eval", f"Expected compiled SWAR execution for {sql}"
+        _assert_parity(dcon.execute(sql).fetchall(), res.fetchall(), tol=1e-9)
     wcon.close()
     dcon.close()
 
@@ -544,7 +556,9 @@ def test_perf_3d_3e_str_lz4_parallel_decode_and_adversarial_like(tmp_path: Path)
         "SELECT k, c_long FROM s WHERE k = 500 OR k = 139999 ORDER BY k LIMIT 10",
     ]
     for sql in queries:
-        _assert_parity(dcon.execute(sql).fetchall(), wcon.sql(sql).fetchall())
+        res = wcon.sql(sql)
+        assert res.stats.backend != "eval", f"Expected compiled execution for {sql}"
+        _assert_parity(dcon.execute(sql).fetchall(), res.fetchall())
     wcon.close()
     dcon.close()
 

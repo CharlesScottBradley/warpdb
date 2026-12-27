@@ -31,6 +31,7 @@ import pyarrow.parquet as pq
 import pytest
 
 import warpdb
+from conftest import default_backend, has_ftlc
 from warpdb.storage import write_arrow_table
 
 CLI_BIN = Path(__file__).resolve().parent.parent / "build" / "warpdb"
@@ -251,6 +252,15 @@ def test_parquet_globs_and_hive_partition_pruning(tmp_path: Path) -> None:
     assert qr_fast.stats.num_compiles == 0
     assert qr_fast.fetchall() == [(8,)]
 
+    # Prove Hive partition pruning genuinely skips pruned partition files:
+    # place an invalid non-parquet file in year=2024/region=east and verify
+    # querying year=2025 AND region='west' succeeds without reading it.
+    poison = base / "year=2024" / "region=east" / "poison.parquet"
+    poison.write_bytes(b"NOT_A_VALID_PARQUET_FILE")
+    _assert_rows_close(con.sql(q1).fetchall(), [(2025, "west", 4, 100.0)])
+    with pytest.raises(Exception):
+        con.sql(q2).fetchall()
+
 
 def test_parquet_row_group_statistics_pruning_and_empty_prune(tmp_path: Path) -> None:
     n = 12_000
@@ -264,7 +274,24 @@ def test_parquet_row_group_statistics_pruning_and_empty_prune(tmp_path: Path) ->
 
     con = warpdb.connect()
     q = f"SELECT COUNT(*), SUM(v) FROM '{p}' WHERE id BETWEEN 10000 AND 11999"
-    _assert_rows_close(con.sql(q).fetchall(), duckdb.sql(q).fetchall())
+    exp = duckdb.sql(q).fetchall()
+    _assert_rows_close(con.sql(q).fetchall(), exp)
+
+    # Prove row-group 0 (id 0..1999) is genuinely pruned before decompression:
+    # corrupt row-group 0's compressed column data in a copy while keeping footer intact.
+    pf = pq.ParquetFile(p)
+    rg0_col0 = pf.metadata.row_group(0).column(0)
+    raw = bytearray(p.read_bytes())
+    off0 = rg0_col0.data_page_offset
+    span0 = min(64, rg0_col0.total_compressed_size)
+    for k in range(off0, off0 + span0):
+        raw[k] ^= 0xFF
+    p_corrupt = tmp_path / "rg_prune_corrupt_rg0.parquet"
+    p_corrupt.write_bytes(raw)
+    q_pruned = f"SELECT COUNT(*), SUM(v) FROM '{p_corrupt}' WHERE id BETWEEN 10000 AND 11999"
+    _assert_rows_close(con.sql(q_pruned).fetchall(), exp)
+    with pytest.raises(Exception):
+        con.sql(f"SELECT COUNT(*) FROM '{p_corrupt}' WHERE id < 100").fetchall()
 
     # Predicate pruning ALL row groups returns 0 rows cleanly with exact schema
     q_empty = f"SELECT id, v FROM '{p}' WHERE id > 999999"
@@ -572,6 +599,7 @@ def test_string_agg_and_first_last(sample_tables: tuple[pa.Table, pa.Table, pa.T
 # 5. FTLC --diff-opt Zero-UB Audit on M6b Generated Code
 # =========================================================================
 
+@pytest.mark.skipif(not has_ftlc(), reason="ftlc binary required for --diff-opt")
 @pytest.mark.parametrize(
     "sql",
     [

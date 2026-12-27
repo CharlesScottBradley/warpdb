@@ -65,13 +65,18 @@ def bench_g7_1_stateful_dml_and_crash(tmp_root: Path) -> dict[str, Any]:
     con.sql("CREATE TABLE events (id BIGINT NOT NULL, grp BIGINT, val DOUBLE, tag VARCHAR)")
     dcon.sql("CREATE TABLE events (id BIGINT NOT NULL, grp BIGINT, val DOUBLE, tag VARCHAR)")
 
-    # 1. WAL micro-batch INSERT VALUES (100 batches x 10 rows = 1,000 rows)
+    # 1. WAL micro-batch INSERT VALUES (100 batches x 10 rows = 1,000 rows; time WarpDB separately from DuckDB)
+    batch_sqls = [
+        "INSERT INTO events VALUES "
+        + ", ".join(f"({b * 10 + i}, {(b * 10 + i) % 64}, {(b * 10 + i) * 0.5}, 't{i % 4}')" for i in range(10))
+        for b in range(100)
+    ]
     t0 = time.perf_counter()
-    for b in range(100):
-        vals = ", ".join(f"({b * 10 + i}, {(b * 10 + i) % 64}, {(b * 10 + i) * 0.5}, 't{i % 4}')" for i in range(10))
-        con.sql(f"INSERT INTO events VALUES {vals}")
-        dcon.sql(f"INSERT INTO events VALUES {vals}")
+    for stmt in batch_sqls:
+        con.sql(stmt)
     wal_insert_ms = (time.perf_counter() - t0) * 1000.0
+    for stmt in batch_sqls:
+        dcon.sql(stmt)
 
     # 2. Bulk INSERT SELECT (1,000,000 rows -> compressed v3 segment)
     rng = np.random.default_rng(7)

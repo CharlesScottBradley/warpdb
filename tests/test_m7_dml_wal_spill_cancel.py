@@ -163,13 +163,19 @@ def test_delete_and_inline_tombstone_scan_parity(tmp_path: Path) -> None:
     assert r_cnt.fetchall() == dcon.sql("SELECT COUNT(*) FROM items").fetchall()
     assert r_cnt.stats.num_compiles == 0
 
-    # Single-table scan/filter/agg exercises inline s0_tomb bit-test!
-    for q in [
+    # Single-table scan/filter/agg exercises BOTH eval and compiled inline s0_tomb bit-test!
+    tomb_queries = [
         "SELECT grp, COUNT(*), SUM(v), MIN(id), MAX(id) FROM items GROUP BY grp ORDER BY grp",
         "SELECT COUNT(*), SUM(v) FROM items WHERE grp IN (1, 4, 7)",
         "SELECT id, v FROM items ORDER BY id DESC LIMIT 15",
-    ]:
+    ]
+    for q in tomb_queries:
         _assert_close(con.sql(q).fetchall(), dcon.sql(q).fetchall())
+    con.sql("SET jit_threshold = 0")
+    for q in tomb_queries:
+        res = con.sql(q)
+        assert res.stats.backend != "eval", f"Expected compiled s0_tomb scan for {q}"
+        _assert_close(res.fetchall(), dcon.sql(q).fetchall())
 
     # Join & window on tombstoned table must also match DuckDB identically!
     dim = pa.table({"grp": pa.array(list(range(10)), type=pa.int64()), "mult": pa.array([float(i + 1) for i in range(10)], type=pa.float64())})

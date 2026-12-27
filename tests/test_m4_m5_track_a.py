@@ -27,6 +27,7 @@ import pyarrow as pa
 import pytest
 
 import warpdb
+from conftest import default_backend, has_ftlc
 from warpdb.compiler import verify_ftlc_diff_opt
 from warpdb.storage import open_table, write_arrow_table
 
@@ -69,7 +70,7 @@ def _assert_parity(
 
 
 def _make_pair(tmp_path: Path, tables: dict[str, pa.Table], *, compress: bool = True):
-    wcon = warpdb.connect(tmp_path / "db", backend="ftlc")
+    wcon = warpdb.connect(tmp_path / "db", backend=default_backend())
     dcon = duckdb.connect(":memory:")
     for name, tbl in tables.items():
         wcon.register(name, tbl, compress=compress)
@@ -291,7 +292,7 @@ def test_v3_nullable_compressed_numeric_cols(tmp_path: Path) -> None:
 def test_v3_v2_backward_compatibility(tmp_path: Path) -> None:
     t_v2 = pa.table({"k": np.arange(1000, dtype=np.int64), "v2": np.arange(1000, dtype=np.float64) * 0.5})
     t_v3 = pa.table({"k": np.arange(1000, dtype=np.int64), "v3": np.round(np.arange(1000) * 0.01, 2)})
-    wcon = warpdb.connect(tmp_path / "db", backend="ftlc")
+    wcon = warpdb.connect(tmp_path / "db", backend=default_backend())
     dcon = duckdb.connect(":memory:")
     wcon.register("tv2", t_v2, compress=False)
     wcon.register("tv3", t_v3, compress=True)
@@ -314,6 +315,7 @@ def test_v3_compressed_constant_fold_all_ops(tmp_path: Path) -> None:
         "b": pa.array(np.round(np.arange(0, 200) * 0.01, 2)),
     })
     wcon, dcon = _make_pair(tmp_path, {"t": tbl})
+    wcon.sql("SET jit_threshold = 0")
     for sql in [
         "SELECT COUNT(*) FROM t WHERE a = 150",
         "SELECT COUNT(*) FROM t WHERE a = 50",
@@ -331,7 +333,9 @@ def test_v3_compressed_constant_fold_all_ops(tmp_path: Path) -> None:
         "SELECT COUNT(*) FROM t WHERE b > 0.555",
         "SELECT COUNT(*) FROM t WHERE b BETWEEN 0.10 AND 1.90",
     ]:
-        _assert_parity(dcon.execute(sql).fetchall(), wcon.sql(sql).fetchall())
+        res = wcon.sql(sql)
+        assert res.stats.backend != "eval", f"Expected compiled constant-fold for {sql}"
+        _assert_parity(dcon.execute(sql).fetchall(), res.fetchall())
     wcon.close(); dcon.close()
 
 
@@ -421,7 +425,7 @@ def test_v3_parquet_csv_native_ingest_writes_v3(tmp_path: Path) -> None:
     pq_path = tmp_path / "sample.parquet"
     pq.write_table(tbl, pq_path)
 
-    wcon = warpdb.connect(tmp_path / "db", backend="ftlc")
+    wcon = warpdb.connect(tmp_path / "db", backend=default_backend())
     dcon = duckdb.connect(":memory:")
     dcon.register("_t", tbl); dcon.execute("CREATE TABLE t AS SELECT * FROM _t")
     sql = f"SELECT tag, COUNT(*), SUM(p) FROM '{pq_path}' WHERE k >= 1000 GROUP BY tag ORDER BY tag"
@@ -667,7 +671,7 @@ def test_fused_standalone_binary_export_and_explain(tmp_path: Path) -> None:
     assert "Stages: 3" in ea_txt and "Compiles: 1" in ea_txt and "TempDirs: 0" in ea_txt
 
     bin_out = tmp_path / "fused_standalone"
-    art, _ = wcon.compile_standalone(sql, bin_out, backend="ftlc", bake_table_paths=True)
+    art, _ = wcon.compile_standalone(sql, bin_out, backend=default_backend(), bake_table_paths=True)
     assert art.binary_bytes > 0
     proc = subprocess.run([str(bin_out), "--quiet"], capture_output=True, text=True, check=True)
     lines = [ln.strip() for ln in proc.stdout.strip().splitlines() if ln.strip()]
@@ -884,13 +888,15 @@ def test_alg_witness_non_neq_fallback(tmp_path: Path) -> None:
 def test_alg_all_22_tpch_fused_single_binary_gate(tmp_path: Path) -> None:
     dcon = duckdb.connect(":memory:")
     dcon.execute("LOAD tpch; CALL dbgen(sf=0.01);")
-    wcon = warpdb.connect(tmp_path / "db", backend="ftlc")
+    wcon = warpdb.connect(tmp_path / "db", backend=default_backend())
+    wcon.sql("SET jit_threshold = 0")
     for t in ["region", "nation", "supplier", "part", "partsupp", "customer", "orders", "lineitem"]:
         wcon.register(t, dcon.sql(f"SELECT * FROM {t}").to_arrow_table(), compress=True)
     queries = dict(dcon.execute("SELECT query_nr, query FROM tpch_queries() ORDER BY query_nr").fetchall())
     for qnr in range(1, 23):
         exp = dcon.execute(queries[qnr]).fetchall()
-        res = wcon.sql(queries[qnr], backend="ftlc", use_cache=True, use_worker=True)
+        res = wcon.sql(queries[qnr], backend=default_backend(), use_cache=True, use_worker=True)
+        assert res.stats.backend != "eval"
         assert res.stats.num_compiles == 1, f"Q{qnr:02d} num_compiles={res.stats.num_compiles}"
         assert res.stats.temp_dirs_used == 0, f"Q{qnr:02d} temp_dirs_used={res.stats.temp_dirs_used}"
         _assert_parity(exp, res.fetchall(), tol=1e-6)
@@ -932,6 +938,7 @@ def _run_diff_opt_check(wcon: warpdb.Connection, tmp_path: Path, name: str, sql:
     assert ok, f"ftlc --diff-opt FAILED for {name}:\n{log}"
 
 
+@pytest.mark.skipif(not has_ftlc(), reason="ftlc binary required for --diff-opt")
 def test_ftlc_diff_opt_compressed_q06_and_q01(tmp_path: Path) -> None:
     dcon = duckdb.connect(":memory:")
     dcon.execute("LOAD tpch; CALL dbgen(sf=0.01);")
@@ -943,6 +950,7 @@ def test_ftlc_diff_opt_compressed_q06_and_q01(tmp_path: Path) -> None:
     wcon.close(); dcon.close()
 
 
+@pytest.mark.skipif(not has_ftlc(), reason="ftlc binary required for --diff-opt")
 def test_ftlc_diff_opt_fused_multistage_q15_and_q18(tmp_path: Path) -> None:
     dcon = duckdb.connect(":memory:")
     dcon.execute("LOAD tpch; CALL dbgen(sf=0.01);")
@@ -955,6 +963,7 @@ def test_ftlc_diff_opt_fused_multistage_q15_and_q18(tmp_path: Path) -> None:
     wcon.close(); dcon.close()
 
 
+@pytest.mark.skipif(not has_ftlc(), reason="ftlc binary required for --diff-opt")
 def test_ftlc_diff_opt_witness_and_or_pushdown_q07_q21(tmp_path: Path) -> None:
     dcon = duckdb.connect(":memory:")
     dcon.execute("LOAD tpch; CALL dbgen(sf=0.01);")
@@ -967,6 +976,7 @@ def test_ftlc_diff_opt_witness_and_or_pushdown_q07_q21(tmp_path: Path) -> None:
     wcon.close(); dcon.close()
 
 
+@pytest.mark.skipif(not has_ftlc(), reason="ftlc binary required for --diff-opt")
 def test_ftlc_diff_opt_str_lz4_and_window(tmp_path: Path) -> None:
     n = 70_000
     tbl = pa.table({
@@ -986,6 +996,7 @@ def test_ftlc_diff_opt_str_lz4_and_window(tmp_path: Path) -> None:
     wcon.close()
 
 
+@pytest.mark.skipif(not has_ftlc(), reason="ftlc binary required for --facts")
 def test_ftlc_facts_register_spill_audit(tmp_path: Path) -> None:
     dcon = duckdb.connect(":memory:")
     dcon.execute("LOAD tpch; CALL dbgen(sf=0.01);")

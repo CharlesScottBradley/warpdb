@@ -32,6 +32,7 @@ import pyarrow.parquet as pq
 import pytest
 
 import warpdb
+from conftest import default_backend, has_ftlc
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CLI_BIN = REPO_ROOT / "build" / "warpdb"
@@ -1007,7 +1008,7 @@ def test_standalone_etl_formats_and_stdin_pipe(tmp_path: Path) -> None:
     art, _ = con.compile_standalone(
         "SELECT grp, COUNT(*) AS n, wavg(val, wt) AS wa FROM events GROUP BY grp ORDER BY grp",
         out_bin,
-        backend="ftlc",
+        backend=default_backend(),
     )
     assert out_bin.exists() and art.binary_bytes > 0
 
@@ -1051,6 +1052,7 @@ def test_standalone_etl_formats_and_stdin_pipe(tmp_path: Path) -> None:
     con.close()
 
 
+@pytest.mark.skipif(not has_ftlc(), reason="ftlc binary required for --diff-opt")
 def test_ftlc_diff_opt_udaf_and_topk_zero_ub(tmp_path: Path) -> None:
     rng = np.random.default_rng(31)
     n = 20_000
@@ -1090,13 +1092,16 @@ def test_shm_output_slab_zero_disk_and_all_types(tmp_path: Path) -> None:
         }
     )
     db_dir = tmp_path / "db"
-    con = warpdb.connect(db_dir=db_dir, backend="ftlc")
+    con = warpdb.connect(db_dir=db_dir, backend=default_backend())
+    con.sql("SET jit_threshold = 0")
     con.register_arrow("t", tbl)
 
     # Execute twice so persistent worker handles both via zero-disk SHM slab
     fb_dir = db_dir / "_out_fb"
     for _ in range(2):
-        rows = con.sql("SELECT i32, i64, f64, b, s FROM t ORDER BY i64").fetchall()
+        res = con.sql("SELECT i32, i64, f64, b, s FROM t ORDER BY i64")
+        assert res.stats.backend != "eval", "Expected compiled SHM slab execution"
+        rows = res.fetchall()
         assert rows == [
             (1, 100, 1.5, True, "short"),
             (2, 200, None, False, "a_very_long_german_string_blob_12345"),
@@ -1107,15 +1112,17 @@ def test_shm_output_slab_zero_disk_and_all_types(tmp_path: Path) -> None:
     assert not fb_dir.exists() or list(fb_dir.iterdir()) == [], f"Unexpected disk fallback files: {list(fb_dir.iterdir())}"
 
     # Zero-row result also round-trips cleanly via SHM slab
-    empty_rows = con.sql("SELECT i64, s FROM t WHERE i64 > 9999").fetchall()
-    assert empty_rows == []
+    empty_res = con.sql("SELECT i64, s FROM t WHERE i64 > 9999")
+    assert empty_res.stats.backend != "eval"
+    assert empty_res.fetchall() == []
     assert not fb_dir.exists() or list(fb_dir.iterdir()) == []
 
     # Multi-stage CTE query also uses SHM slab cleanly
-    cte_rows = con.sql(
+    cte_res = con.sql(
         "WITH sub AS (SELECT i64, s FROM t WHERE i64 >= 200) SELECT COUNT(*), MAX(i64) FROM sub"
-    ).fetchall()
-    assert cte_rows == [(3, 400)]
+    )
+    assert cte_res.stats.backend != "eval"
+    assert cte_res.fetchall() == [(3, 400)]
     con.close()
 
 
@@ -1126,7 +1133,7 @@ def test_shm_oversized_result_transparent_fallback(tmp_path: Path) -> None:
     b = (a * 0.5).astype(np.float64)
     tbl = pa.table({"a": pa.array(a), "b": pa.array(b)})
 
-    con = warpdb.connect(db_dir=tmp_path / "db", backend="ftlc")
+    con = warpdb.connect(db_dir=tmp_path / "db", backend=default_backend())
     con.register_arrow("big_out", tbl)
     res = con.sql("SELECT a, b FROM big_out")
     arr = res.arrow()
@@ -1158,7 +1165,7 @@ def test_topk_pushdown_dense_and_radix_groupby_parity(tmp_path: Path) -> None:
             "v": pa.array(rng.uniform(0.1, 100.0, size=n).astype(np.float64)),
         }
     )
-    con = warpdb.connect(db_dir=tmp_path / "db", backend="ftlc")
+    con = warpdb.connect(db_dir=tmp_path / "db", backend=default_backend())
     con.register_arrow("dt", dense_tbl)
     con.register_arrow("rt", radix_tbl)
 
@@ -1383,13 +1390,13 @@ def test_standalone_stdin_headless_csv_and_null_and_compressed_cols(tmp_path: Pa
             "opt": pa.array([None if i % 5 == 0 else float(i % 10) for i in range(n)], type=pa.float64()),
         }
     )
-    con = warpdb.connect(db_dir=tmp_path / "db")
+    con = warpdb.connect(db_dir=tmp_path / "db", backend=default_backend())
     con.register_arrow("src", tbl)
     out_bin = tmp_path / "etl_comp"
     con.compile_standalone(
         "SELECT k, COUNT(*) AS c, SUM(v) AS sv, SUM(opt) AS so FROM src GROUP BY k ORDER BY k",
         out_bin,
-        backend="ftlc",
+        backend=default_backend(),
     )
     # Feed headless CSV (no header row!) with NULL cells
     csv_headless = "101,10.25,2.0\n101,20.75,\n102,5.50,NULL\n102,4.50,3.0\n"
@@ -1418,7 +1425,7 @@ def test_standalone_ndjson_escaping_and_nulls(tmp_path: Path) -> None:
     con = warpdb.connect(db_dir=tmp_path / "db")
     con.register("esc", tbl)
     out_bin = tmp_path / "etl_esc"
-    con.compile_standalone("SELECT id, txt, flag FROM esc ORDER BY id", out_bin, backend="ftlc")
+    con.compile_standalone("SELECT id, txt, flag FROM esc ORDER BY id", out_bin, backend=default_backend())
     p = subprocess.run([str(out_bin), "--quiet", "--format", "ndjson"], capture_output=True, text=True, check=True)
     objs = [json.loads(ln) for ln in p.stdout.strip().splitlines()]
     assert objs == [
@@ -1438,7 +1445,7 @@ def test_topk_pushdown_edge_cases_limit_zero_overflow_and_nulls(tmp_path: Path) 
             "v": pa.array(vals, type=pa.float64()),
         }
     )
-    con = warpdb.connect(db_dir=tmp_path / "db", backend="ftlc")
+    con = warpdb.connect(db_dir=tmp_path / "db", backend=default_backend())
     con.register_arrow("tk", tbl)
 
     # LIMIT 0
@@ -1464,9 +1471,12 @@ def test_shm_slab_decimal_date_timestamp_dict_string_roundtrip(tmp_path: Path) -
         }
     )
     db_dir = tmp_path / "db"
-    con = warpdb.connect(db_dir=db_dir, backend="ftlc")
+    con = warpdb.connect(db_dir=db_dir, backend=default_backend())
+    con.sql("SET jit_threshold = 0")
     con.register_arrow("rich", tbl)
-    rows = con.sql("SELECT d, ts, cat, dec FROM rich ORDER BY d").fetchall()
+    res = con.sql("SELECT d, ts, cat, dec FROM rich ORDER BY d")
+    assert res.stats.backend != "eval", "Expected compiled SHM slab round-trip"
+    rows = res.fetchall()
     assert rows == [
         (datetime.date(2025, 1, 15), datetime.datetime(2025, 1, 15, 8, 30, 0), "low", decimal.Decimal("1234.56")),
         (datetime.date(2026, 12, 26), datetime.datetime(2026, 12, 26, 18, 45, 30), "high", decimal.Decimal("-78.90")),
@@ -1485,14 +1495,17 @@ def test_shm_slab_multistage_scalar_and_in_subquery(tmp_path: Path) -> None:
         }
     )
     db_dir = tmp_path / "db"
-    con = warpdb.connect(db_dir=db_dir, backend="ftlc")
+    con = warpdb.connect(db_dir=db_dir, backend=default_backend())
+    con.sql("SET jit_threshold = 0")
     con.register_arrow("ms", tbl)
-    rows = con.sql(
+    res = con.sql(
         "SELECT id, val FROM ms "
         "WHERE val > (SELECT AVG(val) FROM ms) "
         "AND grp IN (SELECT grp FROM ms GROUP BY grp HAVING SUM(val) > 500.0) "
         "ORDER BY id"
-    ).fetchall()
+    )
+    assert res.stats.backend != "eval"
+    rows = res.fetchall()
     drows = duckdb.sql(
         "SELECT id, val FROM tbl "
         "WHERE val > (SELECT AVG(val) FROM tbl) "
@@ -1505,6 +1518,7 @@ def test_shm_slab_multistage_scalar_and_in_subquery(tmp_path: Path) -> None:
     con.close()
 
 
+@pytest.mark.skipif(not has_ftlc(), reason="ftlc binary required for --diff-opt")
 def test_ftlc_diff_opt_radix_topk_zero_ub(tmp_path: Path) -> None:
     rng = np.random.default_rng(88)
     n = 120_000

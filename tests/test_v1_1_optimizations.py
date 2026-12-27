@@ -192,6 +192,7 @@ def test_witness_sorted_zero_atomic_and_unsorted_atomic_fallback(tmp_path: Path)
 def test_swar8_edge_lengths_inlist_and_outer_join_probe(tmp_path: Path) -> None:
     """Verify SWAR-8 tail/alignment handling across lengths 0, 1, 7, 8, 9, 15, 16, 65535, 65536 and outer join >= 1M."""
     wcon = warpdb.connect(tmp_path / "db")
+    wcon.sql("SET jit_threshold = 0")
     dcon = duckdb.connect(":memory:")
     try:
         rng = np.random.default_rng(77)
@@ -210,7 +211,9 @@ def test_swar8_edge_lengths_inlist_and_outer_join_probe(tmp_path: Path) -> None:
                 f"SELECT COUNT(*) FROM {tname} WHERE a = 4 AND b = 100",
                 f"SELECT COUNT(*) FROM {tname} WHERE a IN (2, 5) AND a = 9",  # contradiction -> 0 rows
             ]:
-                _assert_rows_close(wcon.sql(q).fetchall(), dcon.execute(q).fetchall())
+                res = wcon.sql(q)
+                assert res.stats.backend != "eval", f"Expected compiled SWAR execution for {q}"
+                _assert_rows_close(res.fetchall(), dcon.execute(q).fetchall())
 
         # Large >= 1M probe with join: verify outer SWAR-8 triggers AND matches DuckDB
         n_big = 1_000_005
@@ -243,6 +246,7 @@ def test_swar8_edge_lengths_inlist_and_outer_join_probe(tmp_path: Path) -> None:
 def test_constant_folding_and_or_interval_coalescing(tmp_path: Path) -> None:
     """Verify constant folding + OR-interval coalescing + DICT_STRING OR->IN + 3VL NULL preservation."""
     wcon = warpdb.connect(tmp_path / "db")
+    wcon.sql("SET jit_threshold = 0")
     dcon = duckdb.connect(":memory:")
     try:
         vals = [None, -5, 0, 1, 5, 10, 11, 15, 20, 25, 30, 31, 40]
@@ -272,7 +276,9 @@ def test_constant_folding_and_or_interval_coalescing(tmp_path: Path) -> None:
             "SELECT id FROM t_cf WHERE NOT (cat = 'A' OR cat = 'B') ORDER BY id",
         ]
         for q in queries:
-            _assert_rows_close(wcon.sql(q).fetchall(), dcon.execute(q).fetchall())
+            res = wcon.sql(q)
+            assert res.stats.backend != "eval", f"Expected compiled constant-fold execution for {q}"
+            _assert_rows_close(res.fetchall(), dcon.execute(q).fetchall())
     finally:
         wcon.close()
         dcon.close()
@@ -281,6 +287,7 @@ def test_constant_folding_and_or_interval_coalescing(tmp_path: Path) -> None:
 def test_extract_year_dense_array_groupby_and_rg_like_mask(tmp_path: Path) -> None:
     """Verify EXTRACT(YEAR FROM date/ts) unlocks dense array GROUP BY and RG-hoisted STR_LZ4 build_contains_mask on LEFT JOIN."""
     wcon = warpdb.connect(tmp_path / "db")
+    wcon.sql("SET jit_threshold = 0")
     dcon = duckdb.connect(":memory:")
     try:
         dates = [
@@ -306,12 +313,16 @@ def test_extract_year_dense_array_groupby_and_rg_like_mask(tmp_path: Path) -> No
         q_d = "SELECT EXTRACT(YEAR FROM d) AS y, COUNT(*), SUM(amt) FROM t_yr GROUP BY EXTRACT(YEAR FROM d) ORDER BY y"
         cpp_d = wcon.generate_cpp(q_d)
         assert "kDenseSpan" in cpp_d, "Expected EXTRACT(YEAR FROM date) to trigger dense array GROUP BY"
-        _assert_rows_close(wcon.sql(q_d).fetchall(), dcon.execute(q_d).fetchall())
+        rd = wcon.sql(q_d)
+        assert rd.stats.backend != "eval"
+        _assert_rows_close(rd.fetchall(), dcon.execute(q_d).fetchall())
 
         q_t = "SELECT EXTRACT(YEAR FROM ts) AS y, COUNT(*), SUM(amt) FROM t_yr GROUP BY EXTRACT(YEAR FROM ts) ORDER BY y"
         cpp_t = wcon.generate_cpp(q_t)
         assert "kDenseSpan" in cpp_t, "Expected EXTRACT(YEAR FROM timestamp) to trigger dense array GROUP BY"
-        _assert_rows_close(wcon.sql(q_t).fetchall(), dcon.execute(q_t).fetchall())
+        rt = wcon.sql(q_t)
+        assert rt.stats.backend != "eval"
+        _assert_rows_close(rt.fetchall(), dcon.execute(q_t).fetchall())
 
         # RG-hoisted STR_LZ4 build_contains_mask on LEFT JOIN build_filter (Q13 pattern)
         n_c = 2_000

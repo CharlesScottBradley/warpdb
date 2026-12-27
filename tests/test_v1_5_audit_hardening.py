@@ -511,3 +511,75 @@ def test_python_runtime_dbapi_relation_and_flight_hardening(tmp_path: Path) -> N
     finally:
         srv.close()
         th.join(timeout=5.0)
+
+
+def test_nested_struct_compressed_leaf_decoding(tmp_path: Path) -> None:
+    """Verify STRUCT leaves encoded with SCALED_*, CONSTANT, FOR_*, DICT_*, and STR_LZ4 decode identically
+    whether loaded via emit_nested_col_loader (whole struct / json_extract_*) or pushed-down field access."""
+    ndjson_p = tmp_path / "nested_comp.ndjson"
+    n = 70_000  # >= 65,536 so long_txt triggers STR_LZ4 compression on the STRUCT child
+    regions = ["us-east", "us-west", "eu-central", "ap-south"]
+    with ndjson_p.open("w") as f:
+        for i in range(n):
+            reg = regions[i & 3]
+            sc = (i % 100) + 0.5  # triggers SCALED_I16 (scale=1)
+            f.write(
+                f'{{"id":{i},"meta":{{"region":"{reg}","score":{sc},"const_f":3.25,'
+                f'"const_b":true,"const_i":42,"for_i":{1000 + (i % 50)},'
+                f'"long_txt":"payload_segment_{i % 512:04d}_abcdefghij"}}}}\n'
+            )
+
+    con = warpdb.connect(tmp_path / "nested_comp_db")
+    try:
+        con.sql("SET jit_threshold = 0")
+        con.sql(f"CREATE TABLE ev AS SELECT * FROM read_json('{ndjson_p}')")
+
+        r_json = con.sql(
+            "SELECT json_extract_string(meta, '$.region') AS reg, "
+            "COUNT(*) AS n, "
+            "SUM(json_extract_double(meta, '$.score')) AS tot_score, "
+            "SUM(json_extract_double(meta, '$.const_f')) AS tot_cf, "
+            "SUM(json_extract_int(meta, '$.const_i')) AS tot_ci, "
+            "SUM(json_extract_int(meta, '$.for_i')) AS tot_fi, "
+            "SUM(CASE WHEN json_extract_string(meta, '$.const_b') = 'true' THEN 1 ELSE 0 END) AS cnt_cb, "
+            "SUM(LENGTH(json_extract_string(meta, '$.long_txt'))) AS tot_len "
+            "FROM ev GROUP BY reg ORDER BY reg"
+        )
+        assert r_json.stats.backend != "eval"
+        got_json = r_json.fetchall()
+
+        r_leaf = con.sql(
+            "SELECT meta.region AS reg, COUNT(*) AS n, SUM(meta.score) AS tot_score, "
+            "SUM(meta.const_f) AS tot_cf, SUM(meta.const_i) AS tot_ci, "
+            "SUM(meta.for_i) AS tot_fi, "
+            "SUM(CASE WHEN meta.const_b THEN 1 ELSE 0 END) AS cnt_cb, "
+            "SUM(LENGTH(meta.long_txt)) AS tot_len "
+            "FROM ev GROUP BY reg ORDER BY reg"
+        )
+        assert r_leaf.stats.backend != "eval"
+        got_leaf = r_leaf.fetchall()
+
+        exp = duckdb.sql(
+            f"SELECT meta.region AS reg, COUNT(*) AS n, SUM(CAST(meta.score AS DOUBLE)) AS tot_score, "
+            f"SUM(CAST(meta.const_f AS DOUBLE)) AS tot_cf, SUM(meta.const_i) AS tot_ci, "
+            f"SUM(meta.for_i) AS tot_fi, "
+            f"SUM(CASE WHEN meta.const_b THEN 1 ELSE 0 END) AS cnt_cb, "
+            f"SUM(LENGTH(meta.long_txt)) AS tot_len "
+            f"FROM read_ndjson_auto('{ndjson_p}') GROUP BY reg ORDER BY reg"
+        ).fetchall()
+
+        assert len(got_json) == len(got_leaf) == len(exp) == 4
+        for row_j, row_l, row_e in zip(got_json, got_leaf, exp):
+            assert row_j[0] == row_l[0] == row_e[0]
+            assert row_j[1] == row_l[1] == row_e[1]
+            assert abs(row_j[2] - row_e[2]) / max(1.0, abs(row_e[2])) < 1e-9
+            assert abs(row_l[2] - row_e[2]) / max(1.0, abs(row_e[2])) < 1e-9
+            assert abs(row_j[3] - row_e[3]) / max(1.0, abs(row_e[3])) < 1e-9
+            assert abs(row_l[3] - row_e[3]) / max(1.0, abs(row_e[3])) < 1e-9
+            assert row_j[4] == row_l[4] == row_e[4]
+            assert row_j[5] == row_l[5] == row_e[5]
+            assert row_j[6] == row_l[6] == row_e[6]
+            assert row_j[7] == row_l[7] == row_e[7]
+    finally:
+        con.close()
+

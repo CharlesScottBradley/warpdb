@@ -12,6 +12,7 @@ import duckdb
 import pytest
 
 import warpdb
+from conftest import default_backend, has_ftlc
 from warpdb.compiler import verify_ftlc_diff_opt
 
 
@@ -47,7 +48,8 @@ def tpch_sf005():
     dcon = duckdb.connect(":memory:")
     dcon.execute("INSTALL tpch; LOAD tpch; CALL dbgen(sf=0.05);")
     tmp = Path(tempfile.mkdtemp(prefix="warpdb_tpch_test_"))
-    wcon = warpdb.connect(tmp / "db", backend="ftlc")
+    wcon = warpdb.connect(tmp / "db", backend=default_backend())
+    wcon.sql("SET jit_threshold = 0")
     for tbl in ["customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier"]:
         wcon.register(tbl, dcon.sql(f"SELECT * FROM {tbl}").to_arrow_table())
     queries = dict(dcon.execute("SELECT query_nr, query FROM tpch_queries() ORDER BY query_nr").fetchall())
@@ -61,11 +63,14 @@ def test_tpch_all_22_ftlc_parity(tpch_sf005, qnr: int) -> None:
     dcon, wcon, queries = tpch_sf005
     sql = queries[qnr]
     expected = dcon.execute(sql).fetchall()
-    actual = wcon.sql(sql, backend="ftlc").fetchall()
+    res = wcon.sql(sql, backend=default_backend())
+    assert res.stats.backend != "eval"
+    actual = res.fetchall()
     max_rel = _assert_rows_match(expected, actual, tol=1e-7)
     assert max_rel <= 1e-7
 
 
+@pytest.mark.skipif(not has_ftlc(), reason="fallback already covered by primary parametrized TPC-H suite when ftlc is absent")
 @pytest.mark.parametrize("qnr", [1, 2, 4, 5, 7, 8, 9, 11, 13, 15, 16, 17, 18, 19, 20, 21, 22])
 def test_tpch_complex_fallback_backend_parity(tpch_sf005, qnr: int) -> None:
     dcon, wcon, queries = tpch_sf005
@@ -75,6 +80,7 @@ def test_tpch_complex_fallback_backend_parity(tpch_sf005, qnr: int) -> None:
     _assert_rows_match(expected, actual, tol=1e-7)
 
 
+@pytest.mark.skipif(not has_ftlc(), reason="ftlc binary required for --diff-opt")
 def test_tpch_ftlc_diff_opt_no_ub(tpch_sf005) -> None:
     """Verify 0 UB differences (-O0 vs -O3) via `ftlc --diff-opt` on representative TPC-H queries."""
     _, wcon, queries = tpch_sf005

@@ -1,0 +1,66 @@
+{
+  "version": "1.5.0",
+  "platform": "Linux",
+  "machine": "aarch64",
+  "cpu_count": 20,
+  "duckdb_version": "2.0.1",
+  "fastpath": {
+    "scale": "SF10",
+    "lineitem_rows": 59986052,
+    "constant_select": {
+      "cold_ms": 0.41,
+      "median_ms": 0.026,
+      "num_compiles": 0
+    },
+    "count_star": {
+      "cold_ms": 0.085,
+      "median_ms": 0.023,
+      "num_compiles": 0
+    },
+    "limit_10": {
+      "cold_ms": 0.766,
+      "median_ms": 0.145,
+      "rows": 10,
+      "num_compiles": 0
+    }
+  },
+  "zero_disk_shm_10m": {
+    "rows": 10000000,
+    "table_disk_bytes": 0,
+    "register_shm_ms": 675.51,
+    "warpdb_ftlc_exec_ms": 2.59,
+    "warpdb_ftlc_wall_ms": 2.88,
+    "duckdb_warm_ms": 16.61,
+    "speedup_exec_vs_duckdb": 6.41,
+    "speedup_wall_vs_duckdb": 5.77,
+    "replacement_scan_parity": true
+  },
+  "parquet_hive_ndjson": {
+    "standalone_parquet_codecs": {
+      "zstd": {
+        "cli_zero_dlopen_pass": true,
+        "parity_pass": true,
+        "footer_count_compiles": 0
+      },
+      "gzip": {
+        "cli_zero_dlopen_pass": true,
+        "parity_pass": true,
+        "footer_count_compiles": 0
+      }
+    },
+    "hive_and_rg_pruning": {
+      "full_4part_16rg_ms": 0.74,
+      "pruned_1rg_ms": 0.36,
+      "pruning_speedup": 2.04,
+      "parity_pass": true
+    },
+    "parallel_ndjson": {
+      "rows": 100000,
+      "file_mb": 6.27,
+      "warpdb_ms": 36.96,
+      "duckdb_ms": 53.35,
+      "throughput_mb_s": 169.7,
+      "parity_pass": true
+    }
+  }
+}

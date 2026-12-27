@@ -214,6 +214,8 @@ private:
     std::unordered_map<std::string, std::string> tx_saved_views_;
     int cancel_shm_fd_ = -1;
     int out_shm_fd_ = -1;
+    std::unordered_map<std::string, int> tx_table_locks_;
+    std::unordered_map<std::string, std::pair<int, int>> tx_read_locks_;
     int32_t threads_ = 0;
     bool http_verify_ssl_ = true;
     bool http_cache_ = true;
@@ -319,6 +321,10 @@ private:
         std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
         bool force_materialize_tombstones);
     void invalidate_v4_cache(const std::string& v4_root_dir);
+    void tx_lock_table_ex(const std::string& dir_path);
+    void tx_release_all_table_locks();
+    std::vector<std::string> tx_lock_tables_shared(std::vector<std::string> dirs);
+    void tx_unlock_tables_shared(const std::vector<std::string>& dirs);
     std::string tx_resolve_orig_name(const std::string& lower_name) const;
     void tx_snapshot_table_before_write(const std::string& lower_name);
     void tx_record_new_table(const std::string& lower_name, const std::string& dir_path);

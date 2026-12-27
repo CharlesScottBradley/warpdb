@@ -518,12 +518,14 @@ def bench_g8_3_udaf_20m(work_dir: Path) -> Dict[str, Any]:
     compile_ms = r_cold.stats.compile_ms
     w_rows = r_cold.fetchall()
 
-    # Warm runs (5x median)
+    # Warm runs (5x median, symmetric end-to-end .fetchall())
+    _ = con.sql(sql).fetchall()
     exec_times: List[float] = []
     wall_times: List[float] = []
     for _ in range(5):
         t0 = time.perf_counter()
         rw = con.sql(sql)
+        _ = rw.fetchall()
         wall_times.append((time.perf_counter() - t0) * 1000.0)
         exec_times.append(rw.stats.exec_ms)
 
@@ -536,11 +538,11 @@ def bench_g8_3_udaf_20m(work_dir: Path) -> Dict[str, Any]:
     con.close()
     diff_ok, _ = warpdb.verify_ftlc_diff_opt(diff_src, ["--quiet"])
 
-    # DuckDB native SQL baseline on all 20M rows (exact parity + speed reference)
+    # DuckDB native SQL baseline on all 20M rows (1 warmup + 5 timed reps)
     dcon = duckdb.connect()
     dcon.register("t20m", tbl)
+    d_rows = dcon.sql("SELECT g, SUM(x * w) / SUM(w) AS wa FROM t20m GROUP BY g ORDER BY g").fetchall()
     d_native_ms: List[float] = []
-    d_rows = None
     for _ in range(5):
         t0 = time.perf_counter()
         d_rows = dcon.sql("SELECT g, SUM(x * w) / SUM(w) AS wa FROM t20m GROUP BY g ORDER BY g").fetchall()

@@ -74,6 +74,31 @@ def _build_datasets(root: Path) -> Tuple[Dict[str, pa.Table], Path, Path]:
     return {"t5": t5, "t256": t256, "t4096": t4096}, csv_path, pq_path
 
 
+def _assert_rows_close(actual: List[Tuple[Any, ...]], expected: List[Tuple[Any, ...]], label: str, tol: float = 1e-6) -> float:
+    assert len(actual) == len(expected), f"{label}: row count mismatch {len(actual)} != {len(expected)}"
+    max_rel = 0.0
+    for i, (ra, re_) in enumerate(zip(actual, expected)):
+        assert len(ra) == len(re_), f"{label} row {i}: col count mismatch {len(ra)} != {len(re_)}"
+        for j, (a, b) in enumerate(zip(ra, re_)):
+            if a is None or b is None:
+                assert a is None and b is None, f"{label} row {i} col {j}: NULL mismatch {a!r} vs {b!r}"
+            elif isinstance(a, bool):
+                assert bool(b) == a, f"{label} row {i} col {j}: bool mismatch {a!r} vs {b!r}"
+            elif isinstance(a, (int, float)) or hasattr(a, "__float__"):
+                fa, fb = float(a), float(b)
+                rel = abs(fa - fb) / max(1.0, abs(fb))
+                if rel > max_rel:
+                    max_rel = rel
+                assert rel <= tol, f"{label} row {i} col {j}: numeric mismatch {fa} vs {fb} (rel={rel:.3e})"
+            elif isinstance(a, datetime.datetime) and isinstance(b, datetime.date):
+                assert a.date() == b, f"{label} row {i} col {j}: date mismatch {a!r} vs {b!r}"
+            elif isinstance(b, datetime.datetime) and isinstance(a, datetime.date):
+                assert b.date() == a, f"{label} row {i} col {j}: date mismatch {a!r} vs {b!r}"
+            else:
+                assert str(a) == str(b), f"{label} row {i} col {j}: value mismatch {a!r} vs {b!r}"
+    return max_rel
+
+
 def _bench_query(
     q_id: str,
     label: str,
@@ -85,7 +110,7 @@ def _bench_query(
     reps_eval: int = 5,
     reps_compiled: int = 3,
 ) -> Dict[str, Any]:
-    # 1. WarpDB eval cold (fresh connection + fresh cache dir each rep)
+    # 1. WarpDB eval cold (fresh connection + fresh cache dir each rep, symmetric .fetchall())
     eval_times: List[float] = []
     eval_rows = None
     eval_backend = ""
@@ -96,14 +121,15 @@ def _bench_query(
                 wcon.register(k, v)
             t0 = time.perf_counter()
             res = wcon.sql(sql_warp)
+            rows_now = res.fetchall()
             dt_ms = (time.perf_counter() - t0) * 1000.0
             eval_times.append(dt_ms)
             eval_backend = res.stats.backend
             assert res.stats.num_compiles == 0, f"{q_id} unexpectedly compiled ({res.stats.backend})"
             if eval_rows is None:
-                eval_rows = res.fetchall()
+                eval_rows = rows_now
 
-    # 2. WarpDB compiled cold (jit_threshold = 0, fresh cache dir each rep)
+    # 2. WarpDB compiled cold (jit_threshold = 0, fresh cache dir each rep, symmetric .fetchall())
     comp_times: List[float] = []
     comp_compile_ms: List[float] = []
     comp_rows = None
@@ -116,14 +142,15 @@ def _bench_query(
                 wcon.register(k, v)
             t0 = time.perf_counter()
             res = wcon.sql(sql_warp, use_cache=False)
+            rows_now = res.fetchall()
             dt_ms = (time.perf_counter() - t0) * 1000.0
             comp_times.append(dt_ms)
             comp_compile_ms.append(res.stats.compile_ms)
             comp_backend = res.stats.backend
             if comp_rows is None:
-                comp_rows = res.fetchall()
+                comp_rows = rows_now
 
-    # 3. DuckDB cold (fresh in-memory connection each rep)
+    # 3. DuckDB cold (fresh in-memory connection each rep, symmetric .fetchall())
     duck_times: List[float] = []
     duck_rows = None
     for _ in range(reps_eval):
@@ -138,9 +165,9 @@ def _bench_query(
             duck_rows = dr
         dcon.close()
 
-    assert len(eval_rows or []) == len(comp_rows or []) == len(duck_rows or []), (
-        f"Row count mismatch on {q_id}: eval={len(eval_rows or [])} comp={len(comp_rows or [])} duck={len(duck_rows or [])}"
-    )
+    diff_eval = _assert_rows_close(eval_rows or [], duck_rows or [], f"{q_id} eval")
+    diff_comp = _assert_rows_close(comp_rows or [], duck_rows or [], f"{q_id} compiled")
+    max_diff = max(diff_eval, diff_comp)
 
     ev_med = round(statistics.median(eval_times), 3)
     cmp_med = round(statistics.median(comp_times), 3)
@@ -161,83 +188,37 @@ def _bench_query(
         "duckdb_cold_ms": dk_med,
         "speedup_eval_vs_compiled": speedup_vs_compiled,
         "speedup_eval_vs_duckdb": speedup_vs_duck,
+        "max_rel_diff": float(f"{max_diff:.3e}"),
         "parity_ok": True,
     }
 
 
 def _tpch_sf1_sanity(root: Path) -> Dict[str, Any]:
-    """Quick TPC-H SF1 compiled sanity check on 5 representative queries (Q01, Q03, Q06, Q09, Q18)."""
+    """Official TPC-H SF1 compiled sanity check on 5 official queries (Q01, Q03, Q06, Q09, Q18)."""
     dcon = duckdb.connect(":memory:")
     dcon.execute("INSTALL tpch; LOAD tpch; CALL dbgen(sf=1);")
     wdb_dir = root / "tpch_sf1_db"
     wcon = warpdb.connect(db_dir=wdb_dir)
     for tname in ("lineitem", "orders", "customer", "part", "supplier", "partsupp", "nation", "region"):
-        tbl = dcon.execute(f"SELECT * FROM {tname}").to_arrow_table()
+        rel = dcon.sql(f"SELECT * FROM {tname}")
+        tbl = rel.to_arrow_table() if hasattr(rel, "to_arrow_table") else rel.arrow()
         wcon.register(tname, tbl, compress=True)
 
-    queries = {
-        "Q01": """
-            SELECT l_returnflag, l_linestatus,
-                   SUM(l_quantity) AS sum_qty, SUM(l_extendedprice) AS sum_base_price,
-                   SUM(l_extendedprice * (1 - l_discount)) AS sum_disc_price,
-                   AVG(l_quantity) AS avg_qty, COUNT(*) AS count_order
-            FROM lineitem
-            WHERE l_shipdate <= DATE '1998-09-02'
-            GROUP BY l_returnflag, l_linestatus
-            ORDER BY l_returnflag, l_linestatus
-        """,
-        "Q03": """
-            SELECT l_orderkey, SUM(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate, o_shippriority
-            FROM customer, orders, lineitem
-            WHERE c_mktsegment = 'BUILDING' AND c_custkey = o_custkey AND l_orderkey = o_orderkey
-              AND o_orderdate < DATE '1995-03-15' AND l_shipdate > DATE '1995-03-15'
-            GROUP BY l_orderkey, o_orderdate, o_shippriority
-            ORDER BY revenue DESC, o_orderdate
-            LIMIT 10
-        """,
-        "Q06": """
-            SELECT SUM(l_extendedprice * l_discount) AS revenue
-            FROM lineitem
-            WHERE l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1995-01-01'
-              AND l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24
-        """,
-        "Q09": """
-            SELECT nation, o_year, SUM(amount) AS sum_profit
-            FROM (
-                SELECT n_name AS nation, EXTRACT(YEAR FROM o_orderdate) AS o_year,
-                       l_extendedprice * (1 - l_discount) - ps_supplycost * l_quantity AS amount
-                FROM part, supplier, lineitem, partsupp, orders, nation
-                WHERE s_suppkey = l_suppkey AND ps_suppkey = l_suppkey AND ps_partkey = l_partkey
-                  AND p_partkey = l_partkey AND o_orderkey = l_orderkey AND s_nationkey = n_nationkey
-                  AND p_name LIKE '%green%'
-            ) AS profit
-            GROUP BY nation, o_year
-            ORDER BY nation, o_year DESC
-        """,
-        "Q18": """
-            SELECT c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, SUM(l_quantity)
-            FROM customer, orders, lineitem
-            WHERE o_orderkey IN (
-                SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING SUM(l_quantity) > 300
-            ) AND c_custkey = o_custkey AND o_orderkey = l_orderkey
-            GROUP BY c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice
-            ORDER BY o_totalprice DESC, o_orderdate
-            LIMIT 100
-        """,
-    }
+    official = dict(dcon.execute("SELECT query_nr, query FROM tpch_queries() ORDER BY query_nr").fetchall())
+    queries = {f"Q{qnr:02d}": official[qnr] for qnr in (1, 3, 6, 9, 18)}
 
     out: Dict[str, Any] = {}
     for qid, sql in queries.items():
-        # Warmup + measure 3 warm runs
+        # Warmup + measure 3 warm runs (symmetric end-to-end .fetchall())
         w0 = wcon.sql(sql)
         assert w0.stats.backend != "eval", f"SF1 {qid} should use compiled tier, got {w0.stats.backend}"
         d_rows = dcon.execute(sql).fetchall()
         w_rows = w0.fetchall()
-        assert len(w_rows) == len(d_rows), f"SF1 {qid} row count mismatch: {len(w_rows)} vs {len(d_rows)}"
+        diff = _assert_rows_close(w_rows, d_rows, f"SF1 {qid}")
         warm_ms = []
         for _ in range(3):
             t0 = time.perf_counter()
-            wcon.sql(sql)
+            wcon.sql(sql).fetchall()
             warm_ms.append((time.perf_counter() - t0) * 1000.0)
         d_warm = []
         for _ in range(3):
@@ -249,6 +230,7 @@ def _tpch_sf1_sanity(root: Path) -> Dict[str, Any]:
             "rows": len(w_rows),
             "warpdb_warm_ms": round(statistics.median(warm_ms), 2),
             "duckdb_warm_ms": round(statistics.median(d_warm), 2),
+            "max_rel_diff": float(f"{diff:.3e}"),
             "parity_ok": True,
         }
     wcon.close()
@@ -322,6 +304,7 @@ def main() -> int:
 
         payload = {
             "version": warpdb.__version__,
+            "timing_methodology": "symmetric_e2e_fetchall",
             "platform": f"{sys_os}_{arch}",
             "cpu_cores": os.cpu_count() or 0,
             "jit_threshold_default": 8192,

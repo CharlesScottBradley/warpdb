@@ -20,6 +20,11 @@ import warpdb
 SEED = 20260101
 
 
+def _fuzz_n(base: int) -> int:
+    scale = float(os.environ.get("WARPDB_FUZZ_SCALE", "1.0"))
+    return max(3, int(round(base * scale)))
+
+
 def _norm_val(v: Any) -> Any:
     if v is None:
         return None
@@ -277,7 +282,7 @@ def _rand_where(r: random.Random, prefix: str = "") -> str:
 def test_fuzz_01_expressions_and_3vl_150(fuzz_env) -> None:
     wcon, dcon, _ = fuzz_env
     r = random.Random(SEED + 1)
-    for i in range(150):
+    for i in range(_fuzz_n(150)):
         tbl = "t_dict" if i % 5 == 0 else "t_main"
         w = _rand_where(r)
         exprs = [
@@ -300,7 +305,7 @@ def test_fuzz_02_strings_dates_decimals_200(fuzz_env) -> None:
     wcon, dcon, _ = fuzz_env
     r = random.Random(SEED + 2)
     # 100 string queries
-    for i in range(100):
+    for i in range(_fuzz_n(100)):
         tbl = "t_dict" if i % 4 == 0 else "t_main"
         col = r.choice(["s_short", "s_long", "cat"])
         w = _rand_where(r)
@@ -318,7 +323,7 @@ def test_fuzz_02_strings_dates_decimals_200(fuzz_env) -> None:
         _assert_equal(wcon.sql(sql).fetchall(), dcon.execute(sql).fetchall(), sql)
 
     # 100 date / timestamp / decimal queries
-    for i in range(100):
+    for i in range(_fuzz_n(100)):
         w = _rand_where(r)
         qtype = i % 4
         if qtype == 0:
@@ -349,7 +354,7 @@ def test_fuzz_02_strings_dates_decimals_200(fuzz_env) -> None:
 def test_fuzz_03_aggregations_all_engines_150(fuzz_env) -> None:
     wcon, dcon, _ = fuzz_env
     r = random.Random(SEED + 3)
-    for i in range(150):
+    for i in range(_fuzz_n(150)):
         mode = i % 5
         w = _rand_where(r)
         if mode == 0:
@@ -393,7 +398,7 @@ def test_fuzz_03_aggregations_all_engines_150(fuzz_env) -> None:
 def test_fuzz_04_multiway_joins_150(fuzz_env) -> None:
     wcon, dcon, _ = fuzz_env
     r = random.Random(SEED + 4)
-    for i in range(150):
+    for i in range(_fuzz_n(150)):
         jmode = i % 5
         w_m = _rand_where(r, "m")
         if jmode == 0:
@@ -443,7 +448,7 @@ def test_fuzz_05_order_limit_windows_qualify_200(fuzz_env) -> None:
     wcon, dcon, _ = fuzz_env
     r = random.Random(SEED + 5)
     # 100 ORDER BY + LIMIT/OFFSET + DISTINCT
-    for i in range(100):
+    for i in range(_fuzz_n(100)):
         w = _rand_where(r)
         lim = r.choice([0, 1, 5, 15, 30])
         off = r.choice([0, 0, 2, 10, 800])
@@ -457,7 +462,7 @@ def test_fuzz_05_order_limit_windows_qualify_200(fuzz_env) -> None:
         _assert_equal(wcon.sql(sql).fetchall(), dcon.execute(sql).fetchall(), sql)
 
     # 100 Window functions & QUALIFY
-    for i in range(100):
+    for i in range(_fuzz_n(100)):
         w = _rand_where(r)
         wmode = i % 5
         if wmode == 0:
@@ -497,7 +502,7 @@ def test_fuzz_05_order_limit_windows_qualify_200(fuzz_env) -> None:
 def test_fuzz_06_ctes_subqueries_setops_100(fuzz_env) -> None:
     wcon, dcon, _ = fuzz_env
     r = random.Random(SEED + 6)
-    for i in range(100):
+    for i in range(_fuzz_n(100)):
         mode = i % 5
         w = _rand_where(r)
         if mode == 0:
@@ -555,7 +560,7 @@ def test_fuzz_07_dml_transactions_50(tmp_path: Path) -> None:
             dcon.execute(sql)
 
         next_id = 1
-        for step in range(50):
+        for step in range(_fuzz_n(50)):
             use_tx = r.random() < 0.65
             do_rollback = use_tx and (r.random() < 0.40)
             if use_tx:
@@ -609,7 +614,7 @@ def test_fuzz_08_cpp_udf_udaf_50_and_ftlc_diff_opt_20(fuzz_env) -> None:
     wcon, dcon, root = fuzz_env
     r = random.Random(SEED + 8)
     # 50 inline C++23 UDF + UDAF differential queries
-    for i in range(50):
+    for i in range(_fuzz_n(50)):
         w = _rand_where(r)
         if i % 2 == 0:
             w_sql = f"SELECT id, f_affine(val, k1) AS r FROM t_main WHERE val IS NOT NULL AND ({w}) ORDER BY id LIMIT 25"

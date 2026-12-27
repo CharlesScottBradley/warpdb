@@ -13,6 +13,7 @@ import pyarrow as pa
 import pytest
 
 import warpdb
+from conftest import has_ftlc
 
 
 def _norm_val(v: Any) -> Any:
@@ -366,3 +367,26 @@ def test_sqllogictest_case(logic_env, case_idx: int) -> None:
     w_rows = wcon.sql(sql).fetchall()
     d_rows = dcon.execute(sql).fetchall()
     _assert_rows_equal(w_rows, d_rows, sql, ordered=ordered)
+
+
+def test_sqllogictest_compiled_single_table_parity(logic_env) -> None:
+    """Verify single-table sqllogictest cases execute identically when compiled (jit_threshold = 0)."""
+    wcon, dcon = logic_env
+    # Representative 24-query slice spanning 3VL, NULLs, empty/all-null aggs, German strings, dates, decimals;
+    # run all 200 cases compiled when fast FTLC is present.
+    sample_indices = (
+        list(range(len(SQLLOGIC_CASES)))
+        if has_ftlc()
+        else [0, 6, 11, 17, 20, 22, 26, 30, 40, 46, 51, 56, 65, 70, 74, 82, 87, 90, 96, 102, 108, 114, 185, 195]
+    )
+    wcon.sql("SET jit_threshold = 0")
+    try:
+        for idx in sample_indices:
+            sql, ordered = SQLLOGIC_CASES[idx]
+            res = wcon.sql(sql)
+            # Constant-only queries or O(1) COUNT(*) may still take zero-compile evaluator; regular scans must compile.
+            if " FROM " in sql and not sql.startswith("SELECT COUNT(*) FROM empty_t") and not sql.startswith("SELECT COUNT(*) FROM all_null_t"):
+                assert res.stats.backend != "eval", f"Expected compiled execution for case {idx}: {sql}"
+            _assert_rows_equal(res.fetchall(), dcon.execute(sql).fetchall(), sql, ordered=ordered)
+    finally:
+        wcon.sql("SET jit_threshold = 8192")

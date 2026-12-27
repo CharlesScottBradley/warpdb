@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <sys/file.h>
 #include <sys/mman.h>
 
 namespace warpdb {
@@ -391,6 +392,14 @@ Session::~Session() {
     if (in_tx_) {
         try { rollback_transaction(); } catch (...) {}
     }
+    tx_release_all_table_locks();
+    for (auto& kv : tx_read_locks_) {
+        if (kv.second.first >= 0) {
+            ::flock(kv.second.first, LOCK_UN);
+            ::close(kv.second.first);
+        }
+    }
+    tx_read_locks_.clear();
     close_workers();
     for (const auto& kv : tables_) {
         if (kv.second && kv.second->is_inmem_shm) unlink_table_shm(*kv.second);
@@ -444,6 +453,65 @@ void Session::invalidate_v4_cache(const std::string& v4_root_dir) {
     }
 }
 
+void Session::tx_lock_table_ex(const std::string& dir_path) {
+    if (dir_path.empty() || tx_table_locks_.contains(dir_path)) return;
+    ensure_dir(dir_path);
+    std::string lpath = dir_path + "/.tx.lock";
+    int fd = ::open(lpath.c_str(), O_CREAT | O_RDWR, 0600);
+    if (fd >= 0) {
+        while (::flock(fd, LOCK_EX) != 0 && errno == EINTR) {}
+        tx_table_locks_[dir_path] = fd;
+    }
+}
+
+void Session::tx_release_all_table_locks() {
+    for (auto& kv : tx_table_locks_) {
+        if (kv.second >= 0) {
+            ::flock(kv.second, LOCK_UN);
+            ::close(kv.second);
+        }
+    }
+    tx_table_locks_.clear();
+}
+
+std::vector<std::string> Session::tx_lock_tables_shared(std::vector<std::string> dirs) {
+    std::sort(dirs.begin(), dirs.end());
+    dirs.erase(std::unique(dirs.begin(), dirs.end()), dirs.end());
+    std::vector<std::string> held;
+    for (const auto& d : dirs) {
+        if (d.empty() || tx_table_locks_.contains(d)) continue;
+        auto it = tx_read_locks_.find(d);
+        if (it != tx_read_locks_.end()) {
+            ++it->second.second;
+            held.push_back(d);
+            continue;
+        }
+        std::string lpath = d + "/.tx.lock";
+        int fd = ::open(lpath.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            while (::flock(fd, LOCK_SH) != 0 && errno == EINTR) {}
+            tx_read_locks_[d] = {fd, 1};
+            held.push_back(d);
+        }
+    }
+    return held;
+}
+
+void Session::tx_unlock_tables_shared(const std::vector<std::string>& dirs) {
+    for (auto rit = dirs.rbegin(); rit != dirs.rend(); ++rit) {
+        auto it = tx_read_locks_.find(*rit);
+        if (it == tx_read_locks_.end()) continue;
+        --it->second.second;
+        if (it->second.second <= 0) {
+            if (it->second.first >= 0) {
+                ::flock(it->second.first, LOCK_UN);
+                ::close(it->second.first);
+            }
+            tx_read_locks_.erase(it);
+        }
+    }
+}
+
 void Session::begin_transaction() {
     if (in_tx_) {
         throw std::runtime_error("Transaction already active");
@@ -472,6 +540,7 @@ void Session::tx_snapshot_table_before_write(const std::string& lower_name) {
     auto it = tables_.find(lower_name);
     if (it == tables_.end() || !it->second || it->second->is_inmem_shm) return;
     std::string root_dir = it->second->v4_root_dir.empty() ? it->second->path : it->second->v4_root_dir;
+    tx_lock_table_ex(root_dir);
     TxTableUndo u;
     u.lower_name = lower_name;
     u.orig_name = it->second->name;
@@ -485,6 +554,7 @@ void Session::tx_snapshot_table_before_write(const std::string& lower_name) {
 void Session::tx_record_new_table(const std::string& lower_name, const std::string& dir_path) {
     if (!in_tx_) return;
     if (tx_undo_.contains(lower_name)) return;
+    tx_lock_table_ex(dir_path);
     TxTableUndo u;
     u.lower_name = lower_name;
     u.orig_name = lower_name;
@@ -516,6 +586,7 @@ void Session::tx_record_rename(
     const std::string& old_dir,
     const std::string& new_dir) {
     if (!in_tx_) return;
+    tx_lock_table_ex(old_dir);
     tx_renames_.push_back(TxRenameRecord{old_lower, new_lower, old_dir, new_dir});
 }
 
@@ -531,6 +602,7 @@ void Session::commit_transaction() {
     tx_saved_views_.clear();
     tx_views_modified_ = false;
     in_tx_ = false;
+    tx_release_all_table_locks();
 }
 
 void Session::rollback_transaction() {
@@ -583,6 +655,7 @@ void Session::rollback_transaction() {
     tx_saved_views_.clear();
     tx_views_modified_ = false;
     in_tx_ = false;
+    tx_release_all_table_locks();
 }
 
 void Session::prepare_v4_scope_tables(

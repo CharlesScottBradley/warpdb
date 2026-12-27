@@ -46,15 +46,16 @@ def _build_10m_log_table(n_rows: int = 10_000_000) -> pa.Table:
     return pa.table({"id": id_col, "msg": msg_col})
 
 
-def _median_ms(fn, warmup: int = 1, reps: int = 5) -> float:
+def _median_ms(fn, warmup: int = 1, reps: int = 5):
+    res = None
     for _ in range(warmup):
-        fn()
+        res = fn()
     ts: List[float] = []
     for _ in range(reps):
         t0 = time.perf_counter()
-        fn()
+        res = fn()
         ts.append((time.perf_counter() - t0) * 1000.0)
-    return statistics.median(ts)
+    return res, statistics.median(ts)
 
 
 def main() -> None:
@@ -106,7 +107,8 @@ def main() -> None:
         ]
 
         results: Dict[str, Any] = {
-            "version": "1.2.0",
+            "version": warpdb.__version__,
+            "timing_methodology": "symmetric_e2e_fetchall",
             "platform": "macos_arm64" if is_mac else "linux_aarch64",
             "cpu_count": os.cpu_count() or 1,
             "rows": args.rows,
@@ -117,9 +119,13 @@ def main() -> None:
             name = b["name"]
             wsql = b["wsql"]
             dsql = b["dsql"]
-            d_val = dcon.execute(dsql).fetchall()
-            d_ms = _median_ms(lambda: dcon.execute(dsql).fetchall())
-            p_ms = _median_ms(b["pl_fn"])
+            d_val, d_ms = _median_ms(lambda: dcon.execute(dsql).fetchall())
+            p_res, p_ms = _median_ms(b["pl_fn"])
+            # Verify Polars cell-by-cell parity against DuckDB
+            if isinstance(p_res, int):
+                assert [(p_res,)] == d_val, f"{name} Polars mismatch: {p_res} vs {d_val}"
+            else:
+                assert p_res.rows() == d_val, f"{name} Polars mismatch: {p_res.rows()} vs {d_val}"
 
             entry: Dict[str, Any] = {
                 "duckdb_ms": round(d_ms, 3),
@@ -130,35 +136,42 @@ def main() -> None:
             for be in ("warpcc", "ftlc", fallback):
                 r_cold = wcon.sql(wsql, backend=be, use_cache=False, use_worker=False)
                 assert r_cold.fetchall() == d_val, f"{name} {be} mismatch: {r_cold.fetchall()} vs {d_val}"
-                # Warm runs via persistent worker
-                wcon.sql(wsql, backend=be, use_cache=True, use_worker=True)
+                # Warm runs via persistent worker (symmetric end-to-end .fetchall())
+                _ = wcon.sql(wsql, backend=be, use_cache=True, use_worker=True).fetchall()
                 exec_ts = []
                 wall_ts = []
+                e2e_ts = []
                 for _ in range(5):
+                    t0 = time.perf_counter()
                     rw = wcon.sql(wsql, backend=be, use_cache=True, use_worker=True)
+                    _ = rw.fetchall()
+                    e2e_ts.append((time.perf_counter() - t0) * 1000.0)
                     exec_ts.append(rw.stats.exec_ms)
                     wall_ts.append(rw.stats.wall_exec_ms)
                 w_exec = statistics.median(exec_ts)
                 w_wall = statistics.median(wall_ts)
+                w_e2e = statistics.median(e2e_ts)
                 entry["backends"][be] = {
                     "compile_ms": round(r_cold.stats.compile_ms, 3),
+                    "warm_e2e_ms": round(w_e2e, 3),
                     "warm_exec_ms": round(w_exec, 3),
                     "warm_wall_ms": round(w_wall, 3),
-                    "speedup_vs_duckdb": round(d_ms / max(w_exec, 1e-6), 3),
-                    "speedup_vs_polars": round(p_ms / max(w_exec, 1e-6), 3),
+                    "speedup_vs_duckdb": round(d_ms / max(w_e2e, 1e-6), 3),
+                    "speedup_vs_polars": round(p_ms / max(w_e2e, 1e-6), 3),
+                    "speedup_exec_vs_duckdb": round(d_ms / max(w_exec, 1e-6), 3),
+                    "speedup_exec_vs_polars": round(p_ms / max(w_exec, 1e-6), 3),
                 }
             # Cross-backend speedup (warpcc re plugin vs ftlc std::regex)
-            ftlc_e = entry["backends"]["ftlc"]["warm_exec_ms"]
-            wcc_e = entry["backends"]["warpcc"]["warm_exec_ms"]
+            ftlc_e = entry["backends"]["ftlc"]["warm_e2e_ms"]
+            wcc_e = entry["backends"]["warpcc"]["warm_e2e_ms"]
             entry["warpcc_re_vs_ftlc_std_regex"] = round(ftlc_e / max(wcc_e, 1e-6), 3)
             entry["warpcc_compile_vs_ftlc_std_regex"] = round(
                 entry["backends"]["ftlc"]["compile_ms"] / max(entry["backends"]["warpcc"]["compile_ms"], 1e-6), 3
             )
             results["queries"][name] = entry
             print(
-                f"{name:32s} | warpcc(re): {wcc_e:6.2f}ms (comp {entry['backends']['warpcc']['compile_ms']:5.1f}ms) | "
-                f"ftlc(std): {ftlc_e:6.2f}ms (comp {entry['backends']['ftlc']['compile_ms']:5.1f}ms) | "
-                f"DuckDB: {d_ms:6.2f}ms | Polars: {p_ms:6.2f}ms | "
+                f"{name:32s} | warpcc(re): {wcc_e:6.2f}ms e2e ({entry['backends']['warpcc']['warm_exec_ms']:5.2f}ms exec, comp {entry['backends']['warpcc']['compile_ms']:5.1f}ms) | "
+                f"ftlc(std): {ftlc_e:6.2f}ms | DuckDB: {d_ms:6.2f}ms | Polars: {p_ms:6.2f}ms | "
                 f"vsDuck={entry['backends']['warpcc']['speedup_vs_duckdb']:.2f}x vsStd={entry['warpcc_re_vs_ftlc_std_regex']:.2f}x"
             )
 

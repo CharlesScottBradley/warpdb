@@ -148,7 +148,7 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
                 }
             } else {
                 if (is_nested(cm.dtype)) {
-                    emit_nested_col_mmap(cm, s, pfx, "din.d_dirs[" + std::to_string(inp.index) + "]");
+                    emit_nested_col_mmap(cm, s, pfx, "din.d_dirs[" + std::to_string(inp.index) + "]", "req_threads");
                     emit_nested_col_loader(cm, pfx, "_load_s" + std::to_string(s) + "_c" + std::to_string(cm.index));
                     continue;
                 }

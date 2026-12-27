@@ -1,0 +1,139 @@
+{
+  "version": "1.5.0",
+  "timing_methodology": "symmetric_e2e_fetchall",
+  "platform": "macos_arm64",
+  "cpu_count": 18,
+  "rows": 10000000,
+  "queries": {
+    "regexp_matches_filter_10m": {
+      "duckdb_ms": 30.268,
+      "polars_ms": 24.37,
+      "expected": [
+        [
+          3000000
+        ]
+      ],
+      "backends": {
+        "warpcc": {
+          "compile_ms": 20.989,
+          "warm_e2e_ms": 8.501,
+          "warm_exec_ms": 8.288,
+          "warm_wall_ms": 8.304,
+          "speedup_vs_duckdb": 3.561,
+          "speedup_vs_polars": 2.867,
+          "speedup_exec_vs_duckdb": 3.652,
+          "speedup_exec_vs_polars": 2.94
+        },
+        "ftlc": {
+          "compile_ms": 24.4,
+          "warm_e2e_ms": 145.558,
+          "warm_exec_ms": 145.23,
+          "warm_wall_ms": 145.247,
+          "speedup_vs_duckdb": 0.208,
+          "speedup_vs_polars": 0.167,
+          "speedup_exec_vs_duckdb": 0.208,
+          "speedup_exec_vs_polars": 0.168
+        },
+        "clang": {
+          "compile_ms": 824.375,
+          "warm_e2e_ms": 1175.708,
+          "warm_exec_ms": 1175.3,
+          "warm_wall_ms": 1175.31,
+          "speedup_vs_duckdb": 0.026,
+          "speedup_vs_polars": 0.021,
+          "speedup_exec_vs_duckdb": 0.026,
+          "speedup_exec_vs_polars": 0.021
+        }
+      },
+      "warpcc_re_vs_ftlc_std_regex": 17.122,
+      "warpcc_compile_vs_ftlc_std_regex": 1.163
+    },
+    "regexp_matches_alt_latency_10m": {
+      "duckdb_ms": 62.138,
+      "polars_ms": 33.305,
+      "expected": [
+        [
+          3000000
+        ]
+      ],
+      "backends": {
+        "warpcc": {
+          "compile_ms": 23.059,
+          "warm_e2e_ms": 17.269,
+          "warm_exec_ms": 16.966,
+          "warm_wall_ms": 16.989,
+          "speedup_vs_duckdb": 3.598,
+          "speedup_vs_polars": 1.929,
+          "speedup_exec_vs_duckdb": 3.662,
+          "speedup_exec_vs_polars": 1.963
+        },
+        "ftlc": {
+          "compile_ms": 24.882,
+          "warm_e2e_ms": 285.527,
+          "warm_exec_ms": 285.196,
+          "warm_wall_ms": 285.215,
+          "speedup_vs_duckdb": 0.218,
+          "speedup_vs_polars": 0.117,
+          "speedup_exec_vs_duckdb": 0.218,
+          "speedup_exec_vs_polars": 0.117
+        },
+        "clang": {
+          "compile_ms": 802.694,
+          "warm_e2e_ms": 3433.593,
+          "warm_exec_ms": 3433.21,
+          "warm_wall_ms": 3433.19,
+          "speedup_vs_duckdb": 0.018,
+          "speedup_vs_polars": 0.01,
+          "speedup_exec_vs_duckdb": 0.018,
+          "speedup_exec_vs_polars": 0.01
+        }
+      },
+      "warpcc_re_vs_ftlc_std_regex": 16.534,
+      "warpcc_compile_vs_ftlc_std_regex": 1.079
+    },
+    "regexp_replace_selective_10m": {
+      "duckdb_ms": 37.368,
+      "polars_ms": 112.839,
+      "expected": [
+        [
+          1000000,
+          49000000
+        ]
+      ],
+      "backends": {
+        "warpcc": {
+          "compile_ms": 22.728,
+          "warm_e2e_ms": 8.17,
+          "warm_exec_ms": 7.851,
+          "warm_wall_ms": 7.872,
+          "speedup_vs_duckdb": 4.574,
+          "speedup_vs_polars": 13.811,
+          "speedup_exec_vs_duckdb": 4.76,
+          "speedup_exec_vs_polars": 14.373
+        },
+        "ftlc": {
+          "compile_ms": 27.907,
+          "warm_e2e_ms": 98.966,
+          "warm_exec_ms": 98.612,
+          "warm_wall_ms": 98.636,
+          "speedup_vs_duckdb": 0.378,
+          "speedup_vs_polars": 1.14,
+          "speedup_exec_vs_duckdb": 0.379,
+          "speedup_exec_vs_polars": 1.144
+        },
+        "clang": {
+          "compile_ms": 916.057,
+          "warm_e2e_ms": 1589.057,
+          "warm_exec_ms": 1588.62,
+          "warm_wall_ms": 1588.62,
+          "speedup_vs_duckdb": 0.024,
+          "speedup_vs_polars": 0.071,
+          "speedup_exec_vs_duckdb": 0.024,
+          "speedup_exec_vs_polars": 0.071
+        }
+      },
+      "warpcc_re_vs_ftlc_std_regex": 12.113,
+      "warpcc_compile_vs_ftlc_std_regex": 1.228
+    }
+  }
+}

@@ -163,15 +163,15 @@ def test_checked_udf_policy_blocks_18_attacks_and_allows_pure_udfs_udafs(tmp_pat
         with pytest.raises(RuntimeError, match="udf_policy=checked"):
             wcon.sql("SELECT pure_score(x) FROM t", backend=fallback_backend())
 
-        # 3. 18 adversarial attack vectors must all be rejected at compile time by [[warpdb::udf]].
+        # 3. 18 adversarial attack vectors must all be rejected explicitly by [[warpdb::udf]] or udf_policy=checked.
         attacks = [
             ("atk_system", "return (double)std::system(\"id\") + x;", ""),
-            ("atk_popen", "return popen(\"id\", \"r\") ? x : 0.0;", ""),
+            ("atk_popen", "return popen(\"id\", \"r\") ? x : 0.0;", "extern \"C\" FILE* popen(const char*, const char*);"),
             ("atk_fopen", "FILE* f = std::fopen(\"/etc/hosts\", \"r\"); return f ? x : 0.0;", ""),
             ("atk_open", "return (double)open(\"/etc/hosts\", 0) + x;", ""),
             ("atk_fork", "return (double)fork() + x;", ""),
             ("atk_execve", "char* a[] = {nullptr}; return (double)execve(\"/bin/sh\", a, a) + x;", ""),
-            ("atk_socket", "return (double)socket(2, 1, 0) + x;", ""),
+            ("atk_socket", "return (double)socket(2, 1, 0) + x;", "extern \"C\" int socket(int, int, int);"),
             ("atk_getenv", "return std::getenv(\"PATH\") ? x : 0.0;", ""),
             ("atk_malloc", "void* p = std::malloc(16); std::free(p); return x;", ""),
             ("atk_new", "double* p = new double(x); double r = *p; delete p; return r;", ""),
@@ -185,11 +185,12 @@ def test_checked_udf_policy_blocks_18_attacks_and_allows_pure_udfs_udafs(tmp_pat
             ("atk_lambda_sys", "auto f = [&]() { return (double)std::system(\"id\"); }; return f() + x;", ""),
         ]
         for fname, body, helpers in attacks:
-            wcon.register_cpp_udf(fname, [("x", "float64")], "float64", body, helpers=helpers)
             with pytest.raises((CompileError, RuntimeError)) as exc_info:
+                wcon.register_cpp_udf(fname, [("x", "float64")], "float64", body, helpers=helpers)
                 wcon.sql(f"SELECT {fname}(x) FROM t", backend="warpcc", use_cache=False)
-            assert "[[warpdb::udf]]" in str(exc_info.value) or "compilation failed" in str(exc_info.value).lower(), (
-                f"Attack {fname} failed with unexpected error: {exc_info.value}"
+            msg = str(exc_info.value)
+            assert "[[warpdb::udf]]" in msg or "udf_policy=checked" in msg, (
+                f"Attack {fname} was not rejected by the UDF sandbox (got: {msg})"
             )
 
 

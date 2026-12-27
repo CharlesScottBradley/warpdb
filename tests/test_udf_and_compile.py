@@ -12,6 +12,7 @@ import pyarrow as pa
 import pytest
 
 import warpdb
+from conftest import default_backend, has_ftlc
 from warpdb.codegen import generate_query_cpp
 from warpdb.compiler import CompileError, verify_ftlc_diff_opt
 
@@ -47,7 +48,7 @@ def test_cpp_udf_register_and_sql_create_function(tmp_path: Path) -> None:
     return S * nd1 - K * std::exp(-r * T) * nd2;
     """
 
-    with warpdb.connect(tmp_path / "udf_db", backend="ftlc") as con:
+    with warpdb.connect(tmp_path / "udf_db", backend=default_backend()) as con:
         con.register("opts", tbl)
         # Register via SQL DDL `CREATE FUNCTION ... LANGUAGE CPP`
         con.sql(
@@ -72,25 +73,28 @@ def test_cpp_udf_register_and_sql_create_function(tmp_path: Path) -> None:
 
 def test_bad_cpp_udf_surfaces_ftlc_json_diagnostics(tmp_path: Path) -> None:
     tbl = pa.table({"x": [1.0, 2.0, 3.0]})
-    with warpdb.connect(tmp_path / "diag_db", backend="ftlc") as con:
+    with warpdb.connect(tmp_path / "diag_db", backend=default_backend()) as con:
         con.register("t", tbl)
         con.register_cpp_udf("broken_fn", [("x", "DOUBLE")], "DOUBLE", "return undeclared_var_xyz + x;")
-        with pytest.raises(CompileError) as exc_info:
+        with pytest.raises((CompileError, RuntimeError)) as exc_info:
             con.sql("SELECT SUM(broken_fn(x)) FROM t")
-        assert len(exc_info.value.diagnostics) >= 1
-        assert any("undeclared" in str(d.get("message", "")).lower() for d in exc_info.value.diagnostics)
+        if has_ftlc() and isinstance(exc_info.value, CompileError):
+            assert len(exc_info.value.diagnostics) >= 1
+            assert any("undeclared" in str(d.get("message", "")).lower() for d in exc_info.value.diagnostics)
+        else:
+            assert "undeclared_var_xyz" in str(exc_info.value)
 
 
 def test_standalone_compile_cli_and_execution(tmp_path: Path) -> None:
     tbl = pa.table({"cat": np.array([1, 2, 1, 3, 2], dtype=np.int32), "val": np.array([10.0, 20.0, 30.0, 40.0, 50.0])})
     db_dir = tmp_path / "standalone_db"
-    with warpdb.connect(db_dir, backend="ftlc") as con:
+    with warpdb.connect(db_dir, backend=default_backend()) as con:
         t_handle = con.register("items", tbl)
         out_bin = tmp_path / "report_bin"
         art, _ = con.compile_standalone(
             "SELECT cat, COUNT(*) AS n, SUM(val) AS s FROM items GROUP BY cat ORDER BY cat ASC",
             out_bin,
-            backend="ftlc",
+            backend=default_backend(),
             bake_table_paths=True,
         )
         assert out_bin.is_file()
@@ -105,6 +109,7 @@ def test_standalone_compile_cli_and_execution(tmp_path: Path) -> None:
     assert lines[3].startswith("3,1,40.0")
 
 
+@pytest.mark.skipif(not has_ftlc(), reason="ftlc binary required for --diff-opt")
 def test_ftlc_diff_opt_zero_ub_discrepancies(tmp_path: Path) -> None:
     """Verify generated C++23 code produces identical output at -O0 and -O3 via `ftlc --diff-opt`."""
     rng = np.random.default_rng(1234)

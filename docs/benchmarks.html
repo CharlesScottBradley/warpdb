@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>WarpDB v1.4.1 Benchmarks</title>
+<title>WarpDB v1.5.0 Benchmarks</title>
 <style>
   :root {
     --bg-outer: #0b0d11;
@@ -39,362 +39,107 @@
     line-height: 1.45;
   }
 
-  .wrap {
-    max-width: 1440px;
-    margin: 0 auto;
-    padding: 28px 28px 56px;
-  }
-
-  /* Header */
-  header {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 16px;
-    margin-bottom: 18px;
-  }
-  .brand {
-    display: flex;
-    align-items: baseline;
-    gap: 14px;
-    flex-wrap: wrap;
-  }
-  .brand h1 {
-    margin: 0;
-    font-size: 32px;
-    font-weight: 700;
-    letter-spacing: -0.5px;
-  }
-  .brand .sub {
-    color: var(--text-secondary);
-    font-size: 18px;
-    font-weight: 400;
-  }
-  .bauhaus {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
+  .wrap { max-width: 1440px; margin: 0 auto; padding: 28px 28px 56px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
+  .brand { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  .brand h1 { margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.5px; }
+  .brand .sub { color: var(--text-secondary); font-size: 18px; font-weight: 400; }
+  .bauhaus { display: flex; align-items: center; gap: 10px; }
   .bh-circle { width: 18px; height: 18px; border-radius: 50%; background: var(--gold); }
   .bh-square { width: 18px; height: 18px; border-radius: 2px; background: var(--blue); }
-  .bh-tri {
-    width: 0; height: 0;
-    border-left: 10px solid transparent;
-    border-right: 10px solid transparent;
-    border-bottom: 18px solid var(--red);
-  }
+  .bh-tri { width: 0; height: 0; border-left: 10px solid transparent; border-right: 10px solid transparent; border-bottom: 18px solid var(--red); }
 
-  .badges {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-bottom: 20px;
-  }
-  .badge {
-    font-size: 12.5px;
-    color: var(--text-secondary);
-    background: var(--bg-card);
-    border: 1px solid var(--border);
-    padding: 5px 11px;
-    border-radius: 999px;
-    font-family: var(--mono);
-  }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
+  .badge { font-size: 12.5px; color: var(--text-secondary); background: var(--bg-card); border: 1px solid var(--border); padding: 5px 11px; border-radius: 999px; font-family: var(--mono); }
   .badge strong { color: var(--text-primary); font-weight: 600; }
 
-  /* Legend */
-  .legend {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 18px 26px;
-    align-items: center;
-    margin-bottom: 22px;
-    font-size: 14px;
-    color: var(--text-secondary);
-  }
+  .legend { display: flex; flex-wrap: wrap; gap: 18px 26px; align-items: center; margin-bottom: 22px; font-size: 14px; color: var(--text-secondary); }
   .legend-item { display: flex; align-items: center; gap: 9px; }
   .swatch { width: 14px; height: 14px; border-radius: 3px; display: inline-block; flex-shrink: 0; }
 
-  /* KPI Grid */
-  .kpi-grid {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 14px;
-    margin-bottom: 24px;
-  }
+  .kpi-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; margin-bottom: 24px; }
   @media (max-width: 1120px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
   @media (max-width: 680px) { .kpi-grid { grid-template-columns: repeat(1, minmax(0, 1fr)); } }
-  .kpi {
-    background: var(--bg-card);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 16px 18px;
-  }
-  .kpi .k-label {
-    font-size: 11.5px;
-    text-transform: uppercase;
-    letter-spacing: 1.3px;
-    color: var(--text-section);
-    font-weight: 600;
-  }
-  .kpi .k-val {
-    font-size: 30px;
-    font-weight: 700;
-    margin: 4px 0 3px;
-    letter-spacing: -0.5px;
-  }
-  .kpi .k-sub {
-    font-size: 12.5px;
-    color: var(--text-muted);
-  }
+  .kpi { background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; }
+  .kpi .k-label { font-size: 11.5px; text-transform: uppercase; letter-spacing: 1.3px; color: var(--text-section); font-weight: 600; }
+  .kpi .k-val { font-size: 30px; font-weight: 700; margin: 4px 0 3px; letter-spacing: -0.5px; }
+  .kpi .k-sub { font-size: 12.5px; color: var(--text-muted); }
 
-  /* Section Card */
-  .card {
-    background: var(--bg-card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 24px 26px;
-    margin-bottom: 24px;
-  }
-  .card-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 14px;
-    margin-bottom: 18px;
-    padding-bottom: 14px;
-    border-bottom: 1px solid var(--divider);
-  }
-  .card-title-group h2 {
-    margin: 0;
-    font-size: 19px;
-    font-weight: 700;
-    letter-spacing: -0.2px;
-  }
-  .card-title-group p {
-    margin: 4px 0 0;
-    font-size: 13.5px;
-    color: var(--text-muted);
-  }
+  .card { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); padding: 24px 26px; margin-bottom: 24px; }
+  .card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--divider); }
+  .card-title-group h2 { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.2px; }
+  .card-title-group p { margin: 4px 0 0; font-size: 13.5px; color: var(--text-muted); }
 
-  /* Segmented controls */
-  .controls {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px;
-    align-items: center;
-  }
-  .seg {
-    display: inline-flex;
-    background: var(--bg-outer);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 3px;
-    gap: 2px;
-  }
-  .seg button {
-    border: 0;
-    background: transparent;
-    color: var(--text-muted);
-    font-family: var(--sans);
-    font-size: 13px;
-    font-weight: 600;
-    padding: 6px 12px;
-    border-radius: 7px;
-    cursor: pointer;
-    transition: background 120ms ease, color 120ms ease;
-  }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .seg { display: inline-flex; background: var(--bg-outer); border: 1px solid var(--border); border-radius: 10px; padding: 3px; gap: 2px; }
+  .seg button { border: 0; background: transparent; color: var(--text-muted); font-family: var(--sans); font-size: 13px; font-weight: 600; padding: 6px 12px; border-radius: 7px; cursor: pointer; transition: background 120ms ease, color 120ms ease; }
   .seg button:hover { color: var(--text-primary); }
-  .seg button.active {
-    background: var(--bg-panel);
-    color: var(--text-primary);
-    box-shadow: inset 0 0 0 1px #2f3646;
-  }
+  .seg button.active { background: var(--bg-panel); color: var(--text-primary); box-shadow: inset 0 0 0 1px #2f3646; }
 
-  /* Two-column Bauhaus overview */
-  .overview-cols {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0 36px;
-    position: relative;
-  }
+  .overview-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 36px; position: relative; }
   @media (max-width: 1020px) { .overview-cols { grid-template-columns: 1fr; gap: 24px 0; } }
-  .col-sec-hdr {
-    font-size: 12px;
-    font-weight: 600;
-    letter-spacing: 1.5px;
-    color: var(--text-section);
-    text-transform: uppercase;
-    margin-bottom: 10px;
-  }
-  .ov-row {
-    display: grid;
-    grid-template-columns: 155px minmax(120px, 190px) 1fr;
-    align-items: center;
-    gap: 16px;
-    padding: 16px 0;
-    border-top: 1px solid var(--divider);
-  }
+  .col-sec-hdr { font-size: 12px; font-weight: 600; letter-spacing: 1.5px; color: var(--text-section); text-transform: uppercase; margin-bottom: 10px; }
+  .ov-row { display: grid; grid-template-columns: 155px minmax(120px, 190px) 1fr; align-items: center; gap: 16px; padding: 16px 0; border-top: 1px solid var(--divider); }
   .ov-row:first-of-type { border-top: 0; }
   @media (max-width: 640px) { .ov-row { grid-template-columns: 1fr; gap: 8px; } }
   .ov-name { font-size: 15.5px; font-weight: 700; color: var(--text-primary); }
   .ov-sub { font-size: 12.5px; color: var(--text-muted); margin-top: 2px; }
   .bar-stack { display: flex; flex-direction: column; gap: 4px; }
   .bar-stack.thick { gap: 8px; }
-  .bar-track {
-    width: 100%;
-    height: 7px;
-    background: var(--bg-track);
-    border-radius: 4px;
-    overflow: hidden;
-  }
+  .bar-track { width: 100%; height: 7px; background: var(--bg-track); border-radius: 4px; overflow: hidden; }
   .bar-stack.n3 .bar-track { height: 8.5px; }
   .bar-stack.n4 .bar-track { height: 7.5px; }
   .bar-stack.n5 .bar-track { height: 6px; }
   .bar-stack.thick .bar-track { height: 14px; }
-  .bar-fill {
-    height: 100%;
-    border-radius: 4px;
-    min-width: 6px;
-  }
+  .bar-fill { height: 100%; border-radius: 4px; min-width: 6px; }
   .ov-head { font-size: 15px; color: var(--text-secondary); }
   .ov-head strong { color: var(--text-primary); font-weight: 700; margin-right: 4px; }
   .ov-det { font-size: 12.2px; color: var(--text-muted); margin-top: 3px; }
 
-  /* Summary strip inside explorer */
-  .summary-strip {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 12px;
-    margin-bottom: 18px;
-  }
+  .summary-strip { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
   @media (max-width: 960px) { .summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  .s-box {
-    background: var(--bg-panel);
-    border: 1px solid var(--divider);
-    border-radius: 10px;
-    padding: 11px 14px;
-  }
+  .s-box { background: var(--bg-panel); border: 1px solid var(--divider); border-radius: 10px; padding: 11px 14px; }
   .s-box .sl { font-size: 11.5px; color: var(--text-muted); }
   .s-box .sv { font-size: 19px; font-weight: 700; margin-top: 2px; font-family: var(--mono); }
   .s-box .sd { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; }
 
-  /* Query bar chart */
-  .q-chart {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px 26px;
-    margin-bottom: 20px;
-  }
+  .q-chart { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 26px; margin-bottom: 20px; }
   @media (max-width: 960px) { .q-chart { grid-template-columns: 1fr; } }
-  .q-bar-row {
-    display: grid;
-    grid-template-columns: 44px 1fr 122px;
-    align-items: center;
-    gap: 10px;
-    padding: 6px 8px;
-    border-radius: 8px;
-    background: rgba(255,255,255,0.012);
-    border: 1px solid transparent;
-  }
+  .q-bar-row { display: grid; grid-template-columns: 44px 1fr 122px; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; background: rgba(255,255,255,0.012); border: 1px solid transparent; }
   .q-bar-row:hover { border-color: var(--border); background: var(--bg-panel); }
   .q-id { font-family: var(--mono); font-size: 13px; font-weight: 700; color: var(--text-primary); }
   .q-stat { text-align: right; font-family: var(--mono); font-size: 12px; color: var(--text-secondary); }
   .q-stat .win { color: var(--gold); font-weight: 700; }
 
-  /* Tables */
   .table-wrap { overflow-x: auto; }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 13px;
-    font-family: var(--mono);
-  }
-  thead th {
-    text-align: right;
-    padding: 9px 10px;
-    color: var(--text-muted);
-    font-size: 11.5px;
-    text-transform: uppercase;
-    letter-spacing: 0.6px;
-    border-bottom: 1px solid var(--border);
-    white-space: nowrap;
-    cursor: pointer;
-    user-select: none;
-  }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; font-family: var(--mono); }
+  thead th { text-align: right; padding: 9px 10px; color: var(--text-muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.6px; border-bottom: 1px solid var(--border); white-space: nowrap; cursor: pointer; user-select: none; }
   thead th:first-child { text-align: left; }
   thead th:hover { color: var(--text-primary); }
-  tbody td {
-    text-align: right;
-    padding: 8px 10px;
-    border-bottom: 1px solid var(--divider);
-    color: var(--text-secondary);
-    white-space: nowrap;
-  }
+  tbody td { text-align: right; padding: 8px 10px; border-bottom: 1px solid var(--divider); color: var(--text-secondary); white-space: nowrap; }
   tbody td:first-child { text-align: left; color: var(--text-primary); font-weight: 600; }
   tbody tr:hover td { background: rgba(255,255,255,0.02); }
   .hl-gold { color: var(--gold); font-weight: 700; }
   .hl-teal { color: var(--teal); font-weight: 600; }
   .hl-blue { color: #7cb3ff; font-weight: 600; }
   .hl-green { color: var(--green); font-weight: 700; }
-  .pill {
-    display: inline-block;
-    padding: 2px 7px;
-    border-radius: 6px;
-    font-size: 11.5px;
-    background: rgba(242, 194, 56, 0.14);
-    color: var(--gold);
-    font-weight: 700;
-  }
+  .pill { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11.5px; background: rgba(242, 194, 56, 0.14); color: var(--gold); font-weight: 700; }
   .pill.teal { background: rgba(45, 212, 191, 0.14); color: var(--teal); }
   .pill.muted { background: rgba(116, 126, 144, 0.18); color: var(--text-secondary); }
 
-  /* 2-col split grids */
-  .split-2 {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 24px;
-    margin-bottom: 24px;
-  }
+  .split-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; margin-bottom: 24px; }
   @media (max-width: 1020px) { .split-2 { grid-template-columns: 1fr; } }
   .split-2 .card { margin-bottom: 0; }
 
-  /* Progression cards */
-  .prog-row {
-    display: grid;
-    grid-template-columns: 112px 1fr 140px;
-    gap: 12px;
-    align-items: center;
-    padding: 12px 0;
-    border-top: 1px solid var(--divider);
-  }
+  .prog-row { display: grid; grid-template-columns: 112px 1fr 145px; gap: 12px; align-items: center; padding: 12px 0; border-top: 1px solid var(--divider); }
   .prog-row:first-of-type { border-top: 0; }
   .prog-ver { font-weight: 700; font-size: 14px; font-family: var(--mono); }
   .prog-note { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; }
 
-  .callout-note {
-    margin-top: 14px;
-    padding: 12px 14px;
-    border-radius: 10px;
-    background: var(--bg-panel);
-    border: 1px solid var(--divider);
-    font-size: 12.8px;
-    color: var(--text-muted);
-  }
+  .callout-note { margin-top: 14px; padding: 12px 14px; border-radius: 10px; background: var(--bg-panel); border: 1px solid var(--divider); font-size: 12.8px; color: var(--text-muted); }
   .callout-note strong { color: var(--text-secondary); }
 
-  footer {
-    margin-top: 28px;
-    padding-top: 18px;
-    border-top: 1px solid var(--divider);
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    gap: 12px;
-    font-size: 12.8px;
-    color: var(--text-muted);
-  }
+  footer { margin-top: 28px; padding-top: 18px; border-top: 1px solid var(--divider); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; font-size: 12.8px; color: var(--text-muted); }
 </style>
 </head>
 <body>
@@ -402,7 +147,7 @@
   <header>
     <div class="brand">
       <h1>warpdb</h1>
-      <div class="sub">Native C++23 Compiled Analytical SQL Engine &middot; v1.4.1 Benchmarks (3 Architectures)</div>
+      <div class="sub" id="brand-sub"></div>
     </div>
     <div class="bauhaus" aria-hidden="true">
       <div class="bh-circle"></div>
@@ -411,25 +156,8 @@
     </div>
   </header>
 
-  <div class="badges">
-    <span class="badge"><strong>MITNC-1.0</strong> WarpDB (source-available) &middot; <strong>MIT</strong> <a href="https://github.com/CharlesScottBradley/warpcc" style="color:inherit;">warpcc</a></span>
-    <span class="badge"><strong>3 Archs</strong> ARM64 Linux / Apple Silicon / x86_64 AVX2</span>
-    <span class="badge"><strong>707</strong> macOS / <strong>706</strong> Linux pytest</span>
-    <span class="badge"><strong>2,100/2,100</strong> diff fuzz</span>
-    <span class="badge"><strong>44/44</strong> TPC-H --diff-opt</span>
-    <span class="badge"><strong>31/31</strong> [[warpdb::udf]] blocked</span>
-    <span class="badge"><strong>9/9</strong> ASan/UBSan/LSan (0 findings)</span>
-    <span class="badge"><strong>$0.00</strong> cloud spend</span>
-  </div>
-
-  <div class="legend">
-    <div class="legend-item"><span class="swatch" style="background:var(--gold)"></span>WarpDB (warpcc)</div>
-    <div class="legend-item"><span class="swatch" style="background:var(--teal)"></span>WarpDB (FTLC 0.4.24)</div>
-    <div class="legend-item"><span class="swatch" style="background:var(--blue)"></span>WarpDB (Clang / GCC -O3)</div>
-    <div class="legend-item"><span class="swatch" style="background:var(--red)"></span>Polars 2.2.0</div>
-    <div class="legend-item"><span class="swatch" style="background:var(--slate)"></span>DuckDB 2.0.1 (warm in-memory) / baseline</div>
-  </div>
-
+  <div class="badges" id="badges"></div>
+  <div class="legend" id="legend"></div>
   <section class="kpi-grid" id="kpi-grid"></section>
 
   <!-- Overview Card -->
@@ -437,7 +165,7 @@
     <div class="card-head">
       <div class="card-title-group">
         <h2>Executive Benchmark Summary</h2>
-        <p>Longer bar equals higher throughput / faster execution. All figures sourced directly from locked v1.4.0, v1.3.0, v1.2.0, Fix D, and v1.0.0 JSON artifacts across ARM64 Linux, Apple Silicon macOS, and x86_64 Linux AVX2.</p>
+        <p id="overview-sub"></p>
       </div>
     </div>
     <div class="overview-cols" id="overview-cols"></div>
@@ -448,17 +176,21 @@
     <div class="card-head">
       <div class="card-title-group">
         <h2>Official 22-Query TPC-H Explorer</h2>
-        <p id="tpch-subtitle">All 22 queries single-binary fused (0 temp disk directories), verified &le; 2.2e-16 max relative diff against DuckDB 2.0.1.</p>
+        <p id="tpch-subtitle"></p>
       </div>
       <div class="controls">
         <div class="seg" id="tpch-plat-seg">
-          <button class="active" data-val="linux">ARM64 Linux 20c (Idle)</button>
-          <button data-val="macos">Apple Silicon macOS 18c</button>
-          <button data-val="x64">x86_64 Linux AVX2 2c</button>
+          <button class="active" data-val="macos">Apple Silicon macOS (Idle)</button>
+          <button data-val="linux">ARM64 Linux (20c)</button>
+          <button data-val="x64">x86_64 Linux AVX2 (2c)</button>
         </div>
         <div class="seg" id="tpch-scale-seg">
           <button class="active" data-val="sf10">SF10 (60M rows)</button>
           <button data-val="sf1">SF1 (6M rows)</button>
+        </div>
+        <div class="seg" id="tpch-timing-seg">
+          <button class="active" data-val="e2e">Symmetric E2E (.fetchall())</button>
+          <button data-val="exec">Worker Kernel (exec_ms)</button>
         </div>
         <div class="seg" id="tpch-metric-seg">
           <button class="active" data-val="throughput">Throughput (Bars)</button>
@@ -475,39 +207,37 @@
     <div class="callout-note" id="tpch-note"></div>
   </section>
 
-  <!-- Track 1 Plugins & Compile-Time DFA Regex -->
+  <!-- Compile-Time DFA Regex & UDF Gate -->
   <section class="card">
     <div class="card-head">
       <div class="card-title-group">
-        <h2>Track 1 Spotlight: Compile-Time DFA Regex (10M Rows) &amp; [[warpdb::udf]] Gate</h2>
-        <p>Constant SQL regex literals lower to zero-allocation compile-time Thompson DFAs via warpcc's re plugin (no #include &lt;regex&gt;, zero ReDoS backtracking).</p>
+        <h2>Compile-Time DFA Regex (10M Rows, Symmetric E2E) &amp; [[warpdb::udf]] Gate</h2>
+        <p>Constant SQL regex literals lower to zero-allocation compile-time Thompson DFAs via warpcc's re plugin (no #include &lt;regex&gt;, zero ReDoS backtracking). Timed end-to-end through .fetchall() with verified Polars parity.</p>
       </div>
       <div class="controls">
         <div class="seg" id="plug-plat-seg">
-          <button class="active" data-val="linux">ARM64 Linux 20c</button>
-          <button data-val="macos">Apple Silicon macOS 18c</button>
+          <button class="active" data-val="macos">Apple Silicon macOS</button>
+          <button data-val="linux">ARM64 Linux</button>
         </div>
       </div>
     </div>
     <div class="table-wrap">
       <table id="plug-table"></table>
     </div>
-    <div class="callout-note">
-      <strong>Compile-Time Capability Gate (udf_policy=checked):</strong> Every user C++23 UDF and UDAF is pre-validated by a lexer-aware sandbox check (blocking brace breakouts, preprocessor <code>#include</code>, namespace static initializers, and <code>State</code> constructors/destructors) and audited across its transitive AST call graph in <code>warpcc</code> before code generation. <strong>31 / 31</strong> adversarial attack vectors are rejected at compile time in <code>warpcc</code> alongside full WarpDB SQL/UDAF security tests, while scalar math and safe German-string helpers execute at native speed.
-    </div>
+    <div class="callout-note" id="plug-note"></div>
   </section>
 
-  <!-- v1.4 Tiered Small-Table Cold Exploratory Shootout -->
+  <!-- Tiered Small-Table Cold Exploratory Shootout -->
   <section class="card">
     <div class="card-head">
       <div class="card-title-group">
-        <h2>Tiered Small-Table Cold Shootout (&le; 8,192 Rows, 0 Compiles)</h2>
-        <p>Queries up to <code>SET jit_threshold = 8192</code> rows run directly in-process via the flat evaluator (<code>eval</code>) instead of spawning the compiler, beating DuckDB 2.0.1 cold across small exploratory workloads (<code>results/v1_4_daily_driver_*.json</code>).</p>
+        <h2>Tiered Small-Table Cold Shootout (&le; 8,192 Rows, 0 Compiles, Symmetric E2E)</h2>
+        <p>Queries up to <code>SET jit_threshold = 8192</code> rows run in-process via the flat evaluator (<code>eval</code>) instead of spawning the compiler, beating DuckDB cold across small exploratory workloads (<code>results/v1_5_daily_driver_*.json</code>).</p>
       </div>
       <div class="controls">
         <div class="seg" id="daily-plat-seg">
-          <button class="active" data-val="linux">ARM64 Linux 20c</button>
-          <button data-val="macos">Apple Silicon macOS 18c</button>
+          <button class="active" data-val="macos">Apple Silicon macOS</button>
+          <button data-val="linux">ARM64 Linux</button>
         </div>
       </div>
     </div>
@@ -522,13 +252,13 @@
     <section class="card">
       <div class="card-head">
         <div class="card-title-group">
-          <h2>SF10 Progression (v1.0.0 to v1.3.0)</h2>
-          <p>Total warm execution time across all 22 TPC-H SF10 queries (lower ms is faster).</p>
+          <h2 id="prog-title">SF10 Progression</h2>
+          <p>Total warm execution time across all 22 TPC-H SF10 queries on idle hosts (lower ms is faster).</p>
         </div>
         <div class="controls">
           <div class="seg" id="prog-plat-seg">
-            <button class="active" data-val="linux">Linux 20c</button>
-            <button data-val="macos">macOS 18c</button>
+            <button class="active" data-val="macos">macOS 18c</button>
+            <button data-val="linux">Linux 20c</button>
           </div>
         </div>
       </div>
@@ -540,7 +270,7 @@
       <div class="card-head">
         <div class="card-title-group">
           <h2>11-Kernel ARM64 NEON &amp; ccmp Shootout</h2>
-          <p>100% bit-exact checksum parity across all compilers (results/warpcc_neon_shootout_*.json).</p>
+          <p>Bit-exact checksum parity across all compilers (<code>results/warpcc_neon_shootout_*.json</code>).</p>
         </div>
         <div class="controls">
           <div class="seg" id="neon-plat-seg">
@@ -561,7 +291,7 @@
     <div class="card-head">
       <div class="card-title-group">
         <h2>Ecosystem, Storage, &amp; Protocol Benchmarks</h2>
-        <p>Verified cross-platform benchmarks covering zero-FFI C++23 UDAFs, time-series ASOF joins, zero-disk SHM Arrow scans, parallel NDJSON, S3 SigV4 Range Parquet, and pgwire v3.</p>
+        <p>Cross-platform benchmarks covering symmetric 1-pass CTE C++23 UDAFs, time-series ASOF joins, zero-disk SHM Arrow scans, parallel NDJSON vs. native DuckDB struct access, S3 SigV4 Range Parquet, and pgwire v3.</p>
       </div>
     </div>
     <div class="table-wrap">
@@ -569,30 +299,30 @@
     </div>
   </section>
 
-  <!-- v1.3.0 Capabilities & Multi-Language Surface -->
+  <!-- Platform Capabilities -->
   <section class="card">
     <div class="card-head">
       <div class="card-title-group">
-        <h2>v1.4.1 Platform Capabilities &amp; Security Hardening</h2>
-        <p>Zero-dependency C++23 core with two-tier execution, nested types, lakehouse readers, ADBC/Flight, Rust/Node bindings, and pre-release red-team hardening verified with 0 sanitizer findings across ASan, UBSan, and LSan.</p>
+        <h2 id="cap-title"></h2>
+        <p id="cap-sub"></p>
       </div>
     </div>
     <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; font-size: 13.2px; color: var(--text-secondary);">
       <div class="s-box">
         <div style="font-weight:700; color:var(--gold); margin-bottom:6px;">Nested Columnar Types (.warpdb v5)</div>
-        <div>Native <code>LIST&lt;T&gt;</code>, <code>STRUCT&lt;...&gt;</code>, and <code>MAP&lt;K,V&gt;</code> with Dremel rep/def Parquet R/W, Arrow C Data Interface round-trip, <code>UNNEST</code>, <code>ARRAY_AGG</code>, and <code>STRUCT</code> leaf projection pushdown that emits <code>0</code> nested runtime overhead on flat queries and pushed-down scalar struct fields.</div>
+        <div>Native <code>LIST&lt;T&gt;</code>, <code>STRUCT&lt;...&gt;</code>, and <code>MAP&lt;K,V&gt;</code> with Dremel rep/def Parquet R/W, Arrow C Data Interface round-trip, <code>UNNEST</code>, <code>ARRAY_AGG</code>, and <code>STRUCT</code> leaf projection pushdown with compressed leaf decoding across <code>SCALED_*</code>, <code>CONSTANT</code>, <code>FOR_*</code>, <code>DICT_*</code>, and <code>STR_LZ4</code>.</div>
       </div>
       <div class="s-box">
         <div style="font-weight:700; color:var(--teal); margin-bottom:6px;">Delta Lake &amp; Apache Iceberg Readers</div>
-        <div>Native <code>delta_scan()</code> (multi-commit <code>_delta_log</code>, Parquet checkpoints, <code>VERSION AS OF</code>, partition + stats pruning) and <code>iceberg_scan()</code> (pure-C++23 Avro OCF reader with <code>deflate</code>/<code>snappy</code>/<code>zstd</code>, <code>SNAPSHOT AS OF</code>, lower/upper bounds pruning) over local files and remote S3 SigV4 <code>httpfs</code>.</div>
+        <div>Native <code>delta_scan()</code> (multi-commit <code>_delta_log</code>, Parquet checkpoints, <code>VERSION AS OF</code>, allowlisted <code>readerFeatures</code>) and <code>iceberg_scan()</code> (pure-C++23 Avro OCF reader with <code>deflate</code>/<code>snappy</code>/<code>zstd</code>, <code>SNAPSHOT AS OF</code>, lower/upper bounds pruning) over local files and remote S3 SigV4 <code>httpfs</code>.</div>
       </div>
       <div class="s-box">
         <div style="font-weight:700; color:#7cb3ff; margin-bottom:6px;">Arrow ADBC 1.1.0 &amp; Arrow Flight Server</div>
-        <div>Standard C <code>libwarpdb_adbc.{dylib,so}</code> driver (Apache-2.0 <code>adbc.h</code>, bundled in wheels) verified with <code>adbc-driver-manager</code> and <code>polars.read_database</code> (prepared statements, bulk ingest, metadata, transactions), plus <code>warpdb flight</code> Arrow Flight RPC server.</div>
+        <div>Standard C <code>libwarpdb_adbc.{dylib,so}</code> driver (Apache-2.0 <code>adbc.h</code>, bundled in wheels) verified with <code>adbc-driver-manager</code> and <code>polars.read_database</code> (per-connection isolation, prepared statements, bulk ingest, metadata, transactions), plus <code>warpdb flight</code> Arrow Flight RPC server.</div>
       </div>
       <div class="s-box">
         <div style="font-weight:700; color:var(--text-primary); margin-bottom:6px;">Native Rust &amp; Node.js Bindings</div>
-        <div>Zero-registry-dependency Rust crate (<code>bindings/rust</code>, <code>warpdb-rs</code> with zero-copy Arrow C export) and pure C++23 Node.js N-API addon (<code>bindings/node</code>, <code>@warpdb/node</code> with zero <code>node-gyp</code>), both verified in cross-arch CI.</div>
+        <div>Zero-registry-dependency Rust crate (<code>bindings/rust</code>, <code>warpdb-rs</code> with zero-copy Arrow C export and thread-safe cancellation) and pure C++23 Node.js N-API addon (<code>bindings/node</code>, <code>@warpdb/node</code> with zero <code>node-gyp</code>), both verified in cross-arch CI.</div>
       </div>
     </div>
   </section>
@@ -602,35 +332,23 @@
     <div class="card-head">
       <div class="card-title-group">
         <h2>Methodology &amp; Honest Accounting</h2>
-        <p>Exact test harness settings, locked artifact provenance, and compiler trade-offs across all 3 architectures.</p>
+        <p>Exact harness timing rules, locked artifact provenance, and compiler trade-offs across all 3 architectures.</p>
       </div>
     </div>
-    <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; font-size: 13.2px; color: var(--text-secondary);">
-      <div class="s-box">
-        <div style="font-weight:700; color:var(--text-primary); margin-bottom:6px;">Fair In-Memory Baselines</div>
-        <div>DuckDB 2.0.1 tables are materialized into pure RAM (<code>:memory:</code>) and Polars 2.2.0 DataFrames are loaded in RAM prior to timing. WarpDB scans compressed <code>.warpdb</code> v3 mmap files (3.04x smaller than uncompressed v2, 3.67 GiB at SF10). Every query is verified to &le; 2.2e-16 relative numeric difference.</div>
-      </div>
-      <div class="s-box">
-        <div style="font-weight:700; color:var(--text-primary); margin-bottom:6px;">Compile Speed vs. Peak LLVM / GCC Codegen</div>
-        <div>On idle ARM64 Linux (20c), <code>warpcc</code> finishes TPC-H SF10 in 500.58 ms (22/22 sweep over DuckDB and Polars), beating <code>GCC -O3</code> (507.06 ms) while compiling 42.9x faster (22.7 vs. 972.9 ms). On idle Apple Silicon macOS (18c), <code>warpcc</code> hits 333.84 ms (27.3x faster compile than Clang), while <code>Clang -O3</code> reaches 299.30 ms (22/22 sweep) at 591.4 ms median compile.</div>
-      </div>
-      <div class="s-box">
-        <div style="font-weight:700; color:var(--text-primary); margin-bottom:6px;">Native x86_64 AVX2 Verification</div>
-        <div>Locked <code>results/v1_3_tpch_linux_x64.json</code> ran natively on a 2-vCPU GitHub Actions <code>ubuntu-latest</code> x86_64 AVX2 runner using stock <code>FTLC 0.4.24</code> (504.97 ms SF1, 2.778x vs. DuckDB 21/22, 3.352x vs. Polars 22/22, 18.3x faster compile than <code>GCC -O3</code> at 492.76 ms). SF10 is omitted on 2-vCPU CI runners due to 7 GB RAM limits.</div>
-      </div>
-    </div>
+    <div id="methodology-grid" style="display:grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; font-size: 13.2px; color: var(--text-secondary);"></div>
   </section>
 
   <footer>
-    <div><strong>Longer bar = faster / better (relative throughput).</strong> Zero external CDN or JS dependencies. Generated from locked JSON artifacts in <code>results/</code>.</div>
-    <div>WarpDB v1.4.1 (MITNC-1.0, source-available) &middot; <a href="https://github.com/CharlesScottBradley/warpcc" style="color:inherit;">warpcc</a> (MIT fork of FTLC 0.4.28) &middot; Milestone audits in <code>docs/milestones/</code> &middot; Copyright 2026 Charles Scott Bradley</div>
+    <div><strong>Longer bar = faster / better (relative throughput).</strong> Zero external CDN or JS dependencies. Generated 100% from locked JSON artifacts in <code>results/</code>.</div>
+    <div id="footer-meta"></div>
   </footer>
 </div>
 
-<script id="bench-data" type="application/json">{"version":"1.4.1","duckdb_version":"2.0.1","polars_version":"2.2.0","tpch":{"linux":{"cli":{"cli_warpcc_build_ms":717.3,"cli_ftlc_build_ms":579.7,"cli_binary_kb":3360.9,"cli_startup_ms":0.28},"fallback_label":"GCC -O3","has_warpcc":true,"scales":{"sf1":{"summary":{"duckdb_total_ms":318.18,"polars_total_ms":398.37,"ftlc_total_ms":126.55,"ftlc_wall_ms":134.15,"ftlc_geomean":3.656,"ftlc_wins":20,"ftlc_compile_ms":24.23,"ftlc_vs_polars":4.404,"ftlc_wins_polars":21,"warpcc_total_ms":124.53,"warpcc_wall_ms":131.12,"warpcc_geomean":3.826,"warpcc_wins":20,"warpcc_compile_ms":24.27,"warpcc_vs_polars":4.609,"warpcc_wins_polars":21,"warpcc_vs_ftlc":1.047,"fb_total_ms":129.41,"fb_geomean":3.414,"fb_wins":22,"fb_compile_ms":909.75,"warpcc_vs_fb":1.121,"storage_v3_mb":362.29,"storage_v2_mb":1104.54,"storage_duckdb_mb":267.26,"storage_ratio":3.049},"queries":[{"id":"Q01","duckdb_ms":12.27,"polars_ms":25.99,"ftlc_ms":1.2,"ftlc_compile_ms":19.42,"warpcc_ms":1.34,"warpcc_compile_ms":20.18,"fb_ms":1.19,"fb_compile_ms":634.68,"max_rel_diff":1.365e-16},{"id":"Q02","duckdb_ms":9.0,"polars_ms":13.03,"ftlc_ms":1.83,"ftlc_compile_ms":39.49,"warpcc_ms":2.01,"warpcc_compile_ms":42.9,"fb_ms":1.3,"fb_compile_ms":1391.64,"max_rel_diff":0.0},{"id":"Q03","duckdb_ms":15.55,"polars_ms":18.72,"ftlc_ms":3.68,"ftlc_compile_ms":20.93,"warpcc_ms":3.0,"warpcc_compile_ms":18.37,"fb_ms":3.69,"fb_compile_ms":851.94,"max_rel_diff":0.0},{"id":"Q04","duckdb_ms":9.94,"polars_ms":10.99,"ftlc_ms":3.26,"ftlc_compile_ms":25.1,"warpcc_ms":3.16,"warpcc_compile_ms":18.31,"fb_ms":5.54,"fb_compile_ms":729.9,"max_rel_diff":0.0},{"id":"Q05","duckdb_ms":14.27,"polars_ms":22.53,"ftlc_ms":3.09,"ftlc_compile_ms":27.65,"warpcc_ms":2.38,"warpcc_compile_ms":27.73,"fb_ms":3.08,"fb_compile_ms":850.91,"max_rel_diff":0.0},{"id":"Q06","duckdb_ms":2.86,"polars_ms":3.38,"ftlc_ms":0.7,"ftlc_compile_ms":20.03,"warpcc_ms":0.62,"warpcc_compile_ms":21.14,"fb_ms":0.56,"fb_compile_ms":360.92,"max_rel_diff":0.0},{"id":"Q07","duckdb_ms":13.0,"polars_ms":24.51,"ftlc_ms":2.95,"ftlc_compile_ms":32.42,"warpcc_ms":2.82,"warpcc_compile_ms":25.44,"fb_ms":4.19,"fb_compile_ms":977.75,"max_rel_diff":0.0},{"id":"Q08","duckdb_ms":12.89,"polars_ms":24.67,"ftlc_ms":3.32,"ftlc_compile_ms":21.52,"warpcc_ms":2.38,"warpcc_compile_ms":27.87,"fb_ms":4.43,"fb_compile_ms":877.88,"max_rel_diff":0.0},{"id":"Q09","duckdb_ms":30.54,"polars_ms":35.39,"ftlc_ms":8.78,"ftlc_compile_ms":35.89,"warpcc_ms":8.19,"warpcc_compile_ms":23.11,"fb_ms":8.37,"fb_compile_ms":1055.84,"max_rel_diff":0.0},{"id":"Q10","duckdb_ms":18.88,"polars_ms":24.49,"ftlc_ms":9.87,"ftlc_compile_ms":23.49,"warpcc_ms":10.47,"warpcc_compile_ms":28.8,"fb_ms":8.65,"fb_compile_ms":1552.89,"max_rel_diff":0.0},{"id":"Q11","duckdb_ms":5.21,"polars_ms":6.89,"ftlc_ms":0.76,"ftlc_compile_ms":17.54,"warpcc_ms":0.5,"warpcc_compile_ms":27.96,"fb_ms":0.94,"fb_compile_ms":792.26,"max_rel_diff":0.0},{"id":"Q12","duckdb_ms":9.12,"polars_ms":11.06,"ftlc_ms":10.89,"ftlc_compile_ms":17.0,"warpcc_ms":10.25,"warpcc_compile_ms":16.57,"fb_ms":6.87,"fb_compile_ms":676.56,"max_rel_diff":0.0},{"id":"Q13","duckdb_ms":31.46,"polars_ms":20.16,"ftlc_ms":31.56,"ftlc_compile_ms":29.55,"warpcc_ms":32.91,"warpcc_compile_ms":19.13,"fb_ms":28.2,"fb_compile_ms":946.81,"max_rel_diff":0.0},{"id":"Q14","duckdb_ms":10.9,"polars_ms":4.12,"ftlc_ms":0.59,"ftlc_compile_ms":20.45,"warpcc_ms":0.79,"warpcc_compile_ms":19.83,"fb_ms":0.81,"fb_compile_ms":378.43,"max_rel_diff":2.169e-16},{"id":"Q15","duckdb_ms":5.8,"polars_ms":7.39,"ftlc_ms":1.27,"ftlc_compile_ms":21.03,"warpcc_ms":1.4,"warpcc_compile_ms":32.87,"fb_ms":1.62,"fb_compile_ms":941.62,"max_rel_diff":0.0},{"id":"Q16","duckdb_ms":24.09,"polars_ms":14.55,"ftlc_ms":8.11,"ftlc_compile_ms":22.97,"warpcc_ms":7.71,"warpcc_compile_ms":20.81,"fb_ms":8.3,"fb_compile_ms":1027.77,"max_rel_diff":0.0},{"id":"Q17","duckdb_ms":12.08,"polars_ms":15.29,"ftlc_ms":4.85,"ftlc_compile_ms":27.98,"warpcc_ms":5.68,"warpcc_compile_ms":20.73,"fb_ms":5.52,"fb_compile_ms":838.19,"max_rel_diff":0.0},{"id":"Q18","duckdb_ms":17.27,"polars_ms":33.59,"ftlc_ms":5.35,"ftlc_compile_ms":25.82,"warpcc_ms":5.13,"warpcc_compile_ms":26.56,"fb_ms":7.85,"fb_compile_ms":1548.74,"max_rel_diff":0.0},{"id":"Q19","duckdb_ms":15.74,"polars_ms":13.12,"ftlc_ms":0.87,"ftlc_compile_ms":22.31,"warpcc_ms":0.79,"warpcc_compile_ms":15.18,"fb_ms":0.85,"fb_compile_ms":440.59,"max_rel_diff":0.0},{"id":"Q20","duckdb_ms":11.2,"polars_ms":19.49,"ftlc_ms":5.29,"ftlc_compile_ms":24.96,"warpcc_ms":5.33,"warpcc_compile_ms":25.55,"fb_ms":6.99,"fb_compile_ms":1511.36,"max_rel_diff":0.0},{"id":"Q21","duckdb_ms":19.54,"polars_ms":37.14,"ftlc_ms":10.65,"ftlc_compile_ms":36.7,"warpcc_ms":11.3,"warpcc_compile_ms":34.15,"fb_ms":14.03,"fb_compile_ms":1110.71,"max_rel_diff":0.0},{"id":"Q22","duckdb_ms":16.55,"polars_ms":11.88,"ftlc_ms":7.68,"ftlc_compile_ms":31.48,"warpcc_ms":6.37,"warpcc_compile_ms":32.46,"fb_ms":6.43,"fb_compile_ms":1133.85,"max_rel_diff":0.0}]},"sf10":{"summary":{"duckdb_total_ms":1386.19,"polars_total_ms":2035.52,"ftlc_total_ms":513.54,"ftlc_wall_ms":520.64,"ftlc_geomean":3.127,"ftlc_wins":22,"ftlc_compile_ms":22.29,"ftlc_vs_polars":4.196,"ftlc_wins_polars":22,"warpcc_total_ms":500.58,"warpcc_wall_ms":504.88,"warpcc_geomean":3.178,"warpcc_wins":22,"warpcc_compile_ms":22.68,"warpcc_vs_polars":4.263,"warpcc_wins_polars":22,"warpcc_vs_ftlc":1.016,"fb_total_ms":507.06,"fb_geomean":3.293,"fb_wins":22,"fb_compile_ms":972.89,"warpcc_vs_fb":0.965,"storage_v3_mb":3758.67,"storage_v2_mb":11426.98,"storage_duckdb_mb":2695.76,"storage_ratio":3.04},"queries":[{"id":"Q01","duckdb_ms":88.16,"polars_ms":206.43,"ftlc_ms":9.0,"ftlc_compile_ms":16.82,"warpcc_ms":9.09,"warpcc_compile_ms":20.62,"fb_ms":7.58,"fb_compile_ms":648.84,"max_rel_diff":1.307e-16},{"id":"Q02","duckdb_ms":25.41,"polars_ms":23.34,"ftlc_ms":11.74,"ftlc_compile_ms":45.45,"warpcc_ms":11.32,"warpcc_compile_ms":50.41,"fb_ms":12.43,"fb_compile_ms":1939.55,"max_rel_diff":0.0},{"id":"Q03","duckdb_ms":52.74,"polars_ms":107.46,"ftlc_ms":25.73,"ftlc_compile_ms":17.75,"warpcc_ms":23.47,"warpcc_compile_ms":30.66,"fb_ms":19.58,"fb_compile_ms":786.34,"max_rel_diff":0.0},{"id":"Q04","duckdb_ms":52.9,"polars_ms":41.28,"ftlc_ms":21.43,"ftlc_compile_ms":25.84,"warpcc_ms":23.6,"warpcc_compile_ms":17.15,"fb_ms":23.7,"fb_compile_ms":725.2,"max_rel_diff":0.0},{"id":"Q05","duckdb_ms":44.42,"polars_ms":101.84,"ftlc_ms":16.12,"ftlc_compile_ms":19.86,"warpcc_ms":16.14,"warpcc_compile_ms":19.99,"fb_ms":15.28,"fb_compile_ms":905.66,"max_rel_diff":0.0},{"id":"Q06","duckdb_ms":15.82,"polars_ms":26.74,"ftlc_ms":3.83,"ftlc_compile_ms":20.51,"warpcc_ms":3.87,"warpcc_compile_ms":20.59,"fb_ms":3.93,"fb_compile_ms":388.11,"max_rel_diff":0.0},{"id":"Q07","duckdb_ms":51.86,"polars_ms":131.32,"ftlc_ms":16.96,"ftlc_compile_ms":20.6,"warpcc_ms":16.95,"warpcc_compile_ms":20.25,"fb_ms":12.4,"fb_compile_ms":993.53,"max_rel_diff":0.0},{"id":"Q08","duckdb_ms":53.19,"polars_ms":119.6,"ftlc_ms":14.84,"ftlc_compile_ms":28.24,"warpcc_ms":15.83,"warpcc_compile_ms":30.06,"fb_ms":12.1,"fb_compile_ms":950.66,"max_rel_diff":0.0},{"id":"Q09","duckdb_ms":195.14,"polars_ms":287.77,"ftlc_ms":80.42,"ftlc_compile_ms":35.74,"warpcc_ms":75.81,"warpcc_compile_ms":36.16,"fb_ms":67.16,"fb_compile_ms":1058.88,"max_rel_diff":0.0},{"id":"Q10","duckdb_ms":103.17,"polars_ms":112.71,"ftlc_ms":23.99,"ftlc_compile_ms":37.58,"warpcc_ms":24.43,"warpcc_compile_ms":42.55,"fb_ms":23.71,"fb_compile_ms":1641.21,"max_rel_diff":0.0},{"id":"Q11","duckdb_ms":12.27,"polars_ms":17.19,"ftlc_ms":2.95,"ftlc_compile_ms":28.2,"warpcc_ms":3.06,"warpcc_compile_ms":20.54,"fb_ms":2.49,"fb_compile_ms":821.97,"max_rel_diff":0.0},{"id":"Q12","duckdb_ms":45.5,"polars_ms":60.79,"ftlc_ms":14.69,"ftlc_compile_ms":17.05,"warpcc_ms":15.14,"warpcc_compile_ms":16.72,"fb_ms":14.7,"fb_compile_ms":748.24,"max_rel_diff":0.0},{"id":"Q13","duckdb_ms":125.5,"polars_ms":111.98,"ftlc_ms":62.88,"ftlc_compile_ms":20.34,"warpcc_ms":61.41,"warpcc_compile_ms":30.07,"fb_ms":66.06,"fb_compile_ms":952.26,"max_rel_diff":0.0},{"id":"Q14","duckdb_ms":40.87,"polars_ms":26.97,"ftlc_ms":4.88,"ftlc_compile_ms":21.12,"warpcc_ms":6.33,"warpcc_compile_ms":20.9,"fb_ms":5.37,"fb_compile_ms":397.25,"max_rel_diff":2.134e-16},{"id":"Q15","duckdb_ms":25.17,"polars_ms":28.22,"ftlc_ms":15.43,"ftlc_compile_ms":23.11,"warpcc_ms":10.79,"warpcc_compile_ms":36.62,"fb_ms":12.35,"fb_compile_ms":1247.32,"max_rel_diff":0.0},{"id":"Q16","duckdb_ms":52.01,"polars_ms":40.3,"ftlc_ms":34.37,"ftlc_compile_ms":22.11,"warpcc_ms":33.44,"warpcc_compile_ms":25.2,"fb_ms":36.34,"fb_compile_ms":1046.19,"max_rel_diff":0.0},{"id":"Q17","duckdb_ms":37.33,"polars_ms":57.94,"ftlc_ms":10.32,"ftlc_compile_ms":19.56,"warpcc_ms":10.23,"warpcc_compile_ms":21.1,"fb_ms":9.16,"fb_compile_ms":1049.71,"max_rel_diff":0.0},{"id":"Q18","duckdb_ms":126.55,"polars_ms":173.28,"ftlc_ms":20.77,"ftlc_compile_ms":42.57,"warpcc_ms":19.78,"warpcc_compile_ms":30.23,"fb_ms":21.91,"fb_compile_ms":1639.15,"max_rel_diff":0.0},{"id":"Q19","duckdb_ms":56.3,"polars_ms":64.58,"ftlc_ms":4.79,"ftlc_compile_ms":14.67,"warpcc_ms":4.2,"warpcc_compile_ms":21.94,"fb_ms":4.29,"fb_compile_ms":462.26,"max_rel_diff":0.0},{"id":"Q20","duckdb_ms":43.72,"polars_ms":49.37,"ftlc_ms":28.22,"ftlc_compile_ms":43.95,"warpcc_ms":25.72,"warpcc_compile_ms":25.76,"fb_ms":24.44,"fb_compile_ms":1726.43,"max_rel_diff":0.0},{"id":"Q21","duckdb_ms":102.32,"polars_ms":211.66,"ftlc_ms":70.34,"ftlc_compile_ms":26.78,"warpcc_ms":70.07,"warpcc_compile_ms":23.41,"fb_ms":88.53,"fb_compile_ms":1210.13,"max_rel_diff":0.0},{"id":"Q22","duckdb_ms":35.84,"polars_ms":34.76,"ftlc_ms":19.84,"ftlc_compile_ms":22.47,"warpcc_ms":19.9,"warpcc_compile_ms":21.82,"fb_ms":23.55,"fb_compile_ms":1071.9,"max_rel_diff":0.0}]}}},"macos":{"cli":{"cli_warpcc_build_ms":405.1,"cli_ftlc_build_ms":390.8,"cli_binary_kb":3534.9,"cli_startup_ms":5.32},"fallback_label":"Clang -O3","has_warpcc":true,"scales":{"sf1":{"summary":{"duckdb_total_ms":158.75,"polars_total_ms":179.87,"ftlc_total_ms":82.91,"ftlc_wall_ms":84.32,"ftlc_geomean":2.403,"ftlc_wins":20,"ftlc_compile_ms":20.54,"ftlc_vs_polars":2.754,"ftlc_wins_polars":20,"warpcc_total_ms":88.77,"warpcc_wall_ms":90.21,"warpcc_geomean":2.124,"warpcc_wins":20,"warpcc_compile_ms":24.05,"warpcc_vs_polars":2.434,"warpcc_wins_polars":19,"warpcc_vs_ftlc":0.884,"fb_total_ms":72.61,"fb_geomean":2.88,"fb_wins":21,"fb_compile_ms":572.97,"warpcc_vs_fb":0.737,"storage_v3_mb":362.29,"storage_v2_mb":1104.54,"storage_duckdb_mb":267.26,"storage_ratio":3.049},"queries":[{"id":"Q01","duckdb_ms":7.61,"polars_ms":12.79,"ftlc_ms":0.96,"ftlc_compile_ms":17.93,"warpcc_ms":1.19,"warpcc_compile_ms":17.91,"fb_ms":1.9,"fb_compile_ms":475.63,"max_rel_diff":1.365e-16},{"id":"Q02","duckdb_ms":3.45,"polars_ms":5.56,"ftlc_ms":1.63,"ftlc_compile_ms":24.77,"warpcc_ms":2.33,"warpcc_compile_ms":31.73,"fb_ms":1.34,"fb_compile_ms":776.05,"max_rel_diff":0.0},{"id":"Q03","duckdb_ms":6.16,"polars_ms":7.52,"ftlc_ms":2.65,"ftlc_compile_ms":20.04,"warpcc_ms":2.74,"warpcc_compile_ms":24.0,"fb_ms":2.76,"fb_compile_ms":532.24,"max_rel_diff":0.0},{"id":"Q04","duckdb_ms":4.52,"polars_ms":4.28,"ftlc_ms":3.39,"ftlc_compile_ms":17.96,"warpcc_ms":4.28,"warpcc_compile_ms":20.59,"fb_ms":2.98,"fb_compile_ms":496.47,"max_rel_diff":0.0},{"id":"Q05","duckdb_ms":5.74,"polars_ms":7.4,"ftlc_ms":2.58,"ftlc_compile_ms":18.36,"warpcc_ms":2.76,"warpcc_compile_ms":24.16,"fb_ms":2.16,"fb_compile_ms":564.24,"max_rel_diff":0.0},{"id":"Q06","duckdb_ms":1.55,"polars_ms":1.95,"ftlc_ms":0.62,"ftlc_compile_ms":17.33,"warpcc_ms":0.57,"warpcc_compile_ms":26.93,"fb_ms":0.42,"fb_compile_ms":339.33,"max_rel_diff":0.0},{"id":"Q07","duckdb_ms":6.66,"polars_ms":9.84,"ftlc_ms":3.2,"ftlc_compile_ms":22.46,"warpcc_ms":2.58,"warpcc_compile_ms":31.79,"fb_ms":1.82,"fb_compile_ms":629.7,"max_rel_diff":0.0},{"id":"Q08","duckdb_ms":5.2,"polars_ms":11.48,"ftlc_ms":1.72,"ftlc_compile_ms":19.71,"warpcc_ms":2.58,"warpcc_compile_ms":21.26,"fb_ms":1.76,"fb_compile_ms":581.7,"max_rel_diff":0.0},{"id":"Q09","duckdb_ms":14.49,"polars_ms":14.7,"ftlc_ms":5.81,"ftlc_compile_ms":22.78,"warpcc_ms":5.47,"warpcc_compile_ms":27.41,"fb_ms":4.53,"fb_compile_ms":639.88,"max_rel_diff":0.0},{"id":"Q10","duckdb_ms":10.0,"polars_ms":10.18,"ftlc_ms":6.27,"ftlc_compile_ms":23.09,"warpcc_ms":6.19,"warpcc_compile_ms":26.29,"fb_ms":4.94,"fb_compile_ms":940.15,"max_rel_diff":0.0},{"id":"Q11","duckdb_ms":2.68,"polars_ms":4.24,"ftlc_ms":0.73,"ftlc_compile_ms":18.98,"warpcc_ms":0.97,"warpcc_compile_ms":24.14,"fb_ms":0.51,"fb_compile_ms":532.89,"max_rel_diff":0.0},{"id":"Q12","duckdb_ms":4.99,"polars_ms":5.16,"ftlc_ms":6.03,"ftlc_compile_ms":18.73,"warpcc_ms":5.66,"warpcc_compile_ms":18.71,"fb_ms":3.84,"fb_compile_ms":488.5,"max_rel_diff":0.0},{"id":"Q13","duckdb_ms":18.12,"polars_ms":9.53,"ftlc_ms":19.01,"ftlc_compile_ms":21.03,"warpcc_ms":19.93,"warpcc_compile_ms":21.37,"fb_ms":20.48,"fb_compile_ms":554.14,"max_rel_diff":0.0},{"id":"Q14","duckdb_ms":4.96,"polars_ms":2.71,"ftlc_ms":1.34,"ftlc_compile_ms":16.6,"warpcc_ms":1.84,"warpcc_compile_ms":21.74,"fb_ms":0.43,"fb_compile_ms":338.26,"max_rel_diff":2.169e-16},{"id":"Q15","duckdb_ms":3.29,"polars_ms":4.9,"ftlc_ms":0.66,"ftlc_compile_ms":23.93,"warpcc_ms":0.93,"warpcc_compile_ms":23.08,"fb_ms":1.18,"fb_compile_ms":663.65,"max_rel_diff":0.0},{"id":"Q16","duckdb_ms":11.99,"polars_ms":6.15,"ftlc_ms":4.44,"ftlc_compile_ms":23.69,"warpcc_ms":4.6,"warpcc_compile_ms":23.0,"fb_ms":3.71,"fb_compile_ms":590.95,"max_rel_diff":0.0},{"id":"Q17","duckdb_ms":5.41,"polars_ms":9.06,"ftlc_ms":3.13,"ftlc_compile_ms":18.54,"warpcc_ms":3.54,"warpcc_compile_ms":23.33,"fb_ms":1.84,"fb_compile_ms":530.59,"max_rel_diff":0.0},{"id":"Q18","duckdb_ms":10.34,"polars_ms":14.12,"ftlc_ms":3.77,"ftlc_compile_ms":24.83,"warpcc_ms":4.03,"warpcc_compile_ms":30.66,"fb_ms":2.73,"fb_compile_ms":860.64,"max_rel_diff":0.0},{"id":"Q19","duckdb_ms":8.89,"polars_ms":8.0,"ftlc_ms":0.77,"ftlc_compile_ms":17.38,"warpcc_ms":1.04,"warpcc_compile_ms":23.2,"fb_ms":0.65,"fb_compile_ms":357.74,"max_rel_diff":0.0},{"id":"Q20","duckdb_ms":5.33,"polars_ms":7.53,"ftlc_ms":3.88,"ftlc_compile_ms":25.28,"warpcc_ms":4.12,"warpcc_compile_ms":29.66,"fb_ms":3.31,"fb_compile_ms":806.66,"max_rel_diff":0.0},{"id":"Q21","duckdb_ms":9.52,"polars_ms":18.18,"ftlc_ms":6.61,"ftlc_compile_ms":22.63,"warpcc_ms":6.52,"warpcc_compile_ms":24.11,"fb_ms":5.12,"fb_compile_ms":677.8,"max_rel_diff":0.0},{"id":"Q22","duckdb_ms":7.88,"polars_ms":4.57,"ftlc_ms":3.71,"ftlc_compile_ms":22.68,"warpcc_ms":4.9,"warpcc_compile_ms":27.31,"fb_ms":4.2,"fb_compile_ms":642.83,"max_rel_diff":0.0}]},"sf10":{"summary":{"duckdb_total_ms":759.84,"polars_total_ms":1096.56,"ftlc_total_ms":352.06,"ftlc_wall_ms":356.29,"ftlc_geomean":2.278,"ftlc_wins":21,"ftlc_compile_ms":20.25,"ftlc_vs_polars":3.059,"ftlc_wins_polars":22,"warpcc_total_ms":333.84,"warpcc_wall_ms":336.37,"warpcc_geomean":2.36,"warpcc_wins":21,"warpcc_compile_ms":21.7,"warpcc_vs_polars":3.169,"warpcc_wins_polars":22,"warpcc_vs_ftlc":1.036,"fb_total_ms":299.3,"fb_geomean":2.627,"fb_wins":22,"fb_compile_ms":591.39,"warpcc_vs_fb":0.898,"storage_v3_mb":3759.34,"storage_v2_mb":11428.74,"storage_duckdb_mb":2695.76,"storage_ratio":3.04},"queries":[{"id":"Q01","duckdb_ms":61.78,"polars_ms":109.74,"ftlc_ms":8.02,"ftlc_compile_ms":18.79,"warpcc_ms":8.31,"warpcc_compile_ms":20.51,"fb_ms":9.53,"fb_compile_ms":470.43,"max_rel_diff":1.307e-16},{"id":"Q02","duckdb_ms":7.12,"polars_ms":8.67,"ftlc_ms":8.04,"ftlc_compile_ms":28.76,"warpcc_ms":7.66,"warpcc_compile_ms":31.4,"fb_ms":6.61,"fb_compile_ms":1106.12,"max_rel_diff":0.0},{"id":"Q03","duckdb_ms":24.62,"polars_ms":52.35,"ftlc_ms":17.52,"ftlc_compile_ms":19.79,"warpcc_ms":15.7,"warpcc_compile_ms":19.92,"fb_ms":17.75,"fb_compile_ms":529.12,"max_rel_diff":0.0},{"id":"Q04","duckdb_ms":25.74,"polars_ms":22.64,"ftlc_ms":21.29,"ftlc_compile_ms":19.92,"warpcc_ms":19.92,"warpcc_compile_ms":19.12,"fb_ms":19.04,"fb_compile_ms":501.77,"max_rel_diff":0.0},{"id":"Q05","duckdb_ms":26.51,"polars_ms":52.45,"ftlc_ms":14.3,"ftlc_compile_ms":18.52,"warpcc_ms":13.84,"warpcc_compile_ms":19.93,"fb_ms":12.31,"fb_compile_ms":556.11,"max_rel_diff":0.0},{"id":"Q06","duckdb_ms":8.82,"polars_ms":12.77,"ftlc_ms":2.5,"ftlc_compile_ms":16.07,"warpcc_ms":2.37,"warpcc_compile_ms":21.33,"fb_ms":2.15,"fb_compile_ms":315.68,"max_rel_diff":0.0},{"id":"Q07","duckdb_ms":23.88,"polars_ms":65.34,"ftlc_ms":12.76,"ftlc_compile_ms":20.57,"warpcc_ms":12.99,"warpcc_compile_ms":21.71,"fb_ms":9.53,"fb_compile_ms":604.26,"max_rel_diff":0.0},{"id":"Q08","duckdb_ms":23.56,"polars_ms":59.9,"ftlc_ms":11.04,"ftlc_compile_ms":19.41,"warpcc_ms":11.09,"warpcc_compile_ms":20.33,"fb_ms":8.67,"fb_compile_ms":562.85,"max_rel_diff":0.0},{"id":"Q09","duckdb_ms":92.29,"polars_ms":149.52,"ftlc_ms":40.24,"ftlc_compile_ms":22.44,"warpcc_ms":36.31,"warpcc_compile_ms":23.89,"fb_ms":33.44,"fb_compile_ms":653.75,"max_rel_diff":0.0},{"id":"Q10","duckdb_ms":46.35,"polars_ms":60.98,"ftlc_ms":18.25,"ftlc_compile_ms":25.53,"warpcc_ms":16.61,"warpcc_compile_ms":26.01,"fb_ms":14.07,"fb_compile_ms":956.97,"max_rel_diff":0.0},{"id":"Q11","duckdb_ms":5.11,"polars_ms":7.6,"ftlc_ms":1.93,"ftlc_compile_ms":18.89,"warpcc_ms":1.93,"warpcc_compile_ms":21.43,"fb_ms":1.67,"fb_compile_ms":526.88,"max_rel_diff":0.0},{"id":"Q12","duckdb_ms":25.61,"polars_ms":36.06,"ftlc_ms":14.6,"ftlc_compile_ms":18.7,"warpcc_ms":13.97,"warpcc_compile_ms":19.05,"fb_ms":12.33,"fb_compile_ms":510.34,"max_rel_diff":0.0},{"id":"Q13","duckdb_ms":89.56,"polars_ms":60.42,"ftlc_ms":44.76,"ftlc_compile_ms":21.55,"warpcc_ms":43.82,"warpcc_compile_ms":21.69,"fb_ms":40.13,"fb_compile_ms":578.53,"max_rel_diff":0.0},{"id":"Q14","duckdb_ms":21.57,"polars_ms":11.66,"ftlc_ms":3.83,"ftlc_compile_ms":16.31,"warpcc_ms":3.87,"warpcc_compile_ms":18.65,"fb_ms":3.37,"fb_compile_ms":326.05,"max_rel_diff":2.134e-16},{"id":"Q15","duckdb_ms":14.67,"polars_ms":14.23,"ftlc_ms":13.92,"ftlc_compile_ms":23.73,"warpcc_ms":13.28,"warpcc_compile_ms":23.87,"fb_ms":12.38,"fb_compile_ms":745.97,"max_rel_diff":0.0},{"id":"Q16","duckdb_ms":31.74,"polars_ms":19.78,"ftlc_ms":19.22,"ftlc_compile_ms":24.03,"warpcc_ms":18.0,"warpcc_compile_ms":23.72,"fb_ms":16.86,"fb_compile_ms":660.96,"max_rel_diff":0.0},{"id":"Q17","duckdb_ms":22.26,"polars_ms":31.64,"ftlc_ms":7.42,"ftlc_compile_ms":19.73,"warpcc_ms":7.37,"warpcc_compile_ms":21.34,"fb_ms":6.35,"fb_compile_ms":617.04,"max_rel_diff":0.0},{"id":"Q18","duckdb_ms":78.96,"polars_ms":117.91,"ftlc_ms":15.53,"ftlc_compile_ms":25.73,"warpcc_ms":14.72,"warpcc_compile_ms":27.67,"fb_ms":12.35,"fb_compile_ms":948.45,"max_rel_diff":0.0},{"id":"Q19","duckdb_ms":37.78,"polars_ms":47.78,"ftlc_ms":2.71,"ftlc_compile_ms":17.38,"warpcc_ms":2.69,"warpcc_compile_ms":23.33,"fb_ms":2.92,"fb_compile_ms":361.61,"max_rel_diff":0.0},{"id":"Q20","duckdb_ms":21.62,"polars_ms":27.85,"ftlc_ms":17.17,"ftlc_compile_ms":26.08,"warpcc_ms":16.43,"warpcc_compile_ms":28.21,"fb_ms":15.89,"fb_compile_ms":990.27,"max_rel_diff":0.0},{"id":"Q21","duckdb_ms":55.18,"polars_ms":108.99,"ftlc_ms":46.53,"ftlc_compile_ms":22.52,"warpcc_ms":41.83,"warpcc_compile_ms":26.22,"fb_ms":33.56,"fb_compile_ms":770.77,"max_rel_diff":0.0},{"id":"Q22","duckdb_ms":15.1,"polars_ms":18.25,"ftlc_ms":10.48,"ftlc_compile_ms":21.87,"warpcc_ms":11.13,"warpcc_compile_ms":23.22,"fb_ms":8.39,"fb_compile_ms":668.42,"max_rel_diff":0.0}]}}},"x64":{"cli":{"cli_ftlc_build_ms":2768.8,"cli_binary_kb":3263.4,"cli_startup_ms":0.16},"fallback_label":"GCC -O3","has_warpcc":false,"scales":{"sf1":{"summary":{"duckdb_total_ms":1214.56,"polars_total_ms":1603.17,"ftlc_total_ms":504.97,"ftlc_wall_ms":506.27,"ftlc_geomean":2.778,"ftlc_wins":21,"ftlc_compile_ms":81.86,"ftlc_vs_polars":3.352,"ftlc_wins_polars":22,"warpcc_total_ms":null,"warpcc_wall_ms":null,"warpcc_geomean":null,"warpcc_wins":null,"warpcc_compile_ms":null,"warpcc_vs_polars":null,"warpcc_wins_polars":null,"warpcc_vs_ftlc":null,"fb_total_ms":492.76,"fb_geomean":2.988,"fb_wins":21,"fb_compile_ms":1499.42,"warpcc_vs_fb":null,"storage_v3_mb":368.02,"storage_v2_mb":null,"storage_duckdb_mb":267.26,"storage_ratio":null},"queries":[{"id":"Q01","duckdb_ms":126.03,"polars_ms":201.11,"ftlc_ms":24.64,"ftlc_compile_ms":71.18,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":21.44,"fb_compile_ms":1436.84,"max_rel_diff":6.939e-18},{"id":"Q02","duckdb_ms":9.09,"polars_ms":10.08,"ftlc_ms":3.0,"ftlc_compile_ms":107.61,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":2.59,"fb_compile_ms":2757.35,"max_rel_diff":0.0},{"id":"Q03","duckdb_ms":38.19,"polars_ms":72.57,"ftlc_ms":21.04,"ftlc_compile_ms":79.92,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":22.04,"fb_compile_ms":1433.31,"max_rel_diff":0.0},{"id":"Q04","duckdb_ms":31.68,"polars_ms":33.72,"ftlc_ms":27.23,"ftlc_compile_ms":69.76,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":26.68,"fb_compile_ms":1216.19,"max_rel_diff":0.0},{"id":"Q05","duckdb_ms":39.81,"polars_ms":57.89,"ftlc_ms":19.13,"ftlc_compile_ms":77.17,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":18.72,"fb_compile_ms":1452.04,"max_rel_diff":0.0},{"id":"Q06","duckdb_ms":19.71,"polars_ms":23.76,"ftlc_ms":5.66,"ftlc_compile_ms":57.27,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":5.79,"fb_compile_ms":637.34,"max_rel_diff":0.0},{"id":"Q07","duckdb_ms":42.37,"polars_ms":74.96,"ftlc_ms":18.22,"ftlc_compile_ms":85.37,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":16.66,"fb_compile_ms":1792.64,"max_rel_diff":0.0},{"id":"Q08","duckdb_ms":36.31,"polars_ms":81.23,"ftlc_ms":14.24,"ftlc_compile_ms":83.62,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":12.42,"fb_compile_ms":1469.31,"max_rel_diff":0.0},{"id":"Q09","duckdb_ms":115.94,"polars_ms":156.88,"ftlc_ms":52.7,"ftlc_compile_ms":90.11,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":50.59,"fb_compile_ms":1748.7,"max_rel_diff":0.0},{"id":"Q10","duckdb_ms":76.34,"polars_ms":95.29,"ftlc_ms":32.95,"ftlc_compile_ms":102.26,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":36.19,"fb_compile_ms":2781.48,"max_rel_diff":0.0},{"id":"Q11","duckdb_ms":11.58,"polars_ms":10.56,"ftlc_ms":1.94,"ftlc_compile_ms":77.54,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":1.48,"fb_compile_ms":1352.82,"max_rel_diff":0.0},{"id":"Q12","duckdb_ms":43.98,"polars_ms":60.58,"ftlc_ms":58.96,"ftlc_compile_ms":68.36,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":62.13,"fb_compile_ms":1164.22,"max_rel_diff":0.0},{"id":"Q13","duckdb_ms":95.62,"polars_ms":81.51,"ftlc_ms":74.5,"ftlc_compile_ms":80.1,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":71.18,"fb_compile_ms":1529.54,"max_rel_diff":0.0},{"id":"Q14","duckdb_ms":26.15,"polars_ms":15.83,"ftlc_ms":6.02,"ftlc_compile_ms":56.09,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":4.65,"fb_compile_ms":614.57,"max_rel_diff":0.0},{"id":"Q15","duckdb_ms":23.13,"polars_ms":17.82,"ftlc_ms":6.03,"ftlc_compile_ms":87.24,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":6.72,"fb_compile_ms":1747.04,"max_rel_diff":0.0},{"id":"Q16","duckdb_ms":38.56,"polars_ms":24.2,"ftlc_ms":9.16,"ftlc_compile_ms":92.93,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":9.71,"fb_compile_ms":1736.34,"max_rel_diff":0.0},{"id":"Q17","duckdb_ms":37.17,"polars_ms":75.37,"ftlc_ms":16.42,"ftlc_compile_ms":73.71,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":13.96,"fb_compile_ms":1459.13,"max_rel_diff":0.0},{"id":"Q18","duckdb_ms":173.74,"polars_ms":187.84,"ftlc_ms":27.02,"ftlc_compile_ms":112.94,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":24.83,"fb_compile_ms":2649.12,"max_rel_diff":0.0},{"id":"Q19","duckdb_ms":67.62,"polars_ms":98.05,"ftlc_ms":5.53,"ftlc_compile_ms":63.14,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":4.27,"fb_compile_ms":695.32,"max_rel_diff":0.0},{"id":"Q20","duckdb_ms":36.13,"polars_ms":37.52,"ftlc_ms":16.49,"ftlc_compile_ms":108.29,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":12.78,"fb_compile_ms":2480.52,"max_rel_diff":0.0},{"id":"Q21","duckdb_ms":97.51,"polars_ms":162.37,"ftlc_ms":54.44,"ftlc_compile_ms":90.08,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":59.57,"fb_compile_ms":1975.1,"max_rel_diff":0.0},{"id":"Q22","duckdb_ms":27.9,"polars_ms":24.03,"ftlc_ms":9.65,"ftlc_compile_ms":91.31,"warpcc_ms":null,"warpcc_compile_ms":null,"fb_ms":8.36,"fb_compile_ms":1705.48,"max_rel_diff":0.0}]}}}},"plugins":{"linux":{"fallback_label":"GCC -O3 (std::regex)","rows":[{"key":"regexp_matches_filter_10m","title":"REGEXP_MATCHES Filter","subtitle":"10M rows, status/code filter","warpcc_ms":10.209,"warpcc_compile_ms":20.4,"ftlc_ms":260.441,"ftlc_compile_ms":21.463,"fb_ms":261.569,"fb_compile_ms":1923.2,"duckdb_ms":48.7,"polars_ms":38.514,"vs_duckdb":4.77,"vs_polars":3.773,"vs_std":25.511},{"key":"regexp_matches_alt_latency_10m","title":"Alternation + Latency","subtitle":"10M rows, multi-branch DFA","warpcc_ms":20.716,"warpcc_compile_ms":48.91,"ftlc_ms":317.299,"ftlc_compile_ms":31.303,"fb_ms":467.813,"fb_compile_ms":2122.54,"duckdb_ms":97.571,"polars_ms":41.824,"vs_duckdb":4.71,"vs_polars":2.019,"vs_std":15.317},{"key":"regexp_replace_selective_10m","title":"Selective REGEXP_REPLACE","subtitle":"10M rows, matched token rewrite","warpcc_ms":36.11,"warpcc_compile_ms":34.085,"ftlc_ms":212.854,"ftlc_compile_ms":24.171,"fb_ms":300.723,"fb_compile_ms":2448.25,"duckdb_ms":51.109,"polars_ms":148.442,"vs_duckdb":1.415,"vs_polars":4.111,"vs_std":5.895}]},"macos":{"fallback_label":"Clang -O3 (std::regex)","rows":[{"key":"regexp_matches_filter_10m","title":"REGEXP_MATCHES Filter","subtitle":"10M rows, status/code filter","warpcc_ms":7.806,"warpcc_compile_ms":23.77,"ftlc_ms":189.033,"ftlc_compile_ms":22.897,"fb_ms":1158.65,"fb_compile_ms":746.326,"duckdb_ms":31.24,"polars_ms":24.539,"vs_duckdb":4.002,"vs_polars":3.144,"vs_std":24.216},{"key":"regexp_matches_alt_latency_10m","title":"Alternation + Latency","subtitle":"10M rows, multi-branch DFA","warpcc_ms":18.614,"warpcc_compile_ms":30.79,"ftlc_ms":242.479,"ftlc_compile_ms":25.588,"fb_ms":3472.05,"fb_compile_ms":822.492,"duckdb_ms":64.15,"polars_ms":33.148,"vs_duckdb":3.446,"vs_polars":1.781,"vs_std":13.027},{"key":"regexp_replace_selective_10m","title":"Selective REGEXP_REPLACE","subtitle":"10M rows, matched token rewrite","warpcc_ms":20.668,"warpcc_compile_ms":29.991,"ftlc_ms":147.078,"ftlc_compile_ms":26.765,"fb_ms":1434.73,"fb_compile_ms":841.575,"duckdb_ms":37.627,"polars_ms":107.119,"vs_duckdb":1.821,"vs_polars":5.183,"vs_std":7.116}]}},"neon":{"linux":{"sys_label":"GCC -O3 -march=native","compile_warpcc_ms":17.85,"compile_ftlc_ms":22.14,"compile_sys_ms":1183.94,"rows":[{"name":"fp32_fma_saxpy","elements":1048576,"warpcc_ms":0.1571,"warpcc_v81_ms":0.1571,"ftlc_ms":0.2258,"sys_ms":0.0845,"vs_ftlc":1.44,"vs_sys":0.54},{"name":"fp64_fma_daxpy","elements":524288,"warpcc_ms":0.107,"warpcc_v81_ms":0.107,"ftlc_ms":0.1322,"sys_ms":0.0854,"vs_ftlc":1.24,"vs_sys":0.8},{"name":"fp32_dot","elements":1048576,"warpcc_ms":0.5548,"warpcc_v81_ms":0.5548,"ftlc_ms":0.5424,"sys_ms":0.5352,"vs_ftlc":0.98,"vs_sys":0.96},{"name":"i8_sdot","elements":4194304,"warpcc_ms":0.1195,"warpcc_v81_ms":0.1195,"ftlc_ms":0.8271,"sys_ms":0.5338,"vs_ftlc":6.92,"vs_sys":4.47},{"name":"u8_udot","elements":4194304,"warpcc_ms":0.1211,"warpcc_v81_ms":0.1211,"ftlc_ms":0.8599,"sys_ms":0.5347,"vs_ftlc":7.1,"vs_sys":4.42},{"name":"i16_q15_mac","elements":2097152,"warpcc_ms":0.1225,"warpcc_v81_ms":0.1225,"ftlc_ms":0.4527,"sys_ms":0.2285,"vs_ftlc":3.7,"vs_sys":1.87},{"name":"i32_wide_mac","elements":1048576,"warpcc_ms":0.12,"warpcc_v81_ms":0.12,"ftlc_ms":0.2692,"sys_ms":0.2262,"vs_ftlc":2.24,"vs_sys":1.89},{"name":"u8_sad","elements":4194304,"warpcc_ms":0.1431,"warpcc_v81_ms":0.1431,"ftlc_ms":1.6926,"sys_ms":0.1407,"vs_ftlc":11.83,"vs_sys":0.98},{"name":"i32_arith_select","elements":1048576,"warpcc_ms":0.175,"warpcc_v81_ms":0.175,"ftlc_ms":0.603,"sys_ms":0.1405,"vs_ftlc":3.45,"vs_sys":0.8},{"name":"u8_search","elements":4194304,"warpcc_ms":0.1122,"warpcc_v81_ms":0.1122,"ftlc_ms":1.2325,"sys_ms":1.071,"vs_ftlc":10.98,"vs_sys":9.55},{"name":"q12_predicate_scan","elements":4194304,"warpcc_ms":8.0115,"warpcc_v81_ms":8.0115,"ftlc_ms":7.5624,"sys_ms":7.7688,"vs_ftlc":0.94,"vs_sys":0.97}]},"macos":{"sys_label":"Clang -O3","compile_warpcc_ms":16.25,"compile_ftlc_ms":15.48,"compile_sys_ms":371.75,"rows":[{"name":"fp32_fma_saxpy","elements":1048576,"warpcc_ms":0.1038,"warpcc_v81_ms":0.1027,"ftlc_ms":0.2424,"sys_ms":0.0992,"vs_ftlc":2.34,"vs_sys":0.96},{"name":"fp64_fma_daxpy","elements":524288,"warpcc_ms":0.0962,"warpcc_v81_ms":0.0955,"ftlc_ms":0.1193,"sys_ms":0.0901,"vs_ftlc":1.24,"vs_sys":0.94},{"name":"fp32_dot","elements":1048576,"warpcc_ms":0.5653,"warpcc_v81_ms":0.5535,"ftlc_ms":0.6065,"sys_ms":0.5199,"vs_ftlc":1.07,"vs_sys":0.92},{"name":"i8_sdot","elements":4194304,"warpcc_ms":0.0664,"warpcc_v81_ms":0.18,"ftlc_ms":0.8502,"sys_ms":0.0919,"vs_ftlc":12.8,"vs_sys":1.38},{"name":"u8_udot","elements":4194304,"warpcc_ms":0.0723,"warpcc_v81_ms":0.1814,"ftlc_ms":0.8643,"sys_ms":0.0889,"vs_ftlc":11.95,"vs_sys":1.23},{"name":"i16_q15_mac","elements":2097152,"warpcc_ms":0.0877,"warpcc_v81_ms":0.0885,"ftlc_ms":0.4469,"sys_ms":0.0705,"vs_ftlc":5.1,"vs_sys":0.8},{"name":"i32_wide_mac","elements":1048576,"warpcc_ms":0.0886,"warpcc_v81_ms":0.0883,"ftlc_ms":0.2258,"sys_ms":0.0722,"vs_ftlc":2.55,"vs_sys":0.81},{"name":"u8_sad","elements":4194304,"warpcc_ms":0.1209,"warpcc_v81_ms":0.1206,"ftlc_ms":1.3593,"sys_ms":0.1094,"vs_ftlc":11.24,"vs_sys":0.9},{"name":"i32_arith_select","elements":1048576,"warpcc_ms":0.123,"warpcc_v81_ms":0.1221,"ftlc_ms":0.5494,"sys_ms":0.1092,"vs_ftlc":4.47,"vs_sys":0.89},{"name":"u8_search","elements":4194304,"warpcc_ms":0.064,"warpcc_v81_ms":0.0675,"ftlc_ms":0.967,"sys_ms":0.9614,"vs_ftlc":15.11,"vs_sys":15.02},{"name":"q12_predicate_scan","elements":4194304,"warpcc_ms":10.172,"warpcc_v81_ms":9.9473,"ftlc_ms":9.4173,"sys_ms":10.0265,"vs_ftlc":0.93,"vs_sys":0.99}]}},"daily":{"linux":{"version":"1.4.0","platform":"linux_aarch64","cpu_cores":20,"jit_threshold_default":8192,"duckdb_version":"2.0.1","summary":{"num_queries":10,"eval_total_cold_ms":4.242,"compiled_total_cold_ms":176.733,"duckdb_total_cold_ms":14.711,"eval_median_cold_ms":0.221,"compiled_median_cold_ms":17.239,"duckdb_median_cold_ms":1.142,"total_speedup_eval_vs_compiled":41.66,"total_speedup_eval_vs_duckdb":3.47},"queries":[{"id":"E01","label":"5-row filter + sort","rows_in":5,"rows_out":4,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.084,"compiled_cold_ms":17.441,"compiled_compile_ms":16.33,"duckdb_cold_ms":0.943,"speedup_eval_vs_compiled":207.63,"speedup_eval_vs_duckdb":11.23,"parity_ok":true},{"id":"E02","label":"5-row inline VALUES + ORDER BY","rows_in":5,"rows_out":4,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.123,"compiled_cold_ms":18.428,"compiled_compile_ms":17.071,"duckdb_cold_ms":0.657,"speedup_eval_vs_compiled":149.82,"speedup_eval_vs_duckdb":5.34,"parity_ok":true},{"id":"E03","label":"100-row GENERATE_SERIES filter + agg","rows_in":100,"rows_out":1,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.132,"compiled_cold_ms":15.638,"compiled_compile_ms":14.33,"duckdb_cold_ms":0.735,"speedup_eval_vs_compiled":118.47,"speedup_eval_vs_duckdb":5.57,"parity_ok":true},{"id":"E04","label":"256-row GROUP BY + HAVING + ORDER BY","rows_in":256,"rows_out":8,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.115,"compiled_cold_ms":16.737,"compiled_compile_ms":15.207,"duckdb_cold_ms":1.311,"speedup_eval_vs_compiled":145.54,"speedup_eval_vs_duckdb":11.4,"parity_ok":true},{"id":"E05","label":"256-row DATE + INTERVAL + EXTRACT","rows_in":256,"rows_out":5,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.138,"compiled_cold_ms":15.915,"compiled_compile_ms":14.893,"duckdb_cold_ms":1.163,"speedup_eval_vs_compiled":115.33,"speedup_eval_vs_duckdb":8.43,"parity_ok":true},{"id":"E06","label":"500-row direct CSV exploratory GROUP BY","rows_in":500,"rows_out":10,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.304,"compiled_cold_ms":20.078,"compiled_compile_ms":18.573,"duckdb_cold_ms":4.471,"speedup_eval_vs_compiled":66.05,"speedup_eval_vs_duckdb":14.71,"parity_ok":true},{"id":"E07","label":"4,096-row global agg + FILTER","rows_in":4096,"rows_out":1,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.762,"compiled_cold_ms":15.558,"compiled_compile_ms":14.307,"duckdb_cold_ms":1.121,"speedup_eval_vs_compiled":20.42,"speedup_eval_vs_duckdb":1.47,"parity_ok":true},{"id":"E08","label":"4,096-row 16-group GROUP BY + ORDER BY","rows_in":4096,"rows_out":16,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.879,"compiled_cold_ms":17.037,"compiled_compile_ms":15.66,"duckdb_cold_ms":1.523,"speedup_eval_vs_compiled":19.38,"speedup_eval_vs_duckdb":1.73,"parity_ok":true},{"id":"E09","label":"4,096-row string LIKE + CASE + LIMIT","rows_in":4096,"rows_out":20,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":1.051,"compiled_cold_ms":20.344,"compiled_compile_ms":18.841,"duckdb_cold_ms":1.118,"speedup_eval_vs_compiled":19.36,"speedup_eval_vs_duckdb":1.06,"parity_ok":true},{"id":"E10","label":"4,096-row direct Parquet exploratory GROUP BY","rows_in":4096,"rows_out":4,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.654,"compiled_cold_ms":19.557,"compiled_compile_ms":17.653,"duckdb_cold_ms":1.669,"speedup_eval_vs_compiled":29.9,"speedup_eval_vs_duckdb":2.55,"parity_ok":true}],"tpch_sf1_sanity":{"Q01":{"backend":"ftlc","rows":4,"warpdb_warm_ms":1.82,"duckdb_warm_ms":10.96,"parity_ok":true},"Q03":{"backend":"ftlc","rows":10,"warpdb_warm_ms":3.34,"duckdb_warm_ms":12.72,"parity_ok":true},"Q06":{"backend":"ftlc","rows":1,"warpdb_warm_ms":1.34,"duckdb_warm_ms":6.52,"parity_ok":true},"Q09":{"backend":"ftlc","rows":175,"warpdb_warm_ms":9.82,"duckdb_warm_ms":30.1,"parity_ok":true},"Q18":{"backend":"ftlc","rows":57,"warpdb_warm_ms":6.4,"duckdb_warm_ms":18.67,"parity_ok":true}}},"macos":{"version":"1.4.0","platform":"macos_aarch64","cpu_cores":18,"jit_threshold_default":8192,"duckdb_version":"2.0.1","summary":{"num_queries":10,"eval_total_cold_ms":4.843,"compiled_total_cold_ms":1464.548,"duckdb_total_cold_ms":9.23,"eval_median_cold_ms":0.411,"compiled_median_cold_ms":143.373,"duckdb_median_cold_ms":0.833,"total_speedup_eval_vs_compiled":302.41,"total_speedup_eval_vs_duckdb":1.91},"queries":[{"id":"E01","label":"5-row filter + sort","rows_in":5,"rows_out":4,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.142,"compiled_cold_ms":141.657,"compiled_compile_ms":20.707,"duckdb_cold_ms":0.555,"speedup_eval_vs_compiled":997.58,"speedup_eval_vs_duckdb":3.91,"parity_ok":true},{"id":"E02","label":"5-row inline VALUES + ORDER BY","rows_in":5,"rows_out":4,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.13,"compiled_cold_ms":154.147,"compiled_compile_ms":23.132,"duckdb_cold_ms":0.451,"speedup_eval_vs_compiled":1185.75,"speedup_eval_vs_duckdb":3.47,"parity_ok":true},{"id":"E03","label":"100-row GENERATE_SERIES filter + agg","rows_in":100,"rows_out":1,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.158,"compiled_cold_ms":142.169,"compiled_compile_ms":20.421,"duckdb_cold_ms":0.461,"speedup_eval_vs_compiled":899.8,"speedup_eval_vs_duckdb":2.92,"parity_ok":true},{"id":"E04","label":"256-row GROUP BY + HAVING + ORDER BY","rows_in":256,"rows_out":8,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.221,"compiled_cold_ms":139.372,"compiled_compile_ms":21.008,"duckdb_cold_ms":0.839,"speedup_eval_vs_compiled":630.64,"speedup_eval_vs_duckdb":3.8,"parity_ok":true},{"id":"E05","label":"256-row DATE + INTERVAL + EXTRACT","rows_in":256,"rows_out":5,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.158,"compiled_cold_ms":141.056,"compiled_compile_ms":21.2,"duckdb_cold_ms":0.747,"speedup_eval_vs_compiled":892.76,"speedup_eval_vs_duckdb":4.73,"parity_ok":true},{"id":"E06","label":"500-row direct CSV exploratory GROUP BY","rows_in":500,"rows_out":10,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.614,"compiled_cold_ms":148.91,"compiled_compile_ms":23.276,"duckdb_cold_ms":2.374,"speedup_eval_vs_compiled":242.52,"speedup_eval_vs_duckdb":3.87,"parity_ok":true},{"id":"E07","label":"4,096-row global agg + FILTER","rows_in":4096,"rows_out":1,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.602,"compiled_cold_ms":143.622,"compiled_compile_ms":20.466,"duckdb_cold_ms":0.827,"speedup_eval_vs_compiled":238.57,"speedup_eval_vs_duckdb":1.37,"parity_ok":true},{"id":"E08","label":"4,096-row 16-group GROUP BY + ORDER BY","rows_in":4096,"rows_out":16,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.663,"compiled_cold_ms":165.132,"compiled_compile_ms":21.548,"duckdb_cold_ms":0.941,"speedup_eval_vs_compiled":249.07,"speedup_eval_vs_duckdb":1.42,"parity_ok":true},{"id":"E09","label":"4,096-row string LIKE + CASE + LIMIT","rows_in":4096,"rows_out":20,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.829,"compiled_cold_ms":145.359,"compiled_compile_ms":23.675,"duckdb_cold_ms":0.89,"speedup_eval_vs_compiled":175.34,"speedup_eval_vs_duckdb":1.07,"parity_ok":true},{"id":"E10","label":"4,096-row direct Parquet exploratory GROUP BY","rows_in":4096,"rows_out":4,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":1.326,"compiled_cold_ms":143.124,"compiled_compile_ms":24.275,"duckdb_cold_ms":1.145,"speedup_eval_vs_compiled":107.94,"speedup_eval_vs_duckdb":0.86,"parity_ok":true}],"tpch_sf1_sanity":{"Q01":{"backend":"ftlc","rows":4,"warpdb_warm_ms":2.23,"duckdb_warm_ms":7.89,"parity_ok":true},"Q03":{"backend":"ftlc","rows":10,"warpdb_warm_ms":3.65,"duckdb_warm_ms":7.66,"parity_ok":true},"Q06":{"backend":"ftlc","rows":1,"warpdb_warm_ms":0.93,"duckdb_warm_ms":1.84,"parity_ok":true},"Q09":{"backend":"ftlc","rows":175,"warpdb_warm_ms":39.03,"duckdb_warm_ms":18.57,"parity_ok":true},"Q18":{"backend":"ftlc","rows":57,"warpdb_warm_ms":5.14,"duckdb_warm_ms":12.84,"parity_ok":true}}}},"progression":{"linux":[{"ver":"v1.0.0","note":"Baseline FTLC 0.4.24","ftlc_ms":615.1,"warpcc_ms":null,"fb_ms":637.78,"duckdb_ms":1372.6,"geomean":2.486},{"ver":"v1.1.0 Fix D","note":"7 codegen upgrades + warpcc NEON & ccmp","ftlc_ms":537.57,"warpcc_ms":528.75,"fb_ms":544.09,"duckdb_ms":1377.68,"geomean":3.005},{"ver":"v1.2.0","note":"Plugins + regfreq/FMA + SmallDistinct/morsels","ftlc_ms":502.19,"warpcc_ms":496.0,"fb_ms":497.53,"duckdb_ms":1389.61,"geomean":3.252},{"ver":"v1.3.0","note":"Nested v5 + Delta/Iceberg + ADBC/Rust/Node (0% reg)","ftlc_ms":513.54,"warpcc_ms":500.58,"fb_ms":507.06,"duckdb_ms":1386.19,"geomean":3.178}],"macos":[{"ver":"v1.0.0","note":"Baseline FTLC 0.4.24","ftlc_ms":538.34,"warpcc_ms":null,"fb_ms":438.93,"duckdb_ms":900.06,"geomean":1.827},{"ver":"v1.1.0","note":"7 codegen upgrades + warpcc a64-perf","ftlc_ms":451.99,"warpcc_ms":429.32,"fb_ms":365.66,"duckdb_ms":806.24,"geomean":2.018},{"ver":"v1.1.0 Fix D","note":"warpcc NEON + ccmp + DefLocal","ftlc_ms":424.35,"warpcc_ms":399.17,"fb_ms":361.62,"duckdb_ms":814.46,"geomean":2.189},{"ver":"v1.2.0","note":"Plugins + regfreq/FMA + SmallDistinct/morsels","ftlc_ms":386.86,"warpcc_ms":390.89,"fb_ms":316.91,"duckdb_ms":807.67,"geomean":2.199},{"ver":"v1.3.0","note":"Idle M5 Max + Nested v5 + Delta/Iceberg + ADBC","ftlc_ms":352.06,"warpcc_ms":333.84,"fb_ms":299.3,"duckdb_ms":759.84,"geomean":2.36}]},"ecosystem":{"udaf":{"macos":{"num_rows":20000000,"num_groups":64,"warpdb_ftlc_compile_ms":21.412,"warpdb_exec_ms":4.858,"warpdb_wall_ms":5.099,"warpdb_rows_per_sec":4116920543,"duckdb_native_sql_ms":19.239,"duckdb_python_udf_ms":1429.78,"speedup_vs_duckdb_python_udf_x":280.4,"speedup_vs_duckdb_native_sql_x":3.77,"max_abs_diff":2.046e-12,"parity_ok":true,"ftlc_diff_opt_ok":true},"linux":{"num_rows":20000000,"num_groups":64,"warpdb_ftlc_compile_ms":16.209,"warpdb_exec_ms":5.013,"warpdb_wall_ms":5.293,"warpdb_rows_per_sec":3989380269,"duckdb_native_sql_ms":12.37,"duckdb_python_udf_ms":2459.493,"speedup_vs_duckdb_python_udf_x":464.6,"speedup_vs_duckdb_native_sql_x":2.34,"max_abs_diff":1.307e-12,"parity_ok":true,"ftlc_diff_opt_ok":true}},"asof":{"macos":{"trade_rows":10000000,"quote_rows":10000000,"warpdb_ftlc":{"parse_plan_codegen_ms":0.069,"compile_ms":36.71,"cold_exec_ms":71.5,"cold_wall_exec_ms":246.26,"cold_total_ms":282.97,"cold_total_inproc_ms":108.21,"warm_oneshot_exec_ms":69.2,"warm_oneshot_wall_ms":77.5,"warm_exec_ms":63.06,"warm_wall_exec_ms":65.54,"binary_kb":147.2,"max_rel_diff":0.0},"warpdb_clang":{"parse_plan_codegen_ms":0.056,"compile_ms":760.88,"cold_exec_ms":53.08,"cold_wall_exec_ms":193.93,"cold_total_ms":954.81,"cold_total_inproc_ms":813.96,"warm_oneshot_exec_ms":49.63,"warm_oneshot_wall_ms":60.86,"warm_exec_ms":41.42,"warm_wall_exec_ms":41.93,"binary_kb":56.7,"max_rel_diff":0.0},"duckdb_ms":211.77,"polars_ms":304.24},"linux":{"trade_rows":10000000,"quote_rows":10000000,"warpdb_ftlc":{"parse_plan_codegen_ms":0.093,"compile_ms":26.55,"cold_exec_ms":52.26,"cold_wall_exec_ms":53.44,"cold_total_ms":79.98,"cold_total_inproc_ms":78.8,"warm_oneshot_exec_ms":55.38,"warm_oneshot_wall_ms":56.59,"warm_exec_ms":58.1,"warm_wall_exec_ms":58.54,"binary_kb":93.8,"max_rel_diff":0.0},"warpdb_gcc":{"parse_plan_codegen_ms":0.071,"compile_ms":794.03,"cold_exec_ms":120.55,"cold_wall_exec_ms":139.44,"cold_total_ms":933.47,"cold_total_inproc_ms":914.58,"warm_oneshot_exec_ms":116.87,"warm_oneshot_wall_ms":140.98,"warm_exec_ms":110.35,"warm_wall_exec_ms":132.49,"binary_kb":75.7,"max_rel_diff":0.0},"duckdb_ms":230.49,"polars_ms":358.59}},"shm":{"macos":{"rows":10000000,"table_disk_bytes":0,"register_shm_ms":82.72,"warpdb_ftlc_exec_ms":2.24,"warpdb_ftlc_wall_ms":3.34,"duckdb_warm_ms":10.02,"speedup_exec_vs_duckdb":4.47,"speedup_wall_vs_duckdb":3.0,"replacement_scan_parity":true},"linux":{"rows":10000000,"table_disk_bytes":0,"register_shm_ms":233.23,"warpdb_ftlc_exec_ms":2.08,"warpdb_ftlc_wall_ms":2.53,"duckdb_warm_ms":8.65,"speedup_exec_vs_duckdb":4.16,"speedup_wall_vs_duckdb":3.41,"replacement_scan_parity":true}},"ndjson":{"macos":{"rows":100000,"file_mb":6.27,"warpdb_ms":10.33,"duckdb_ms":51.07,"throughput_mb_s":607.2,"parity_pass":true},"linux":{"rows":100000,"file_mb":6.27,"warpdb_ms":19.24,"duckdb_ms":57.72,"throughput_mb_s":326.1,"parity_pass":true}},"s3":{"macos":{"num_rows":524288,"num_row_groups":64,"file_bytes":23181704,"footer_count_star":{"bytes_transferred":52599,"transfer_ratio_pct":0.227,"http_requests":3,"compile_ms":0.0,"wall_ms":4.357,"parity_ok":true},"http_selective_range":{"bytes_transferred":131676,"transfer_ratio_pct":0.568,"http_requests":5,"wall_ms":163.671,"lru_cached_wall_ms":0.274,"lru_cached_http_requests":0,"lru_cached_bytes":0,"parity_ok":true},"s3_sigv4_selective_range":{"bytes_transferred":131676,"transfer_ratio_pct":0.568,"http_requests":5,"sigv4_verified_requests":5,"wall_ms":6.52,"parity_ok":true},"standalone_cli_s3_sigv4":{"transfer_ratio_pct":0.227,"sigv4_verified_requests":4,"parity_ok":true}},"linux":{"num_rows":524288,"num_row_groups":64,"file_bytes":23181704,"footer_count_star":{"bytes_transferred":52599,"transfer_ratio_pct":0.227,"http_requests":3,"compile_ms":0.0,"wall_ms":85.165,"parity_ok":true},"http_selective_range":{"bytes_transferred":131676,"transfer_ratio_pct":0.568,"http_requests":5,"wall_ms":139.206,"lru_cached_wall_ms":0.262,"lru_cached_http_requests":0,"lru_cached_bytes":0,"parity_ok":true},"s3_sigv4_selective_range":{"bytes_transferred":131676,"transfer_ratio_pct":0.568,"http_requests":5,"sigv4_verified_requests":5,"wall_ms":128.757,"parity_ok":true},"standalone_cli_s3_sigv4":{"transfer_ratio_pct":0.227,"sigv4_verified_requests":4,"parity_ok":true}}},"pgwire":{"macos":{"table_rows":1000000,"protocol_errors":0,"simple_query_50x":{"p50_ms":0.998,"p95_ms":33.229,"qps":1002.4},"extended_param_100x":{"p50_ms":0.705,"p95_ms":0.84,"qps":1418.5},"psql_verified":true},"linux":{"table_rows":1000000,"protocol_errors":0,"simple_query_50x":{"p50_ms":0.777,"p95_ms":0.921,"qps":1287.2},"extended_param_100x":{"p50_ms":0.738,"p95_ms":0.829,"qps":1355.1},"psql_verified":null}},"shm_ipc":{"macos":{"shm_slab_ipc":{"shm_wall_ms":0.609,"shm_exec_ms":0.47,"shm_ipc_overhead_ms":0.139,"oneshot_disk_wall_ms":4.437,"wall_speedup_vs_oneshot_x":7.28,"disk_fallback_files":0},"radix_topk_100k_groups":{"warpdb_wall_ms":3.058,"warpdb_exec_ms":2.157,"duckdb_wall_ms":6.205,"speedup_vs_duckdb_x":2.03}},"linux":{"shm_slab_ipc":{"shm_wall_ms":0.686,"shm_exec_ms":0.472,"shm_ipc_overhead_ms":0.214,"oneshot_disk_wall_ms":1.886,"wall_speedup_vs_oneshot_x":2.75,"disk_fallback_files":0},"radix_topk_100k_groups":{"warpdb_wall_ms":4.148,"warpdb_exec_ms":3.034,"duckdb_wall_ms":10.799,"speedup_vs_duckdb_x":2.6}}}}}</script>
+<script id="bench-data" type="application/json">{"version":"1.5.0","audit":{"version":"1.5.0","license":"MITNC-1.0","license_spdx":"LicenseRef-MITNC-1.0","warpcc_license":"MIT","warpcc_upstream_ftlc":"0.4.28","stock_ftlc_version":"0.4.24","architectures":3,"test_modules":25,"pytest_macos":722,"pytest_linux_a64":721,"pytest_linux_a64_skipped":1,"rust_tests":1,"node_tests":1,"total_tests_macos":724,"total_tests_linux_a64":723,"fuzz_queries":2100,"eval_3way_parity_queries":260,"sqllogictest_cases":200,"tpch_diff_opt_checks":44,"udf_vectors_blocked":31,"sanitizer_checks":11,"sanitizer_findings":0,"cloud_spend_usd":0.0},"duckdb_version":"2.0.1","polars_version":"2.2.0","tpch":{"macos":{"cli":{"cli_warpcc_build_ms":560.9,"cli_ftlc_build_ms":549.1,"cli_binary_kb":4083.2,"cli_startup_ms":4.07},"fallback_label":"Clang -O3","has_warpcc":true,"has_e2e":true,"cpu_count":18,"host_state":"idle","host_note":"Idle 18-core Apple Silicon M5 Max","scales":{"sf1":{"summary":{"duckdb_total_ms":173.86,"duckdb_arrow_total_ms":171.84,"polars_total_ms":184.05,"ftlc_e2e_total_ms":98.06,"ftlc_exec_total_ms":83.63,"ftlc_wall_ms":85.67,"ftlc_geomean":2.201,"ftlc_exec_geomean":2.868,"ftlc_wins":21,"ftlc_exec_wins":21,"ftlc_compile_ms":21.93,"ftlc_vs_polars":2.331,"ftlc_wins_polars":19,"warpcc_e2e_total_ms":96.99,"warpcc_exec_total_ms":82.27,"warpcc_wall_ms":84.19,"warpcc_geomean":2.213,"warpcc_exec_geomean":2.907,"warpcc_wins":20,"warpcc_exec_wins":21,"warpcc_compile_ms":23.66,"warpcc_vs_polars":2.39,"warpcc_wins_polars":19,"fb_e2e_total_ms":82.59,"fb_exec_total_ms":68.77,"fb_geomean":2.656,"fb_exec_geomean":3.714,"fb_wins":21,"fb_compile_ms":687.09,"storage_v3_mb":362.29,"storage_v2_mb":1104.54,"storage_duckdb_mb":267.26,"storage_ratio":3.049},"queries":[{"id":"Q01","duckdb_ms":8.16,"duckdb_arrow_ms":8.33,"polars_ms":14.03,"ftlc_e2e_ms":1.52,"ftlc_exec_ms":1.1,"ftlc_compile_ms":20.56,"warpcc_e2e_ms":1.59,"warpcc_exec_ms":1.16,"warpcc_compile_ms":20.6,"fb_e2e_ms":1.67,"fb_exec_ms":1.19,"fb_compile_ms":573.57,"max_rel_diff":1.365e-16},{"id":"Q02","duckdb_ms":4.61,"duckdb_arrow_ms":4.41,"polars_ms":4.55,"ftlc_e2e_ms":1.98,"ftlc_exec_ms":1.21,"ftlc_compile_ms":28.9,"warpcc_e2e_ms":2.04,"warpcc_exec_ms":1.24,"warpcc_compile_ms":30.84,"fb_e2e_ms":1.38,"fb_exec_ms":0.71,"fb_compile_ms":929.26,"max_rel_diff":0.0},{"id":"Q03","duckdb_ms":6.26,"duckdb_arrow_ms":6.44,"polars_ms":7.72,"ftlc_e2e_ms":3.41,"ftlc_exec_ms":2.93,"ftlc_compile_ms":21.1,"warpcc_e2e_ms":3.34,"warpcc_exec_ms":2.89,"warpcc_compile_ms":22.78,"fb_e2e_ms":3.85,"fb_exec_ms":3.4,"fb_compile_ms":612.34,"max_rel_diff":0.0},{"id":"Q04","duckdb_ms":4.91,"duckdb_arrow_ms":5.18,"polars_ms":4.55,"ftlc_e2e_ms":3.82,"ftlc_exec_ms":3.42,"ftlc_compile_ms":20.07,"warpcc_e2e_ms":3.56,"warpcc_exec_ms":3.19,"warpcc_compile_ms":20.46,"fb_e2e_ms":2.93,"fb_exec_ms":2.56,"fb_compile_ms":562.59,"max_rel_diff":0.0},{"id":"Q05","duckdb_ms":5.89,"duckdb_arrow_ms":5.94,"polars_ms":6.92,"ftlc_e2e_ms":2.75,"ftlc_exec_ms":2.28,"ftlc_compile_ms":21.08,"warpcc_e2e_ms":2.81,"warpcc_exec_ms":2.35,"warpcc_compile_ms":22.5,"fb_e2e_ms":2.37,"fb_exec_ms":1.87,"fb_compile_ms":637.75,"max_rel_diff":0.0},{"id":"Q06","duckdb_ms":1.66,"duckdb_arrow_ms":1.76,"polars_ms":1.93,"ftlc_e2e_ms":0.69,"ftlc_exec_ms":0.46,"ftlc_compile_ms":19.14,"warpcc_e2e_ms":0.66,"warpcc_exec_ms":0.41,"warpcc_compile_ms":18.86,"fb_e2e_ms":0.59,"fb_exec_ms":0.34,"fb_compile_ms":359.32,"max_rel_diff":0.0},{"id":"Q07","duckdb_ms":5.85,"duckdb_arrow_ms":6.31,"polars_ms":9.27,"ftlc_e2e_ms":2.53,"ftlc_exec_ms":2.01,"ftlc_compile_ms":21.79,"warpcc_e2e_ms":2.51,"warpcc_exec_ms":1.93,"warpcc_compile_ms":24.28,"fb_e2e_ms":1.94,"fb_exec_ms":1.46,"fb_compile_ms":698.1,"max_rel_diff":0.0},{"id":"Q08","duckdb_ms":5.51,"duckdb_arrow_ms":5.35,"polars_ms":10.12,"ftlc_e2e_ms":2.45,"ftlc_exec_ms":1.93,"ftlc_compile_ms":20.93,"warpcc_e2e_ms":2.61,"warpcc_exec_ms":2.05,"warpcc_compile_ms":23.03,"fb_e2e_ms":2.11,"fb_exec_ms":1.51,"fb_compile_ms":646.98,"max_rel_diff":0.0},{"id":"Q09","duckdb_ms":15.27,"duckdb_arrow_ms":15.5,"polars_ms":15.89,"ftlc_e2e_ms":6.64,"ftlc_exec_ms":5.97,"ftlc_compile_ms":26.43,"warpcc_e2e_ms":5.88,"warpcc_exec_ms":5.21,"warpcc_compile_ms":37.2,"fb_e2e_ms":5.11,"fb_exec_ms":4.41,"fb_compile_ms":739.26,"max_rel_diff":0.0},{"id":"Q10","duckdb_ms":10.64,"duckdb_arrow_ms":10.81,"polars_ms":11.99,"ftlc_e2e_ms":7.58,"ftlc_exec_ms":6.24,"ftlc_compile_ms":26.45,"warpcc_e2e_ms":7.71,"warpcc_exec_ms":6.3,"warpcc_compile_ms":28.79,"fb_e2e_ms":5.14,"fb_exec_ms":4.49,"fb_compile_ms":1050.4,"max_rel_diff":0.0},{"id":"Q11","duckdb_ms":3.09,"duckdb_arrow_ms":2.71,"polars_ms":3.5,"ftlc_e2e_ms":0.98,"ftlc_exec_ms":0.57,"ftlc_compile_ms":21.74,"warpcc_e2e_ms":1.04,"warpcc_exec_ms":0.59,"warpcc_compile_ms":21.82,"fb_e2e_ms":0.76,"fb_exec_ms":0.37,"fb_compile_ms":573.78,"max_rel_diff":0.0},{"id":"Q12","duckdb_ms":5.07,"duckdb_arrow_ms":5.12,"polars_ms":6.81,"ftlc_e2e_ms":8.21,"ftlc_exec_ms":7.7,"ftlc_compile_ms":20.22,"warpcc_e2e_ms":7.28,"warpcc_exec_ms":6.79,"warpcc_compile_ms":20.42,"fb_e2e_ms":4.81,"fb_exec_ms":4.25,"fb_compile_ms":676.08,"max_rel_diff":0.0},{"id":"Q13","duckdb_ms":21.63,"duckdb_arrow_ms":20.95,"polars_ms":10.44,"ftlc_e2e_ms":21.56,"ftlc_exec_ms":21.06,"ftlc_compile_ms":24.53,"warpcc_e2e_ms":21.84,"warpcc_exec_ms":21.36,"warpcc_compile_ms":25.67,"fb_e2e_ms":22.37,"fb_exec_ms":21.79,"fb_compile_ms":705.66,"max_rel_diff":0.0},{"id":"Q14","duckdb_ms":6.46,"duckdb_arrow_ms":6.42,"polars_ms":3.03,"ftlc_e2e_ms":0.95,"ftlc_exec_ms":0.58,"ftlc_compile_ms":22.08,"warpcc_e2e_ms":0.95,"warpcc_exec_ms":0.63,"warpcc_compile_ms":19.95,"fb_e2e_ms":1.01,"fb_exec_ms":0.56,"fb_compile_ms":387.99,"max_rel_diff":2.169e-16},{"id":"Q15","duckdb_ms":5.55,"duckdb_arrow_ms":4.12,"polars_ms":3.9,"ftlc_e2e_ms":1.25,"ftlc_exec_ms":0.78,"ftlc_compile_ms":26.31,"warpcc_e2e_ms":1.32,"warpcc_exec_ms":0.76,"warpcc_compile_ms":25.19,"fb_e2e_ms":1.37,"fb_exec_ms":0.73,"fb_compile_ms":801.4,"max_rel_diff":0.0},{"id":"Q16","duckdb_ms":12.48,"duckdb_arrow_ms":9.91,"polars_ms":6.05,"ftlc_e2e_ms":7.34,"ftlc_exec_ms":4.76,"ftlc_compile_ms":25.01,"warpcc_e2e_ms":7.87,"warpcc_exec_ms":5.1,"warpcc_compile_ms":26.95,"fb_e2e_ms":5.82,"fb_exec_ms":3.5,"fb_compile_ms":701.38,"max_rel_diff":0.0},{"id":"Q17","duckdb_ms":6.03,"duckdb_arrow_ms":6.0,"polars_ms":8.31,"ftlc_e2e_ms":3.48,"ftlc_exec_ms":3.03,"ftlc_compile_ms":20.57,"warpcc_e2e_ms":3.33,"warpcc_exec_ms":2.88,"warpcc_compile_ms":21.24,"fb_e2e_ms":2.04,"fb_exec_ms":1.5,"fb_compile_ms":624.49,"max_rel_diff":0.0},{"id":"Q18","duckdb_ms":10.68,"duckdb_arrow_ms":10.67,"polars_ms":14.73,"ftlc_e2e_ms":4.14,"ftlc_exec_ms":3.31,"ftlc_compile_ms":29.23,"warpcc_e2e_ms":3.93,"warpcc_exec_ms":3.24,"warpcc_compile_ms":29.25,"fb_e2e_ms":3.39,"fb_exec_ms":2.62,"fb_compile_ms":1046.01,"max_rel_diff":0.0},{"id":"Q19","duckdb_ms":9.67,"duckdb_arrow_ms":10.59,"polars_ms":8.18,"ftlc_e2e_ms":1.41,"ftlc_exec_ms":0.8,"ftlc_compile_ms":18.75,"warpcc_e2e_ms":1.34,"warpcc_exec_ms":0.72,"warpcc_compile_ms":19.42,"fb_e2e_ms":1.06,"fb_exec_ms":0.51,"fb_compile_ms":397.97,"max_rel_diff":0.0},{"id":"Q20","duckdb_ms":5.8,"duckdb_arrow_ms":6.0,"polars_ms":7.69,"ftlc_e2e_ms":3.94,"ftlc_exec_ms":3.28,"ftlc_compile_ms":27.4,"warpcc_e2e_ms":4.12,"warpcc_exec_ms":3.37,"warpcc_compile_ms":29.38,"fb_e2e_ms":2.99,"fb_exec_ms":2.34,"fb_compile_ms":934.93,"max_rel_diff":0.0},{"id":"Q21","duckdb_ms":10.16,"duckdb_arrow_ms":10.34,"polars_ms":19.64,"ftlc_e2e_ms":7.71,"ftlc_exec_ms":7.0,"ftlc_compile_ms":25.45,"warpcc_e2e_ms":7.37,"warpcc_exec_ms":6.75,"warpcc_compile_ms":27.38,"fb_e2e_ms":6.19,"fb_exec_ms":5.54,"fb_compile_ms":779.63,"max_rel_diff":0.0},{"id":"Q22","duckdb_ms":8.49,"duckdb_arrow_ms":8.97,"polars_ms":4.8,"ftlc_e2e_ms":3.72,"ftlc_exec_ms":3.21,"ftlc_compile_ms":25.66,"warpcc_e2e_ms":3.89,"warpcc_exec_ms":3.35,"warpcc_compile_ms":26.04,"fb_e2e_ms":3.69,"fb_exec_ms":3.12,"fb_compile_ms":748.82,"max_rel_diff":0.0}]},"sf10":{"summary":{"duckdb_total_ms":829.12,"duckdb_arrow_total_ms":830.07,"polars_total_ms":1221.59,"ftlc_e2e_total_ms":442.42,"ftlc_exec_total_ms":422.71,"ftlc_wall_ms":427.07,"ftlc_geomean":2.019,"ftlc_exec_geomean":2.175,"ftlc_wins":21,"ftlc_exec_wins":21,"ftlc_compile_ms":22.85,"ftlc_vs_polars":2.841,"ftlc_wins_polars":20,"warpcc_e2e_total_ms":421.49,"warpcc_exec_total_ms":402.7,"warpcc_wall_ms":406.43,"warpcc_geomean":2.053,"warpcc_exec_geomean":2.203,"warpcc_wins":22,"warpcc_exec_wins":22,"warpcc_compile_ms":23.94,"warpcc_vs_polars":2.86,"warpcc_wins_polars":22,"fb_e2e_total_ms":368.17,"fb_exec_total_ms":350.17,"fb_geomean":2.397,"fb_exec_geomean":2.61,"fb_wins":21,"fb_compile_ms":683.37,"storage_v3_mb":3759.34,"storage_v2_mb":11428.74,"storage_duckdb_mb":2695.76,"storage_ratio":3.04},"queries":[{"id":"Q01","duckdb_ms":63.83,"duckdb_arrow_ms":65.99,"polars_ms":116.1,"ftlc_e2e_ms":9.27,"ftlc_exec_ms":8.75,"ftlc_compile_ms":19.69,"warpcc_e2e_ms":9.1,"warpcc_exec_ms":8.6,"warpcc_compile_ms":21.99,"fb_e2e_ms":10.84,"fb_exec_ms":10.24,"fb_compile_ms":564.74,"max_rel_diff":1.307e-16},{"id":"Q02","duckdb_ms":8.92,"duckdb_arrow_ms":8.26,"polars_ms":10.21,"ftlc_e2e_ms":8.47,"ftlc_exec_ms":7.6,"ftlc_compile_ms":29.69,"warpcc_e2e_ms":8.92,"warpcc_exec_ms":8.08,"warpcc_compile_ms":32.95,"fb_e2e_ms":7.07,"fb_exec_ms":6.13,"fb_compile_ms":1286.46,"max_rel_diff":0.0},{"id":"Q03","duckdb_ms":26.37,"duckdb_arrow_ms":26.28,"polars_ms":56.19,"ftlc_e2e_ms":23.1,"ftlc_exec_ms":22.45,"ftlc_compile_ms":21.74,"warpcc_e2e_ms":24.0,"warpcc_exec_ms":23.34,"warpcc_compile_ms":23.47,"fb_e2e_ms":27.27,"fb_exec_ms":26.7,"fb_compile_ms":620.24,"max_rel_diff":0.0},{"id":"Q04","duckdb_ms":28.66,"duckdb_arrow_ms":26.36,"polars_ms":24.34,"ftlc_e2e_ms":23.84,"ftlc_exec_ms":23.42,"ftlc_compile_ms":21.07,"warpcc_e2e_ms":23.09,"warpcc_exec_ms":22.7,"warpcc_compile_ms":21.1,"fb_e2e_ms":20.81,"fb_exec_ms":20.33,"fb_compile_ms":579.92,"max_rel_diff":0.0},{"id":"Q05","duckdb_ms":28.03,"duckdb_arrow_ms":28.62,"polars_ms":52.61,"ftlc_e2e_ms":16.54,"ftlc_exec_ms":16.0,"ftlc_compile_ms":21.22,"warpcc_e2e_ms":16.34,"warpcc_exec_ms":15.78,"warpcc_compile_ms":23.02,"fb_e2e_ms":13.94,"fb_exec_ms":13.34,"fb_compile_ms":641.81,"max_rel_diff":0.0},{"id":"Q06","duckdb_ms":9.58,"duckdb_arrow_ms":10.73,"polars_ms":13.94,"ftlc_e2e_ms":2.99,"ftlc_exec_ms":2.67,"ftlc_compile_ms":17.96,"warpcc_e2e_ms":2.95,"warpcc_exec_ms":2.62,"warpcc_compile_ms":18.32,"fb_e2e_ms":2.71,"fb_exec_ms":2.3,"fb_compile_ms":364.89,"max_rel_diff":0.0},{"id":"Q07","duckdb_ms":25.5,"duckdb_arrow_ms":25.38,"polars_ms":73.68,"ftlc_e2e_ms":16.11,"ftlc_exec_ms":15.3,"ftlc_compile_ms":22.26,"warpcc_e2e_ms":15.52,"warpcc_exec_ms":14.75,"warpcc_compile_ms":24.41,"fb_e2e_ms":11.27,"fb_exec_ms":10.56,"fb_compile_ms":700.07,"max_rel_diff":0.0},{"id":"Q08","duckdb_ms":26.36,"duckdb_arrow_ms":28.57,"polars_ms":64.81,"ftlc_e2e_ms":13.78,"ftlc_exec_ms":13.15,"ftlc_compile_ms":21.85,"warpcc_e2e_ms":13.56,"warpcc_exec_ms":12.95,"warpcc_compile_ms":22.92,"fb_e2e_ms":10.36,"fb_exec_ms":9.61,"fb_compile_ms":660.52,"max_rel_diff":0.0},{"id":"Q09","duckdb_ms":99.42,"duckdb_arrow_ms":100.32,"polars_ms":158.13,"ftlc_e2e_ms":50.99,"ftlc_exec_ms":50.33,"ftlc_compile_ms":24.64,"warpcc_e2e_ms":43.31,"warpcc_exec_ms":42.62,"warpcc_compile_ms":28.75,"fb_e2e_ms":38.79,"fb_exec_ms":38.06,"fb_compile_ms":765.4,"max_rel_diff":0.0},{"id":"Q10","duckdb_ms":50.25,"duckdb_arrow_ms":51.26,"polars_ms":69.19,"ftlc_e2e_ms":22.38,"ftlc_exec_ms":21.17,"ftlc_compile_ms":26.69,"warpcc_e2e_ms":21.18,"warpcc_exec_ms":20.27,"warpcc_compile_ms":27.92,"fb_e2e_ms":16.26,"fb_exec_ms":15.4,"fb_compile_ms":1073.04,"max_rel_diff":0.0},{"id":"Q11","duckdb_ms":5.54,"duckdb_arrow_ms":6.0,"polars_ms":11.16,"ftlc_e2e_ms":2.38,"ftlc_exec_ms":1.91,"ftlc_compile_ms":20.54,"warpcc_e2e_ms":2.39,"warpcc_exec_ms":1.95,"warpcc_compile_ms":22.11,"fb_e2e_ms":1.92,"fb_exec_ms":1.47,"fb_compile_ms":573.1,"max_rel_diff":0.0},{"id":"Q12","duckdb_ms":28.27,"duckdb_arrow_ms":28.04,"polars_ms":40.29,"ftlc_e2e_ms":16.53,"ftlc_exec_ms":16.03,"ftlc_compile_ms":20.49,"warpcc_e2e_ms":16.54,"warpcc_exec_ms":16.04,"warpcc_compile_ms":21.3,"fb_e2e_ms":13.87,"fb_exec_ms":13.35,"fb_compile_ms":570.65,"max_rel_diff":0.0},{"id":"Q13","duckdb_ms":103.59,"duckdb_arrow_ms":100.38,"polars_ms":67.24,"ftlc_e2e_ms":50.51,"ftlc_exec_ms":49.7,"ftlc_compile_ms":24.3,"warpcc_e2e_ms":48.61,"warpcc_exec_ms":47.91,"warpcc_compile_ms":24.98,"fb_e2e_ms":44.02,"fb_exec_ms":43.5,"fb_compile_ms":666.66,"max_rel_diff":0.0},{"id":"Q14","duckdb_ms":22.35,"duckdb_arrow_ms":22.42,"polars_ms":13.53,"ftlc_e2e_ms":4.56,"ftlc_exec_ms":4.09,"ftlc_compile_ms":17.89,"warpcc_e2e_ms":4.89,"warpcc_exec_ms":4.48,"warpcc_compile_ms":18.57,"fb_e2e_ms":4.12,"fb_exec_ms":3.7,"fb_compile_ms":364.84,"max_rel_diff":2.134e-16},{"id":"Q15","duckdb_ms":15.96,"duckdb_arrow_ms":16.08,"polars_ms":15.76,"ftlc_e2e_ms":15.65,"ftlc_exec_ms":14.91,"ftlc_compile_ms":25.8,"warpcc_e2e_ms":14.86,"warpcc_exec_ms":14.19,"warpcc_compile_ms":26.67,"fb_e2e_ms":13.63,"fb_exec_ms":12.96,"fb_compile_ms":847.19,"max_rel_diff":0.0},{"id":"Q16","duckdb_ms":34.17,"duckdb_arrow_ms":28.53,"polars_ms":25.57,"ftlc_e2e_ms":27.89,"ftlc_exec_ms":22.75,"ftlc_compile_ms":25.6,"warpcc_e2e_ms":27.54,"warpcc_exec_ms":22.64,"warpcc_compile_ms":27.32,"fb_e2e_ms":23.04,"fb_exec_ms":18.78,"fb_compile_ms":744.01,"max_rel_diff":0.0},{"id":"Q17","duckdb_ms":23.67,"duckdb_arrow_ms":24.01,"polars_ms":38.09,"ftlc_e2e_ms":9.5,"ftlc_exec_ms":8.96,"ftlc_compile_ms":21.46,"warpcc_e2e_ms":11.15,"warpcc_exec_ms":10.61,"warpcc_compile_ms":23.11,"fb_e2e_ms":6.87,"fb_exec_ms":6.32,"fb_compile_ms":711.95,"max_rel_diff":0.0},{"id":"Q18","duckdb_ms":86.68,"duckdb_arrow_ms":87.12,"polars_ms":141.62,"ftlc_e2e_ms":22.91,"ftlc_exec_ms":22.01,"ftlc_compile_ms":28.86,"warpcc_e2e_ms":22.06,"warpcc_exec_ms":20.91,"warpcc_compile_ms":31.12,"fb_e2e_ms":18.61,"fb_exec_ms":17.65,"fb_compile_ms":1069.34,"max_rel_diff":0.0},{"id":"Q19","duckdb_ms":41.51,"duckdb_arrow_ms":42.81,"polars_ms":52.82,"ftlc_e2e_ms":3.26,"ftlc_exec_ms":2.53,"ftlc_compile_ms":23.44,"warpcc_e2e_ms":3.41,"warpcc_exec_ms":2.72,"warpcc_compile_ms":19.01,"fb_e2e_ms":3.36,"fb_exec_ms":2.59,"fb_compile_ms":423.31,"max_rel_diff":0.0},{"id":"Q20","duckdb_ms":23.1,"duckdb_arrow_ms":23.05,"polars_ms":30.63,"ftlc_e2e_ms":21.96,"ftlc_exec_ms":20.86,"ftlc_compile_ms":30.91,"warpcc_e2e_ms":19.43,"warpcc_exec_ms":18.45,"warpcc_compile_ms":32.49,"fb_e2e_ms":18.6,"fb_exec_ms":17.68,"fb_compile_ms":1118.07,"max_rel_diff":0.0},{"id":"Q21","duckdb_ms":60.92,"duckdb_arrow_ms":62.62,"polars_ms":124.8,"ftlc_e2e_ms":66.56,"ftlc_exec_ms":65.85,"ftlc_compile_ms":26.97,"warpcc_e2e_ms":59.69,"warpcc_exec_ms":59.03,"warpcc_compile_ms":29.42,"fb_e2e_ms":52.01,"fb_exec_ms":51.24,"fb_compile_ms":1084.26,"max_rel_diff":0.0},{"id":"Q22","duckdb_ms":16.45,"duckdb_arrow_ms":17.24,"polars_ms":20.9,"ftlc_e2e_ms":13.24,"ftlc_exec_ms":12.27,"ftlc_compile_ms":25.87,"warpcc_e2e_ms":12.95,"warpcc_exec_ms":12.06,"warpcc_compile_ms":26.12,"fb_e2e_ms":8.8,"fb_exec_ms":8.26,"fb_compile_ms":750.87,"max_rel_diff":0.0}]}}},"linux":{"cli":{"cli_warpcc_build_ms":1845.3,"cli_ftlc_build_ms":1306.7,"cli_binary_kb":3880.8,"cli_startup_ms":0.38},"fallback_label":"GCC -O3","has_warpcc":true,"has_e2e":true,"cpu_count":20,"host_state":"shared_unified_memory_load","host_note":"20-core ARM64 Linux shared with concurrent unified-memory GPU workload; all engines timed side-by-side under identical load","scales":{"sf1":{"summary":{"duckdb_total_ms":606.2,"duckdb_arrow_total_ms":653.68,"polars_total_ms":716.33,"ftlc_e2e_total_ms":276.31,"ftlc_exec_total_ms":225.68,"ftlc_wall_ms":241.3,"ftlc_geomean":3.034,"ftlc_exec_geomean":4.031,"ftlc_wins":21,"ftlc_exec_wins":21,"ftlc_compile_ms":40.56,"ftlc_vs_polars":3.681,"ftlc_wins_polars":19,"warpcc_e2e_total_ms":268.1,"warpcc_exec_total_ms":209.69,"warpcc_wall_ms":232.44,"warpcc_geomean":3.273,"warpcc_exec_geomean":4.318,"warpcc_wins":21,"warpcc_exec_wins":21,"warpcc_compile_ms":40.34,"warpcc_vs_polars":4.242,"warpcc_wins_polars":22,"fb_e2e_total_ms":256.7,"fb_exec_total_ms":209.7,"fb_geomean":2.947,"fb_exec_geomean":3.823,"fb_wins":21,"fb_compile_ms":1315.13,"storage_v3_mb":362.29,"storage_v2_mb":1104.54,"storage_duckdb_mb":267.26,"storage_ratio":3.049},"queries":[{"id":"Q01","duckdb_ms":27.47,"duckdb_arrow_ms":28.78,"polars_ms":68.18,"ftlc_e2e_ms":3.23,"ftlc_exec_ms":2.18,"ftlc_compile_ms":39.11,"warpcc_e2e_ms":3.43,"warpcc_exec_ms":2.34,"warpcc_compile_ms":41.0,"fb_e2e_ms":3.18,"fb_exec_ms":2.13,"fb_compile_ms":766.26,"max_rel_diff":1.365e-16},{"id":"Q02","duckdb_ms":15.69,"duckdb_arrow_ms":19.05,"polars_ms":22.47,"ftlc_e2e_ms":3.86,"ftlc_exec_ms":2.16,"ftlc_compile_ms":42.01,"warpcc_e2e_ms":2.44,"warpcc_exec_ms":1.69,"warpcc_compile_ms":48.66,"fb_e2e_ms":4.3,"fb_exec_ms":3.2,"fb_compile_ms":1798.44,"max_rel_diff":0.0},{"id":"Q03","duckdb_ms":35.99,"duckdb_arrow_ms":37.66,"polars_ms":42.36,"ftlc_e2e_ms":5.52,"ftlc_exec_ms":4.86,"ftlc_compile_ms":37.81,"warpcc_e2e_ms":4.15,"warpcc_exec_ms":3.48,"warpcc_compile_ms":18.66,"fb_e2e_ms":8.88,"fb_exec_ms":7.18,"fb_compile_ms":1230.11,"max_rel_diff":0.0},{"id":"Q04","duckdb_ms":22.5,"duckdb_arrow_ms":25.63,"polars_ms":20.37,"ftlc_e2e_ms":3.89,"ftlc_exec_ms":3.27,"ftlc_compile_ms":33.69,"warpcc_e2e_ms":4.1,"warpcc_exec_ms":3.48,"warpcc_compile_ms":29.57,"fb_e2e_ms":8.44,"fb_exec_ms":7.3,"fb_compile_ms":958.58,"max_rel_diff":0.0},{"id":"Q05","duckdb_ms":23.99,"duckdb_arrow_ms":26.56,"polars_ms":39.73,"ftlc_e2e_ms":4.49,"ftlc_exec_ms":3.58,"ftlc_compile_ms":28.93,"warpcc_e2e_ms":4.08,"warpcc_exec_ms":3.29,"warpcc_compile_ms":30.6,"fb_e2e_ms":8.17,"fb_exec_ms":6.4,"fb_compile_ms":1343.86,"max_rel_diff":0.0},{"id":"Q06","duckdb_ms":8.61,"duckdb_arrow_ms":3.96,"polars_ms":6.22,"ftlc_e2e_ms":1.57,"ftlc_exec_ms":1.11,"ftlc_compile_ms":16.87,"warpcc_e2e_ms":1.43,"warpcc_exec_ms":0.85,"warpcc_compile_ms":18.2,"fb_e2e_ms":1.07,"fb_exec_ms":0.58,"fb_compile_ms":541.87,"max_rel_diff":0.0},{"id":"Q07","duckdb_ms":17.99,"duckdb_arrow_ms":32.11,"polars_ms":52.22,"ftlc_e2e_ms":7.97,"ftlc_exec_ms":6.18,"ftlc_compile_ms":49.07,"warpcc_e2e_ms":6.45,"warpcc_exec_ms":5.77,"warpcc_compile_ms":44.94,"fb_e2e_ms":4.85,"fb_exec_ms":3.85,"fb_compile_ms":1286.4,"max_rel_diff":0.0},{"id":"Q08","duckdb_ms":30.23,"duckdb_arrow_ms":28.69,"polars_ms":49.39,"ftlc_e2e_ms":5.03,"ftlc_exec_ms":3.92,"ftlc_compile_ms":43.22,"warpcc_e2e_ms":5.09,"warpcc_exec_ms":4.12,"warpcc_compile_ms":25.75,"fb_e2e_ms":9.26,"fb_exec_ms":7.07,"fb_compile_ms":1227.51,"max_rel_diff":0.0},{"id":"Q09","duckdb_ms":52.51,"duckdb_arrow_ms":55.43,"polars_ms":51.97,"ftlc_e2e_ms":19.59,"ftlc_exec_ms":17.24,"ftlc_compile_ms":53.89,"warpcc_e2e_ms":14.79,"warpcc_exec_ms":13.16,"warpcc_compile_ms":46.36,"fb_e2e_ms":21.14,"fb_exec_ms":18.28,"fb_compile_ms":1466.91,"max_rel_diff":0.0},{"id":"Q10","duckdb_ms":50.47,"duckdb_arrow_ms":59.85,"polars_ms":35.04,"ftlc_e2e_ms":26.19,"ftlc_exec_ms":14.93,"ftlc_compile_ms":45.07,"warpcc_e2e_ms":42.43,"warpcc_exec_ms":22.92,"warpcc_compile_ms":63.36,"fb_e2e_ms":19.09,"fb_exec_ms":16.63,"fb_compile_ms":2012.34,"max_rel_diff":0.0},{"id":"Q11","duckdb_ms":13.93,"duckdb_arrow_ms":13.49,"polars_ms":12.0,"ftlc_e2e_ms":2.16,"ftlc_exec_ms":1.27,"ftlc_compile_ms":36.47,"warpcc_e2e_ms":2.01,"warpcc_exec_ms":1.12,"warpcc_compile_ms":34.04,"fb_e2e_ms":2.03,"fb_exec_ms":1.45,"fb_compile_ms":1226.98,"max_rel_diff":0.0},{"id":"Q12","duckdb_ms":9.95,"duckdb_arrow_ms":8.96,"polars_ms":12.47,"ftlc_e2e_ms":40.02,"ftlc_exec_ms":38.07,"ftlc_compile_ms":26.4,"warpcc_e2e_ms":15.19,"warpcc_exec_ms":13.29,"warpcc_compile_ms":33.58,"fb_e2e_ms":11.4,"fb_exec_ms":10.34,"fb_compile_ms":1115.3,"max_rel_diff":0.0},{"id":"Q13","duckdb_ms":55.15,"duckdb_arrow_ms":55.59,"polars_ms":40.43,"ftlc_e2e_ms":41.32,"ftlc_exec_ms":40.1,"ftlc_compile_ms":50.01,"warpcc_e2e_ms":40.17,"warpcc_exec_ms":38.78,"warpcc_compile_ms":46.68,"fb_e2e_ms":34.53,"fb_exec_ms":33.23,"fb_compile_ms":1496.23,"max_rel_diff":0.0},{"id":"Q14","duckdb_ms":29.79,"duckdb_arrow_ms":28.06,"polars_ms":8.03,"ftlc_e2e_ms":1.56,"ftlc_exec_ms":0.99,"ftlc_compile_ms":23.82,"warpcc_e2e_ms":1.21,"warpcc_exec_ms":0.91,"warpcc_compile_ms":21.21,"fb_e2e_ms":2.75,"fb_exec_ms":1.79,"fb_compile_ms":532.37,"max_rel_diff":2.169e-16},{"id":"Q15","duckdb_ms":8.79,"duckdb_arrow_ms":8.62,"polars_ms":18.57,"ftlc_e2e_ms":5.15,"ftlc_exec_ms":3.24,"ftlc_compile_ms":44.38,"warpcc_e2e_ms":5.6,"warpcc_exec_ms":3.68,"warpcc_compile_ms":49.49,"fb_e2e_ms":5.72,"fb_exec_ms":4.08,"fb_compile_ms":1761.57,"max_rel_diff":0.0},{"id":"Q16","duckdb_ms":39.85,"duckdb_arrow_ms":38.9,"polars_ms":31.28,"ftlc_e2e_ms":37.27,"ftlc_exec_ms":26.45,"ftlc_compile_ms":51.97,"warpcc_e2e_ms":30.04,"warpcc_exec_ms":18.24,"warpcc_compile_ms":43.38,"fb_e2e_ms":25.37,"fb_exec_ms":17.23,"fb_compile_ms":1587.2,"max_rel_diff":0.0},{"id":"Q17","duckdb_ms":17.26,"duckdb_arrow_ms":13.08,"polars_ms":18.37,"ftlc_e2e_ms":11.99,"ftlc_exec_ms":10.88,"ftlc_compile_ms":29.27,"warpcc_e2e_ms":17.2,"warpcc_exec_ms":15.26,"warpcc_compile_ms":39.68,"fb_e2e_ms":9.16,"fb_exec_ms":7.13,"fb_compile_ms":1144.22,"max_rel_diff":0.0},{"id":"Q18","duckdb_ms":25.46,"duckdb_arrow_ms":37.23,"polars_ms":46.73,"ftlc_e2e_ms":10.06,"ftlc_exec_ms":8.13,"ftlc_compile_ms":63.55,"warpcc_e2e_ms":12.34,"warpcc_exec_ms":9.7,"warpcc_compile_ms":50.32,"fb_e2e_ms":17.05,"fb_exec_ms":15.2,"fb_compile_ms":2293.81,"max_rel_diff":0.0},{"id":"Q19","duckdb_ms":26.35,"duckdb_arrow_ms":29.09,"polars_ms":16.59,"ftlc_e2e_ms":4.05,"ftlc_exec_ms":2.62,"ftlc_compile_ms":31.55,"warpcc_e2e_ms":3.23,"warpcc_exec_ms":2.19,"warpcc_compile_ms":31.23,"fb_e2e_ms":3.67,"fb_exec_ms":2.47,"fb_compile_ms":583.96,"max_rel_diff":0.0},{"id":"Q20","duckdb_ms":13.01,"duckdb_arrow_ms":12.45,"polars_ms":22.4,"ftlc_e2e_ms":10.44,"ftlc_exec_ms":7.76,"ftlc_compile_ms":30.0,"warpcc_e2e_ms":10.88,"warpcc_exec_ms":8.49,"warpcc_compile_ms":57.48,"fb_e2e_ms":8.53,"fb_exec_ms":7.1,"fb_compile_ms":1922.55,"max_rel_diff":0.0},{"id":"Q21","duckdb_ms":49.52,"duckdb_arrow_ms":51.83,"polars_ms":80.19,"ftlc_e2e_ms":18.41,"ftlc_exec_ms":16.13,"ftlc_compile_ms":48.29,"warpcc_e2e_ms":33.11,"warpcc_exec_ms":29.37,"warpcc_compile_ms":39.55,"fb_e2e_ms":38.69,"fb_exec_ms":29.12,"fb_compile_ms":1567.48,"max_rel_diff":0.0},{"id":"Q22","duckdb_ms":31.69,"duckdb_arrow_ms":38.68,"polars_ms":21.35,"ftlc_e2e_ms":12.54,"ftlc_exec_ms":10.61,"ftlc_compile_ms":43.72,"warpcc_e2e_ms":8.73,"warpcc_exec_ms":7.56,"warpcc_compile_ms":48.03,"fb_e2e_ms":9.42,"fb_exec_ms":7.94,"fb_compile_ms":1577.33,"max_rel_diff":0.0}]},"sf10":{"summary":{"duckdb_total_ms":2883.65,"duckdb_arrow_total_ms":2520.66,"polars_total_ms":3584.47,"ftlc_e2e_total_ms":947.32,"ftlc_exec_total_ms":891.49,"ftlc_wall_ms":906.8,"ftlc_geomean":3.436,"ftlc_exec_geomean":3.743,"ftlc_wins":22,"ftlc_exec_wins":22,"ftlc_compile_ms":40.89,"ftlc_vs_polars":3.318,"ftlc_wins_polars":20,"warpcc_e2e_total_ms":1027.64,"warpcc_exec_total_ms":971.45,"warpcc_wall_ms":983.26,"warpcc_geomean":3.399,"warpcc_exec_geomean":3.699,"warpcc_wins":22,"warpcc_exec_wins":22,"warpcc_compile_ms":41.34,"warpcc_vs_polars":3.571,"warpcc_wins_polars":20,"fb_e2e_total_ms":1044.98,"fb_exec_total_ms":923.54,"fb_geomean":3.513,"fb_exec_geomean":3.959,"fb_wins":19,"fb_compile_ms":1337.01,"storage_v3_mb":3759.34,"storage_v2_mb":11428.74,"storage_duckdb_mb":2695.76,"storage_ratio":3.04},"queries":[{"id":"Q01","duckdb_ms":196.39,"duckdb_arrow_ms":197.16,"polars_ms":478.3,"ftlc_e2e_ms":20.52,"ftlc_exec_ms":18.54,"ftlc_compile_ms":29.57,"warpcc_e2e_ms":21.13,"warpcc_exec_ms":19.22,"warpcc_compile_ms":36.6,"fb_e2e_ms":20.98,"fb_exec_ms":19.41,"fb_compile_ms":902.63,"max_rel_diff":1.307e-16},{"id":"Q02","duckdb_ms":26.44,"duckdb_arrow_ms":37.8,"polars_ms":39.95,"ftlc_e2e_ms":22.29,"ftlc_exec_ms":18.72,"ftlc_compile_ms":85.58,"warpcc_e2e_ms":14.29,"warpcc_exec_ms":12.34,"warpcc_compile_ms":91.29,"fb_e2e_ms":24.12,"fb_exec_ms":20.54,"fb_compile_ms":3062.37,"max_rel_diff":0.0},{"id":"Q03","duckdb_ms":168.29,"duckdb_arrow_ms":115.31,"polars_ms":163.07,"ftlc_e2e_ms":33.23,"ftlc_exec_ms":31.61,"ftlc_compile_ms":39.92,"warpcc_e2e_ms":40.04,"warpcc_exec_ms":37.88,"warpcc_compile_ms":43.11,"fb_e2e_ms":24.55,"fb_exec_ms":23.35,"fb_compile_ms":1239.1,"max_rel_diff":0.0},{"id":"Q04","duckdb_ms":136.17,"duckdb_arrow_ms":120.23,"polars_ms":86.57,"ftlc_e2e_ms":29.53,"ftlc_exec_ms":28.8,"ftlc_compile_ms":39.72,"warpcc_e2e_ms":36.81,"warpcc_exec_ms":35.08,"warpcc_compile_ms":55.38,"fb_e2e_ms":25.86,"fb_exec_ms":24.91,"fb_compile_ms":983.71,"max_rel_diff":0.0},{"id":"Q05","duckdb_ms":107.29,"duckdb_arrow_ms":116.58,"polars_ms":228.77,"ftlc_e2e_ms":43.34,"ftlc_exec_ms":40.81,"ftlc_compile_ms":37.53,"warpcc_e2e_ms":28.14,"warpcc_exec_ms":26.87,"warpcc_compile_ms":20.35,"fb_e2e_ms":21.03,"fb_exec_ms":19.77,"fb_compile_ms":1279.79,"max_rel_diff":0.0},{"id":"Q06","duckdb_ms":47.05,"duckdb_arrow_ms":37.74,"polars_ms":36.75,"ftlc_e2e_ms":6.58,"ftlc_exec_ms":5.97,"ftlc_compile_ms":23.7,"warpcc_e2e_ms":15.74,"warpcc_exec_ms":14.35,"warpcc_compile_ms":36.82,"fb_e2e_ms":15.12,"fb_exec_ms":14.15,"fb_compile_ms":582.29,"max_rel_diff":0.0},{"id":"Q07","duckdb_ms":141.3,"duckdb_arrow_ms":66.96,"polars_ms":198.4,"ftlc_e2e_ms":21.47,"ftlc_exec_ms":20.18,"ftlc_compile_ms":63.86,"warpcc_e2e_ms":52.53,"warpcc_exec_ms":48.95,"warpcc_compile_ms":28.27,"fb_e2e_ms":26.18,"fb_exec_ms":24.11,"fb_compile_ms":1394.22,"max_rel_diff":0.0},{"id":"Q08","duckdb_ms":122.02,"duckdb_arrow_ms":83.36,"polars_ms":218.41,"ftlc_e2e_ms":21.29,"ftlc_exec_ms":19.14,"ftlc_compile_ms":53.13,"warpcc_e2e_ms":26.77,"warpcc_exec_ms":24.89,"warpcc_compile_ms":63.81,"fb_e2e_ms":31.56,"fb_exec_ms":28.6,"fb_compile_ms":1202.76,"max_rel_diff":0.0},{"id":"Q09","duckdb_ms":321.42,"duckdb_arrow_ms":316.53,"polars_ms":552.69,"ftlc_e2e_ms":144.15,"ftlc_exec_ms":142.01,"ftlc_compile_ms":41.99,"warpcc_e2e_ms":205.61,"warpcc_exec_ms":203.04,"warpcc_compile_ms":64.1,"fb_e2e_ms":122.91,"fb_exec_ms":120.41,"fb_compile_ms":1397.72,"max_rel_diff":0.0},{"id":"Q10","duckdb_ms":242.34,"duckdb_arrow_ms":194.56,"polars_ms":168.09,"ftlc_e2e_ms":47.94,"ftlc_exec_ms":40.01,"ftlc_compile_ms":56.87,"warpcc_e2e_ms":35.96,"warpcc_exec_ms":31.23,"warpcc_compile_ms":77.01,"fb_e2e_ms":46.45,"fb_exec_ms":38.09,"fb_compile_ms":2183.7,"max_rel_diff":0.0},{"id":"Q11","duckdb_ms":32.25,"duckdb_arrow_ms":18.5,"polars_ms":26.5,"ftlc_e2e_ms":7.59,"ftlc_exec_ms":6.54,"ftlc_compile_ms":28.12,"warpcc_e2e_ms":9.27,"warpcc_exec_ms":8.11,"warpcc_compile_ms":92.19,"fb_e2e_ms":4.44,"fb_exec_ms":3.88,"fb_compile_ms":1097.43,"max_rel_diff":0.0},{"id":"Q12","duckdb_ms":140.65,"duckdb_arrow_ms":147.58,"polars_ms":79.17,"ftlc_e2e_ms":34.04,"ftlc_exec_ms":31.96,"ftlc_compile_ms":42.47,"warpcc_e2e_ms":32.93,"warpcc_exec_ms":30.33,"warpcc_compile_ms":38.16,"fb_e2e_ms":32.71,"fb_exec_ms":30.54,"fb_compile_ms":1021.96,"max_rel_diff":0.0},{"id":"Q13","duckdb_ms":196.91,"duckdb_arrow_ms":248.67,"polars_ms":181.6,"ftlc_e2e_ms":161.93,"ftlc_exec_ms":160.02,"ftlc_compile_ms":44.37,"warpcc_e2e_ms":136.03,"warpcc_exec_ms":134.63,"warpcc_compile_ms":39.57,"fb_e2e_ms":158.47,"fb_exec_ms":147.16,"fb_compile_ms":1449.84,"max_rel_diff":0.0},{"id":"Q14","duckdb_ms":48.76,"duckdb_arrow_ms":94.42,"polars_ms":64.41,"ftlc_e2e_ms":16.92,"ftlc_exec_ms":15.46,"ftlc_compile_ms":32.7,"warpcc_e2e_ms":8.7,"warpcc_exec_ms":7.97,"warpcc_compile_ms":31.36,"fb_e2e_ms":8.08,"fb_exec_ms":7.26,"fb_compile_ms":529.35,"max_rel_diff":2.134e-16},{"id":"Q15","duckdb_ms":71.34,"duckdb_arrow_ms":31.06,"polars_ms":33.57,"ftlc_e2e_ms":41.6,"ftlc_exec_ms":37.12,"ftlc_compile_ms":42.56,"warpcc_e2e_ms":16.44,"warpcc_exec_ms":14.58,"warpcc_compile_ms":43.21,"fb_e2e_ms":48.59,"fb_exec_ms":40.56,"fb_compile_ms":1782.94,"max_rel_diff":0.0},{"id":"Q16","duckdb_ms":136.42,"duckdb_arrow_ms":57.25,"polars_ms":47.56,"ftlc_e2e_ms":55.31,"ftlc_exec_ms":48.65,"ftlc_compile_ms":41.85,"warpcc_e2e_ms":107.27,"warpcc_exec_ms":95.2,"warpcc_compile_ms":49.84,"fb_e2e_ms":155.76,"fb_exec_ms":104.89,"fb_compile_ms":1478.23,"max_rel_diff":0.0},{"id":"Q17","duckdb_ms":111.78,"duckdb_arrow_ms":58.22,"polars_ms":117.74,"ftlc_e2e_ms":26.57,"ftlc_exec_ms":24.62,"ftlc_compile_ms":38.62,"warpcc_e2e_ms":14.71,"warpcc_exec_ms":13.7,"warpcc_compile_ms":37.91,"fb_e2e_ms":15.36,"fb_exec_ms":14.05,"fb_compile_ms":1400.37,"max_rel_diff":0.0},{"id":"Q18","duckdb_ms":272.48,"duckdb_arrow_ms":279.28,"polars_ms":375.79,"ftlc_e2e_ms":36.0,"ftlc_exec_ms":32.98,"ftlc_compile_ms":57.21,"warpcc_e2e_ms":35.92,"warpcc_exec_ms":33.02,"warpcc_compile_ms":53.96,"fb_e2e_ms":38.73,"fb_exec_ms":33.61,"fb_compile_ms":2144.62,"max_rel_diff":0.0},{"id":"Q19","duckdb_ms":123.68,"duckdb_arrow_ms":84.8,"polars_ms":128.17,"ftlc_e2e_ms":11.91,"ftlc_exec_ms":10.46,"ftlc_compile_ms":21.13,"warpcc_e2e_ms":13.05,"warpcc_exec_ms":10.69,"warpcc_compile_ms":25.32,"fb_e2e_ms":7.74,"fb_exec_ms":5.99,"fb_compile_ms":508.33,"max_rel_diff":0.0},{"id":"Q20","duckdb_ms":78.73,"duckdb_arrow_ms":63.56,"polars_ms":51.49,"ftlc_e2e_ms":40.51,"ftlc_exec_ms":37.2,"ftlc_compile_ms":48.44,"warpcc_e2e_ms":45.94,"warpcc_exec_ms":41.87,"warpcc_compile_ms":29.14,"fb_e2e_ms":25.75,"fb_exec_ms":24.42,"fb_compile_ms":2417.02,"max_rel_diff":0.0},{"id":"Q21","duckdb_ms":117.72,"duckdb_arrow_ms":106.71,"polars_ms":266.02,"ftlc_e2e_ms":95.31,"ftlc_exec_ms":92.74,"ftlc_compile_ms":26.81,"warpcc_e2e_ms":105.63,"warpcc_exec_ms":104.46,"warpcc_compile_ms":43.32,"fb_e2e_ms":146.17,"fb_exec_ms":143.52,"fb_compile_ms":1418.6,"max_rel_diff":0.0},{"id":"Q22","duckdb_ms":44.21,"duckdb_arrow_ms":44.37,"polars_ms":41.46,"ftlc_e2e_ms":29.29,"ftlc_exec_ms":27.95,"ftlc_compile_ms":27.26,"warpcc_e2e_ms":24.73,"warpcc_exec_ms":23.04,"warpcc_compile_ms":25.47,"fb_e2e_ms":44.42,"fb_exec_ms":34.32,"fb_compile_ms":1213.51,"max_rel_diff":0.0}]}}},"x64":{"cli":{"cli_ftlc_build_ms":2768.8,"cli_binary_kb":3263.4,"cli_startup_ms":0.16},"fallback_label":"GCC -O3","has_warpcc":false,"has_e2e":false,"cpu_count":2,"host_state":"idle","host_note":"","scales":{"sf1":{"summary":{"duckdb_total_ms":1214.56,"duckdb_arrow_total_ms":null,"polars_total_ms":1603.17,"ftlc_e2e_total_ms":504.97,"ftlc_exec_total_ms":504.97,"ftlc_wall_ms":506.27,"ftlc_geomean":2.778,"ftlc_exec_geomean":2.778,"ftlc_wins":21,"ftlc_exec_wins":21,"ftlc_compile_ms":81.86,"ftlc_vs_polars":3.352,"ftlc_wins_polars":22,"warpcc_e2e_total_ms":null,"warpcc_exec_total_ms":null,"warpcc_wall_ms":null,"warpcc_geomean":null,"warpcc_exec_geomean":null,"warpcc_wins":null,"warpcc_exec_wins":null,"warpcc_compile_ms":null,"warpcc_vs_polars":null,"warpcc_wins_polars":null,"fb_e2e_total_ms":492.76,"fb_exec_total_ms":492.76,"fb_geomean":2.988,"fb_exec_geomean":2.988,"fb_wins":21,"fb_compile_ms":1499.42,"storage_v3_mb":368.02,"storage_v2_mb":null,"storage_duckdb_mb":267.26,"storage_ratio":null},"queries":[{"id":"Q01","duckdb_ms":126.03,"duckdb_arrow_ms":null,"polars_ms":201.11,"ftlc_e2e_ms":24.64,"ftlc_exec_ms":24.64,"ftlc_compile_ms":71.18,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":21.44,"fb_exec_ms":21.44,"fb_compile_ms":1436.84,"max_rel_diff":6.939e-18},{"id":"Q02","duckdb_ms":9.09,"duckdb_arrow_ms":null,"polars_ms":10.08,"ftlc_e2e_ms":3.0,"ftlc_exec_ms":3.0,"ftlc_compile_ms":107.61,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":2.59,"fb_exec_ms":2.59,"fb_compile_ms":2757.35,"max_rel_diff":0.0},{"id":"Q03","duckdb_ms":38.19,"duckdb_arrow_ms":null,"polars_ms":72.57,"ftlc_e2e_ms":21.04,"ftlc_exec_ms":21.04,"ftlc_compile_ms":79.92,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":22.04,"fb_exec_ms":22.04,"fb_compile_ms":1433.31,"max_rel_diff":0.0},{"id":"Q04","duckdb_ms":31.68,"duckdb_arrow_ms":null,"polars_ms":33.72,"ftlc_e2e_ms":27.23,"ftlc_exec_ms":27.23,"ftlc_compile_ms":69.76,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":26.68,"fb_exec_ms":26.68,"fb_compile_ms":1216.19,"max_rel_diff":0.0},{"id":"Q05","duckdb_ms":39.81,"duckdb_arrow_ms":null,"polars_ms":57.89,"ftlc_e2e_ms":19.13,"ftlc_exec_ms":19.13,"ftlc_compile_ms":77.17,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":18.72,"fb_exec_ms":18.72,"fb_compile_ms":1452.04,"max_rel_diff":0.0},{"id":"Q06","duckdb_ms":19.71,"duckdb_arrow_ms":null,"polars_ms":23.76,"ftlc_e2e_ms":5.66,"ftlc_exec_ms":5.66,"ftlc_compile_ms":57.27,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":5.79,"fb_exec_ms":5.79,"fb_compile_ms":637.34,"max_rel_diff":0.0},{"id":"Q07","duckdb_ms":42.37,"duckdb_arrow_ms":null,"polars_ms":74.96,"ftlc_e2e_ms":18.22,"ftlc_exec_ms":18.22,"ftlc_compile_ms":85.37,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":16.66,"fb_exec_ms":16.66,"fb_compile_ms":1792.64,"max_rel_diff":0.0},{"id":"Q08","duckdb_ms":36.31,"duckdb_arrow_ms":null,"polars_ms":81.23,"ftlc_e2e_ms":14.24,"ftlc_exec_ms":14.24,"ftlc_compile_ms":83.62,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":12.42,"fb_exec_ms":12.42,"fb_compile_ms":1469.31,"max_rel_diff":0.0},{"id":"Q09","duckdb_ms":115.94,"duckdb_arrow_ms":null,"polars_ms":156.88,"ftlc_e2e_ms":52.7,"ftlc_exec_ms":52.7,"ftlc_compile_ms":90.11,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":50.59,"fb_exec_ms":50.59,"fb_compile_ms":1748.7,"max_rel_diff":0.0},{"id":"Q10","duckdb_ms":76.34,"duckdb_arrow_ms":null,"polars_ms":95.29,"ftlc_e2e_ms":32.95,"ftlc_exec_ms":32.95,"ftlc_compile_ms":102.26,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":36.19,"fb_exec_ms":36.19,"fb_compile_ms":2781.48,"max_rel_diff":0.0},{"id":"Q11","duckdb_ms":11.58,"duckdb_arrow_ms":null,"polars_ms":10.56,"ftlc_e2e_ms":1.94,"ftlc_exec_ms":1.94,"ftlc_compile_ms":77.54,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":1.48,"fb_exec_ms":1.48,"fb_compile_ms":1352.82,"max_rel_diff":0.0},{"id":"Q12","duckdb_ms":43.98,"duckdb_arrow_ms":null,"polars_ms":60.58,"ftlc_e2e_ms":58.96,"ftlc_exec_ms":58.96,"ftlc_compile_ms":68.36,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":62.13,"fb_exec_ms":62.13,"fb_compile_ms":1164.22,"max_rel_diff":0.0},{"id":"Q13","duckdb_ms":95.62,"duckdb_arrow_ms":null,"polars_ms":81.51,"ftlc_e2e_ms":74.5,"ftlc_exec_ms":74.5,"ftlc_compile_ms":80.1,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":71.18,"fb_exec_ms":71.18,"fb_compile_ms":1529.54,"max_rel_diff":0.0},{"id":"Q14","duckdb_ms":26.15,"duckdb_arrow_ms":null,"polars_ms":15.83,"ftlc_e2e_ms":6.02,"ftlc_exec_ms":6.02,"ftlc_compile_ms":56.09,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":4.65,"fb_exec_ms":4.65,"fb_compile_ms":614.57,"max_rel_diff":0.0},{"id":"Q15","duckdb_ms":23.13,"duckdb_arrow_ms":null,"polars_ms":17.82,"ftlc_e2e_ms":6.03,"ftlc_exec_ms":6.03,"ftlc_compile_ms":87.24,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":6.72,"fb_exec_ms":6.72,"fb_compile_ms":1747.04,"max_rel_diff":0.0},{"id":"Q16","duckdb_ms":38.56,"duckdb_arrow_ms":null,"polars_ms":24.2,"ftlc_e2e_ms":9.16,"ftlc_exec_ms":9.16,"ftlc_compile_ms":92.93,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":9.71,"fb_exec_ms":9.71,"fb_compile_ms":1736.34,"max_rel_diff":0.0},{"id":"Q17","duckdb_ms":37.17,"duckdb_arrow_ms":null,"polars_ms":75.37,"ftlc_e2e_ms":16.42,"ftlc_exec_ms":16.42,"ftlc_compile_ms":73.71,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":13.96,"fb_exec_ms":13.96,"fb_compile_ms":1459.13,"max_rel_diff":0.0},{"id":"Q18","duckdb_ms":173.74,"duckdb_arrow_ms":null,"polars_ms":187.84,"ftlc_e2e_ms":27.02,"ftlc_exec_ms":27.02,"ftlc_compile_ms":112.94,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":24.83,"fb_exec_ms":24.83,"fb_compile_ms":2649.12,"max_rel_diff":0.0},{"id":"Q19","duckdb_ms":67.62,"duckdb_arrow_ms":null,"polars_ms":98.05,"ftlc_e2e_ms":5.53,"ftlc_exec_ms":5.53,"ftlc_compile_ms":63.14,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":4.27,"fb_exec_ms":4.27,"fb_compile_ms":695.32,"max_rel_diff":0.0},{"id":"Q20","duckdb_ms":36.13,"duckdb_arrow_ms":null,"polars_ms":37.52,"ftlc_e2e_ms":16.49,"ftlc_exec_ms":16.49,"ftlc_compile_ms":108.29,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":12.78,"fb_exec_ms":12.78,"fb_compile_ms":2480.52,"max_rel_diff":0.0},{"id":"Q21","duckdb_ms":97.51,"duckdb_arrow_ms":null,"polars_ms":162.37,"ftlc_e2e_ms":54.44,"ftlc_exec_ms":54.44,"ftlc_compile_ms":90.08,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":59.57,"fb_exec_ms":59.57,"fb_compile_ms":1975.1,"max_rel_diff":0.0},{"id":"Q22","duckdb_ms":27.9,"duckdb_arrow_ms":null,"polars_ms":24.03,"ftlc_e2e_ms":9.65,"ftlc_exec_ms":9.65,"ftlc_compile_ms":91.31,"warpcc_e2e_ms":null,"warpcc_exec_ms":null,"warpcc_compile_ms":null,"fb_e2e_ms":8.36,"fb_exec_ms":8.36,"fb_compile_ms":1705.48,"max_rel_diff":0.0}]}}}},"tpch_idle_lin_v1_3":{"cli":{"cli_warpcc_build_ms":717.3,"cli_ftlc_build_ms":579.7,"cli_binary_kb":3360.9,"cli_startup_ms":0.28},"fallback_label":"GCC -O3","has_warpcc":true,"has_e2e":false,"cpu_count":20,"host_state":"idle","host_note":"","scales":{"sf1":{"summary":{"duckdb_total_ms":318.18,"duckdb_arrow_total_ms":null,"polars_total_ms":398.37,"ftlc_e2e_total_ms":126.55,"ftlc_exec_total_ms":126.55,"ftlc_wall_ms":134.15,"ftlc_geomean":3.656,"ftlc_exec_geomean":3.656,"ftlc_wins":20,"ftlc_exec_wins":20,"ftlc_compile_ms":24.23,"ftlc_vs_polars":4.404,"ftlc_wins_polars":21,"warpcc_e2e_total_ms":124.53,"warpcc_exec_total_ms":124.53,"warpcc_wall_ms":131.12,"warpcc_geomean":3.826,"warpcc_exec_geomean":3.826,"warpcc_wins":20,"warpcc_exec_wins":20,"warpcc_compile_ms":24.27,"warpcc_vs_polars":4.609,"warpcc_wins_polars":21,"fb_e2e_total_ms":129.41,"fb_exec_total_ms":129.41,"fb_geomean":3.414,"fb_exec_geomean":3.414,"fb_wins":22,"fb_compile_ms":909.75,"storage_v3_mb":362.29,"storage_v2_mb":1104.54,"storage_duckdb_mb":267.26,"storage_ratio":3.049},"queries":[{"id":"Q01","duckdb_ms":12.27,"duckdb_arrow_ms":null,"polars_ms":25.99,"ftlc_e2e_ms":1.2,"ftlc_exec_ms":1.2,"ftlc_compile_ms":19.42,"warpcc_e2e_ms":1.34,"warpcc_exec_ms":1.34,"warpcc_compile_ms":20.18,"fb_e2e_ms":1.19,"fb_exec_ms":1.19,"fb_compile_ms":634.68,"max_rel_diff":1.365e-16},{"id":"Q02","duckdb_ms":9.0,"duckdb_arrow_ms":null,"polars_ms":13.03,"ftlc_e2e_ms":1.83,"ftlc_exec_ms":1.83,"ftlc_compile_ms":39.49,"warpcc_e2e_ms":2.01,"warpcc_exec_ms":2.01,"warpcc_compile_ms":42.9,"fb_e2e_ms":1.3,"fb_exec_ms":1.3,"fb_compile_ms":1391.64,"max_rel_diff":0.0},{"id":"Q03","duckdb_ms":15.55,"duckdb_arrow_ms":null,"polars_ms":18.72,"ftlc_e2e_ms":3.68,"ftlc_exec_ms":3.68,"ftlc_compile_ms":20.93,"warpcc_e2e_ms":3.0,"warpcc_exec_ms":3.0,"warpcc_compile_ms":18.37,"fb_e2e_ms":3.69,"fb_exec_ms":3.69,"fb_compile_ms":851.94,"max_rel_diff":0.0},{"id":"Q04","duckdb_ms":9.94,"duckdb_arrow_ms":null,"polars_ms":10.99,"ftlc_e2e_ms":3.26,"ftlc_exec_ms":3.26,"ftlc_compile_ms":25.1,"warpcc_e2e_ms":3.16,"warpcc_exec_ms":3.16,"warpcc_compile_ms":18.31,"fb_e2e_ms":5.54,"fb_exec_ms":5.54,"fb_compile_ms":729.9,"max_rel_diff":0.0},{"id":"Q05","duckdb_ms":14.27,"duckdb_arrow_ms":null,"polars_ms":22.53,"ftlc_e2e_ms":3.09,"ftlc_exec_ms":3.09,"ftlc_compile_ms":27.65,"warpcc_e2e_ms":2.38,"warpcc_exec_ms":2.38,"warpcc_compile_ms":27.73,"fb_e2e_ms":3.08,"fb_exec_ms":3.08,"fb_compile_ms":850.91,"max_rel_diff":0.0},{"id":"Q06","duckdb_ms":2.86,"duckdb_arrow_ms":null,"polars_ms":3.38,"ftlc_e2e_ms":0.7,"ftlc_exec_ms":0.7,"ftlc_compile_ms":20.03,"warpcc_e2e_ms":0.62,"warpcc_exec_ms":0.62,"warpcc_compile_ms":21.14,"fb_e2e_ms":0.56,"fb_exec_ms":0.56,"fb_compile_ms":360.92,"max_rel_diff":0.0},{"id":"Q07","duckdb_ms":13.0,"duckdb_arrow_ms":null,"polars_ms":24.51,"ftlc_e2e_ms":2.95,"ftlc_exec_ms":2.95,"ftlc_compile_ms":32.42,"warpcc_e2e_ms":2.82,"warpcc_exec_ms":2.82,"warpcc_compile_ms":25.44,"fb_e2e_ms":4.19,"fb_exec_ms":4.19,"fb_compile_ms":977.75,"max_rel_diff":0.0},{"id":"Q08","duckdb_ms":12.89,"duckdb_arrow_ms":null,"polars_ms":24.67,"ftlc_e2e_ms":3.32,"ftlc_exec_ms":3.32,"ftlc_compile_ms":21.52,"warpcc_e2e_ms":2.38,"warpcc_exec_ms":2.38,"warpcc_compile_ms":27.87,"fb_e2e_ms":4.43,"fb_exec_ms":4.43,"fb_compile_ms":877.88,"max_rel_diff":0.0},{"id":"Q09","duckdb_ms":30.54,"duckdb_arrow_ms":null,"polars_ms":35.39,"ftlc_e2e_ms":8.78,"ftlc_exec_ms":8.78,"ftlc_compile_ms":35.89,"warpcc_e2e_ms":8.19,"warpcc_exec_ms":8.19,"warpcc_compile_ms":23.11,"fb_e2e_ms":8.37,"fb_exec_ms":8.37,"fb_compile_ms":1055.84,"max_rel_diff":0.0},{"id":"Q10","duckdb_ms":18.88,"duckdb_arrow_ms":null,"polars_ms":24.49,"ftlc_e2e_ms":9.87,"ftlc_exec_ms":9.87,"ftlc_compile_ms":23.49,"warpcc_e2e_ms":10.47,"warpcc_exec_ms":10.47,"warpcc_compile_ms":28.8,"fb_e2e_ms":8.65,"fb_exec_ms":8.65,"fb_compile_ms":1552.89,"max_rel_diff":0.0},{"id":"Q11","duckdb_ms":5.21,"duckdb_arrow_ms":null,"polars_ms":6.89,"ftlc_e2e_ms":0.76,"ftlc_exec_ms":0.76,"ftlc_compile_ms":17.54,"warpcc_e2e_ms":0.5,"warpcc_exec_ms":0.5,"warpcc_compile_ms":27.96,"fb_e2e_ms":0.94,"fb_exec_ms":0.94,"fb_compile_ms":792.26,"max_rel_diff":0.0},{"id":"Q12","duckdb_ms":9.12,"duckdb_arrow_ms":null,"polars_ms":11.06,"ftlc_e2e_ms":10.89,"ftlc_exec_ms":10.89,"ftlc_compile_ms":17.0,"warpcc_e2e_ms":10.25,"warpcc_exec_ms":10.25,"warpcc_compile_ms":16.57,"fb_e2e_ms":6.87,"fb_exec_ms":6.87,"fb_compile_ms":676.56,"max_rel_diff":0.0},{"id":"Q13","duckdb_ms":31.46,"duckdb_arrow_ms":null,"polars_ms":20.16,"ftlc_e2e_ms":31.56,"ftlc_exec_ms":31.56,"ftlc_compile_ms":29.55,"warpcc_e2e_ms":32.91,"warpcc_exec_ms":32.91,"warpcc_compile_ms":19.13,"fb_e2e_ms":28.2,"fb_exec_ms":28.2,"fb_compile_ms":946.81,"max_rel_diff":0.0},{"id":"Q14","duckdb_ms":10.9,"duckdb_arrow_ms":null,"polars_ms":4.12,"ftlc_e2e_ms":0.59,"ftlc_exec_ms":0.59,"ftlc_compile_ms":20.45,"warpcc_e2e_ms":0.79,"warpcc_exec_ms":0.79,"warpcc_compile_ms":19.83,"fb_e2e_ms":0.81,"fb_exec_ms":0.81,"fb_compile_ms":378.43,"max_rel_diff":2.169e-16},{"id":"Q15","duckdb_ms":5.8,"duckdb_arrow_ms":null,"polars_ms":7.39,"ftlc_e2e_ms":1.27,"ftlc_exec_ms":1.27,"ftlc_compile_ms":21.03,"warpcc_e2e_ms":1.4,"warpcc_exec_ms":1.4,"warpcc_compile_ms":32.87,"fb_e2e_ms":1.62,"fb_exec_ms":1.62,"fb_compile_ms":941.62,"max_rel_diff":0.0},{"id":"Q16","duckdb_ms":24.09,"duckdb_arrow_ms":null,"polars_ms":14.55,"ftlc_e2e_ms":8.11,"ftlc_exec_ms":8.11,"ftlc_compile_ms":22.97,"warpcc_e2e_ms":7.71,"warpcc_exec_ms":7.71,"warpcc_compile_ms":20.81,"fb_e2e_ms":8.3,"fb_exec_ms":8.3,"fb_compile_ms":1027.77,"max_rel_diff":0.0},{"id":"Q17","duckdb_ms":12.08,"duckdb_arrow_ms":null,"polars_ms":15.29,"ftlc_e2e_ms":4.85,"ftlc_exec_ms":4.85,"ftlc_compile_ms":27.98,"warpcc_e2e_ms":5.68,"warpcc_exec_ms":5.68,"warpcc_compile_ms":20.73,"fb_e2e_ms":5.52,"fb_exec_ms":5.52,"fb_compile_ms":838.19,"max_rel_diff":0.0},{"id":"Q18","duckdb_ms":17.27,"duckdb_arrow_ms":null,"polars_ms":33.59,"ftlc_e2e_ms":5.35,"ftlc_exec_ms":5.35,"ftlc_compile_ms":25.82,"warpcc_e2e_ms":5.13,"warpcc_exec_ms":5.13,"warpcc_compile_ms":26.56,"fb_e2e_ms":7.85,"fb_exec_ms":7.85,"fb_compile_ms":1548.74,"max_rel_diff":0.0},{"id":"Q19","duckdb_ms":15.74,"duckdb_arrow_ms":null,"polars_ms":13.12,"ftlc_e2e_ms":0.87,"ftlc_exec_ms":0.87,"ftlc_compile_ms":22.31,"warpcc_e2e_ms":0.79,"warpcc_exec_ms":0.79,"warpcc_compile_ms":15.18,"fb_e2e_ms":0.85,"fb_exec_ms":0.85,"fb_compile_ms":440.59,"max_rel_diff":0.0},{"id":"Q20","duckdb_ms":11.2,"duckdb_arrow_ms":null,"polars_ms":19.49,"ftlc_e2e_ms":5.29,"ftlc_exec_ms":5.29,"ftlc_compile_ms":24.96,"warpcc_e2e_ms":5.33,"warpcc_exec_ms":5.33,"warpcc_compile_ms":25.55,"fb_e2e_ms":6.99,"fb_exec_ms":6.99,"fb_compile_ms":1511.36,"max_rel_diff":0.0},{"id":"Q21","duckdb_ms":19.54,"duckdb_arrow_ms":null,"polars_ms":37.14,"ftlc_e2e_ms":10.65,"ftlc_exec_ms":10.65,"ftlc_compile_ms":36.7,"warpcc_e2e_ms":11.3,"warpcc_exec_ms":11.3,"warpcc_compile_ms":34.15,"fb_e2e_ms":14.03,"fb_exec_ms":14.03,"fb_compile_ms":1110.71,"max_rel_diff":0.0},{"id":"Q22","duckdb_ms":16.55,"duckdb_arrow_ms":null,"polars_ms":11.88,"ftlc_e2e_ms":7.68,"ftlc_exec_ms":7.68,"ftlc_compile_ms":31.48,"warpcc_e2e_ms":6.37,"warpcc_exec_ms":6.37,"warpcc_compile_ms":32.46,"fb_e2e_ms":6.43,"fb_exec_ms":6.43,"fb_compile_ms":1133.85,"max_rel_diff":0.0}]},"sf10":{"summary":{"duckdb_total_ms":1386.19,"duckdb_arrow_total_ms":null,"polars_total_ms":2035.52,"ftlc_e2e_total_ms":513.54,"ftlc_exec_total_ms":513.54,"ftlc_wall_ms":520.64,"ftlc_geomean":3.127,"ftlc_exec_geomean":3.127,"ftlc_wins":22,"ftlc_exec_wins":22,"ftlc_compile_ms":22.29,"ftlc_vs_polars":4.196,"ftlc_wins_polars":22,"warpcc_e2e_total_ms":500.58,"warpcc_exec_total_ms":500.58,"warpcc_wall_ms":504.88,"warpcc_geomean":3.178,"warpcc_exec_geomean":3.178,"warpcc_wins":22,"warpcc_exec_wins":22,"warpcc_compile_ms":22.68,"warpcc_vs_polars":4.263,"warpcc_wins_polars":22,"fb_e2e_total_ms":507.06,"fb_exec_total_ms":507.06,"fb_geomean":3.293,"fb_exec_geomean":3.293,"fb_wins":22,"fb_compile_ms":972.89,"storage_v3_mb":3758.67,"storage_v2_mb":11426.98,"storage_duckdb_mb":2695.76,"storage_ratio":3.04},"queries":[{"id":"Q01","duckdb_ms":88.16,"duckdb_arrow_ms":null,"polars_ms":206.43,"ftlc_e2e_ms":9.0,"ftlc_exec_ms":9.0,"ftlc_compile_ms":16.82,"warpcc_e2e_ms":9.09,"warpcc_exec_ms":9.09,"warpcc_compile_ms":20.62,"fb_e2e_ms":7.58,"fb_exec_ms":7.58,"fb_compile_ms":648.84,"max_rel_diff":1.307e-16},{"id":"Q02","duckdb_ms":25.41,"duckdb_arrow_ms":null,"polars_ms":23.34,"ftlc_e2e_ms":11.74,"ftlc_exec_ms":11.74,"ftlc_compile_ms":45.45,"warpcc_e2e_ms":11.32,"warpcc_exec_ms":11.32,"warpcc_compile_ms":50.41,"fb_e2e_ms":12.43,"fb_exec_ms":12.43,"fb_compile_ms":1939.55,"max_rel_diff":0.0},{"id":"Q03","duckdb_ms":52.74,"duckdb_arrow_ms":null,"polars_ms":107.46,"ftlc_e2e_ms":25.73,"ftlc_exec_ms":25.73,"ftlc_compile_ms":17.75,"warpcc_e2e_ms":23.47,"warpcc_exec_ms":23.47,"warpcc_compile_ms":30.66,"fb_e2e_ms":19.58,"fb_exec_ms":19.58,"fb_compile_ms":786.34,"max_rel_diff":0.0},{"id":"Q04","duckdb_ms":52.9,"duckdb_arrow_ms":null,"polars_ms":41.28,"ftlc_e2e_ms":21.43,"ftlc_exec_ms":21.43,"ftlc_compile_ms":25.84,"warpcc_e2e_ms":23.6,"warpcc_exec_ms":23.6,"warpcc_compile_ms":17.15,"fb_e2e_ms":23.7,"fb_exec_ms":23.7,"fb_compile_ms":725.2,"max_rel_diff":0.0},{"id":"Q05","duckdb_ms":44.42,"duckdb_arrow_ms":null,"polars_ms":101.84,"ftlc_e2e_ms":16.12,"ftlc_exec_ms":16.12,"ftlc_compile_ms":19.86,"warpcc_e2e_ms":16.14,"warpcc_exec_ms":16.14,"warpcc_compile_ms":19.99,"fb_e2e_ms":15.28,"fb_exec_ms":15.28,"fb_compile_ms":905.66,"max_rel_diff":0.0},{"id":"Q06","duckdb_ms":15.82,"duckdb_arrow_ms":null,"polars_ms":26.74,"ftlc_e2e_ms":3.83,"ftlc_exec_ms":3.83,"ftlc_compile_ms":20.51,"warpcc_e2e_ms":3.87,"warpcc_exec_ms":3.87,"warpcc_compile_ms":20.59,"fb_e2e_ms":3.93,"fb_exec_ms":3.93,"fb_compile_ms":388.11,"max_rel_diff":0.0},{"id":"Q07","duckdb_ms":51.86,"duckdb_arrow_ms":null,"polars_ms":131.32,"ftlc_e2e_ms":16.96,"ftlc_exec_ms":16.96,"ftlc_compile_ms":20.6,"warpcc_e2e_ms":16.95,"warpcc_exec_ms":16.95,"warpcc_compile_ms":20.25,"fb_e2e_ms":12.4,"fb_exec_ms":12.4,"fb_compile_ms":993.53,"max_rel_diff":0.0},{"id":"Q08","duckdb_ms":53.19,"duckdb_arrow_ms":null,"polars_ms":119.6,"ftlc_e2e_ms":14.84,"ftlc_exec_ms":14.84,"ftlc_compile_ms":28.24,"warpcc_e2e_ms":15.83,"warpcc_exec_ms":15.83,"warpcc_compile_ms":30.06,"fb_e2e_ms":12.1,"fb_exec_ms":12.1,"fb_compile_ms":950.66,"max_rel_diff":0.0},{"id":"Q09","duckdb_ms":195.14,"duckdb_arrow_ms":null,"polars_ms":287.77,"ftlc_e2e_ms":80.42,"ftlc_exec_ms":80.42,"ftlc_compile_ms":35.74,"warpcc_e2e_ms":75.81,"warpcc_exec_ms":75.81,"warpcc_compile_ms":36.16,"fb_e2e_ms":67.16,"fb_exec_ms":67.16,"fb_compile_ms":1058.88,"max_rel_diff":0.0},{"id":"Q10","duckdb_ms":103.17,"duckdb_arrow_ms":null,"polars_ms":112.71,"ftlc_e2e_ms":23.99,"ftlc_exec_ms":23.99,"ftlc_compile_ms":37.58,"warpcc_e2e_ms":24.43,"warpcc_exec_ms":24.43,"warpcc_compile_ms":42.55,"fb_e2e_ms":23.71,"fb_exec_ms":23.71,"fb_compile_ms":1641.21,"max_rel_diff":0.0},{"id":"Q11","duckdb_ms":12.27,"duckdb_arrow_ms":null,"polars_ms":17.19,"ftlc_e2e_ms":2.95,"ftlc_exec_ms":2.95,"ftlc_compile_ms":28.2,"warpcc_e2e_ms":3.06,"warpcc_exec_ms":3.06,"warpcc_compile_ms":20.54,"fb_e2e_ms":2.49,"fb_exec_ms":2.49,"fb_compile_ms":821.97,"max_rel_diff":0.0},{"id":"Q12","duckdb_ms":45.5,"duckdb_arrow_ms":null,"polars_ms":60.79,"ftlc_e2e_ms":14.69,"ftlc_exec_ms":14.69,"ftlc_compile_ms":17.05,"warpcc_e2e_ms":15.14,"warpcc_exec_ms":15.14,"warpcc_compile_ms":16.72,"fb_e2e_ms":14.7,"fb_exec_ms":14.7,"fb_compile_ms":748.24,"max_rel_diff":0.0},{"id":"Q13","duckdb_ms":125.5,"duckdb_arrow_ms":null,"polars_ms":111.98,"ftlc_e2e_ms":62.88,"ftlc_exec_ms":62.88,"ftlc_compile_ms":20.34,"warpcc_e2e_ms":61.41,"warpcc_exec_ms":61.41,"warpcc_compile_ms":30.07,"fb_e2e_ms":66.06,"fb_exec_ms":66.06,"fb_compile_ms":952.26,"max_rel_diff":0.0},{"id":"Q14","duckdb_ms":40.87,"duckdb_arrow_ms":null,"polars_ms":26.97,"ftlc_e2e_ms":4.88,"ftlc_exec_ms":4.88,"ftlc_compile_ms":21.12,"warpcc_e2e_ms":6.33,"warpcc_exec_ms":6.33,"warpcc_compile_ms":20.9,"fb_e2e_ms":5.37,"fb_exec_ms":5.37,"fb_compile_ms":397.25,"max_rel_diff":2.134e-16},{"id":"Q15","duckdb_ms":25.17,"duckdb_arrow_ms":null,"polars_ms":28.22,"ftlc_e2e_ms":15.43,"ftlc_exec_ms":15.43,"ftlc_compile_ms":23.11,"warpcc_e2e_ms":10.79,"warpcc_exec_ms":10.79,"warpcc_compile_ms":36.62,"fb_e2e_ms":12.35,"fb_exec_ms":12.35,"fb_compile_ms":1247.32,"max_rel_diff":0.0},{"id":"Q16","duckdb_ms":52.01,"duckdb_arrow_ms":null,"polars_ms":40.3,"ftlc_e2e_ms":34.37,"ftlc_exec_ms":34.37,"ftlc_compile_ms":22.11,"warpcc_e2e_ms":33.44,"warpcc_exec_ms":33.44,"warpcc_compile_ms":25.2,"fb_e2e_ms":36.34,"fb_exec_ms":36.34,"fb_compile_ms":1046.19,"max_rel_diff":0.0},{"id":"Q17","duckdb_ms":37.33,"duckdb_arrow_ms":null,"polars_ms":57.94,"ftlc_e2e_ms":10.32,"ftlc_exec_ms":10.32,"ftlc_compile_ms":19.56,"warpcc_e2e_ms":10.23,"warpcc_exec_ms":10.23,"warpcc_compile_ms":21.1,"fb_e2e_ms":9.16,"fb_exec_ms":9.16,"fb_compile_ms":1049.71,"max_rel_diff":0.0},{"id":"Q18","duckdb_ms":126.55,"duckdb_arrow_ms":null,"polars_ms":173.28,"ftlc_e2e_ms":20.77,"ftlc_exec_ms":20.77,"ftlc_compile_ms":42.57,"warpcc_e2e_ms":19.78,"warpcc_exec_ms":19.78,"warpcc_compile_ms":30.23,"fb_e2e_ms":21.91,"fb_exec_ms":21.91,"fb_compile_ms":1639.15,"max_rel_diff":0.0},{"id":"Q19","duckdb_ms":56.3,"duckdb_arrow_ms":null,"polars_ms":64.58,"ftlc_e2e_ms":4.79,"ftlc_exec_ms":4.79,"ftlc_compile_ms":14.67,"warpcc_e2e_ms":4.2,"warpcc_exec_ms":4.2,"warpcc_compile_ms":21.94,"fb_e2e_ms":4.29,"fb_exec_ms":4.29,"fb_compile_ms":462.26,"max_rel_diff":0.0},{"id":"Q20","duckdb_ms":43.72,"duckdb_arrow_ms":null,"polars_ms":49.37,"ftlc_e2e_ms":28.22,"ftlc_exec_ms":28.22,"ftlc_compile_ms":43.95,"warpcc_e2e_ms":25.72,"warpcc_exec_ms":25.72,"warpcc_compile_ms":25.76,"fb_e2e_ms":24.44,"fb_exec_ms":24.44,"fb_compile_ms":1726.43,"max_rel_diff":0.0},{"id":"Q21","duckdb_ms":102.32,"duckdb_arrow_ms":null,"polars_ms":211.66,"ftlc_e2e_ms":70.34,"ftlc_exec_ms":70.34,"ftlc_compile_ms":26.78,"warpcc_e2e_ms":70.07,"warpcc_exec_ms":70.07,"warpcc_compile_ms":23.41,"fb_e2e_ms":88.53,"fb_exec_ms":88.53,"fb_compile_ms":1210.13,"max_rel_diff":0.0},{"id":"Q22","duckdb_ms":35.84,"duckdb_arrow_ms":null,"polars_ms":34.76,"ftlc_e2e_ms":19.84,"ftlc_exec_ms":19.84,"ftlc_compile_ms":22.47,"warpcc_e2e_ms":19.9,"warpcc_exec_ms":19.9,"warpcc_compile_ms":21.82,"fb_e2e_ms":23.55,"fb_exec_ms":23.55,"fb_compile_ms":1071.9,"max_rel_diff":0.0}]}}},"plugins":{"macos":{"fallback_label":"Clang -O3 (std::regex)","rows":[{"key":"regexp_matches_filter_10m","title":"REGEXP_MATCHES Filter","subtitle":"10M rows, status/code filter","warpcc_ms":8.501,"warpcc_exec_ms":8.288,"warpcc_compile_ms":20.989,"ftlc_ms":145.558,"ftlc_compile_ms":24.4,"fb_ms":1175.708,"fb_compile_ms":824.375,"duckdb_ms":30.268,"polars_ms":24.37,"vs_duckdb":3.561,"vs_polars":2.867,"vs_std":17.122},{"key":"regexp_matches_alt_latency_10m","title":"Alternation + Latency","subtitle":"10M rows, multi-branch DFA","warpcc_ms":17.269,"warpcc_exec_ms":16.966,"warpcc_compile_ms":23.059,"ftlc_ms":285.527,"ftlc_compile_ms":24.882,"fb_ms":3433.593,"fb_compile_ms":802.694,"duckdb_ms":62.138,"polars_ms":33.305,"vs_duckdb":3.598,"vs_polars":1.929,"vs_std":16.534},{"key":"regexp_replace_selective_10m","title":"Selective REGEXP_REPLACE","subtitle":"10M rows, matched token rewrite","warpcc_ms":8.17,"warpcc_exec_ms":7.851,"warpcc_compile_ms":22.728,"ftlc_ms":98.966,"ftlc_compile_ms":27.907,"fb_ms":1589.057,"fb_compile_ms":916.057,"duckdb_ms":37.368,"polars_ms":112.839,"vs_duckdb":4.574,"vs_polars":13.811,"vs_std":12.113}]},"linux":{"fallback_label":"GCC -O3 (std::regex)","rows":[{"key":"regexp_matches_filter_10m","title":"REGEXP_MATCHES Filter","subtitle":"10M rows, status/code filter","warpcc_ms":13.65,"warpcc_exec_ms":13.102,"warpcc_compile_ms":28.026,"ftlc_ms":211.16,"ftlc_compile_ms":35.07,"fb_ms":263.788,"fb_compile_ms":2278.37,"duckdb_ms":49.412,"polars_ms":36.136,"vs_duckdb":3.62,"vs_polars":2.647,"vs_std":15.47},{"key":"regexp_matches_alt_latency_10m","title":"Alternation + Latency","subtitle":"10M rows, multi-branch DFA","warpcc_ms":22.962,"warpcc_exec_ms":22.461,"warpcc_compile_ms":33.593,"ftlc_ms":385.146,"ftlc_compile_ms":26.361,"fb_ms":580.81,"fb_compile_ms":2119.31,"duckdb_ms":100.772,"polars_ms":52.98,"vs_duckdb":4.389,"vs_polars":2.307,"vs_std":16.773},{"key":"regexp_replace_selective_10m","title":"Selective REGEXP_REPLACE","subtitle":"10M rows, matched token rewrite","warpcc_ms":16.231,"warpcc_exec_ms":15.396,"warpcc_compile_ms":24.354,"ftlc_ms":151.74,"ftlc_compile_ms":38.437,"fb_ms":314.903,"fb_compile_ms":2963.6,"duckdb_ms":54.142,"polars_ms":194.23,"vs_duckdb":3.336,"vs_polars":11.967,"vs_std":9.349}]}},"neon":{"macos":{"sys_label":"Clang -O3","compile_warpcc_ms":16.25,"compile_ftlc_ms":15.48,"compile_sys_ms":371.75,"rows":[{"name":"fp32_fma_saxpy","elements":1048576,"warpcc_ms":0.1038,"ftlc_ms":0.2424,"sys_ms":0.0992,"vs_ftlc":2.34,"vs_sys":0.96},{"name":"fp64_fma_daxpy","elements":524288,"warpcc_ms":0.0962,"ftlc_ms":0.1193,"sys_ms":0.0901,"vs_ftlc":1.24,"vs_sys":0.94},{"name":"fp32_dot","elements":1048576,"warpcc_ms":0.5653,"ftlc_ms":0.6065,"sys_ms":0.5199,"vs_ftlc":1.07,"vs_sys":0.92},{"name":"i8_sdot","elements":4194304,"warpcc_ms":0.0664,"ftlc_ms":0.8502,"sys_ms":0.0919,"vs_ftlc":12.8,"vs_sys":1.38},{"name":"u8_udot","elements":4194304,"warpcc_ms":0.0723,"ftlc_ms":0.8643,"sys_ms":0.0889,"vs_ftlc":11.95,"vs_sys":1.23},{"name":"i16_q15_mac","elements":2097152,"warpcc_ms":0.0877,"ftlc_ms":0.4469,"sys_ms":0.0705,"vs_ftlc":5.1,"vs_sys":0.8},{"name":"i32_wide_mac","elements":1048576,"warpcc_ms":0.0886,"ftlc_ms":0.2258,"sys_ms":0.0722,"vs_ftlc":2.55,"vs_sys":0.81},{"name":"u8_sad","elements":4194304,"warpcc_ms":0.1209,"ftlc_ms":1.3593,"sys_ms":0.1094,"vs_ftlc":11.24,"vs_sys":0.9},{"name":"i32_arith_select","elements":1048576,"warpcc_ms":0.123,"ftlc_ms":0.5494,"sys_ms":0.1092,"vs_ftlc":4.47,"vs_sys":0.89},{"name":"u8_search","elements":4194304,"warpcc_ms":0.064,"ftlc_ms":0.967,"sys_ms":0.9614,"vs_ftlc":15.11,"vs_sys":15.02},{"name":"q12_predicate_scan","elements":4194304,"warpcc_ms":10.172,"ftlc_ms":9.4173,"sys_ms":10.0265,"vs_ftlc":0.93,"vs_sys":0.99}]},"linux":{"sys_label":"GCC -O3 -march=native","compile_warpcc_ms":17.85,"compile_ftlc_ms":22.14,"compile_sys_ms":1183.94,"rows":[{"name":"fp32_fma_saxpy","elements":1048576,"warpcc_ms":0.1571,"ftlc_ms":0.2258,"sys_ms":0.0845,"vs_ftlc":1.44,"vs_sys":0.54},{"name":"fp64_fma_daxpy","elements":524288,"warpcc_ms":0.107,"ftlc_ms":0.1322,"sys_ms":0.0854,"vs_ftlc":1.24,"vs_sys":0.8},{"name":"fp32_dot","elements":1048576,"warpcc_ms":0.5548,"ftlc_ms":0.5424,"sys_ms":0.5352,"vs_ftlc":0.98,"vs_sys":0.96},{"name":"i8_sdot","elements":4194304,"warpcc_ms":0.1195,"ftlc_ms":0.8271,"sys_ms":0.5338,"vs_ftlc":6.92,"vs_sys":4.47},{"name":"u8_udot","elements":4194304,"warpcc_ms":0.1211,"ftlc_ms":0.8599,"sys_ms":0.5347,"vs_ftlc":7.1,"vs_sys":4.42},{"name":"i16_q15_mac","elements":2097152,"warpcc_ms":0.1225,"ftlc_ms":0.4527,"sys_ms":0.2285,"vs_ftlc":3.7,"vs_sys":1.87},{"name":"i32_wide_mac","elements":1048576,"warpcc_ms":0.12,"ftlc_ms":0.2692,"sys_ms":0.2262,"vs_ftlc":2.24,"vs_sys":1.89},{"name":"u8_sad","elements":4194304,"warpcc_ms":0.1431,"ftlc_ms":1.6926,"sys_ms":0.1407,"vs_ftlc":11.83,"vs_sys":0.98},{"name":"i32_arith_select","elements":1048576,"warpcc_ms":0.175,"ftlc_ms":0.603,"sys_ms":0.1405,"vs_ftlc":3.45,"vs_sys":0.8},{"name":"u8_search","elements":4194304,"warpcc_ms":0.1122,"ftlc_ms":1.2325,"sys_ms":1.071,"vs_ftlc":10.98,"vs_sys":9.55},{"name":"q12_predicate_scan","elements":4194304,"warpcc_ms":8.0115,"ftlc_ms":7.5624,"sys_ms":7.7688,"vs_ftlc":0.94,"vs_sys":0.97}]}},"daily":{"macos":{"version":"1.5.0","timing_methodology":"symmetric_e2e_fetchall","platform":"macos_aarch64","cpu_cores":18,"jit_threshold_default":8192,"duckdb_version":"2.0.1","summary":{"num_queries":10,"eval_total_cold_ms":4.242,"compiled_total_cold_ms":1362.585,"duckdb_total_cold_ms":7.816,"eval_median_cold_ms":0.371,"compiled_median_cold_ms":136.004,"duckdb_median_cold_ms":0.704,"total_speedup_eval_vs_compiled":321.21,"total_speedup_eval_vs_duckdb":1.84},"queries":[{"id":"E01","label":"5-row filter + sort","rows_in":5,"rows_out":4,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.125,"compiled_cold_ms":133.491,"compiled_compile_ms":18.675,"duckdb_cold_ms":0.511,"speedup_eval_vs_compiled":1067.93,"speedup_eval_vs_duckdb":4.09,"max_rel_diff":0.0,"parity_ok":true},{"id":"E02","label":"5-row inline VALUES + ORDER BY","rows_in":5,"rows_out":4,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.144,"compiled_cold_ms":135.087,"compiled_compile_ms":20.762,"duckdb_cold_ms":0.34,"speedup_eval_vs_compiled":938.1,"speedup_eval_vs_duckdb":2.36,"max_rel_diff":0.0,"parity_ok":true},{"id":"E03","label":"100-row GENERATE_SERIES filter + agg","rows_in":100,"rows_out":1,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.121,"compiled_cold_ms":133.056,"compiled_compile_ms":17.949,"duckdb_cold_ms":0.328,"speedup_eval_vs_compiled":1099.64,"speedup_eval_vs_duckdb":2.71,"max_rel_diff":0.0,"parity_ok":true},{"id":"E04","label":"256-row GROUP BY + HAVING + ORDER BY","rows_in":256,"rows_out":8,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.174,"compiled_cold_ms":138.804,"compiled_compile_ms":19.082,"duckdb_cold_ms":0.748,"speedup_eval_vs_compiled":797.72,"speedup_eval_vs_duckdb":4.3,"max_rel_diff":2.753e-16,"parity_ok":true},{"id":"E05","label":"256-row DATE + INTERVAL + EXTRACT","rows_in":256,"rows_out":5,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.153,"compiled_cold_ms":131.891,"compiled_compile_ms":19.225,"duckdb_cold_ms":0.695,"speedup_eval_vs_compiled":862.03,"speedup_eval_vs_duckdb":4.54,"max_rel_diff":2.981e-16,"parity_ok":true},{"id":"E06","label":"500-row direct CSV exploratory GROUP BY","rows_in":500,"rows_out":10,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.568,"compiled_cold_ms":144.317,"compiled_compile_ms":21.24,"duckdb_cold_ms":2.105,"speedup_eval_vs_compiled":254.08,"speedup_eval_vs_duckdb":3.71,"max_rel_diff":0.0,"parity_ok":true},{"id":"E07","label":"4,096-row global agg + FILTER","rows_in":4096,"rows_out":1,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.638,"compiled_cold_ms":136.921,"compiled_compile_ms":18.479,"duckdb_cold_ms":0.713,"speedup_eval_vs_compiled":214.61,"speedup_eval_vs_duckdb":1.12,"max_rel_diff":2.497e-15,"parity_ok":true},{"id":"E08","label":"4,096-row 16-group GROUP BY + ORDER BY","rows_in":4096,"rows_out":16,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.685,"compiled_cold_ms":132.464,"compiled_compile_ms":19.567,"duckdb_cold_ms":0.775,"speedup_eval_vs_compiled":193.38,"speedup_eval_vs_duckdb":1.13,"max_rel_diff":8.599e-16,"parity_ok":true},{"id":"E09","label":"4,096-row string LIKE + CASE + LIMIT","rows_in":4096,"rows_out":20,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.71,"compiled_cold_ms":139.606,"compiled_compile_ms":21.669,"duckdb_cold_ms":0.642,"speedup_eval_vs_compiled":196.63,"speedup_eval_vs_duckdb":0.9,"max_rel_diff":0.0,"parity_ok":true},{"id":"E10","label":"4,096-row direct Parquet exploratory GROUP BY","rows_in":4096,"rows_out":4,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.924,"compiled_cold_ms":136.948,"compiled_compile_ms":21.045,"duckdb_cold_ms":0.959,"speedup_eval_vs_compiled":148.21,"speedup_eval_vs_duckdb":1.04,"max_rel_diff":4.975e-16,"parity_ok":true}],"tpch_sf1_sanity":{"Q01":{"backend":"ftlc","rows":4,"warpdb_warm_ms":2.4,"duckdb_warm_ms":8.86,"max_rel_diff":6.939e-18,"parity_ok":true},"Q03":{"backend":"ftlc","rows":10,"warpdb_warm_ms":3.61,"duckdb_warm_ms":6.84,"max_rel_diff":0.0,"parity_ok":true},"Q06":{"backend":"ftlc","rows":1,"warpdb_warm_ms":0.93,"duckdb_warm_ms":1.71,"max_rel_diff":0.0,"parity_ok":true},"Q09":{"backend":"ftlc","rows":175,"warpdb_warm_ms":5.97,"duckdb_warm_ms":15.74,"max_rel_diff":0.0,"parity_ok":true},"Q18":{"backend":"ftlc","rows":57,"warpdb_warm_ms":4.79,"duckdb_warm_ms":11.04,"max_rel_diff":0.0,"parity_ok":true}}},"linux":{"version":"1.5.0","timing_methodology":"symmetric_e2e_fetchall","platform":"linux_aarch64","cpu_cores":20,"jit_threshold_default":8192,"duckdb_version":"2.0.1","summary":{"num_queries":10,"eval_total_cold_ms":4.413,"compiled_total_cold_ms":199.401,"duckdb_total_cold_ms":15.433,"eval_median_cold_ms":0.237,"compiled_median_cold_ms":17.727,"duckdb_median_cold_ms":1.188,"total_speedup_eval_vs_compiled":45.18,"total_speedup_eval_vs_duckdb":3.5},"queries":[{"id":"E01","label":"5-row filter + sort","rows_in":5,"rows_out":4,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.092,"compiled_cold_ms":16.736,"compiled_compile_ms":15.384,"duckdb_cold_ms":0.92,"speedup_eval_vs_compiled":181.91,"speedup_eval_vs_duckdb":10.0,"max_rel_diff":0.0,"parity_ok":true},{"id":"E02","label":"5-row inline VALUES + ORDER BY","rows_in":5,"rows_out":4,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.131,"compiled_cold_ms":18.719,"compiled_compile_ms":17.292,"duckdb_cold_ms":0.735,"speedup_eval_vs_compiled":142.89,"speedup_eval_vs_duckdb":5.61,"max_rel_diff":0.0,"parity_ok":true},{"id":"E03","label":"100-row GENERATE_SERIES filter + agg","rows_in":100,"rows_out":1,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.158,"compiled_cold_ms":14.495,"compiled_compile_ms":13.268,"duckdb_cold_ms":0.679,"speedup_eval_vs_compiled":91.74,"speedup_eval_vs_duckdb":4.3,"max_rel_diff":0.0,"parity_ok":true},{"id":"E04","label":"256-row GROUP BY + HAVING + ORDER BY","rows_in":256,"rows_out":8,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.143,"compiled_cold_ms":16.119,"compiled_compile_ms":14.809,"duckdb_cold_ms":1.341,"speedup_eval_vs_compiled":112.72,"speedup_eval_vs_duckdb":9.38,"max_rel_diff":2.753e-16,"parity_ok":true},{"id":"E05","label":"256-row DATE + INTERVAL + EXTRACT","rows_in":256,"rows_out":5,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.156,"compiled_cold_ms":16.633,"compiled_compile_ms":15.408,"duckdb_cold_ms":1.226,"speedup_eval_vs_compiled":106.62,"speedup_eval_vs_duckdb":7.86,"max_rel_diff":2.981e-16,"parity_ok":true},{"id":"E06","label":"500-row direct CSV exploratory GROUP BY","rows_in":500,"rows_out":10,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.317,"compiled_cold_ms":29.013,"compiled_compile_ms":27.57,"duckdb_cold_ms":4.922,"speedup_eval_vs_compiled":91.52,"speedup_eval_vs_duckdb":15.53,"max_rel_diff":0.0,"parity_ok":true},{"id":"E07","label":"4,096-row global agg + FILTER","rows_in":4096,"rows_out":1,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.836,"compiled_cold_ms":21.586,"compiled_compile_ms":20.478,"duckdb_cold_ms":1.15,"speedup_eval_vs_compiled":25.82,"speedup_eval_vs_duckdb":1.38,"max_rel_diff":2.497e-15,"parity_ok":true},{"id":"E08","label":"4,096-row 16-group GROUP BY + ORDER BY","rows_in":4096,"rows_out":16,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.945,"compiled_cold_ms":16.641,"compiled_compile_ms":15.123,"duckdb_cold_ms":1.763,"speedup_eval_vs_compiled":17.61,"speedup_eval_vs_duckdb":1.87,"max_rel_diff":8.599e-16,"parity_ok":true},{"id":"E09","label":"4,096-row string LIKE + CASE + LIMIT","rows_in":4096,"rows_out":20,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":1.0,"compiled_cold_ms":20.317,"compiled_compile_ms":18.841,"duckdb_cold_ms":1.045,"speedup_eval_vs_compiled":20.32,"speedup_eval_vs_duckdb":1.04,"max_rel_diff":0.0,"parity_ok":true},{"id":"E10","label":"4,096-row direct Parquet exploratory GROUP BY","rows_in":4096,"rows_out":4,"eval_backend":"eval","compiled_backend":"ftlc","eval_cold_ms":0.635,"compiled_cold_ms":29.142,"compiled_compile_ms":27.288,"duckdb_cold_ms":1.652,"speedup_eval_vs_compiled":45.89,"speedup_eval_vs_duckdb":2.6,"max_rel_diff":4.975e-16,"parity_ok":true}],"tpch_sf1_sanity":{"Q01":{"backend":"ftlc","rows":4,"warpdb_warm_ms":2.65,"duckdb_warm_ms":13.4,"max_rel_diff":6.939e-18,"parity_ok":true},"Q03":{"backend":"ftlc","rows":10,"warpdb_warm_ms":4.29,"duckdb_warm_ms":14.35,"max_rel_diff":0.0,"parity_ok":true},"Q06":{"backend":"ftlc","rows":1,"warpdb_warm_ms":0.88,"duckdb_warm_ms":3.03,"max_rel_diff":0.0,"parity_ok":true},"Q09":{"backend":"ftlc","rows":175,"warpdb_warm_ms":9.5,"duckdb_warm_ms":26.96,"max_rel_diff":0.0,"parity_ok":true},"Q18":{"backend":"ftlc","rows":57,"warpdb_warm_ms":7.11,"duckdb_warm_ms":18.95,"max_rel_diff":0.0,"parity_ok":true}}}},"progression":{"macos":[{"ver":"v1.0.0","note":"Baseline FTLC 0.4.24 (exec_ms)","ftlc_ms":538.34,"warpcc_ms":null,"fb_ms":438.93,"duckdb_ms":900.06,"geomean":1.827},{"ver":"v1.1.0","note":"7 codegen upgrades + warpcc a64-perf","ftlc_ms":451.99,"warpcc_ms":429.32,"fb_ms":365.66,"duckdb_ms":806.24,"geomean":2.018},{"ver":"v1.1.0 Fix D","note":"warpcc NEON + ccmp + DefLocal","ftlc_ms":424.35,"warpcc_ms":399.17,"fb_ms":361.62,"duckdb_ms":814.46,"geomean":2.189},{"ver":"v1.2.0","note":"Plugins + regfreq/FMA + SmallDistinct","ftlc_ms":386.86,"warpcc_ms":390.89,"fb_ms":316.91,"duckdb_ms":807.67,"geomean":2.199},{"ver":"v1.3.0","note":"Nested v5 + Lakehouse + ADBC (exec_ms)","ftlc_ms":352.06,"warpcc_ms":333.84,"fb_ms":299.3,"duckdb_ms":759.84,"geomean":2.36},{"ver":"v1.5.0","note":"Full-LOC audit + symmetric e2e (22/22)","ftlc_ms":442.42,"warpcc_ms":421.49,"fb_ms":368.17,"duckdb_ms":829.12,"geomean":2.053}],"linux":[{"ver":"v1.0.0","note":"Baseline FTLC 0.4.24 (idle exec_ms)","ftlc_ms":615.1,"warpcc_ms":null,"fb_ms":637.78,"duckdb_ms":1372.6,"geomean":2.486},{"ver":"v1.1.0 Fix D","note":"7 codegen upgrades + warpcc NEON (idle)","ftlc_ms":537.57,"warpcc_ms":528.75,"fb_ms":544.09,"duckdb_ms":1377.68,"geomean":3.005},{"ver":"v1.2.0","note":"Plugins + regfreq/FMA (idle)","ftlc_ms":502.19,"warpcc_ms":496.0,"fb_ms":497.53,"duckdb_ms":1389.61,"geomean":3.252},{"ver":"v1.3.0","note":"Nested v5 + Lakehouse + ADBC (idle)","ftlc_ms":513.54,"warpcc_ms":500.58,"fb_ms":507.06,"duckdb_ms":1386.19,"geomean":3.178}]},"ecosystem":{"udaf":{"macos":{"version":"1.5.0","timing_methodology":"symmetric_e2e_fetchall_single_pass_cte","platform":"Darwin","machine":"arm64","cpu_count":18,"duckdb_version":"2.0.1","rows":20000000,"groups":64,"backend":"ftlc","max_abs_diff":4.832e-13,"warpdb_compile_ms":18.35,"warpdb_cold_e2e_ms":186.25,"warpdb_cold_total_ms":180.47,"warpdb_warm_e2e_ms":5.05,"warpdb_warm_exec_ms":4.79,"warpdb_rows_per_sec_e2e":3957522054,"warpdb_rows_per_sec_exec":4173622704,"duckdb_sql_ms":9.26,"speedup_e2e_vs_duckdb_sql":1.83,"speedup_exec_vs_duckdb_sql":1.93,"udf_gate_blocked":true,"duckdb_pyarrow_udf_ms":1093.79,"speedup_e2e_vs_pyarrow_udf":216.4,"speedup_cold_vs_pyarrow_udf":5.9,"duckdb_python_scalar_udf_ms":1316.42,"speedup_e2e_vs_python_scalar_udf":260.5,"speedup_cold_vs_python_scalar_udf":7.1},"linux":{"version":"1.5.0","timing_methodology":"symmetric_e2e_fetchall_single_pass_cte","platform":"Linux","machine":"aarch64","cpu_count":20,"duckdb_version":"2.0.1","rows":20000000,"groups":64,"backend":"ftlc","max_abs_diff":7.958e-13,"warpdb_compile_ms":15.35,"warpdb_cold_e2e_ms":26.63,"warpdb_cold_total_ms":24.32,"warpdb_warm_e2e_ms":6.7,"warpdb_warm_exec_ms":6.35,"warpdb_rows_per_sec_e2e":2987160811,"warpdb_rows_per_sec_exec":3147891070,"duckdb_sql_ms":11.76,"speedup_e2e_vs_duckdb_sql":1.76,"speedup_exec_vs_duckdb_sql":1.85,"udf_gate_blocked":true,"duckdb_pyarrow_udf_ms":1590.83,"speedup_e2e_vs_pyarrow_udf":237.6,"speedup_cold_vs_pyarrow_udf":59.7,"duckdb_python_scalar_udf_ms":2808.46,"speedup_e2e_vs_python_scalar_udf":419.5,"speedup_cold_vs_python_scalar_udf":105.4}},"asof":{"macos":{"trade_rows":10000000,"quote_rows":10000000,"warpdb_ftlc":{"parse_plan_codegen_ms":0.069,"compile_ms":36.71,"cold_exec_ms":71.5,"cold_wall_exec_ms":246.26,"cold_total_ms":282.97,"cold_total_inproc_ms":108.21,"warm_oneshot_exec_ms":69.2,"warm_oneshot_wall_ms":77.5,"warm_exec_ms":63.06,"warm_wall_exec_ms":65.54,"binary_kb":147.2,"max_rel_diff":0.0},"warpdb_clang":{"parse_plan_codegen_ms":0.056,"compile_ms":760.88,"cold_exec_ms":53.08,"cold_wall_exec_ms":193.93,"cold_total_ms":954.81,"cold_total_inproc_ms":813.96,"warm_oneshot_exec_ms":49.63,"warm_oneshot_wall_ms":60.86,"warm_exec_ms":41.42,"warm_wall_exec_ms":41.93,"binary_kb":56.7,"max_rel_diff":0.0},"duckdb_ms":211.77,"polars_ms":304.24},"linux":{"trade_rows":10000000,"quote_rows":10000000,"warpdb_ftlc":{"parse_plan_codegen_ms":0.093,"compile_ms":26.55,"cold_exec_ms":52.26,"cold_wall_exec_ms":53.44,"cold_total_ms":79.98,"cold_total_inproc_ms":78.8,"warm_oneshot_exec_ms":55.38,"warm_oneshot_wall_ms":56.59,"warm_exec_ms":58.1,"warm_wall_exec_ms":58.54,"binary_kb":93.8,"max_rel_diff":0.0},"warpdb_gcc":{"parse_plan_codegen_ms":0.071,"compile_ms":794.03,"cold_exec_ms":120.55,"cold_wall_exec_ms":139.44,"cold_total_ms":933.47,"cold_total_inproc_ms":914.58,"warm_oneshot_exec_ms":116.87,"warm_oneshot_wall_ms":140.98,"warm_exec_ms":110.35,"warm_wall_exec_ms":132.49,"binary_kb":75.7,"max_rel_diff":0.0},"duckdb_ms":230.49,"polars_ms":358.59}},"shm":{"macos":{"rows":10000000,"table_disk_bytes":0,"register_shm_ms":80.16,"warpdb_ftlc_exec_ms":1.12,"warpdb_ftlc_wall_ms":1.51,"duckdb_warm_ms":8.61,"speedup_exec_vs_duckdb":7.66,"speedup_wall_vs_duckdb":5.7,"replacement_scan_parity":true},"linux":{"rows":10000000,"table_disk_bytes":0,"register_shm_ms":675.51,"warpdb_ftlc_exec_ms":2.59,"warpdb_ftlc_wall_ms":2.88,"duckdb_warm_ms":16.61,"speedup_exec_vs_duckdb":6.41,"speedup_wall_vs_duckdb":5.77,"replacement_scan_parity":true}},"ndjson":{"macos":{"rows":100000,"file_mb":6.27,"warpdb_ms":25.48,"duckdb_ms":31.38,"throughput_mb_s":246.2,"parity_pass":true},"linux":{"rows":100000,"file_mb":6.27,"warpdb_ms":36.96,"duckdb_ms":53.35,"throughput_mb_s":169.7,"parity_pass":true}},"s3":{"macos":{"num_rows":524288,"num_row_groups":64,"file_bytes":23181704,"footer_count_star":{"bytes_transferred":52599,"transfer_ratio_pct":0.227,"http_requests":3,"compile_ms":0.0,"wall_ms":4.357,"parity_ok":true},"http_selective_range":{"bytes_transferred":131676,"transfer_ratio_pct":0.568,"http_requests":5,"wall_ms":163.671,"lru_cached_wall_ms":0.274,"lru_cached_http_requests":0,"lru_cached_bytes":0,"parity_ok":true},"s3_sigv4_selective_range":{"bytes_transferred":131676,"transfer_ratio_pct":0.568,"http_requests":5,"sigv4_verified_requests":5,"wall_ms":6.52,"parity_ok":true},"standalone_cli_s3_sigv4":{"transfer_ratio_pct":0.227,"sigv4_verified_requests":4,"parity_ok":true}},"linux":{"num_rows":524288,"num_row_groups":64,"file_bytes":23181704,"footer_count_star":{"bytes_transferred":52599,"transfer_ratio_pct":0.227,"http_requests":3,"compile_ms":0.0,"wall_ms":85.165,"parity_ok":true},"http_selective_range":{"bytes_transferred":131676,"transfer_ratio_pct":0.568,"http_requests":5,"wall_ms":139.206,"lru_cached_wall_ms":0.262,"lru_cached_http_requests":0,"lru_cached_bytes":0,"parity_ok":true},"s3_sigv4_selective_range":{"bytes_transferred":131676,"transfer_ratio_pct":0.568,"http_requests":5,"sigv4_verified_requests":5,"wall_ms":128.757,"parity_ok":true},"standalone_cli_s3_sigv4":{"transfer_ratio_pct":0.227,"sigv4_verified_requests":4,"parity_ok":true}}},"pgwire":{"macos":{"table_rows":1000000,"protocol_errors":0,"simple_query_50x":{"p50_ms":0.998,"p95_ms":33.229,"qps":1002.4},"extended_param_100x":{"p50_ms":0.705,"p95_ms":0.84,"qps":1418.5},"psql_verified":true},"linux":{"table_rows":1000000,"protocol_errors":0,"simple_query_50x":{"p50_ms":0.777,"p95_ms":0.921,"qps":1287.2},"extended_param_100x":{"p50_ms":0.738,"p95_ms":0.829,"qps":1355.1},"psql_verified":null}},"shm_ipc":{"macos":{"shm_slab_ipc":{"shm_wall_ms":0.609,"shm_exec_ms":0.47,"shm_ipc_overhead_ms":0.139,"oneshot_disk_wall_ms":4.437,"wall_speedup_vs_oneshot_x":7.28,"disk_fallback_files":0},"radix_topk_100k_groups":{"warpdb_wall_ms":3.058,"warpdb_exec_ms":2.157,"duckdb_wall_ms":6.205,"speedup_vs_duckdb_x":2.03}},"linux":{"shm_slab_ipc":{"shm_wall_ms":0.686,"shm_exec_ms":0.472,"shm_ipc_overhead_ms":0.214,"oneshot_disk_wall_ms":1.886,"wall_speedup_vs_oneshot_x":2.75,"disk_fallback_files":0},"radix_topk_100k_groups":{"warpdb_wall_ms":4.148,"warpdb_exec_ms":3.034,"duckdb_wall_ms":10.799,"speedup_vs_duckdb_x":2.6}}}}}</script>
 <script>
 (() => {
   const DATA = JSON.parse(document.getElementById("bench-data").textContent);
+  const A = DATA.audit;
 
   const COL = {
     gold: "#f2c238",
@@ -639,17 +357,60 @@
     red: "#e5484d",
     slate: "#747e90",
     slateDim: "#525b6b",
+    green: "#34d399",
   };
 
   const fmt = (n, d = 2) => Number(n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
   const fmtInt = (n) => Math.round(Number(n)).toLocaleString("en-US");
 
+  // Header, Badges, Legend, Capabilities, Footer (100% JSON-driven)
+  document.getElementById("brand-sub").textContent =
+    `Native C++23 Compiled Analytical SQL Engine · v${DATA.version} Benchmarks (${A.architectures} Architectures, Symmetric E2E)`;
+
+  document.getElementById("badges").innerHTML = [
+    `<strong>${A.license}</strong> WarpDB (source-available) &middot; <strong>${A.warpcc_license}</strong> <a href="https://github.com/CharlesScottBradley/warpcc" style="color:inherit;">warpcc</a>`,
+    `<strong>${A.architectures} Archs</strong> Apple Silicon / ARM64 Linux / x86_64 AVX2`,
+    `<strong>${A.pytest_macos}</strong> macOS / <strong>${A.pytest_linux_a64}</strong> Linux pytest (${A.test_modules} modules)`,
+    `<strong>${fmtInt(A.fuzz_queries)}/${fmtInt(A.fuzz_queries)}</strong> diff fuzz`,
+    `<strong>${A.tpch_diff_opt_checks}/${A.tpch_diff_opt_checks}</strong> TPC-H --diff-opt`,
+    `<strong>${A.udf_vectors_blocked}/${A.udf_vectors_blocked}</strong> [[warpdb::udf]] blocked`,
+    `<strong>${A.sanitizer_checks}/${A.sanitizer_checks}</strong> ASan/UBSan/LSan (${A.sanitizer_findings} findings)`,
+    `<strong>$${fmt(A.cloud_spend_usd)}</strong> cloud spend`,
+  ].map(b => `<span class="badge">${b}</span>`).join("");
+
+  document.getElementById("legend").innerHTML = [
+    [COL.gold, "WarpDB (warpcc)"],
+    [COL.teal, `WarpDB (FTLC ${A.stock_ftlc_version})`],
+    [COL.blue, "WarpDB (Clang / GCC -O3)"],
+    [COL.red, `Polars ${DATA.polars_version}`],
+    [COL.slate, `DuckDB ${DATA.duckdb_version} (warm in-memory) / baseline`],
+  ].map(([c, l]) => `<div class="legend-item"><span class="swatch" style="background:${c}"></span>${l}</div>`).join("");
+
+  document.getElementById("overview-sub").textContent =
+    `Longer bar equals higher throughput / faster execution. Primary v${DATA.version} timings measure symmetric end-to-end .fetchall() latency for both WarpDB and DuckDB ${DATA.duckdb_version}, with in-worker exec_ms reported alongside.`;
+
+  document.getElementById("tpch-subtitle").textContent =
+    `All 22 queries single-binary fused (0 temp disk directories), verified <= 2.2e-16 max relative diff against DuckDB ${DATA.duckdb_version}. Toggle between symmetric end-to-end .fetchall() and in-worker exec_ms.`;
+
+  document.getElementById("cap-title").textContent = `v${DATA.version} Platform Capabilities & Audit Verification`;
+  document.getElementById("cap-sub").textContent =
+    `Zero-dependency C++23 core with two-tier execution, nested types, lakehouse readers, ADBC/Flight, Rust/Node bindings, and full-LOC audit hardening verified with ${A.sanitizer_findings} findings across ${A.sanitizer_checks}/${A.sanitizer_checks} ASan, UBSan, and LSan checks.`;
+
+  document.getElementById("prog-title").textContent = `SF10 Progression (v1.0.0 to v${DATA.version})`;
+
+  document.getElementById("plug-note").innerHTML =
+    `<strong>Compile-Time Capability Gate (udf_policy=checked):</strong> Every user C++23 UDF and UDAF is pre-validated by a lexer-aware sandbox check and audited across its transitive AST call graph in <code>warpcc</code> before code generation. <strong>${A.udf_vectors_blocked} / ${A.udf_vectors_blocked}</strong> adversarial attack vectors are rejected at compile time alongside full WarpDB SQL/UDAF security tests.`;
+
+  document.getElementById("footer-meta").innerHTML =
+    `WarpDB v${DATA.version} (${A.license}, source-available) &middot; <a href="https://github.com/CharlesScottBradley/warpcc" style="color:inherit;">warpcc</a> (${A.warpcc_license} fork of FTLC ${A.warpcc_upstream_ftlc}) &middot; Milestone audits in <code>docs/milestones/</code> &middot; Copyright 2026 Charles Scott Bradley`;
+
   // 1. KPI Strip
-  const lin10 = DATA.tpch.linux.scales.sf10.summary;
   const mac10 = DATA.tpch.macos.scales.sf10.summary;
+  const lin10 = DATA.tpch.linux.scales.sf10.summary;
+  const lin10Idle = DATA.tpch_idle_lin_v1_3.scales.sf10.summary;
   const x64_1 = DATA.tpch.x64.scales.sf1.summary;
-  const rxLin = DATA.plugins.linux.rows[0];
   const rxMac = DATA.plugins.macos.rows[0];
+  const rxLin = DATA.plugins.linux.rows[0];
   const udafMac = DATA.ecosystem.udaf.macos;
   const udafLin = DATA.ecosystem.udaf.linux;
   const s3Mac = DATA.ecosystem.s3.macos;
@@ -658,34 +419,34 @@
 
   const kpis = [
     {
-      label: "TPC-H SF10 Linux (22/22)",
-      val: `${fmt(lin10.warpcc_geomean)}x`,
+      label: `TPC-H SF10 macOS Idle (${mac10.warpcc_wins}/22)`,
+      val: `${fmt(mac10.warpcc_geomean)}x`,
       color: COL.gold,
-      sub: `${fmtInt(lin10.warpcc_total_ms)} ms vs ${fmtInt(lin10.duckdb_total_ms)} ms DuckDB · ${fmt(lin10.warpcc_vs_polars)}x Polars (22/22) · beats GCC`,
+      sub: `${fmtInt(mac10.warpcc_e2e_total_ms)} ms e2e (${fmtInt(mac10.warpcc_exec_total_ms)} exec) vs ${fmtInt(mac10.duckdb_total_ms)} ms DuckDB · ${fmt(mac10.warpcc_vs_polars)}x Polars (${mac10.warpcc_wins_polars}/22)`,
     },
     {
-      label: "TPC-H SF10 macOS (Idle)",
-      val: `${fmt(mac10.warpcc_geomean)}x`,
+      label: `TPC-H SF10 Linux (${lin10.warpcc_wins}/22)`,
+      val: `${fmt(lin10.warpcc_geomean)}x`,
       color: COL.teal,
-      sub: `${fmtInt(mac10.warpcc_total_ms)} ms warpcc · ${fmtInt(mac10.fb_total_ms)} ms Clang (22/22) · ${fmt(mac10.warpcc_vs_polars)}x Polars`,
+      sub: `warpcc e2e · FTLC ${fmt(lin10.ftlc_geomean)}x (${lin10.ftlc_wins}/22) · ${fmt(lin10.warpcc_vs_polars)}x Polars · beats GCC total`,
     },
     {
       label: "TPC-H SF1 x86_64 AVX2",
       val: `${fmt(x64_1.ftlc_geomean)}x`,
       color: COL.blue,
-      sub: `${fmtInt(x64_1.ftlc_total_ms)} vs ${fmtInt(x64_1.duckdb_total_ms)} ms DuckDB · ${fmt(x64_1.ftlc_vs_polars)}x Polars (22/22)`,
+      sub: `${fmtInt(x64_1.ftlc_exec_total_ms)} vs ${fmtInt(x64_1.duckdb_total_ms)} ms DuckDB · ${fmt(x64_1.ftlc_vs_polars)}x Polars (${x64_1.ftlc_wins_polars}/22)`,
     },
     {
       label: "Median Query Compile",
-      val: `${fmt(lin10.fb_compile_ms / lin10.warpcc_compile_ms, 1)}x`,
+      val: `${fmt(mac10.fb_compile_ms / mac10.warpcc_compile_ms, 1)}x`,
       color: COL.gold,
-      sub: `${fmt(lin10.warpcc_compile_ms, 1)} vs ${fmtInt(lin10.fb_compile_ms)} ms GCC · ${fmt(mac10.fb_compile_ms / mac10.warpcc_compile_ms, 1)}x vs Clang · ${fmt(x64_1.fb_compile_ms / x64_1.ftlc_compile_ms, 1)}x x64`,
+      sub: `${fmt(mac10.warpcc_compile_ms, 1)} vs ${fmtInt(mac10.fb_compile_ms)} ms Clang · ${fmt(lin10.fb_compile_ms / lin10.warpcc_compile_ms, 1)}x vs GCC · ${fmt(x64_1.fb_compile_ms / x64_1.ftlc_compile_ms, 1)}x x64`,
     },
     {
       label: "20M Inline C++23 UDAF",
-      val: `${fmtInt(udafMac.speedup_vs_duckdb_python_udf_x)}x`,
+      val: `${fmtInt(udafMac.speedup_e2e_vs_python_scalar_udf)}x`,
       color: COL.teal,
-      sub: `vs DuckDB Python UDF · ${fmt(udafMac.speedup_vs_duckdb_native_sql_x)}x SQL · ${fmtInt(s3Ratio)}x less S3 I/O`,
+      sub: `vs 1-pass DuckDB Python (${fmtInt(udafLin.speedup_e2e_vs_python_scalar_udf)}x Linux) · ${fmt(udafMac.speedup_e2e_vs_duckdb_sql)}x SQL · ${fmtInt(s3Ratio)}x less S3 I/O`,
     },
   ];
 
@@ -697,6 +458,22 @@
     </div>
   `).join("");
 
+  // Methodology 3-column grid (100% JSON-driven)
+  document.getElementById("methodology-grid").innerHTML = `
+    <div class="s-box">
+      <div style="font-weight:700; color:var(--text-primary); margin-bottom:6px;">Symmetric End-to-End Timing (v${DATA.version})</div>
+      <div>DuckDB ${DATA.duckdb_version} tables live in RAM (<code>:memory:</code>) and Polars ${DATA.polars_version} DataFrames live in RAM before timing. All v${DATA.version} headline benchmarks time full <code>.fetchall()</code> materialization symmetrically for both WarpDB and DuckDB, alongside in-worker <code>exec_ms</code> and <code>.to_arrow_table()</code>. WarpDB scans compressed <code>.warpdb</code> v3 mmap tables (${fmt(mac10.storage_v3_mb / 1024, 2)} GiB at SF10, ${fmt(mac10.storage_ratio, 2)}x vs. uncompressed v2). Every query matches DuckDB to &le; 2.2e-16 relative numeric difference.</div>
+    </div>
+    <div class="s-box">
+      <div style="font-weight:700; color:var(--text-primary); margin-bottom:6px;">Idle macOS vs. Shared-Host ARM64 Linux</div>
+      <div>On idle Apple Silicon macOS (${DATA.tpch.macos.cpu_count}c), <code>warpcc</code> completes SF10 in ${fmt(mac10.warpcc_e2e_total_ms)} ms e2e (${fmt(mac10.warpcc_exec_total_ms)} ms exec), sweeping ${mac10.warpcc_wins}/22 over DuckDB (${fmt(mac10.duckdb_total_ms)} ms) and ${mac10.warpcc_wins_polars}/22 over Polars (${fmt(mac10.polars_total_ms)} ms) at ${fmt(mac10.fb_compile_ms / mac10.warpcc_compile_ms, 1)}x faster compile than Clang (${fmt(mac10.fb_e2e_total_ms)} ms e2e). On ARM64 Linux (${DATA.tpch.linux.cpu_count}c), v${DATA.version} ran alongside a unified-memory GPU job (shared by all engines; <code>warpcc</code> swept ${lin10.warpcc_wins}/22 at ${fmt(lin10.warpcc_geomean)}x e2e); locked idle v1.3.0 Linux exec sits at ${fmt(lin10Idle.warpcc_exec_total_ms)} ms vs. ${fmt(lin10Idle.duckdb_total_ms)} ms DuckDB (${fmt(lin10Idle.warpcc_geomean)}x).</div>
+    </div>
+    <div class="s-box">
+      <div style="font-weight:700; color:var(--text-primary); margin-bottom:6px;">Fair Single-Pass UDAF &amp; Native x86_64 AVX2</div>
+      <div>The 20M-row UDAF benchmark evaluates DuckDB's native SQL, PyArrow UDF, and Python scalar UDF through a fair single-pass CTE (computing <code>EXP(-2 * decay)</code> once per row) over all 20M rows with zero extrapolation (${fmt(udafMac.warpdb_warm_e2e_ms)} ms WarpDB e2e vs. ${fmt(udafMac.duckdb_sql_ms)} ms SQL, ${fmt(udafMac.duckdb_pyarrow_udf_ms)} ms PyArrow, ${fmt(udafMac.duckdb_python_scalar_udf_ms)} ms Python on macOS). Locked <code>results/v1_3_tpch_linux_x64.json</code> ran natively on a ${DATA.tpch.x64.cpu_count}-vCPU x86_64 AVX2 CI runner (${fmt(x64_1.ftlc_exec_total_ms)} ms SF1, ${fmt(x64_1.ftlc_geomean)}x vs. DuckDB ${x64_1.ftlc_wins}/22).</div>
+    </div>
+  `;
+
   // 2. Two-column Bauhaus Overview
   function renderBarStack(bars, thick = false) {
     const cls = thick ? "bar-stack thick" : `bar-stack n${bars.length}`;
@@ -706,17 +483,14 @@
     }).join("")}</div>`;
   }
 
-  const q01m = DATA.tpch.macos.scales.sf10.queries[0];
-  const q01l = DATA.tpch.linux.scales.sf10.queries[0];
   const q19m = DATA.tpch.macos.scales.sf10.queries[18];
   const q19l = DATA.tpch.linux.scales.sf10.queries[18];
-  const q01Best = Math.min(q01m.warpcc_ms, q01m.ftlc_ms, q01m.fb_ms);
-  const q19Best = Math.min(q19m.warpcc_ms, q19m.ftlc_ms, q19m.fb_ms);
-  const linMax = Math.max(lin10.warpcc_geomean, lin10.ftlc_geomean, lin10.fb_geomean, 1.0);
+  const q19Best = Math.min(q19m.warpcc_e2e_ms, q19m.ftlc_e2e_ms, q19m.fb_e2e_ms);
   const macMax = Math.max(mac10.warpcc_geomean, mac10.ftlc_geomean, mac10.fb_geomean, 1.0);
-  const asofM = DATA.ecosystem.asof.macos;
-  const asofL = DATA.ecosystem.asof.linux;
-  const asofBest = Math.min(asofM.warpdb_ftlc.warm_exec_ms, asofM.warpdb_clang.warm_exec_ms);
+  const linMax = Math.max(lin10.warpcc_geomean, lin10.ftlc_geomean, lin10.fb_geomean, 1.0);
+  const x64Max = Math.max(x64_1.ftlc_geomean, x64_1.fb_geomean, 1.0);
+  const dailyL = DATA.daily.linux.summary;
+  const dailyM = DATA.daily.macos.summary;
   const shmL = DATA.ecosystem.shm.linux;
   const shmM = DATA.ecosystem.shm.macos;
 
@@ -725,31 +499,17 @@
       name: "Query Compile",
       sub: "TPC-H 22q median",
       bars: [
-        { color: COL.gold, ratio: Math.min(lin10.warpcc_compile_ms, lin10.ftlc_compile_ms) / lin10.warpcc_compile_ms },
-        { color: COL.teal, ratio: Math.min(lin10.warpcc_compile_ms, lin10.ftlc_compile_ms) / lin10.ftlc_compile_ms },
-        { color: COL.blue, ratio: Math.min(lin10.warpcc_compile_ms, lin10.ftlc_compile_ms) / lin10.fb_compile_ms },
+        { color: COL.gold, ratio: Math.min(mac10.warpcc_compile_ms, mac10.ftlc_compile_ms) / mac10.warpcc_compile_ms },
+        { color: COL.teal, ratio: Math.min(mac10.warpcc_compile_ms, mac10.ftlc_compile_ms) / mac10.ftlc_compile_ms },
+        { color: COL.blue, ratio: Math.min(mac10.warpcc_compile_ms, mac10.ftlc_compile_ms) / mac10.fb_compile_ms },
       ],
-      num: `${fmt(lin10.fb_compile_ms / lin10.warpcc_compile_ms, 1)}x`,
-      rest: "faster compile than GCC -O3",
-      det: `${fmt(lin10.warpcc_compile_ms, 1)} vs ${fmtInt(lin10.fb_compile_ms)} ms Linux · ${fmt(mac10.fb_compile_ms / mac10.warpcc_compile_ms, 1)}x vs Clang (${fmt(mac10.warpcc_compile_ms, 1)} ms)`,
-    },
-    {
-      name: "TPC-H SF10 Linux",
-      sub: "60M rows · ARM64 20c",
-      bars: [
-        { color: COL.gold, ratio: lin10.warpcc_geomean / linMax },
-        { color: COL.teal, ratio: lin10.ftlc_geomean / linMax },
-        { color: COL.blue, ratio: lin10.fb_geomean / linMax },
-        { color: COL.slate, ratio: 1.0 / linMax },
-        { color: COL.red, ratio: (lin10.duckdb_total_ms / lin10.polars_total_ms) / linMax },
-      ],
-      num: `${fmt(lin10.warpcc_geomean)}x`,
-      rest: "warpcc geomean (22/22 sweep)",
-      det: `${fmtInt(lin10.warpcc_total_ms)} vs ${fmtInt(lin10.duckdb_total_ms)} ms · ${fmt(lin10.warpcc_vs_polars)}x Polars (22/22) · beats GCC`,
+      num: `${fmt(mac10.fb_compile_ms / mac10.warpcc_compile_ms, 1)}x`,
+      rest: "faster compile than Clang -O3",
+      det: `${fmt(mac10.warpcc_compile_ms, 1)} vs ${fmtInt(mac10.fb_compile_ms)} ms macOS · ${fmt(lin10.fb_compile_ms / lin10.warpcc_compile_ms, 1)}x vs GCC (${fmt(lin10.warpcc_compile_ms, 1)} ms Linux)`,
     },
     {
       name: "TPC-H SF10 macOS",
-      sub: "60M rows · M5 Max 18c",
+      sub: `60M rows · M5 Max ${DATA.tpch.macos.cpu_count}c idle`,
       bars: [
         { color: COL.gold, ratio: mac10.warpcc_geomean / macMax },
         { color: COL.teal, ratio: mac10.ftlc_geomean / macMax },
@@ -758,35 +518,49 @@
         { color: COL.red, ratio: (mac10.duckdb_total_ms / mac10.polars_total_ms) / macMax },
       ],
       num: `${fmt(mac10.warpcc_geomean)}x`,
-      rest: `warpcc vs DuckDB (${fmt(mac10.warpcc_vs_polars)}x Polars)`,
-      det: `${fmtInt(mac10.warpcc_total_ms)} vs ${fmtInt(mac10.duckdb_total_ms)} ms · Clang ${fmtInt(mac10.fb_total_ms)} ms (22/22) · FTLC ${fmt(mac10.ftlc_geomean)}x`,
+      rest: `warpcc e2e (${mac10.warpcc_wins}/22 sweep)`,
+      det: `${fmtInt(mac10.warpcc_e2e_total_ms)} vs ${fmtInt(mac10.duckdb_total_ms)} ms · ${fmt(mac10.warpcc_vs_polars)}x Polars (${mac10.warpcc_wins_polars}/22) · Clang ${fmtInt(mac10.fb_e2e_total_ms)} ms`,
+    },
+    {
+      name: "TPC-H SF10 Linux",
+      sub: `60M rows · ARM64 ${DATA.tpch.linux.cpu_count}c e2e`,
+      bars: [
+        { color: COL.gold, ratio: lin10.warpcc_geomean / linMax },
+        { color: COL.teal, ratio: lin10.ftlc_geomean / linMax },
+        { color: COL.blue, ratio: lin10.fb_geomean / linMax },
+        { color: COL.slate, ratio: 1.0 / linMax },
+        { color: COL.red, ratio: (lin10.duckdb_total_ms / lin10.polars_total_ms) / linMax },
+      ],
+      num: `${fmt(lin10.warpcc_geomean)}x`,
+      rest: `warpcc e2e (${lin10.warpcc_wins}/22 sweep)`,
+      det: `FTLC ${fmt(lin10.ftlc_geomean)}x (${lin10.ftlc_wins}/22) · ${fmt(lin10.warpcc_vs_polars)}x Polars · beats GCC total`,
     },
     {
       name: "TPC-H SF1 x86_64",
-      sub: "6M rows · AVX2 2c CI",
+      sub: `6M rows · AVX2 ${DATA.tpch.x64.cpu_count}c CI`,
       bars: [
-        { color: COL.teal, ratio: x64_1.ftlc_geomean / Math.max(x64_1.ftlc_geomean, x64_1.fb_geomean, 1.0) },
-        { color: COL.blue, ratio: x64_1.fb_geomean / Math.max(x64_1.ftlc_geomean, x64_1.fb_geomean, 1.0) },
-        { color: COL.slate, ratio: 1.0 / Math.max(x64_1.ftlc_geomean, x64_1.fb_geomean, 1.0) },
-        { color: COL.red, ratio: (x64_1.duckdb_total_ms / x64_1.polars_total_ms) / Math.max(x64_1.ftlc_geomean, x64_1.fb_geomean, 1.0) },
+        { color: COL.teal, ratio: x64_1.ftlc_geomean / x64Max },
+        { color: COL.blue, ratio: x64_1.fb_geomean / x64Max },
+        { color: COL.slate, ratio: 1.0 / x64Max },
+        { color: COL.red, ratio: (x64_1.duckdb_total_ms / x64_1.polars_total_ms) / x64Max },
       ],
       num: `${fmt(x64_1.ftlc_geomean)}x`,
       rest: `FTLC vs DuckDB (${fmt(x64_1.ftlc_vs_polars)}x Polars)`,
-      det: `${fmtInt(x64_1.ftlc_total_ms)} vs ${fmtInt(x64_1.duckdb_total_ms)} ms · GCC ${fmt(x64_1.fb_geomean)}x · ${fmt(x64_1.fb_compile_ms / x64_1.ftlc_compile_ms, 1)}x faster compile`,
+      det: `${fmtInt(x64_1.ftlc_exec_total_ms)} vs ${fmtInt(x64_1.duckdb_total_ms)} ms · GCC ${fmt(x64_1.fb_geomean)}x · ${fmt(x64_1.fb_compile_ms / x64_1.ftlc_compile_ms, 1)}x faster compile`,
     },
     {
       name: "TPC-H Q19 SF10",
       sub: "60M rows · SWAR-8 join",
       bars: [
-        { color: COL.gold, ratio: q19Best / q19m.warpcc_ms },
-        { color: COL.teal, ratio: q19Best / q19m.ftlc_ms },
-        { color: COL.blue, ratio: q19Best / q19m.fb_ms },
+        { color: COL.gold, ratio: q19Best / q19m.warpcc_e2e_ms },
+        { color: COL.teal, ratio: q19Best / q19m.ftlc_e2e_ms },
+        { color: COL.blue, ratio: q19Best / q19m.fb_e2e_ms },
         { color: COL.slate, ratio: q19Best / q19m.duckdb_ms },
         { color: COL.red, ratio: q19Best / q19m.polars_ms },
       ],
-      num: `${fmt(q19m.duckdb_ms / q19m.warpcc_ms, 1)}x`,
-      rest: `vs DuckDB (${fmt(q19m.polars_ms / q19m.warpcc_ms, 1)}x vs Polars)`,
-      det: `${fmt(q19m.warpcc_ms)} / ${fmt(q19m.ftlc_ms)} ms vs ${fmt(q19m.duckdb_ms, 1)} ms DuckDB · ${fmt(q19l.duckdb_ms / q19l.warpcc_ms, 1)}x Linux`,
+      num: `${fmt(q19m.duckdb_ms / q19m.warpcc_e2e_ms, 1)}x`,
+      rest: `e2e vs DuckDB (${fmt(q19m.polars_ms / q19m.warpcc_e2e_ms, 1)}x Polars)`,
+      det: `${fmt(q19m.warpcc_e2e_ms)} / ${fmt(q19m.ftlc_e2e_ms)} ms vs ${fmt(q19m.duckdb_ms, 1)} ms DuckDB · ${fmt(q19l.duckdb_ms / q19l.warpcc_e2e_ms, 1)}x Linux`,
     },
   ];
 
@@ -801,56 +575,55 @@
         { color: COL.teal, ratio: rxMac.warpcc_ms / rxMac.ftlc_ms },
       ],
       num: `${fmt(rxLin.vs_duckdb)}x`,
-      rest: `vs DuckDB Linux (${fmt(rxMac.vs_duckdb)}x macOS)`,
+      rest: `e2e vs DuckDB Linux (${fmt(rxMac.vs_duckdb)}x macOS)`,
       det: `${fmt(rxMac.warpcc_ms)} ms macOS · ${fmt(rxLin.warpcc_ms, 1)} ms Linux · ${fmt(rxMac.vs_std, 1)}x std::regex`,
     },
     {
       name: "Inline C++23 UDAF",
-      sub: "20M rows · wavg(x, w)",
+      sub: "20M rows · 1-pass CTE",
       bars: [
         { color: COL.teal, ratio: 1.0 },
-        { color: COL.slate, ratio: udafMac.warpdb_wall_ms / udafMac.duckdb_native_sql_ms },
-        { color: COL.slateDim, ratio: udafMac.warpdb_wall_ms / udafMac.duckdb_python_udf_ms },
+        { color: COL.slate, ratio: udafMac.warpdb_warm_e2e_ms / udafMac.duckdb_sql_ms },
+        { color: COL.slateDim, ratio: udafMac.warpdb_warm_e2e_ms / udafMac.duckdb_python_scalar_udf_ms },
       ],
-      num: `${fmtInt(udafMac.speedup_vs_duckdb_python_udf_x)}x`,
-      rest: "vs DuckDB Python UDF",
-      det: `${fmt(udafMac.speedup_vs_duckdb_native_sql_x)}x vs DuckDB SQL · ${fmt(udafMac.warpdb_rows_per_sec / 1e9)}B rows/s · ${fmtInt(udafLin.speedup_vs_duckdb_python_udf_x)}x Linux`,
+      num: `${fmtInt(udafMac.speedup_e2e_vs_python_scalar_udf)}x`,
+      rest: `vs DuckDB Python (${fmtInt(udafLin.speedup_e2e_vs_python_scalar_udf)}x Linux)`,
+      det: `${fmt(udafMac.speedup_e2e_vs_duckdb_sql)}x SQL · ${fmtInt(udafMac.speedup_e2e_vs_pyarrow_udf)}x PyArrow · ${fmt(udafMac.warpdb_rows_per_sec_e2e / 1e9)}B rows/s e2e`,
     },
     {
-      name: "ASOF Join",
-      sub: "10M x 10M time-series",
+      name: "Tiered Cold Eval",
+      sub: "10 small queries · 0 compiles",
       bars: [
-        { color: COL.teal, ratio: asofBest / asofM.warpdb_ftlc.warm_exec_ms },
-        { color: COL.blue, ratio: asofBest / asofM.warpdb_clang.warm_exec_ms },
-        { color: COL.slate, ratio: asofBest / asofM.duckdb_ms },
-        { color: COL.red, ratio: asofBest / asofM.polars_ms },
+        { color: COL.gold, ratio: 1.0 },
+        { color: COL.slate, ratio: dailyL.eval_total_cold_ms / dailyL.duckdb_total_cold_ms },
+        { color: COL.teal, ratio: dailyL.eval_total_cold_ms / dailyL.compiled_total_cold_ms },
       ],
-      num: `${fmt(asofM.duckdb_ms / asofM.warpdb_clang.warm_exec_ms)}x`,
-      rest: "faster than DuckDB (Clang)",
-      det: `${fmt(asofM.duckdb_ms / asofM.warpdb_ftlc.warm_exec_ms)}x FTLC · ${fmt(asofM.polars_ms / asofM.warpdb_clang.warm_exec_ms)}x vs Polars · ${fmt(asofL.duckdb_ms / asofL.warpdb_ftlc.warm_exec_ms)}x Linux`,
+      num: `${fmt(dailyL.total_speedup_eval_vs_duckdb)}x`,
+      rest: `cold vs DuckDB Linux (${fmt(dailyM.total_speedup_eval_vs_duckdb)}x macOS)`,
+      det: `${fmt(dailyL.eval_total_cold_ms)} vs ${fmt(dailyL.duckdb_total_cold_ms)} ms Linux · ${fmt(dailyM.eval_total_cold_ms)} vs ${fmt(dailyM.duckdb_total_cold_ms)} ms macOS`,
     },
     {
       name: "Zero-Disk SHM",
-      sub: "10M Arrow rows · 0 B disk",
+      sub: `10M Arrow rows · ${shmL.table_disk_bytes} B disk`,
       bars: [
         { color: COL.teal, ratio: 1.0 },
         { color: COL.slate, ratio: shmL.warpdb_ftlc_wall_ms / shmL.duckdb_warm_ms },
       ],
       thick: true,
       num: `${fmt(shmL.speedup_wall_vs_duckdb)}x`,
-      rest: "faster wall than DuckDB",
-      det: `${fmt(shmL.warpdb_ftlc_wall_ms)} vs ${fmt(shmL.duckdb_warm_ms)} ms Linux (${fmt(shmL.speedup_exec_vs_duckdb)}x exec) · ${fmt(shmM.speedup_wall_vs_duckdb)}x macOS`,
+      rest: "faster e2e than DuckDB",
+      det: `${fmt(shmL.warpdb_ftlc_wall_ms)} vs ${fmt(shmL.duckdb_warm_ms)} ms Linux · ${fmt(shmM.warpdb_ftlc_wall_ms)} vs ${fmt(shmM.duckdb_warm_ms)} ms macOS (${fmt(shmM.speedup_wall_vs_duckdb)}x)`,
     },
     {
       name: "Remote S3 Parquet",
-      sub: "23.2 MB · SigV4 Range",
+      sub: `${fmt(s3Mac.file_bytes / 1e6, 1)} MB · SigV4 Range`,
       bars: [
         { color: COL.teal, ratio: 1.0 },
         { color: COL.slate, ratio: s3Mac.s3_sigv4_selective_range.bytes_transferred / s3Mac.file_bytes },
       ],
       thick: true,
       num: `${fmtInt(s3Ratio)}x`,
-      rest: "less S3 transfer (0.57%)",
+      rest: `less S3 transfer (${fmt((100 * s3Mac.s3_sigv4_selective_range.bytes_transferred) / s3Mac.file_bytes)}%)`,
       det: `${fmtInt(s3Mac.s3_sigv4_selective_range.bytes_transferred / 1e3)} KB vs ${fmt(s3Mac.file_bytes / 1e6, 1)} MB · ${fmtInt(s3CntRatio)}x footer COUNT(*) · LRU 0 B`,
     },
   ];
@@ -865,17 +638,17 @@
     `).join("")}</div>`;
   }
   document.getElementById("overview-cols").innerHTML =
-    renderOvCol("TPC-H (22 Queries) · 3 Architectures · Compile", leftRows) +
-    renderOvCol("Plugins · Zero-FFI C++23 · ASOF · SHM · S3 I/O", rightRows);
+    renderOvCol("TPC-H (22 Queries) · Symmetric E2E · Compile", leftRows) +
+    renderOvCol("Plugins · Zero-FFI C++23 · Tiered · SHM · S3", rightRows);
 
   // 3. Interactive TPC-H Explorer
-  const state = { tpchPlat: "linux", tpchScale: "sf10", tpchMetric: "throughput", sortKey: "id", sortDir: 1, plugPlat: "linux", progPlat: "linux", neonPlat: "macos" };
+  const state = { tpchPlat: "macos", tpchScale: "sf10", tpchTiming: "e2e", tpchMetric: "throughput", sortKey: "id", sortDir: 1, plugPlat: "macos", progPlat: "macos", neonPlat: "macos", dailyPlat: "macos" };
 
   function bindSeg(id, key, onChange) {
     const el = document.getElementById(id);
     el.addEventListener("click", (e) => {
       const btn = e.target.closest("button");
-      if (!btn) return;
+      if (!btn || btn.disabled) return;
       el.querySelectorAll("button").forEach(b => b.classList.remove("active"));
       btn.classList.add("active");
       state[key] = btn.dataset.val;
@@ -890,63 +663,79 @@
     const sf1Btn = document.querySelector('#tpch-scale-seg button[data-val="sf1"]');
     if (!platObj.scales.sf10) {
       state.tpchScale = "sf1";
-      sf10Btn.disabled = true;
-      sf10Btn.style.opacity = "0.35";
-      sf10Btn.classList.remove("active");
+      sf10Btn.disabled = true; sf10Btn.style.opacity = "0.35"; sf10Btn.classList.remove("active");
       sf1Btn.classList.add("active");
     } else {
-      sf10Btn.disabled = false;
-      sf10Btn.style.opacity = "1";
+      sf10Btn.disabled = false; sf10Btn.style.opacity = "1";
     }
+    const e2eBtn = document.querySelector('#tpch-timing-seg button[data-val="e2e"]');
+    const execBtn = document.querySelector('#tpch-timing-seg button[data-val="exec"]');
+    if (!platObj.has_e2e) {
+      state.tpchTiming = "exec";
+      e2eBtn.disabled = true; e2eBtn.style.opacity = "0.35"; e2eBtn.classList.remove("active");
+      execBtn.classList.add("active");
+    } else {
+      e2eBtn.disabled = false; e2eBtn.style.opacity = "1";
+    }
+
+    const useE2e = state.tpchTiming === "e2e" && platObj.has_e2e;
+    const modeTag = useE2e ? "e2e" : "exec";
     const fbLabel = platObj.fallback_label;
     const sc = platObj.scales[state.tpchScale];
     const s = sc.summary;
-    const pTotal = hasWc ? s.warpcc_total_ms : s.ftlc_total_ms;
+
+    const wcTotal = useE2e ? s.warpcc_e2e_total_ms : s.warpcc_exec_total_ms;
+    const ftTotal = useE2e ? s.ftlc_e2e_total_ms : s.ftlc_exec_total_ms;
+    const fbTotal = useE2e ? s.fb_e2e_total_ms : s.fb_exec_total_ms;
+    const wcGeo = useE2e ? s.warpcc_geomean : s.warpcc_exec_geomean;
+    const ftGeo = useE2e ? s.ftlc_geomean : s.ftlc_exec_geomean;
+    const fbGeo = useE2e ? s.fb_geomean : s.fb_exec_geomean;
+    const wcWins = useE2e ? s.warpcc_wins : s.warpcc_exec_wins;
+    const ftWins = useE2e ? s.ftlc_wins : s.ftlc_exec_wins;
     const pComp = hasWc ? s.warpcc_compile_ms : s.ftlc_compile_ms;
     const pName = hasWc ? "warpcc" : "FTLC";
 
     const sumCards = [];
     if (hasWc) {
-      sumCards.push({ l: "WarpDB (warpcc) Total", v: `${fmt(s.warpcc_total_ms)} ms`, d: `${fmt(s.warpcc_geomean)}x vs DuckDB (${s.warpcc_wins}/22) · ${fmt(s.warpcc_vs_polars)}x Polars (${s.warpcc_wins_polars}/22)`, c: COL.gold });
+      sumCards.push({ l: `WarpDB (warpcc) ${modeTag}`, v: `${fmt(wcTotal)} ms`, d: `${fmt(wcGeo)}x vs DuckDB (${wcWins}/22) · ${fmt(s.warpcc_vs_polars)}x Polars (${s.warpcc_wins_polars}/22)`, c: COL.gold });
     }
     sumCards.push(
-      { l: "WarpDB (FTLC 0.4.24)", v: `${fmt(s.ftlc_total_ms)} ms`, d: `${fmt(s.ftlc_geomean)}x vs DuckDB (${s.ftlc_wins}/22) · ${fmt(s.ftlc_vs_polars)}x Polars (${s.ftlc_wins_polars}/22)`, c: COL.teal },
-      { l: `WarpDB (${fbLabel})`, v: `${fmt(s.fb_total_ms)} ms`, d: `${fmt(s.fb_geomean)}x vs DuckDB (${s.fb_wins}/22) · ${fmt(s.fb_compile_ms, 0)} ms compile`, c: "#7cb3ff" },
-      { l: "DuckDB 2.0.1 / Polars", v: `${fmt(s.duckdb_total_ms)} ms`, d: `Polars 2.2.0: ${fmt(s.polars_total_ms)} ms (warm in-memory)`, c: "var(--text-primary)" },
-      { l: "Compile Speedup", v: `${fmt(s.fb_compile_ms / pComp, 1)}x`, d: `${pName} ${fmt(pComp, 1)} ms vs ${fbLabel} ${fmt(s.fb_compile_ms, 0)} ms${s.storage_ratio ? ` · v3 ${fmt(s.storage_ratio, 2)}x comp` : ""}`, c: COL.green }
+      { l: `WarpDB (FTLC ${A.stock_ftlc_version}) ${modeTag}`, v: `${fmt(ftTotal)} ms`, d: `${fmt(ftGeo)}x vs DuckDB (${ftWins}/22) · ${fmt(s.ftlc_vs_polars)}x Polars (${s.ftlc_wins_polars}/22)`, c: COL.teal },
+      { l: `WarpDB (${fbLabel}) ${modeTag}`, v: `${fmt(fbTotal)} ms`, d: `${fmt(fbGeo)}x vs DuckDB (${s.fb_wins}/22) · ${fmt(s.fb_compile_ms, 0)} ms compile`, c: "#7cb3ff" },
+      { l: `DuckDB ${DATA.duckdb_version} / Polars`, v: `${fmt(s.duckdb_total_ms)} ms`, d: `Polars ${DATA.polars_version}: ${fmt(s.polars_total_ms)} ms${s.duckdb_arrow_total_ms ? ` · Arrow ${fmt(s.duckdb_arrow_total_ms)} ms` : ""}`, c: "var(--text-primary)" },
+      { l: "Compile Speedup", v: `${fmt(s.fb_compile_ms / pComp, 1)}x`, d: `${pName} ${fmt(pComp, 1)} ms vs ${fbLabel} ${fmt(s.fb_compile_ms, 0)} ms${s.storage_ratio ? ` · v3 ${fmt(s.storage_ratio, 2)}x` : ""}`, c: COL.green }
     );
     document.getElementById("tpch-summary").innerHTML = sumCards.map(x => `<div class="s-box"><div class="sl">${x.l}</div><div class="sv" style="color:${x.c}">${x.v}</div><div class="sd">${x.d}</div></div>`).join("");
 
-    // Grouped bar chart per query
     const qs = sc.queries;
-    const pMs = (q) => (hasWc ? q.warpcc_ms : q.ftlc_ms);
+    const wcVal = (q) => (useE2e ? q.warpcc_e2e_ms : q.warpcc_exec_ms);
+    const ftVal = (q) => (useE2e ? q.ftlc_e2e_ms : q.ftlc_exec_ms);
+    const fbVal = (q) => (useE2e ? q.fb_e2e_ms : q.fb_exec_ms);
+    const pMs = (q) => (hasWc ? wcVal(q) : ftVal(q));
     const pCMs = (q) => (hasWc ? q.warpcc_compile_ms : q.ftlc_compile_ms);
-    const maxSpeedup = Math.max(...qs.map(q => Math.max(q.duckdb_ms / pMs(q), q.duckdb_ms / q.fb_ms, 1)));
+    const maxSpeedup = Math.max(...qs.map(q => Math.max(q.duckdb_ms / pMs(q), q.duckdb_ms / fbVal(q), 1)));
 
     document.getElementById("tpch-chart").innerHTML = qs.map(q => {
       let bars = [];
       let statHtml = "";
       if (state.tpchMetric === "throughput") {
-        const vals = [q.ftlc_ms, q.fb_ms, q.duckdb_ms, q.polars_ms];
-        if (hasWc) vals.push(q.warpcc_ms);
+        const vals = [ftVal(q), fbVal(q), q.duckdb_ms, q.polars_ms];
+        if (hasWc) vals.push(wcVal(q));
         const best = Math.min(...vals);
-        if (hasWc) bars.push({ color: COL.gold, ratio: best / q.warpcc_ms });
+        if (hasWc) bars.push({ color: COL.gold, ratio: best / wcVal(q) });
         bars.push(
-          { color: COL.teal, ratio: best / q.ftlc_ms },
-          { color: COL.blue, ratio: best / q.fb_ms },
+          { color: COL.teal, ratio: best / ftVal(q) },
+          { color: COL.blue, ratio: best / fbVal(q) },
           { color: COL.slate, ratio: best / q.duckdb_ms },
           { color: COL.red, ratio: best / q.polars_ms },
         );
-        const sp = q.duckdb_ms / pMs(q);
-        statHtml = `<span class="win">${fmt(pMs(q))} ms</span><br>${fmt(sp)}x Duck`;
+        statHtml = `<span class="win">${fmt(pMs(q))} ms</span><br>${fmt(q.duckdb_ms / pMs(q))}x Duck`;
       } else if (state.tpchMetric === "speedup") {
         const spP = q.duckdb_ms / pMs(q);
-        const spF = q.duckdb_ms / q.ftlc_ms;
-        const spB = q.duckdb_ms / q.fb_ms;
         if (hasWc) bars.push({ color: COL.gold, ratio: spP / maxSpeedup });
         bars.push(
-          { color: COL.teal, ratio: spF / maxSpeedup },
-          { color: COL.blue, ratio: spB / maxSpeedup },
+          { color: COL.teal, ratio: (q.duckdb_ms / ftVal(q)) / maxSpeedup },
+          { color: COL.blue, ratio: (q.duckdb_ms / fbVal(q)) / maxSpeedup },
           { color: COL.slate, ratio: 1.0 / maxSpeedup },
         );
         statHtml = `<span class="win">${fmt(spP)}x</span><br>Polars ${fmt(q.polars_ms / pMs(q))}x`;
@@ -962,27 +751,28 @@
       return `<div class="q-bar-row"><div class="q-id">${q.id}</div>${renderBarStack(bars)}<div class="q-stat">${statHtml}</div></div>`;
     }).join("");
 
-    // Sortable table
-    if (!hasWc && (state.sortKey === "warpcc_ms" || state.sortKey === "warpcc_compile_ms")) {
-      state.sortKey = "id";
-      state.sortDir = 1;
+    if (!hasWc && (state.sortKey === "warpcc" || state.sortKey === "warpcc_compile_ms")) {
+      state.sortKey = "id"; state.sortDir = 1;
     }
+    const valForSort = (q, k) => {
+      if (k === "warpcc") return wcVal(q);
+      if (k === "ftlc") return ftVal(q);
+      if (k === "fb") return fbVal(q);
+      if (k === "vs_duck") return q.duckdb_ms / pMs(q);
+      if (k === "vs_pol") return q.polars_ms / pMs(q);
+      if (k === "vs_fb") return fbVal(q) / pMs(q);
+      return q[k];
+    };
     const sorted = [...qs].sort((a, b) => {
-      const k = state.sortKey;
-      let va, vb;
-      if (k === "id") { va = a.id; vb = b.id; return state.sortDir * va.localeCompare(vb); }
-      if (k === "vs_duck") { va = a.duckdb_ms / pMs(a); vb = b.duckdb_ms / pMs(b); }
-      else if (k === "vs_pol") { va = a.polars_ms / pMs(a); vb = b.polars_ms / pMs(b); }
-      else if (k === "vs_fb") { va = a.fb_ms / pMs(a); vb = b.fb_ms / pMs(b); }
-      else { va = a[k]; vb = b[k]; }
-      return state.sortDir * (va - vb);
+      if (state.sortKey === "id") return state.sortDir * a.id.localeCompare(b.id);
+      return state.sortDir * (valForSort(a, state.sortKey) - valForSort(b, state.sortKey));
     });
 
     const cols = [{ k: "id", l: "Query" }];
-    if (hasWc) cols.push({ k: "warpcc_ms", l: "warpcc (ms)" });
+    if (hasWc) cols.push({ k: "warpcc", l: `warpcc (${modeTag})` });
     cols.push(
-      { k: "ftlc_ms", l: "FTLC (ms)" },
-      { k: "fb_ms", l: `${fbLabel} (ms)` },
+      { k: "ftlc", l: `FTLC (${modeTag})` },
+      { k: "fb", l: `${fbLabel} (${modeTag})` },
       { k: "duckdb_ms", l: "DuckDB (ms)" },
       { k: "polars_ms", l: "Polars (ms)" },
       { k: hasWc ? "warpcc_compile_ms" : "ftlc_compile_ms", l: `${pName} Comp` },
@@ -1000,12 +790,12 @@
       const pm = pMs(q);
       const vsDuck = q.duckdb_ms / pm;
       const vsPol = q.polars_ms / pm;
-      const vsFb = q.fb_ms / pm;
+      const vsFb = fbVal(q) / pm;
       return `<tr>
         <td>${q.id}</td>
-        ${hasWc ? `<td class="hl-gold">${fmt(q.warpcc_ms)}</td>` : ""}
-        <td class="hl-teal">${fmt(q.ftlc_ms)}</td>
-        <td class="hl-blue">${fmt(q.fb_ms)}</td>
+        ${hasWc ? `<td class="hl-gold">${fmt(wcVal(q))}</td>` : ""}
+        <td class="hl-teal">${fmt(ftVal(q))}</td>
+        <td class="hl-blue">${fmt(fbVal(q))}</td>
         <td>${fmt(q.duckdb_ms)}</td>
         <td>${fmt(q.polars_ms)}</td>
         <td>${fmt(pCMs(q), 1)} ms</td>
@@ -1027,14 +817,13 @@
     });
 
     const noteEl = document.getElementById("tpch-note");
+    const hostNote = platObj.host_note ? ` (${platObj.host_note}).` : ".";
     if (state.tpchPlat === "x64") {
-      noteEl.innerHTML = `<strong>Native x86_64 Linux AVX2 (2c GitHub Runner) Highlight:</strong> Stock <code>FTLC 0.4.24</code> runs all 22 SF1 queries in <strong>${fmt(s.ftlc_total_ms)} ms</strong> warm (<strong>${fmt(s.ftlc_geomean)}x</strong> geomean vs. DuckDB 21/22, <strong>${fmt(s.ftlc_vs_polars)}x</strong> vs. Polars 22/22 sweep) while compiling <strong>${fmt(s.fb_compile_ms / s.ftlc_compile_ms, 1)}x faster</strong> than <code>GCC -O3</code> (${fmt(s.ftlc_compile_ms, 1)} vs. ${fmt(s.fb_compile_ms, 0)} ms).`;
-    } else if (state.tpchPlat === "macos" && state.tpchScale === "sf10") {
-      noteEl.innerHTML = `<strong>Idle Apple Silicon M5 Max SF10 Highlight:</strong> <code>WarpDB (warpcc)</code> sets a new idle record at <strong>${fmt(s.warpcc_total_ms)} ms</strong> warm (${fmt(s.warpcc_geomean)}x vs. DuckDB 21/22, ${fmt(s.warpcc_vs_polars)}x vs. Polars 22/22 sweep, ${fmt(s.fb_compile_ms / s.warpcc_compile_ms, 1)}x faster compile than Clang), while <code>Clang -O3</code> breaks 300 ms at <strong>${fmt(s.fb_total_ms)} ms</strong> (22/22 sweep).`;
-    } else if (state.tpchPlat === "linux" && state.tpchScale === "sf10") {
-      noteEl.innerHTML = `<strong>Idle ARM64 Linux SF10 Highlight:</strong> <code>WarpDB (warpcc)</code> completes all 22 SF10 queries in <strong>${fmt(s.warpcc_total_ms)} ms</strong> warm (${fmt(s.warpcc_wall_ms)} ms wall), sweeping <strong>22 / 22</strong> over DuckDB (${fmt(s.warpcc_geomean)}x geomean) and <strong>22 / 22</strong> over Polars (${fmt(s.warpcc_vs_polars)}x geomean), beating <code>GCC -O3</code> total time (${fmt(s.fb_total_ms)} ms) while compiling <strong>${fmt(s.fb_compile_ms / s.warpcc_compile_ms, 1)}x faster</strong> (${fmt(s.warpcc_compile_ms, 1)} vs. ${fmt(s.fb_compile_ms, 1)} ms).`;
+      noteEl.innerHTML = `<strong>Native x86_64 Linux AVX2 (${platObj.cpu_count}c CI, locked v1.3.0 exec):</strong> Stock <code>FTLC ${A.stock_ftlc_version}</code> runs all 22 SF1 queries in <strong>${fmt(s.ftlc_exec_total_ms)} ms</strong> (<strong>${fmt(s.ftlc_geomean)}x</strong> geomean vs. DuckDB ${s.ftlc_wins}/22, <strong>${fmt(s.ftlc_vs_polars)}x</strong> vs. Polars ${s.ftlc_wins_polars}/22) while compiling <strong>${fmt(s.fb_compile_ms / s.ftlc_compile_ms, 1)}x faster</strong> than <code>GCC -O3</code>.`;
+    } else if (state.tpchPlat === "macos") {
+      noteEl.innerHTML = `<strong>Apple Silicon macOS (${platObj.cpu_count}c, ${state.tpchScale.toUpperCase()}):</strong> <code>WarpDB (warpcc)</code> finishes in <strong>${fmt(s.warpcc_e2e_total_ms)} ms</strong> symmetric e2e (<strong>${fmt(s.warpcc_exec_total_ms)} ms</strong> kernel exec, <strong>${fmt(s.warpcc_geomean)}x</strong> vs. DuckDB ${s.warpcc_wins}/22, <strong>${fmt(s.warpcc_vs_polars)}x</strong> vs. Polars ${s.warpcc_wins_polars}/22, <strong>${fmt(s.fb_compile_ms / s.warpcc_compile_ms, 1)}x</strong> faster compile than Clang)${hostNote}`;
     } else {
-      noteEl.innerHTML = `<strong>SF1 Summary (${state.tpchPlat === "linux" ? "ARM64 Linux 20c" : "Apple Silicon macOS 18c"}):</strong> All 22 queries compile to single fused binaries in ${fmt(pComp, 1)} ms median (${fmt(s.fb_compile_ms / pComp, 1)}x faster than ${fbLabel}) with ${fmt(s.storage_v3_mb, 1)} MB compressed v3 footprint (${fmt(s.storage_ratio, 2)}x vs. uncompressed v2).`;
+      noteEl.innerHTML = `<strong>ARM64 Linux (${platObj.cpu_count}c, ${state.tpchScale.toUpperCase()}):</strong> <code>WarpDB (warpcc)</code> finishes in <strong>${fmt(s.warpcc_e2e_total_ms)} ms</strong> symmetric e2e (<strong>${fmt(s.warpcc_exec_total_ms)} ms</strong> kernel exec, <strong>${fmt(s.warpcc_geomean)}x</strong> vs. DuckDB ${s.warpcc_wins}/22) and <code>FTLC</code> finishes in <strong>${fmt(s.ftlc_e2e_total_ms)} ms</strong> (${fmt(s.ftlc_geomean)}x, ${s.ftlc_wins}/22)${hostNote}`;
     }
   }
 
@@ -1042,16 +831,8 @@
   function renderPlugins() {
     const p = DATA.plugins[state.plugPlat];
     const head = `<thead><tr>
-      <th>Workload (10M Rows)</th>
-      <th>warpcc re DFA</th>
-      <th>warpcc Comp</th>
-      <th>DuckDB (RE2)</th>
-      <th>Polars</th>
-      <th>FTLC (std::regex)</th>
-      <th>${p.fallback_label}</th>
-      <th>vs DuckDB</th>
-      <th>vs Polars</th>
-      <th>vs std::regex</th>
+      <th>Workload (10M Rows)</th><th>warpcc re DFA (e2e)</th><th>warpcc Comp</th><th>DuckDB (RE2)</th><th>Polars</th>
+      <th>FTLC (std::regex)</th><th>${p.fallback_label}</th><th>vs DuckDB</th><th>vs Polars</th><th>vs std::regex</th>
     </tr></thead>`;
     const body = `<tbody>${p.rows.map(r => `<tr>
       <td>${r.title}<div style="font-size:11px;color:var(--text-muted);font-weight:400">${r.subtitle}</div></td>
@@ -1097,19 +878,14 @@
     const drop = first.ftlc_ms - bestLast;
     const pct = (drop / first.ftlc_ms) * 100;
     document.getElementById("prog-note").innerHTML =
-      `<strong>Shorter bar = lower total latency (ms).</strong> From <code>v1.0.0</code> to <code>v1.3.0</code>, SF10 total warm time dropped by <strong>${fmt(drop, 1)} ms (-${fmt(pct, 1)}%)</strong> on ${state.progPlat === "linux" ? "ARM64 Linux" : "Apple Silicon macOS"} (and ${fbName} dropped from ${fmt(first.fb_ms, 1)} ms to ${fmt(last.fb_ms, 1)} ms) with 0% regression after adding nested types, lakehouse readers, and ADBC.`;
+      `<strong>Shorter bar = lower total latency (ms).</strong> From <code>${first.ver}</code> to <code>${last.ver}</code> on idle ${state.progPlat === "linux" ? "ARM64 Linux" : "Apple Silicon macOS"}, SF10 total latency dropped by <strong>${fmt(drop, 1)} ms (-${fmt(pct, 1)}%)</strong> (with v${DATA.version} adding full symmetric <code>.fetchall()</code> timing on macOS).`;
   }
 
   // 6. NEON Table
   function renderNeon() {
     const n = DATA.neon[state.neonPlat];
     const head = `<thead><tr>
-      <th>Kernel</th>
-      <th>warpcc</th>
-      <th>FTLC</th>
-      <th>${n.sys_label.split(" ")[0]}</th>
-      <th>vs FTLC</th>
-      <th>vs ${n.sys_label.split(" ")[0]}</th>
+      <th>Kernel</th><th>warpcc</th><th>FTLC</th><th>${n.sys_label.split(" ")[0]}</th><th>vs FTLC</th><th>vs ${n.sys_label.split(" ")[0]}</th>
     </tr></thead>`;
     const body = `<tbody>${n.rows.map(r => `<tr>
       <td>${r.name}</td>
@@ -1121,18 +897,18 @@
     </tr>`).join("")}</tbody>`;
     document.getElementById("neon-table").innerHTML = head + body;
     document.getElementById("neon-note").innerHTML =
-      `<strong>Compile Speed:</strong> <code>warpcc</code> compiles the full 11-kernel suite in <strong>${fmt(n.compile_warpcc_ms)} ms</strong> vs. <code>${n.sys_label}</code> <strong>${fmt(n.compile_sys_ms)} ms</strong> (<strong>${fmt(n.compile_sys_ms / n.compile_warpcc_ms, 1)}x faster compile</strong>).`;
+      `<strong>Compile Speed:</strong> <code>warpcc</code> compiles the 11-kernel suite in <strong>${fmt(n.compile_warpcc_ms)} ms</strong> vs. <code>${n.sys_label}</code> <strong>${fmt(n.compile_sys_ms)} ms</strong> (<strong>${fmt(n.compile_sys_ms / n.compile_warpcc_ms, 1)}x faster compile</strong>).`;
   }
 
-  // 7. Ecosystem Table
+  // 7. Ecosystem Table (100% JSON-driven, verified complete)
   const eco = DATA.ecosystem;
   const ecoRows = [
     [
-      "Inline C++23 UDAF wavg(x, w)",
-      "20M rows, 64 groups",
-      `${fmt(eco.udaf.macos.warpdb_exec_ms)} ms warm (${fmt(eco.udaf.macos.warpdb_compile_ms, 1)} ms compile, ${fmt(eco.udaf.macos.warpdb_rows_per_sec / 1e9)}B/s)`,
-      `${fmt(eco.udaf.linux.warpdb_exec_ms)} ms warm (${fmt(eco.udaf.linux.warpdb_compile_ms, 1)} ms compile, ${fmt(eco.udaf.linux.warpdb_rows_per_sec / 1e9)}B/s)`,
-      `${fmt(eco.udaf.macos.speedup_vs_duckdb_python_udf_x, 0)}x / ${fmt(eco.udaf.linux.speedup_vs_duckdb_python_udf_x, 0)}x vs DuckDB Python UDF`,
+      "Inline C++23 UDAF risk_wavg(p, d)",
+      "20M rows, 64 groups (1-pass CTE)",
+      `${fmt(eco.udaf.macos.warpdb_warm_e2e_ms)} ms e2e (${fmt(eco.udaf.macos.warpdb_compile_ms, 1)} ms compile, ${fmt(eco.udaf.macos.warpdb_rows_per_sec_e2e / 1e9)}B/s)`,
+      `${fmt(eco.udaf.linux.warpdb_warm_e2e_ms)} ms e2e (${fmt(eco.udaf.linux.warpdb_compile_ms, 1)} ms compile, ${fmt(eco.udaf.linux.warpdb_rows_per_sec_e2e / 1e9)}B/s)`,
+      `${fmt(eco.udaf.macos.speedup_e2e_vs_duckdb_sql)}x / ${fmt(eco.udaf.linux.speedup_e2e_vs_duckdb_sql)}x SQL · ${fmtInt(eco.udaf.macos.speedup_e2e_vs_python_scalar_udf)}x / ${fmtInt(eco.udaf.linux.speedup_e2e_vs_python_scalar_udf)}x Python UDF`,
     ],
     [
       "ASOF JOIN (Time-Series)",
@@ -1143,21 +919,21 @@
     ],
     [
       "Zero-Disk SHM Arrow Scan",
-      "10M rows, 0 B disk",
-      `${fmt(eco.shm.macos.warpdb_ftlc_wall_ms)} ms wall (${fmt(eco.shm.macos.speedup_wall_vs_duckdb)}x)`,
-      `${fmt(eco.shm.linux.warpdb_ftlc_wall_ms)} ms wall (${fmt(eco.shm.linux.speedup_wall_vs_duckdb)}x)`,
+      `10M rows, ${eco.shm.macos.table_disk_bytes} B disk`,
+      `${fmt(eco.shm.macos.warpdb_ftlc_wall_ms)} ms e2e (${fmt(eco.shm.macos.speedup_wall_vs_duckdb)}x)`,
+      `${fmt(eco.shm.linux.warpdb_ftlc_wall_ms)} ms e2e (${fmt(eco.shm.linux.speedup_wall_vs_duckdb)}x)`,
       `${fmt(eco.shm.macos.speedup_exec_vs_duckdb)}x macOS / ${fmt(eco.shm.linux.speedup_exec_vs_duckdb)}x Linux exec vs DuckDB`,
     ],
     [
       "Parallel NDJSON + json_extract",
-      "100K rows",
+      "100K rows vs native DuckDB struct",
       `${fmt(eco.ndjson.macos.warpdb_ms, 1)} ms (${fmt(eco.ndjson.macos.throughput_mb_s, 0)} MB/s)`,
       `${fmt(eco.ndjson.linux.warpdb_ms, 1)} ms (${fmt(eco.ndjson.linux.throughput_mb_s, 0)} MB/s)`,
       `${fmt(eco.ndjson.macos.duckdb_ms / eco.ndjson.macos.warpdb_ms)}x macOS / ${fmt(eco.ndjson.linux.duckdb_ms / eco.ndjson.linux.warpdb_ms)}x Linux vs DuckDB`,
     ],
     [
       "Remote S3 SigV4 Range Parquet",
-      "23.2 MB file, 64 RGs",
+      `${fmt(eco.s3.macos.file_bytes / 1e6, 1)} MB file, 64 RGs`,
       `${fmt(eco.s3.macos.s3_sigv4_selective_range.transfer_ratio_pct, 3)}% selective / ${fmt(eco.s3.macos.footer_count_star.transfer_ratio_pct, 3)}% COUNT(*)`,
       `${fmt(eco.s3.linux.s3_sigv4_selective_range.transfer_ratio_pct, 3)}% selective / ${fmt(eco.s3.linux.footer_count_star.transfer_ratio_pct, 3)}% COUNT(*)`,
       `5/5 SigV4 verified, 0 B LRU hit (${fmt(eco.s3.macos.http_selective_range.lru_cached_wall_ms, 3)} ms)`,
@@ -1167,7 +943,7 @@
       "1M rows, psycopg 3.3",
       `${fmt(eco.pgwire.macos.extended_param_100x.p50_ms, 3)} ms p50 (${fmt(eco.pgwire.macos.extended_param_100x.qps, 0)} QPS)`,
       `${fmt(eco.pgwire.linux.extended_param_100x.p50_ms, 3)} ms p50 (${fmt(eco.pgwire.linux.extended_param_100x.qps, 0)} QPS)`,
-      `0 protocol errors, network C++ UDFs gated off by default`,
+      "0 protocol errors, network C++ UDFs gated off by default",
     ],
     [
       "16 MB Kernel SHM Output Slab",
@@ -1179,17 +955,16 @@
   ];
 
   document.getElementById("eco-table").innerHTML = `<thead><tr>
-    <th>Benchmark</th><th>Scale</th><th>Apple Silicon macOS (18c)</th><th>ARM64 Linux (20c)</th><th>Headline Comparison</th>
+    <th>Benchmark</th><th>Scale</th><th>Apple Silicon macOS (${DATA.tpch.macos.cpu_count}c)</th><th>ARM64 Linux (${DATA.tpch.linux.cpu_count}c)</th><th>Headline Comparison</th>
   </tr></thead><tbody>${ecoRows.map(r => `<tr>
     <td>${r[0]}</td><td>${r[1]}</td><td class="hl-teal">${r[2]}</td><td class="hl-gold">${r[3]}</td><td>${r[4]}</td>
   </tr>`).join("")}</tbody>`;
 
-  // 8. v1.4 Tiered Small-Table Cold Shootout
-  state.dailyPlat = "linux";
+  // 8. Tiered Small-Table Cold Shootout
   function renderDaily() {
     const d = DATA.daily[state.dailyPlat];
     const head = `<thead><tr>
-      <th>ID</th><th>Query</th><th>Rows</th><th>WarpDB eval (cold)</th><th>DuckDB 2.0.1 (cold)</th><th>Forced Compile (cold)</th><th>vs DuckDB</th>
+      <th>ID</th><th>Query</th><th>Rows</th><th>WarpDB eval (cold e2e)</th><th>DuckDB ${DATA.duckdb_version} (cold e2e)</th><th>Forced Compile (cold)</th><th>vs DuckDB</th>
     </tr></thead>`;
     const body = `<tbody>${d.queries.map(q => `<tr>
       <td>${q.id}</td>
@@ -1203,22 +978,23 @@
     document.getElementById("daily-table").innerHTML = head + body;
     const sm = d.summary;
     document.getElementById("daily-note").innerHTML =
-      `<strong>10-Query Cold Total (${state.dailyPlat === "linux" ? "ARM64 Linux 20c" : "Apple Silicon macOS 18c"}):</strong> <code>eval</code> finishes in <strong>${fmt(sm.eval_total_cold_ms, 3)} ms</strong> (0 compiles) vs. <code>DuckDB 2.0.1</code> <strong>${fmt(sm.duckdb_total_cold_ms, 3)} ms</strong> (<strong>${fmt(sm.total_speedup_eval_vs_duckdb)}x faster</strong>) and forced compilation <strong>${fmt(sm.compiled_total_cold_ms, 1)} ms</strong> (<strong>${fmt(sm.total_speedup_eval_vs_compiled, 1)}x faster</strong>).`;
+      `<strong>10-Query Cold Total (${state.dailyPlat === "linux" ? `ARM64 Linux ${DATA.tpch.linux.cpu_count}c` : `Apple Silicon macOS ${DATA.tpch.macos.cpu_count}c`}):</strong> <code>eval</code> finishes in <strong>${fmt(sm.eval_total_cold_ms, 3)} ms</strong> (0 compiles) vs. <code>DuckDB ${DATA.duckdb_version}</code> <strong>${fmt(sm.duckdb_total_cold_ms, 3)} ms</strong> (<strong>${fmt(sm.total_speedup_eval_vs_duckdb)}x faster</strong>) and forced compilation <strong>${fmt(sm.compiled_total_cold_ms, 1)} ms</strong> (<strong>${fmt(sm.total_speedup_eval_vs_compiled, 1)}x faster</strong>). All 5 official TPC-H SF1 sanity queries route to the compiled backend with 100% parity.`;
   }
 
   bindSeg("tpch-plat-seg", "tpchPlat", renderTpch);
   bindSeg("tpch-scale-seg", "tpchScale", renderTpch);
+  bindSeg("tpch-timing-seg", "tpchTiming", renderTpch);
   bindSeg("tpch-metric-seg", "tpchMetric", renderTpch);
   bindSeg("plug-plat-seg", "plugPlat", renderPlugins);
-  bindSeg("daily-plat-seg", "dailyPlat", renderDaily);
   bindSeg("prog-plat-seg", "progPlat", renderProg);
   bindSeg("neon-plat-seg", "neonPlat", renderNeon);
+  bindSeg("daily-plat-seg", "dailyPlat", renderDaily);
 
   renderTpch();
   renderPlugins();
-  renderDaily();
   renderProg();
   renderNeon();
+  renderDaily();
 })();
 </script>
 </body>

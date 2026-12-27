@@ -22,7 +22,7 @@ import polars as pl
 import pyarrow as pa
 
 import warpdb
-from bench.run_m2_shootout import _bench_warpdb, _time_fn, ensure_m2_datasets
+from bench.run_m2_shootout import _bench_warpdb, _max_rel_diff, _time_fn, ensure_m2_datasets
 from warpdb.storage import open_table
 
 
@@ -54,7 +54,7 @@ def main() -> None:
 
     q5_sql = "SELECT sku, COUNT(*) AS n, SUM(val) AS s FROM gs_20m WHERE sku LIKE 'prod_%' GROUP BY sku ORDER BY s DESC, sku ASC LIMIT 20"
     q5_dr, q5_dm = _time_fn(lambda: dcon5.execute(q5_sql).fetchall())
-    _, q5_pm = _time_fn(
+    q5_pr, q5_pm = _time_fn(
         lambda: gs_pl.lazy()
         .filter(pl.col("sku").str.starts_with("prod_"))
         .group_by("sku")
@@ -63,6 +63,7 @@ def main() -> None:
         .limit(20)
         .collect()
     )
+    assert _max_rel_diff(q5_pr.rows(), q5_dr) <= 1e-6
 
     wcon5 = warpdb.connect(cache_dir / "db_5", backend="ftlc", cache_dir=cache_dir / "bin")
     wcon5.tables["gs_20m"] = gs_h
@@ -94,7 +95,7 @@ def main() -> None:
         "FROM win_10m ORDER BY rsum DESC, cat ASC, ts ASC LIMIT 20"
     )
     q7_dr, q7_dm = _time_fn(lambda: dcon7.execute(q7_sql).fetchall())
-    _, q7_pm = _time_fn(
+    q7_pr, q7_pm = _time_fn(
         lambda: win_pl.lazy()
         .sort(["cat", "ts"])
         .with_columns(
@@ -108,6 +109,7 @@ def main() -> None:
         .limit(20)
         .collect()
     )
+    assert _max_rel_diff(q7_pr.rows(), q7_dr) <= 1e-6
     wcon7 = warpdb.connect(cache_dir / "db_7", backend="ftlc", cache_dir=cache_dir / "bin")
     wcon7.tables["win_10m"] = win_h
     benchmarks["Q7_window_10m"] = {

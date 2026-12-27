@@ -259,9 +259,15 @@ inline bool plan_uses_date_funcs(const QueryPlan& p) {
     });
 }
 
+inline bool col_meta_uses_str_lz4_recursive(const ColumnMeta& cm) {
+    if (cm.phys_encoding == PhysEncoding::STR_LZ4) return true;
+    for (const auto& ch : cm.children) if (col_meta_uses_str_lz4_recursive(ch)) return true;
+    return false;
+}
+
 inline bool plan_uses_str_lz4(const QueryPlan& p) {
     for (const auto& sc : p.cols_used_per_slot) {
-        for (const auto& cm : sc) if (cm.phys_encoding == PhysEncoding::STR_LZ4) return true;
+        for (const auto& cm : sc) if (col_meta_uses_str_lz4_recursive(cm)) return true;
     }
     return false;
 }
@@ -643,7 +649,7 @@ public:
     void emit_unmatched_outer_joins(const std::vector<std::string>& leaf_body, const std::string& ind);
     void emit_pipeline_dispatch();
     static void emit_serve_loop_footer(std::ostringstream& os, const std::map<int32_t, WarpType>& params, const std::string& param_prefix, bool reset_gs_arena);
-    void emit_nested_col_mmap(const ColumnMeta& cm, size_t slot, const std::string& pfx, const std::string& dir_expr = "");
+    void emit_nested_col_mmap(const ColumnMeta& cm, size_t slot, const std::string& pfx, const std::string& dir_expr = "", const std::string& threads_expr = "default_nthreads");
     void emit_nested_col_loader(const ColumnMeta& cm, const std::string& pfx, const std::string& fn_name);
     std::string emit_wrap_to_wn(const std::string& val, const std::string& ok, WarpType dt, const std::string& dict_ref = "", size_t dict_len = 0) const;
     std::string emit_unwrap_from_wn(const std::string& wvar, WarpType dt) const;

@@ -156,8 +156,12 @@ def _bench_warpdb(
     assert _max_abs_diff(rw_init.fetchall(), ref_rows) <= 1e-6
     warm_execs = []
     warm_walls = []
+    warm_e2es = []
     for _ in range(n_warm):
+        t0 = time.perf_counter()
         rw = con.sql(sql, backend=backend, use_cache=True, use_worker=True)
+        _ = rw.fetchall()
+        warm_e2es.append((time.perf_counter() - t0) * 1000.0)
         assert rw.stats.cache_hit
         warm_execs.append(rw.stats.exec_ms)
         warm_walls.append(rw.stats.wall_exec_ms)
@@ -172,6 +176,7 @@ def _bench_warpdb(
         "warm_oneshot_wall_ms": round(float(np.median(oneshot_walls)), 2),
         "warm_exec_ms": round(float(np.median(warm_execs)), 2),
         "warm_wall_exec_ms": round(float(np.median(warm_walls)), 2),
+        "warm_e2e_ms": round(float(np.median(warm_e2es)), 2),
         "binary_kb": round(r_cold.stats.binary_bytes / 1024.0, 1),
         "max_rel_diff": round(diff, 12),
     }
@@ -243,6 +248,7 @@ def main() -> None:
         .select([pl.len().alias("cnt"), (pl.col("price") * pl.col("disc")).sum().alias("rev")])
         .collect()
     )
+    assert _max_abs_diff(q1_pl_df.rows(), q1_duck_rows) <= 1e-6
     q1_ftlc = _bench_warpdb(wcon, q1_sql, "ftlc", q1_duck_rows)
     q1_fb = _bench_warpdb(wcon, q1_sql, fallback, q1_duck_rows)
     benchmarks["Q1_scan_agg_50m"] = {
@@ -264,7 +270,7 @@ def main() -> None:
     )
     print("\n=== Q2a: 50M-Row GROUP BY (256 groups) + HAVING + TOP-20 ===", flush=True)
     q2a_duck_rows, q2a_duck_ms = _time_fn(lambda: dcon.execute(q2a_sql).fetchall())
-    _, q2a_pl_ms = _time_fn(
+    q2a_pl_df, q2a_pl_ms = _time_fn(
         lambda: fact_pl.lazy()
         .filter(pl.col("qty") < 35)
         .group_by("cat")
@@ -274,6 +280,7 @@ def main() -> None:
         .limit(20)
         .collect()
     )
+    assert _max_abs_diff(q2a_pl_df.rows(), q2a_duck_rows) <= 1e-6
     q2a_ftlc = _bench_warpdb(wcon, q2a_sql, "ftlc", q2a_duck_rows)
     q2a_fb = _bench_warpdb(wcon, q2a_sql, fallback, q2a_duck_rows)
     benchmarks["Q2a_groupby_256_50m"] = {
@@ -295,7 +302,7 @@ def main() -> None:
     )
     print("\n=== Q2b: 50M-Row High-Cardinality GROUP BY (100K groups, 2-Pass Radix) ===", flush=True)
     q2b_duck_rows, q2b_duck_ms = _time_fn(lambda: dcon.execute(q2b_sql).fetchall())
-    _, q2b_pl_ms = _time_fn(
+    q2b_pl_df, q2b_pl_ms = _time_fn(
         lambda: fact_pl.lazy()
         .group_by("hi_key")
         .agg([pl.len().alias("n"), pl.col("price").sum().alias("sp")])
@@ -304,6 +311,7 @@ def main() -> None:
         .limit(20)
         .collect()
     )
+    assert _max_abs_diff(q2b_pl_df.rows(), q2b_duck_rows) <= 1e-6
     q2b_ftlc = _bench_warpdb(wcon, q2b_sql, "ftlc", q2b_duck_rows)
     q2b_fb = _bench_warpdb(wcon, q2b_sql, fallback, q2b_duck_rows)
     benchmarks["Q2b_groupby_100k_50m"] = {
@@ -325,7 +333,7 @@ def main() -> None:
     )
     print("\n=== Q3: 50M Fact x 1M Dim Selective INNER HASH JOIN + GROUP BY ===", flush=True)
     q3_duck_rows, q3_duck_ms = _time_fn(lambda: dcon.execute(q3_sql).fetchall())
-    _, q3_pl_ms = _time_fn(
+    q3_pl_df, q3_pl_ms = _time_fn(
         lambda: fact_pl.lazy()
         .filter(pl.col("qty") < 30)
         .join(dim_pl.lazy().filter(pl.col("tier") < 5), on="dim_id", how="inner")
@@ -334,6 +342,7 @@ def main() -> None:
         .sort("tier")
         .collect()
     )
+    assert _max_abs_diff(q3_pl_df.rows(), q3_duck_rows) <= 1e-6
     q3_ftlc = _bench_warpdb(wcon, q3_sql, "ftlc", q3_duck_rows)
     q3_fb = _bench_warpdb(wcon, q3_sql, fallback, q3_duck_rows)
     benchmarks["Q3_hash_join_50m_x_1m"] = {
@@ -428,7 +437,8 @@ def main() -> None:
         "polars_python_udf_ms": round(q4_pl_py_ms, 2),
         "speedup_cold_vs_duckdb_py_udf": round(q4_duck_py_ms / q4_ftlc["cold_total_ms"], 1),
         "speedup_cold_vs_polars_py_udf": round(q4_pl_py_ms / q4_ftlc["cold_total_ms"], 1),
-        "speedup_warm_vs_duckdb_pure_sql": round(q4_duck_sql_ms / q4_ftlc["warm_exec_ms"], 2),
+        "speedup_warm_vs_duckdb_pure_sql": round(q4_duck_sql_ms / q4_ftlc["warm_e2e_ms"], 2),
+        "speedup_exec_vs_duckdb_pure_sql": round(q4_duck_sql_ms / q4_ftlc["warm_exec_ms"], 2),
     }
     print(json.dumps(benchmarks["Q4_black_scholes_udf_10m"], indent=2), flush=True)
 

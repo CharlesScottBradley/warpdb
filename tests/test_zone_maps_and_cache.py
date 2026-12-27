@@ -10,6 +10,7 @@ import numpy as np
 import pyarrow as pa
 
 import warpdb
+from conftest import default_backend, has_ftlc
 
 
 def test_zone_map_row_group_pruning(tmp_path: Path) -> None:
@@ -22,7 +23,7 @@ def test_zone_map_row_group_pruning(tmp_path: Path) -> None:
     dcon = duckdb.connect(":memory:")
     dcon.register("events", tbl)
 
-    with warpdb.connect(tmp_path / "zm_db", backend="ftlc") as con:
+    with warpdb.connect(tmp_path / "zm_db", backend=default_backend()) as con:
         con.register("events", tbl)
         # Predicate matches ONLY inside row group 3 (rows 196,608..199,999)
         q = "SELECT COUNT(*) AS n, SUM(val) AS s FROM events WHERE ts >= 197000 AND ts < 199500"
@@ -52,7 +53,7 @@ def test_parameterized_query_cache_zero_compile_ms(tmp_path: Path) -> None:
     y = np.linspace(0.0, 100.0, n, dtype=np.float64)
     tbl = pa.table({"x": x, "y": y})
 
-    with warpdb.connect(tmp_path / "param_db", backend="ftlc") as con:
+    with warpdb.connect(tmp_path / "param_db", backend=default_backend()) as con:
         con.register("nums", tbl)
         q = "SELECT COUNT(*) AS n, SUM(y) AS s FROM nums WHERE x >= $1 AND y <= $2"
 
@@ -74,7 +75,7 @@ def test_parameterized_query_cache_zero_compile_ms(tmp_path: Path) -> None:
 
 def test_explain_and_explain_analyze_facts(tmp_path: Path) -> None:
     tbl = pa.table({"a": np.arange(10_000, dtype=np.int32), "b": np.ones(10_000, dtype=np.float64)})
-    with warpdb.connect(tmp_path / "exp_db", backend="ftlc") as con:
+    with warpdb.connect(tmp_path / "exp_db", backend=default_backend()) as con:
         con.register("t", tbl)
         r_exp = con.sql("EXPLAIN SELECT SUM(b) FROM t WHERE a >= 5000")
         txt = r_exp.fetchone()[0]
@@ -84,8 +85,9 @@ def test_explain_and_explain_analyze_facts(tmp_path: Path) -> None:
         r_ana = con.sql("EXPLAIN ANALYZE SELECT SUM(b) FROM t WHERE a >= 5000")
         txt_a = r_ana.fetchone()[0]
         assert "Execution Telemetry (EXPLAIN ANALYZE)" in txt_a
-        assert "FTLC --facts:" in txt_a
-        assert r_ana.stats.facts is not None
+        if has_ftlc():
+            assert "FTLC --facts:" in txt_a
+            assert r_ana.stats.facts is not None
 
 
 def test_persistent_worker_params_and_zone_maps(tmp_path: Path) -> None:
@@ -95,7 +97,7 @@ def test_persistent_worker_params_and_zone_maps(tmp_path: Path) -> None:
     val = (ts % 50).astype(np.float64) * 2.0
     tbl = pa.table({"ts": ts, "val": val})
 
-    with warpdb.connect(tmp_path / "srv_db", backend="ftlc", persistent_workers=True) as con:
+    with warpdb.connect(tmp_path / "srv_db", backend=default_backend(), persistent_workers=True) as con:
         con.register("events", tbl)
         q = "SELECT COUNT(*) AS n, SUM(val) AS s FROM events WHERE ts >= $1 AND ts < $2"
 

@@ -60,26 +60,27 @@ def bench_fastpath(data_dir: Path) -> Dict[str, Any]:
         # Measure fresh cold fast-path latencies (zero compilation)
         t0 = time.perf_counter()
         r_const = con.sql("SELECT 1 + 2 * 3 AS a, 'hello' || ' world' AS b")
+        const_rows = r_const.fetchall()
         const_cold_ms = (time.perf_counter() - t0) * 1000.0
-        assert r_const.fetchall() == [(7, "hello world")]
+        assert const_rows == [(7, "hello world")]
         const_compiles = int(r_const.stats.num_compiles)
 
         t0 = time.perf_counter()
         r_cnt = con.sql("SELECT COUNT(*) FROM lineitem")
-        cnt_cold_ms = (time.perf_counter() - t0) * 1000.0
         row_count = int(r_cnt.fetchall()[0][0])
+        cnt_cold_ms = (time.perf_counter() - t0) * 1000.0
         cnt_compiles = int(r_cnt.stats.num_compiles)
 
         t0 = time.perf_counter()
         r_lim = con.sql("SELECT * FROM lineitem LIMIT 10")
-        lim_cold_ms = (time.perf_counter() - t0) * 1000.0
         lim_rows = len(r_lim.fetchall())
+        lim_cold_ms = (time.perf_counter() - t0) * 1000.0
         lim_compiles = int(r_lim.stats.num_compiles)
 
-        # Median across 5 calls
-        _, cnt_med_ms = _median_ms(lambda: con.sql("SELECT COUNT(*) FROM lineitem"), warmups=1, repeats=5)
-        _, lim_med_ms = _median_ms(lambda: con.sql("SELECT * FROM lineitem LIMIT 10"), warmups=1, repeats=5)
-        _, const_med_ms = _median_ms(lambda: con.sql("SELECT 1 + 2 * 3 AS a, 'hello' || ' world' AS b"), warmups=1, repeats=5)
+        # Median across 5 calls (end-to-end .fetchall())
+        _, cnt_med_ms = _median_ms(lambda: con.sql("SELECT COUNT(*) FROM lineitem").fetchall(), warmups=1, repeats=5)
+        _, lim_med_ms = _median_ms(lambda: con.sql("SELECT * FROM lineitem LIMIT 10").fetchall(), warmups=1, repeats=5)
+        _, const_med_ms = _median_ms(lambda: con.sql("SELECT 1 + 2 * 3 AS a, 'hello' || ' world' AS b").fetchall(), warmups=1, repeats=5)
         con.close()
 
     return {
@@ -125,15 +126,19 @@ def bench_zero_disk_shm_10m() -> Dict[str, Any]:
         t_reg0 = time.perf_counter()
         con.register_arrow("arrow_tbl", arrow_tbl)
         reg_ms = (time.perf_counter() - t_reg0) * 1000.0
-        table_disk_bytes = _dir_bytes(db_dir / "tables")
+        # Inspect the actual db_dir root (not a nonexistent subdirectory) to prove zero disk writes.
+        table_disk_bytes = _dir_bytes(db_dir)
 
         # Also test caller-frame replacement scan via warpdb.sql()
         rep_rows = warpdb.sql("SELECT SUM(x * y) FROM arrow_tbl").fetchall()
         exp_sum = sum(r[2] for r in d_rows)
         assert abs(rep_rows[0][0] - exp_sum) / max(1.0, abs(exp_sum)) < 1e-9
 
-        r_warm, warp_ms = _median_ms(lambda: con.sql(sql), warmups=2, repeats=5)
-        w_rows = r_warm.fetchall()
+        def _run_warp_e2e():
+            rw = con.sql(sql)
+            return rw, rw.fetchall()
+
+        (r_warm, w_rows), warp_e2e_ms = _median_ms(_run_warp_e2e, warmups=2, repeats=5)
         exec_ms = float(r_warm.stats.exec_ms)
         for (dk, dc, ds), (wk, wc, ws) in zip(d_rows, w_rows):
             assert dk == wk and dc == wc
@@ -145,10 +150,10 @@ def bench_zero_disk_shm_10m() -> Dict[str, Any]:
         "table_disk_bytes": table_disk_bytes,
         "register_shm_ms": round(reg_ms, 2),
         "warpdb_ftlc_exec_ms": round(exec_ms, 2),
-        "warpdb_ftlc_wall_ms": round(warp_ms, 2),
+        "warpdb_ftlc_wall_ms": round(warp_e2e_ms, 2),
         "duckdb_warm_ms": round(duck_ms, 2),
         "speedup_exec_vs_duckdb": round(duck_ms / max(exec_ms, 1e-6), 2),
-        "speedup_wall_vs_duckdb": round(duck_ms / max(warp_ms, 1e-6), 2),
+        "speedup_wall_vs_duckdb": round(duck_ms / max(warp_e2e_ms, 1e-6), 2),
         "replacement_scan_parity": True,
     }
 
@@ -236,14 +241,14 @@ def bench_parquet_hive_rg_and_ndjson() -> Dict[str, Any]:
             f"COUNT(*) AS n, SUM(json_extract_double(meta, '$.score')) AS tot "
             f"FROM read_json('{ndjson_p}') GROUP BY reg ORDER BY reg"
         )
+        # Fair DuckDB baseline using native typed STRUCT field access (not to_json round-tripping).
         d_sql_j = (
-            f"SELECT json_extract_string(to_json(meta), '$.region') AS reg, "
-            f"COUNT(*) AS n, SUM(CAST(json_extract(to_json(meta), '$.score') AS DOUBLE)) AS tot "
+            f"SELECT meta.region AS reg, "
+            f"COUNT(*) AS n, SUM(CAST(meta.score AS DOUBLE)) AS tot "
             f"FROM read_ndjson_auto('{ndjson_p}') GROUP BY reg ORDER BY reg"
         )
         con_j = warpdb.connect(db_dir=root / "db_json", backend="ftlc")
-        r_j, warp_j_ms = _median_ms(lambda: con_j.sql(sql_j), warmups=1, repeats=3)
-        got_j = r_j.fetchall()
+        got_j, warp_j_ms = _median_ms(lambda: con_j.sql(sql_j).fetchall(), warmups=1, repeats=3)
         d_j, duck_j_ms = _median_ms(lambda: duckdb.sql(d_sql_j).fetchall(), warmups=1, repeats=3)
         for (wr, wn, wt), (dr, dn, dt) in zip(got_j, d_j):
             assert wr == dr and wn == dn

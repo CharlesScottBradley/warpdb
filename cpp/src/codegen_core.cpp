@@ -3243,17 +3243,27 @@ void Codegen::emit_serve_loop_footer(std::ostringstream& os, const std::map<int3
        << "    std::fflush(nullptr); _exit(0);\n}\n";
 }
 
-void Codegen::emit_nested_col_mmap(const ColumnMeta& cm, size_t slot, const std::string& pfx, const std::string& dir_expr) {
+void Codegen::emit_nested_col_mmap(const ColumnMeta& cm, size_t slot, const std::string& pfx, const std::string& dir_expr, const std::string& threads_expr) {
     std::string dir = dir_expr.empty() ? ("t_dirs[" + std::to_string(slot) + "]") : dir_expr;
     if (cm.dtype == WarpType::LIST || cm.dtype == WarpType::MAP) {
         out_ << "    MmapBuf " << pfx << "_mb; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.data_file << "\", " << dir << "); " << pfx << "_mb.open_ro(fpath);\n";
         out_ << "    const int32_t* __restrict " << pfx << " = static_cast<const int32_t*>(" << pfx << "_mb.ptr);\n";
     } else if (cm.dtype == WarpType::STRUCT) {
     } else if (cm.dtype == WarpType::GERMAN_STRING) {
-        out_ << "    MmapBuf " << pfx << "_mb; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.data_file << "\", " << dir << "); " << pfx << "_mb.open_ro(fpath);\n";
-        out_ << "    const DiskGS* __restrict " << pfx << " = static_cast<const DiskGS*>(" << pfx << "_mb.ptr);\n";
-        out_ << "    MmapBuf " << pfx << "_bb; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.blob_file << "\", " << dir << "); " << pfx << "_bb.open_ro(fpath);\n";
-        out_ << "    const char* __restrict " << pfx << "_b = static_cast<const char*>(" << pfx << "_bb.ptr);\n";
+        if (cm.phys_encoding == PhysEncoding::STR_LZ4) {
+            const auto& stbl = (slot == 0) ? p_.probe_table : p_.joins[slot - 1].build_table;
+            int64_t rgs = stbl ? stbl->row_group_size : kDefaultRowGroupSize;
+            out_ << "    MmapBuf " << pfx << "_mb; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.data_file << "\", " << dir << "); " << pfx << "_mb.open_ro(fpath);\n";
+            out_ << "    StrLz4Decompressed " << pfx << "_lzdec;\n";
+            out_ << "    " << pfx << "_lzdec.load_parallel(static_cast<const uint8_t*>(" << pfx << "_mb.ptr), t_rows[" << slot << "], " << rgs << "LL, " << threads_expr << ");\n";
+            out_ << "    const DiskGS* __restrict " << pfx << " = " << pfx << "_lzdec.dgs.data();\n";
+            out_ << "    const char* __restrict " << pfx << "_b = " << pfx << "_lzdec.blob.data();\n";
+        } else {
+            out_ << "    MmapBuf " << pfx << "_mb; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.data_file << "\", " << dir << "); " << pfx << "_mb.open_ro(fpath);\n";
+            out_ << "    const DiskGS* __restrict " << pfx << " = static_cast<const DiskGS*>(" << pfx << "_mb.ptr);\n";
+            out_ << "    MmapBuf " << pfx << "_bb; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.blob_file << "\", " << dir << "); " << pfx << "_bb.open_ro(fpath);\n";
+            out_ << "    const char* __restrict " << pfx << "_b = static_cast<const char*>(" << pfx << "_bb.ptr);\n";
+        }
     } else if (cm.phys_encoding != PhysEncoding::CONSTANT) {
         std::string phys_ct = phys_cpp_type(cm);
         out_ << "    MmapBuf " << pfx << "_mb; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.data_file << "\", " << dir << "); " << pfx << "_mb.open_ro(fpath);\n";
@@ -3264,7 +3274,7 @@ void Codegen::emit_nested_col_mmap(const ColumnMeta& cm, size_t slot, const std:
         out_ << "    const uint8_t* __restrict " << pfx << "_v = static_cast<const uint8_t*>(" << pfx << "_mv.ptr);\n";
     }
     for (size_t k = 0; k < cm.children.size(); ++k) {
-        emit_nested_col_mmap(cm.children[k], slot, pfx + "_ch" + std::to_string(k), dir);
+        emit_nested_col_mmap(cm.children[k], slot, pfx + "_ch" + std::to_string(k), dir, threads_expr);
     }
 }
 
@@ -3281,9 +3291,27 @@ void Codegen::emit_nested_col_loader(const ColumnMeta& cm, const std::string& pf
         if (leaf.dtype == WarpType::GERMAN_STRING) {
             out_ << ind << "return wn_str(gs_from_disk(" << lpfx << "[" << rvar << "], " << lpfx << "_b));\n";
         } else if (leaf.dtype == WarpType::BOOL) {
-            out_ << ind << "return wn_bool(" << lpfx << "[" << rvar << "]);\n";
+            if (leaf.phys_encoding == PhysEncoding::CONSTANT) {
+                out_ << ind << "return wn_bool(" << (leaf.phys_base ? 1 : 0) << ");\n";
+            } else {
+                out_ << ind << "return wn_bool(" << lpfx << "[" << rvar << "]);\n";
+            }
         } else if (leaf.dtype == WarpType::FLOAT32 || leaf.dtype == WarpType::FLOAT64) {
-            out_ << ind << "return wn_f64(static_cast<double>(" << lpfx << "[" << rvar << "]));\n";
+            if (leaf.phys_encoding == PhysEncoding::CONSTANT) {
+                out_ << ind << "return wn_f64(" << cpp_double_lit(leaf.phys_base_d) << ");\n";
+            } else if (leaf.phys_encoding == PhysEncoding::SCALED_U8 ||
+                       leaf.phys_encoding == PhysEncoding::SCALED_I16 ||
+                       leaf.phys_encoding == PhysEncoding::SCALED_I32) {
+                if (leaf.phys_scale == 0) {
+                    out_ << ind << "return wn_f64(static_cast<double>(" << lpfx << "[" << rvar << "]));\n";
+                } else {
+                    static constexpr double kPow10[5] = {1.0, 10.0, 100.0, 1000.0, 10000.0};
+                    double p10 = (leaf.phys_scale >= 0 && leaf.phys_scale <= 4) ? kPow10[leaf.phys_scale] : std::pow(10.0, leaf.phys_scale);
+                    out_ << ind << "return wn_f64(static_cast<double>(" << lpfx << "[" << rvar << "]) / " << cpp_double_lit(p10) << ");\n";
+                }
+            } else {
+                out_ << ind << "return wn_f64(static_cast<double>(" << lpfx << "[" << rvar << "]));\n";
+            }
         } else if (leaf.dtype == WarpType::DECIMAL128) {
             out_ << ind << "return wn_i128(" << lpfx << "[" << rvar << "]);\n";
         } else if (leaf.dtype == WarpType::DICT_STRING && !leaf.dict_values.empty()) {
@@ -3292,7 +3320,11 @@ void Codegen::emit_nested_col_loader(const ColumnMeta& cm, const std::string& pf
                 if (di) out_ << ",";
                 out_ << "\"" << cpp_escape(leaf.dict_values[di]) << "\"";
             }
-            out_ << "}; int32_t _c = static_cast<int32_t>(" << lpfx << "[" << rvar << "]); return wn_cstr((_c >= 0 && _c < " << leaf.dict_values.size() << ") ? _ld[_c] : \"\");\n";
+            if (leaf.phys_encoding == PhysEncoding::CONSTANT) {
+                out_ << "}; int32_t _c = " << leaf.phys_base << "; return wn_cstr((_c >= 0 && _c < " << leaf.dict_values.size() << ") ? _ld[_c] : \"\");\n";
+            } else {
+                out_ << "}; int32_t _c = static_cast<int32_t>(" << lpfx << "[" << rvar << "]); return wn_cstr((_c >= 0 && _c < " << leaf.dict_values.size() << ") ? _ld[_c] : \"\");\n";
+            }
         } else {
             std::string raw_e;
             if (leaf.phys_encoding == PhysEncoding::CONSTANT) raw_e = std::to_string(leaf.phys_base) + "LL";
@@ -3304,7 +3336,7 @@ void Codegen::emit_nested_col_loader(const ColumnMeta& cm, const std::string& pf
             out_ << ind << "return wn_i64(" << raw_e << ");\n";
         }
     };
-    out_ << "    auto " << fn_name << " = [&](int64_t _r) -> WarpNested {\n";
+    out_ << "    auto " << fn_name << " = [&](int64_t _r) -> WarpNested {\n        (void)_r;\n";
     if (cm.has_nulls && !cm.valid_file.empty()) {
         out_ << "        if (" << pfx << "_v[_r] == 0) return wn_null();\n";
     }

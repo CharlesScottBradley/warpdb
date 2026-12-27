@@ -138,29 +138,42 @@ def _bench_warp_query(
     expected: List[Tuple[Any, ...]],
     repeats: int = 3,
 ) -> Dict[str, Any]:
-    # Cold compile + exec
+    # Cold compile + exec (full end-to-end .fetchall())
+    t_c0 = time.perf_counter()
     r_cold = wcon.sql(sql, backend=backend, use_cache=False, use_worker=False)
-    diff = _max_rel_diff(expected, r_cold.fetchall())
+    cold_rows = r_cold.fetchall()
+    cold_e2e_ms = (time.perf_counter() - t_c0) * 1000.0
+    diff = _max_rel_diff(expected, cold_rows)
     # Warm persistent worker
-    wcon.sql(sql, backend=backend, use_cache=True, use_worker=True)
+    _ = wcon.sql(sql, backend=backend, use_cache=True, use_worker=True).fetchall()
     warm_execs: List[float] = []
     warm_walls: List[float] = []
-    warm_py_totals: List[float] = []
+    warm_e2e_fetchall: List[float] = []
+    warm_e2e_arrow: List[float] = []
     for _ in range(repeats):
         t0 = time.perf_counter()
         rw = wcon.sql(sql, backend=backend, use_cache=True, use_worker=True)
-        warm_py_totals.append((time.perf_counter() - t0) * 1000.0)
+        _ = rw.fetchall()
+        warm_e2e_fetchall.append((time.perf_counter() - t0) * 1000.0)
         warm_execs.append(rw.stats.exec_ms)
         warm_walls.append(rw.stats.wall_exec_ms)
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        rw_a = wcon.sql(sql, backend=backend, use_cache=True, use_worker=True)
+        _ = rw_a.arrow()
+        warm_e2e_arrow.append((time.perf_counter() - t0) * 1000.0)
     return {
         "parse_plan_codegen_ms": round(r_cold.stats.parse_plan_codegen_ms, 3),
         "compile_ms": round(r_cold.stats.compile_ms, 2),
         "cold_exec_ms": round(r_cold.stats.exec_ms, 2),
         "cold_total_ms": round(r_cold.stats.compile_ms + r_cold.stats.wall_exec_ms, 2),
+        "cold_e2e_ms": round(cold_e2e_ms, 2),
         "cold_total_inproc_ms": round(r_cold.stats.compile_ms + r_cold.stats.exec_ms, 2),
         "warm_exec_ms": round(float(statistics.median(warm_execs)), 2),
         "warm_wall_ms": round(float(statistics.median(warm_walls)), 2),
-        "warm_py_total_ms": round(float(statistics.median(warm_py_totals)), 2),
+        "warm_e2e_ms": round(float(statistics.median(warm_e2e_fetchall)), 2),
+        "warm_e2e_arrow_ms": round(float(statistics.median(warm_e2e_arrow)), 2),
+        "warm_py_total_ms": round(float(statistics.median(warm_e2e_fetchall)), 2),
         "binary_kb": round(r_cold.stats.binary_bytes / 1024.0, 1),
         "rows": r_cold.stats.rows_returned,
         "num_stages": r_cold.stats.num_stages,
@@ -211,8 +224,11 @@ def run_scale_factor(
 
     per_query: Dict[str, Any] = {}
     speedups_ftlc: List[float] = []
+    speedups_ftlc_exec: List[float] = []
     speedups_warpcc: List[float] = []
+    speedups_warpcc_exec: List[float] = []
     speedups_fb: List[float] = []
+    speedups_fb_exec: List[float] = []
     speedups_ftlc_vs_pl: List[float] = []
     speedups_warpcc_vs_pl: List[float] = []
     warpcc_vs_ftlc: List[float] = []
@@ -221,98 +237,137 @@ def run_scale_factor(
     warpcc_compiles: List[float] = []
     fb_compiles: List[float] = []
     total_duck_ms = 0.0
+    total_duck_arrow_ms = 0.0
     total_polars_ms = 0.0
-    total_ftlc_warm_ms = 0.0
-    total_warpcc_warm_ms = 0.0
-    total_fb_warm_ms = 0.0
+    total_ftlc_e2e_ms = 0.0
+    total_ftlc_exec_ms = 0.0
+    total_warpcc_e2e_ms = 0.0
+    total_warpcc_exec_ms = 0.0
+    total_fb_e2e_ms = 0.0
+    total_fb_exec_ms = 0.0
     repeats = 3
 
     for qnr in range(1, 23):
         sql = queries[qnr]
         dr, d_ms = _time_fn(lambda: dcon.execute(sql).fetchall(), warmups=1, repeats=repeats)
+        def _duck_arrow() -> Any:
+            rel = dcon.sql(sql)
+            return rel.to_arrow_table() if hasattr(rel, "to_arrow_table") else rel.arrow()
+
+        _, d_arrow_ms = _time_fn(_duck_arrow, warmups=1, repeats=repeats)
         ftlc_res = _bench_warp_query(wcon, sql, "ftlc", dr, repeats=repeats)
-        sp_ftlc = d_ms / max(0.01, ftlc_res["warm_exec_ms"])
+        sp_ftlc = d_ms / max(0.01, ftlc_res["warm_e2e_ms"])
+        sp_ftlc_exec = d_ms / max(0.01, ftlc_res["warm_exec_ms"])
         speedups_ftlc.append(sp_ftlc)
+        speedups_ftlc_exec.append(sp_ftlc_exec)
         ftlc_compiles.append(ftlc_res["compile_ms"])
         total_duck_ms += d_ms
-        total_ftlc_warm_ms += ftlc_res["warm_exec_ms"]
+        total_duck_arrow_ms += d_arrow_ms
+        total_ftlc_e2e_ms += ftlc_res["warm_e2e_ms"]
+        total_ftlc_exec_ms += ftlc_res["warm_exec_ms"]
 
         entry: Dict[str, Any] = {
             "duckdb_ms": round(d_ms, 2),
+            "duckdb_arrow_ms": round(d_arrow_ms, 2),
             "warpdb_ftlc": ftlc_res,
             "speedup_ftlc_vs_duckdb": round(sp_ftlc, 2),
+            "speedup_ftlc_exec_vs_duckdb": round(sp_ftlc_exec, 2),
         }
         if run_warpcc:
             wc_res = _bench_warp_query(wcon, sql, "warpcc", dr, repeats=repeats)
-            sp_wc = d_ms / max(0.01, wc_res["warm_exec_ms"])
+            sp_wc = d_ms / max(0.01, wc_res["warm_e2e_ms"])
+            sp_wc_exec = d_ms / max(0.01, wc_res["warm_exec_ms"])
             speedups_warpcc.append(sp_wc)
+            speedups_warpcc_exec.append(sp_wc_exec)
             warpcc_compiles.append(wc_res["compile_ms"])
-            total_warpcc_warm_ms += wc_res["warm_exec_ms"]
-            warpcc_vs_ftlc.append(ftlc_res["warm_exec_ms"] / max(0.01, wc_res["warm_exec_ms"]))
+            total_warpcc_e2e_ms += wc_res["warm_e2e_ms"]
+            total_warpcc_exec_ms += wc_res["warm_exec_ms"]
+            warpcc_vs_ftlc.append(ftlc_res["warm_e2e_ms"] / max(0.01, wc_res["warm_e2e_ms"]))
             entry["warpdb_warpcc"] = wc_res
             entry["speedup_warpcc_vs_duckdb"] = round(sp_wc, 2)
+            entry["speedup_warpcc_exec_vs_duckdb"] = round(sp_wc_exec, 2)
         if run_fallback:
             fb_res = _bench_warp_query(wcon, sql, fallback, dr, repeats=repeats)
-            sp_fb = d_ms / max(0.01, fb_res["warm_exec_ms"])
+            sp_fb = d_ms / max(0.01, fb_res["warm_e2e_ms"])
+            sp_fb_exec = d_ms / max(0.01, fb_res["warm_exec_ms"])
             speedups_fb.append(sp_fb)
+            speedups_fb_exec.append(sp_fb_exec)
             fb_compiles.append(fb_res["compile_ms"])
-            total_fb_warm_ms += fb_res["warm_exec_ms"]
+            total_fb_e2e_ms += fb_res["warm_e2e_ms"]
+            total_fb_exec_ms += fb_res["warm_exec_ms"]
             entry[f"warpdb_{fallback}"] = fb_res
             entry[f"speedup_{fallback}_vs_duckdb"] = round(sp_fb, 2)
+            entry[f"speedup_{fallback}_exec_vs_duckdb"] = round(sp_fb_exec, 2)
             if run_warpcc:
-                warpcc_vs_fb.append(fb_res["warm_exec_ms"] / max(0.01, entry["warpdb_warpcc"]["warm_exec_ms"]))
+                warpcc_vs_fb.append(fb_res["warm_e2e_ms"] / max(0.01, entry["warpdb_warpcc"]["warm_e2e_ms"]))
         if run_polars and pl_ctx is not None:
             pr_df, p_ms = _time_fn(lambda: pl_ctx.execute(sql).collect(), warmups=1, repeats=repeats)
             _max_rel_diff(dr, pr_df.rows())
             total_polars_ms += p_ms
             entry["polars_ms"] = round(p_ms, 2)
-            sp_f_pl = p_ms / max(0.01, ftlc_res["warm_exec_ms"])
+            sp_f_pl = p_ms / max(0.01, ftlc_res["warm_e2e_arrow_ms"])
             speedups_ftlc_vs_pl.append(sp_f_pl)
             entry["speedup_ftlc_vs_polars"] = round(sp_f_pl, 2)
             if run_warpcc:
-                sp_w_pl = p_ms / max(0.01, entry["warpdb_warpcc"]["warm_exec_ms"])
+                sp_w_pl = p_ms / max(0.01, entry["warpdb_warpcc"]["warm_e2e_arrow_ms"])
                 speedups_warpcc_vs_pl.append(sp_w_pl)
                 entry["speedup_warpcc_vs_polars"] = round(sp_w_pl, 2)
 
         per_query[f"Q{qnr:02d}"] = entry
-        wc_str = f" | warpcc={entry['warpdb_warpcc']['warm_exec_ms']:.2f}ms ({entry['speedup_warpcc_vs_duckdb']:.2f}x, c={entry['warpdb_warpcc']['compile_ms']:.1f}ms)" if run_warpcc else ""
-        fb_str = f" | {fallback}={entry[f'warpdb_{fallback}']['warm_exec_ms']:.2f}ms ({entry[f'speedup_{fallback}_vs_duckdb']:.2f}x)" if run_fallback else ""
+        wc_str = f" | warpcc={entry['warpdb_warpcc']['warm_e2e_ms']:.2f}ms (exec={entry['warpdb_warpcc']['warm_exec_ms']:.2f}ms, {entry['speedup_warpcc_vs_duckdb']:.2f}x, c={entry['warpdb_warpcc']['compile_ms']:.1f}ms)" if run_warpcc else ""
+        fb_str = f" | {fallback}={entry[f'warpdb_{fallback}']['warm_e2e_ms']:.2f}ms ({entry[f'speedup_{fallback}_vs_duckdb']:.2f}x)" if run_fallback else ""
         pl_str = f" | Polars={entry['polars_ms']:.2f}ms" if run_polars else ""
         print(
-            f"SF{sf} Q{qnr:02d}: FTLC={ftlc_res['warm_exec_ms']:.2f}ms (wall={ftlc_res['warm_wall_ms']:.2f}ms, "
+            f"SF{sf} Q{qnr:02d}: FTLC={ftlc_res['warm_e2e_ms']:.2f}ms (exec={ftlc_res['warm_exec_ms']:.2f}ms, "
             f"compile={ftlc_res['compile_ms']:.1f}ms) vs DuckDB={d_ms:.2f}ms -> {sp_ftlc:.2f}x{wc_str}{fb_str}{pl_str} [diff={ftlc_res['max_rel_diff']:.1e}]",
             flush=True,
         )
 
     geomean_ftlc = math.exp(sum(math.log(s) for s in speedups_ftlc) / len(speedups_ftlc))
+    geomean_ftlc_exec = math.exp(sum(math.log(s) for s in speedups_ftlc_exec) / len(speedups_ftlc_exec))
     wins_ftlc = sum(1 for s in speedups_ftlc if s >= 1.0)
     all_single_compile = all(q["warpdb_ftlc"]["num_compiles"] == 1 and q["warpdb_ftlc"]["temp_dirs_used"] == 0 for q in per_query.values())
     total_ftlc_wall_ms = sum(q["warpdb_ftlc"]["warm_wall_ms"] for q in per_query.values())
     summary: Dict[str, Any] = {
         "scale_factor": sf,
+        "timing_methodology": "symmetric_e2e_fetchall_and_arrow",
         "queries_passed": len(per_query),
         "all_single_binary_fused": all_single_compile,
         "duckdb_total_ms": round(total_duck_ms, 2),
-        "warpdb_ftlc_total_warm_ms": round(total_ftlc_warm_ms, 2),
+        "duckdb_arrow_total_ms": round(total_duck_arrow_ms, 2),
+        "warpdb_ftlc_total_warm_ms": round(total_ftlc_e2e_ms, 2),
+        "warpdb_ftlc_total_e2e_ms": round(total_ftlc_e2e_ms, 2),
+        "warpdb_ftlc_total_exec_ms": round(total_ftlc_exec_ms, 2),
         "warpdb_ftlc_total_wall_ms": round(total_ftlc_wall_ms, 2),
         "warpdb_ftlc_geomean_speedup": round(geomean_ftlc, 3),
+        "warpdb_ftlc_exec_geomean_speedup": round(geomean_ftlc_exec, 3),
         "warpdb_ftlc_wins_count": wins_ftlc,
+        "warpdb_ftlc_exec_wins_count": sum(1 for s in speedups_ftlc_exec if s >= 1.0),
         "warpdb_ftlc_median_compile_ms": round(float(statistics.median(ftlc_compiles)), 2),
         "storage": storage_stats,
     }
     if run_warpcc:
         geomean_wc = math.exp(sum(math.log(s) for s in speedups_warpcc) / len(speedups_warpcc))
+        geomean_wc_exec = math.exp(sum(math.log(s) for s in speedups_warpcc_exec) / len(speedups_warpcc_exec))
         total_wc_wall_ms = sum(q["warpdb_warpcc"]["warm_wall_ms"] for q in per_query.values())
-        summary["warpdb_warpcc_total_warm_ms"] = round(total_warpcc_warm_ms, 2)
+        summary["warpdb_warpcc_total_warm_ms"] = round(total_warpcc_e2e_ms, 2)
+        summary["warpdb_warpcc_total_e2e_ms"] = round(total_warpcc_e2e_ms, 2)
+        summary["warpdb_warpcc_total_exec_ms"] = round(total_warpcc_exec_ms, 2)
         summary["warpdb_warpcc_total_wall_ms"] = round(total_wc_wall_ms, 2)
         summary["warpdb_warpcc_geomean_speedup"] = round(geomean_wc, 3)
+        summary["warpdb_warpcc_exec_geomean_speedup"] = round(geomean_wc_exec, 3)
         summary["warpdb_warpcc_wins_count"] = sum(1 for s in speedups_warpcc if s >= 1.0)
+        summary["warpdb_warpcc_exec_wins_count"] = sum(1 for s in speedups_warpcc_exec if s >= 1.0)
         summary["warpdb_warpcc_median_compile_ms"] = round(float(statistics.median(warpcc_compiles)), 2)
         summary["warpcc_vs_ftlc_geomean_ratio"] = round(math.exp(sum(math.log(s) for s in warpcc_vs_ftlc) / len(warpcc_vs_ftlc)), 3)
     if run_fallback:
         geomean_fb = math.exp(sum(math.log(s) for s in speedups_fb) / len(speedups_fb))
-        summary[f"warpdb_{fallback}_total_warm_ms"] = round(total_fb_warm_ms, 2)
+        geomean_fb_exec = math.exp(sum(math.log(s) for s in speedups_fb_exec) / len(speedups_fb_exec))
+        summary[f"warpdb_{fallback}_total_warm_ms"] = round(total_fb_e2e_ms, 2)
+        summary[f"warpdb_{fallback}_total_e2e_ms"] = round(total_fb_e2e_ms, 2)
+        summary[f"warpdb_{fallback}_total_exec_ms"] = round(total_fb_exec_ms, 2)
         summary[f"warpdb_{fallback}_geomean_speedup"] = round(geomean_fb, 3)
+        summary[f"warpdb_{fallback}_exec_geomean_speedup"] = round(geomean_fb_exec, 3)
         summary[f"warpdb_{fallback}_wins_count"] = sum(1 for s in speedups_fb if s >= 1.0)
         summary[f"warpdb_{fallback}_median_compile_ms"] = round(float(statistics.median(fb_compiles)), 2)
         if run_warpcc and warpcc_vs_fb:
@@ -398,6 +453,7 @@ def main() -> None:
 
     payload = {
         "version": warpdb.__version__,
+        "timing_methodology": "symmetric_e2e_fetchall_and_arrow",
         "platform": platform.system(),
         "machine": platform.machine(),
         "cpu_count": os.cpu_count(),

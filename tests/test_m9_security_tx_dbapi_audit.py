@@ -584,8 +584,11 @@ def test_concurrent_mvcc_writer_and_readers_stress(tmp_path: Path) -> None:
             local_ok = 0
             for _ in range(25):
                 cnt = con.sql("SELECT COUNT(*) FROM events").fetchone()[0]
-                assert cnt >= 200
-                _ = con.sql("SELECT bucket, SUM(val) FROM events GROUP BY bucket ORDER BY bucket").fetchall()
+                assert 200 <= cnt <= 230 and (cnt - 200) % 2 == 0, f"Non-atomic row count snapshot: {cnt}"
+                grp_rows = con.sql("SELECT bucket, SUM(val) FROM events GROUP BY bucket ORDER BY bucket").fetchall()
+                buckets = [r[0] for r in grp_rows]
+                assert buckets == list(range(8)), f"Unexpected buckets (rolled-back tx leaked?): {buckets}"
+                assert all(r[1] > 0.0 for r in grp_rows), f"Corrupt bucket sum: {grp_rows}"
                 local_ok += 1
                 if stop_evt.is_set() and local_ok >= 10:
                     break
@@ -616,6 +619,15 @@ def test_concurrent_mvcc_writer_and_readers_stress(tmp_path: Path) -> None:
     try:
         assert verify_con.sql("SELECT COUNT(*) FROM events").fetchone() == (230,)
         assert verify_con.sql("SELECT COUNT(*) FROM events WHERE bucket = 99").fetchone() == (0,)
+        exp_by_bucket = {b: 0.0 for b in range(8)}
+        for i in range(1, 201):
+            exp_by_bucket[i % 8] += float(i) * 1.5
+        for step in range(15):
+            exp_by_bucket[step % 8] += 30.0
+        got_by_bucket = verify_con.sql("SELECT bucket, SUM(val) FROM events GROUP BY bucket ORDER BY bucket").fetchall()
+        assert len(got_by_bucket) == 8
+        for b, s in got_by_bucket:
+            assert abs(s - exp_by_bucket[b]) < 1e-6, f"Bucket {b} sum mismatch: {s} vs {exp_by_bucket[b]}"
     finally:
         verify_con.close()
 

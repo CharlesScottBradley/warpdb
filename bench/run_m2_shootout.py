@@ -112,9 +112,12 @@ def _bench_warpdb(
 
     rw_init = con.sql(sql, backend=backend, use_cache=True, use_worker=True)
     assert _max_rel_diff(rw_init.fetchall(), ref_rows) <= tol
-    warm_execs, warm_walls, ppcs = [], [], []
+    warm_execs, warm_walls, warm_e2es, ppcs = [], [], [], []
     for _ in range(n_warm):
+        t0 = time.perf_counter()
         rw = con.sql(sql, backend=backend, use_cache=True, use_worker=True)
+        _ = rw.fetchall()
+        warm_e2es.append((time.perf_counter() - t0) * 1000.0)
         assert rw.stats.cache_hit
         warm_execs.append(rw.stats.exec_ms)
         warm_walls.append(rw.stats.wall_exec_ms)
@@ -131,6 +134,7 @@ def _bench_warpdb(
         "warm_oneshot_wall_ms": round(float(np.median(oneshot_walls)), 2),
         "warm_exec_ms": round(float(np.median(warm_execs)), 2),
         "warm_wall_exec_ms": round(float(np.median(warm_walls)), 2),
+        "warm_e2e_ms": round(float(np.median(warm_e2es)), 2),
         "binary_kb": round(r_cold.stats.binary_bytes / 1024.0, 1),
         "max_rel_diff": round(diff, 12),
     }
@@ -302,7 +306,8 @@ def main() -> None:
     # Q1
     q1_sql = "SELECT COUNT(*) AS cnt, SUM(price * disc) AS rev FROM fact_50m WHERE qty < 24 AND disc >= 0.05 AND disc <= 0.07"
     q1_dr, q1_dm = _time_fn(lambda: dcon.execute(q1_sql).fetchall())
-    _, q1_pm = _time_fn(lambda: fact_pl.lazy().filter((pl.col("qty") < 24) & (pl.col("disc") >= 0.05) & (pl.col("disc") <= 0.07)).select([pl.len(), (pl.col("price") * pl.col("disc")).sum()]).collect())
+    q1_pr, q1_pm = _time_fn(lambda: fact_pl.lazy().filter((pl.col("qty") < 24) & (pl.col("disc") >= 0.05) & (pl.col("disc") <= 0.07)).select([pl.len(), (pl.col("price") * pl.col("disc")).sum()]).collect())
+    assert _max_rel_diff(q1_pr.rows(), q1_dr) <= 1e-6
     benchmarks["Q1_scan_agg_50m"] = {
         "rows": 50_000_000,
         "warpdb_ftlc": _bench_warpdb(wcon, q1_sql, "ftlc", q1_dr),
@@ -315,7 +320,8 @@ def main() -> None:
     # Q2a
     q2a_sql = "SELECT cat, COUNT(*) AS n, SUM(price) AS sp, AVG(disc) AS ad FROM fact_50m WHERE qty < 35 GROUP BY cat HAVING COUNT(*) > 1000 ORDER BY sp DESC LIMIT 20"
     q2a_dr, q2a_dm = _time_fn(lambda: dcon.execute(q2a_sql).fetchall())
-    _, q2a_pm = _time_fn(lambda: fact_pl.lazy().filter(pl.col("qty") < 35).group_by("cat").agg([pl.len().alias("n"), pl.col("price").sum().alias("sp"), pl.col("disc").mean().alias("ad")]).filter(pl.col("n") > 1000).sort("sp", descending=True).limit(20).collect())
+    q2a_pr, q2a_pm = _time_fn(lambda: fact_pl.lazy().filter(pl.col("qty") < 35).group_by("cat").agg([pl.len().alias("n"), pl.col("price").sum().alias("sp"), pl.col("disc").mean().alias("ad")]).filter(pl.col("n") > 1000).sort("sp", descending=True).limit(20).collect())
+    assert _max_rel_diff(q2a_pr.rows(), q2a_dr) <= 1e-6
     benchmarks["Q2a_groupby_256_50m"] = {
         "rows": 50_000_000,
         "warpdb_ftlc": _bench_warpdb(wcon, q2a_sql, "ftlc", q2a_dr),
@@ -328,7 +334,8 @@ def main() -> None:
     # Q2b
     q2b_sql = "SELECT hi_key, COUNT(*) AS n, SUM(price) AS sp FROM fact_50m GROUP BY hi_key HAVING COUNT(*) > 10 ORDER BY sp DESC, hi_key ASC LIMIT 20"
     q2b_dr, q2b_dm = _time_fn(lambda: dcon.execute(q2b_sql).fetchall())
-    _, q2b_pm = _time_fn(lambda: fact_pl.lazy().group_by("hi_key").agg([pl.len().alias("n"), pl.col("price").sum().alias("sp")]).filter(pl.col("n") > 10).sort(["sp", "hi_key"], descending=[True, False]).limit(20).collect())
+    q2b_pr, q2b_pm = _time_fn(lambda: fact_pl.lazy().group_by("hi_key").agg([pl.len().alias("n"), pl.col("price").sum().alias("sp")]).filter(pl.col("n") > 10).sort(["sp", "hi_key"], descending=[True, False]).limit(20).collect())
+    assert _max_rel_diff(q2b_pr.rows(), q2b_dr) <= 1e-6
     benchmarks["Q2b_groupby_100k_50m"] = {
         "rows": 50_000_000,
         "warpdb_ftlc": _bench_warpdb(wcon, q2b_sql, "ftlc", q2b_dr),
@@ -341,7 +348,8 @@ def main() -> None:
     # Q3
     q3_sql = "SELECT d.tier, COUNT(*) AS n, SUM(f.price * d.mult) AS rev FROM fact_50m f INNER JOIN dim_1m d ON f.dim_id = d.dim_id WHERE d.tier < 5 AND f.qty < 30 GROUP BY d.tier ORDER BY d.tier ASC"
     q3_dr, q3_dm = _time_fn(lambda: dcon.execute(q3_sql).fetchall())
-    _, q3_pm = _time_fn(lambda: fact_pl.lazy().filter(pl.col("qty") < 30).join(dim_pl.lazy().filter(pl.col("tier") < 5), on="dim_id", how="inner").group_by("tier").agg([pl.len().alias("n"), (pl.col("price") * pl.col("mult")).sum().alias("rev")]).sort("tier").collect())
+    q3_pr, q3_pm = _time_fn(lambda: fact_pl.lazy().filter(pl.col("qty") < 30).join(dim_pl.lazy().filter(pl.col("tier") < 5), on="dim_id", how="inner").group_by("tier").agg([pl.len().alias("n"), (pl.col("price") * pl.col("mult")).sum().alias("rev")]).sort("tier").collect())
+    assert _max_rel_diff(q3_pr.rows(), q3_dr) <= 1e-6
     benchmarks["Q3_hash_join_50m_x_1m"] = {
         "fact_rows": 50_000_000,
         "dim_rows": 1_000_000,
@@ -382,7 +390,8 @@ def main() -> None:
         "warpdb_ftlc": q4_ftlc,
         f"warpdb_{fallback}": q4_fb,
         "duckdb_pure_sql_ms": round(q4_dm, 2),
-        "speedup_warm_vs_duckdb_pure_sql": round(q4_dm / q4_ftlc["warm_exec_ms"], 2),
+        "speedup_warm_vs_duckdb_pure_sql": round(q4_dm / q4_ftlc["warm_e2e_ms"], 2),
+        "speedup_exec_vs_duckdb_pure_sql": round(q4_dm / q4_ftlc["warm_exec_ms"], 2),
     }
     print("Q4:", json.dumps(benchmarks["Q4_black_scholes_udf_10m"]), flush=True)
 
@@ -415,7 +424,8 @@ def main() -> None:
 
     q5_sql = "SELECT sku, COUNT(*) AS n, SUM(val) AS s FROM gs_20m WHERE sku LIKE 'prod_%' GROUP BY sku ORDER BY s DESC, sku ASC LIMIT 20"
     q5_dr, q5_dm = _time_fn(lambda: dcon5.execute(q5_sql).fetchall())
-    _, q5_pm = _time_fn(lambda: gs_pl.lazy().filter(pl.col("sku").str.starts_with("prod_")).group_by("sku").agg([pl.len().alias("n"), pl.col("val").sum().alias("s")]).sort(["s", "sku"], descending=[True, False]).limit(20).collect())
+    q5_pr, q5_pm = _time_fn(lambda: gs_pl.lazy().filter(pl.col("sku").str.starts_with("prod_")).group_by("sku").agg([pl.len().alias("n"), pl.col("val").sum().alias("s")]).sort(["s", "sku"], descending=[True, False]).limit(20).collect())
+    assert _max_rel_diff(q5_pr.rows(), q5_dr) <= 1e-6
 
     wcon5 = warpdb.connect(cache_dir / "db_5", backend="ftlc", cache_dir=cache_dir / "bin")
     wcon5.tables["gs_20m"] = gs_h
@@ -456,7 +466,7 @@ def main() -> None:
         "GROUP BY d1.tier, d2.grp ORDER BY rev DESC, d1.tier ASC, d2.grp ASC LIMIT 20"
     )
     q6_dr, q6_dm = _time_fn(lambda: dcon6.execute(q6_sql).fetchall())
-    _, q6_pm = _time_fn(
+    q6_pr, q6_pm = _time_fn(
         lambda: star_pl.lazy()
         .join(dim1_pl.lazy().filter(pl.col("tier") < 10), left_on="d1_id", right_on="dim_id", how="inner")
         .join(dim2_pl.lazy().filter(pl.col("grp") < 20), on="d2_id", how="inner")
@@ -466,6 +476,7 @@ def main() -> None:
         .limit(20)
         .collect()
     )
+    assert _max_rel_diff(q6_pr.rows(), q6_dr) <= 1e-6
     wcon6 = warpdb.connect(cache_dir / "db_6", backend="ftlc", cache_dir=cache_dir / "bin")
     wcon6.tables["star_20m"] = star_h
     wcon6.tables["dim_1m"] = dim_h
@@ -501,7 +512,7 @@ def main() -> None:
         "FROM win_10m ORDER BY rsum DESC, cat ASC, ts ASC LIMIT 20"
     )
     q7_dr, q7_dm = _time_fn(lambda: dcon7.execute(q7_sql).fetchall())
-    _, q7_pm = _time_fn(
+    q7_pr, q7_pm = _time_fn(
         lambda: win_pl.lazy()
         .sort(["cat", "ts"])
         .with_columns(
@@ -515,6 +526,7 @@ def main() -> None:
         .limit(20)
         .collect()
     )
+    assert _max_rel_diff(q7_pr.rows(), q7_dr) <= 1e-6
     wcon7 = warpdb.connect(cache_dir / "db_7", backend="ftlc", cache_dir=cache_dir / "bin")
     wcon7.tables["win_10m"] = win_h
     benchmarks["Q7_window_10m"] = {
@@ -545,13 +557,14 @@ def main() -> None:
 
     q8_sql = "SELECT COUNT(*) AS n, SUM(t.px - q.bid) AS spread FROM trades_10m t ASOF JOIN quotes_10m q ON t.sym = q.sym AND t.ts >= q.ts"
     q8_dr, q8_dm = _time_fn(lambda: dcon8.execute(q8_sql).fetchall())
-    _, q8_pm = _time_fn(
+    q8_pr, q8_pm = _time_fn(
         lambda: trades_pl.lazy()
         .join_asof(quotes_pl.lazy(), on="ts", by="sym", strategy="backward")
         .filter(pl.col("bid").is_not_null())
         .select([pl.len().alias("n"), (pl.col("px") - pl.col("bid")).sum().alias("spread")])
         .collect()
     )
+    assert _max_rel_diff(q8_pr.rows(), q8_dr) <= 1e-6
     wcon8 = warpdb.connect(cache_dir / "db_8", backend="ftlc", cache_dir=cache_dir / "bin")
     wcon8.tables["trades_10m"] = trades_h
     wcon8.tables["quotes_10m"] = quotes_h
@@ -581,7 +594,7 @@ def main() -> None:
     m2_beats_at_least_one = 0
     m2_beats_both = 0
     for k in m2_keys:
-        w = benchmarks[k]["warpdb_ftlc"]["warm_exec_ms"]
+        w = benchmarks[k]["warpdb_ftlc"]["warm_e2e_ms"]
         d = benchmarks[k]["duckdb_ms"]
         p = benchmarks[k]["polars_ms"]
         if w <= d or w <= p:
@@ -591,7 +604,7 @@ def main() -> None:
 
     m1_sweep_count = 0
     for k in m1_keys:
-        w = benchmarks[k]["warpdb_ftlc"]["warm_exec_ms"]
+        w = benchmarks[k]["warpdb_ftlc"]["warm_e2e_ms"]
         if k == "Q4_black_scholes_udf_10m":
             if w <= benchmarks[k]["duckdb_pure_sql_ms"]:
                 m1_sweep_count += 1
