@@ -1872,7 +1872,7 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
         out_ << "        if (g_out_shm_base && g_out_shm_bytes >= 64ULL) {\n"
              << "            constexpr size_t kVis = " << n_vis << "ULL;\n"
              << "            size_t _need = ((6ULL + kVis * 6ULL) * sizeof(uint64_t) + 63ULL) & ~63ULL;\n"
-             << "            auto _align8 = [](size_t x) -> size_t { return (x + 7ULL) & ~7ULL; };\n";
+             << "            auto _align64 = [](size_t x) -> size_t { return (x + 63ULL) & ~63ULL; };\n";
         for (size_t vi = 0; vi < n_vis; ++vi) {
             size_t oi = visible_out_indices_[vi];
             const auto& oc = p_.outputs[oi];
@@ -1881,21 +1881,21 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                 out_ << "            size_t _dlen_" << vi << " = n_out * sizeof(DiskGS);\n"
                      << "            size_t _blen_" << vi << " = 0;\n"
                      << "            for (size_t i = 0; i < n_out; ++i) { uint32_t ln = lz_cells[" << vi << "][i].len; if (ln > 12U) _blen_" << vi << " += ln; }\n"
-                     << "            _need = _align8(_need + _dlen_" << vi << ");\n"
-                     << "            _need = _align8(_need + _blen_" << vi << ");\n";
+                     << "            _need = _align64(_need + _dlen_" << vi << ");\n"
+                     << "            _need = _align64(_need + _blen_" << vi << ");\n";
             } else if (oc.expr->dtype == WarpType::GERMAN_STRING) {
                 out_ << "            size_t _dlen_" << vi << " = n_out * sizeof(DiskGS);\n"
                      << "            size_t _blen_" << vi << " = 0;\n"
                      << "            for (size_t i = 0; i < n_out; ++i) { uint32_t ln = rows[i].c" << oi << ".len; if (ln > 12U) _blen_" << vi << " += ln; }\n"
-                     << "            _need = _align8(_need + _dlen_" << vi << ");\n"
-                     << "            _need = _align8(_need + _blen_" << vi << ");\n";
+                     << "            _need = _align64(_need + _dlen_" << vi << ");\n"
+                     << "            _need = _align64(_need + _blen_" << vi << ");\n";
             } else {
                 std::string ct = cpp_type_name(oc.expr->dtype);
                 out_ << "            size_t _dlen_" << vi << " = n_out * sizeof(" << ct << ");\n"
-                     << "            _need = _align8(_need + _dlen_" << vi << ");\n";
+                     << "            _need = _align64(_need + _dlen_" << vi << ");\n";
             }
             if (oc.expr->nullable) {
-                out_ << "            _need = _align8(_need + n_out);\n";
+                out_ << "            _need = _align64(_need + n_out);\n";
             }
         }
         out_ << "            if (_need <= g_out_shm_bytes) {\n"
@@ -1921,7 +1921,7 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                  << "                    uint64_t _doff = _cur, _voff = 0, _vlen = 0, _boff = 0, _blen = 0;\n";
             if (is_lz) {
                 out_ << "                    auto* _dp = reinterpret_cast<DiskGS*>(g_out_shm_base + _cur);\n"
-                     << "                    _cur = _align8(_cur + _dlen_" << vi << ");\n"
+                     << "                    _cur = _align64(_cur + _dlen_" << vi << ");\n"
                      << "                    _boff = _cur; _blen = _blen_" << vi << ";\n"
                      << "                    char* _bp = reinterpret_cast<char*>(g_out_shm_base + _cur);\n"
                      << "                    size_t _bpos = 0;\n"
@@ -1933,10 +1933,10 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                      << "                        if (ln <= 12U) { _dp[i].offset = 0; if (ln > 4U) std::memcpy(_dp[i].inline_tail, sp + 4, ln - 4U); }\n"
                      << "                        else { _dp[i].offset = _bpos; std::memcpy(_bp + _bpos, sp, ln); _bpos += ln; }\n"
                      << "                    }\n"
-                     << "                    _cur = _align8(_cur + _blen_" << vi << ");\n";
+                     << "                    _cur = _align64(_cur + _blen_" << vi << ");\n";
             } else if (oc.expr->dtype == WarpType::GERMAN_STRING) {
                 out_ << "                    auto* _dp = reinterpret_cast<DiskGS*>(g_out_shm_base + _cur);\n"
-                     << "                    _cur = _align8(_cur + _dlen_" << vi << ");\n"
+                     << "                    _cur = _align64(_cur + _dlen_" << vi << ");\n"
                      << "                    _boff = _cur; _blen = _blen_" << vi << ";\n"
                      << "                    char* _bp = reinterpret_cast<char*>(g_out_shm_base + _cur);\n"
                      << "                    size_t _bpos = 0;\n"
@@ -1946,18 +1946,18 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                      << "                        if (g.len <= 12U) { _dp[i].offset = 0; std::memcpy(_dp[i].inline_tail, g.inline_tail, 8); }\n"
                      << "                        else { _dp[i].offset = _bpos; std::memcpy(_bp + _bpos, g.ptr, g.len); _bpos += g.len; }\n"
                      << "                    }\n"
-                     << "                    _cur = _align8(_cur + _blen_" << vi << ");\n";
+                     << "                    _cur = _align64(_cur + _blen_" << vi << ");\n";
             } else {
                 std::string ct = cpp_type_name(oc.expr->dtype);
                 out_ << "                    auto* _dp = reinterpret_cast<" << ct << "*>(g_out_shm_base + _cur);\n"
                      << "                    for (size_t i = 0; i < n_out; ++i) _dp[i] = rows[i].c" << oi << ";\n"
-                     << "                    _cur = _align8(_cur + _dlen_" << vi << ");\n";
+                     << "                    _cur = _align64(_cur + _dlen_" << vi << ");\n";
             }
             if (oc.expr->nullable) {
                 out_ << "                    _voff = _cur; _vlen = n_out;\n"
                      << "                    uint8_t* _vp = g_out_shm_base + _cur;\n"
                      << "                    for (size_t i = 0; i < n_out; ++i) _vp[i] = rows[i].v" << oi << ";\n"
-                     << "                    _cur = _align8(_cur + n_out);\n";
+                     << "                    _cur = _align64(_cur + n_out);\n";
             }
             out_ << "                    _hdr[6 + " << vi << "ULL * 6ULL + 0] = _doff;\n"
                  << "                    _hdr[6 + " << vi << "ULL * 6ULL + 1] = _dlen_" << vi << ";\n"
