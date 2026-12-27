@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -187,6 +189,8 @@ def compile_cpp_source(
     cmd: List[str]
     if is_ftl:
         cmd = [comp_bin, "-std=c++23", "-O3", "--diagnostics-format=json"]
+        if b == "warpcc" and output_path is None and sys.platform == "linux" and platform.machine() in ("aarch64", "arm64"):
+            cmd.append("-march=native")
         if emit_facts:
             cmd.append(f"--facts={facts_path}")
         cmd.extend([str(src_path), "-o", str(bin_path)])

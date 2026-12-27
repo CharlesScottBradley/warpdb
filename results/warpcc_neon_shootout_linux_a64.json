@@ -1,0 +1,160 @@
+{
+  "platform": "linux_arm64",
+  "arch": "aarch64",
+  "cpu_count": 20,
+  "primary_warpcc": "warpcc_native",
+  "reference_sys_cc": "gcc_O3_native",
+  "checksum_parity": "100%_bit_exact",
+  "compile_median_ms": {
+    "warpcc": 22.04,
+    "warpcc_native": 17.85,
+    "ftlc_0_4_24": 22.14,
+    "gcc_O3": 1153.63,
+    "gcc_O3_native": 1183.94
+  },
+  "kernels": {
+    "fp32_fma_saxpy": {
+      "elements": 1048576,
+      "checksum": "c0780000c0a80000",
+      "median_ms": {
+        "warpcc": 0.1552,
+        "warpcc_native": 0.1571,
+        "ftlc_0_4_24": 0.2258,
+        "gcc_O3": 0.109,
+        "gcc_O3_native": 0.0845
+      },
+      "speedup_vs_ftlc": 1.44,
+      "speedup_vs_sys": 0.54
+    },
+    "fp64_fma_daxpy": {
+      "elements": 524288,
+      "checksum": "c008800000000000",
+      "median_ms": {
+        "warpcc": 0.0889,
+        "warpcc_native": 0.107,
+        "ftlc_0_4_24": 0.1322,
+        "gcc_O3": 0.1066,
+        "gcc_O3_native": 0.0854
+      },
+      "speedup_vs_ftlc": 1.24,
+      "speedup_vs_sys": 0.8
+    },
+    "fp32_dot": {
+      "elements": 1048576,
+      "checksum": "000000004a5e7f30",
+      "median_ms": {
+        "warpcc": 0.5449,
+        "warpcc_native": 0.5548,
+        "ftlc_0_4_24": 0.5424,
+        "gcc_O3": 0.5457,
+        "gcc_O3_native": 0.5352
+      },
+      "speedup_vs_ftlc": 0.98,
+      "speedup_vs_sys": 0.96
+    },
+    "i8_sdot": {
+      "elements": 4194304,
+      "checksum": "00000000ff8c40cd",
+      "median_ms": {
+        "warpcc": 0.1612,
+        "warpcc_native": 0.1195,
+        "ftlc_0_4_24": 0.8271,
+        "gcc_O3": 0.5497,
+        "gcc_O3_native": 0.5338
+      },
+      "speedup_vs_ftlc": 6.92,
+      "speedup_vs_sys": 4.47
+    },
+    "u8_udot": {
+      "elements": 4194304,
+      "checksum": "00000000df7d30cd",
+      "median_ms": {
+        "warpcc": 0.1589,
+        "warpcc_native": 0.1211,
+        "ftlc_0_4_24": 0.8599,
+        "gcc_O3": 0.5452,
+        "gcc_O3_native": 0.5347
+      },
+      "speedup_vs_ftlc": 7.1,
+      "speedup_vs_sys": 4.42
+    },
+    "i16_q15_mac": {
+      "elements": 2097152,
+      "checksum": "000000001f4130eb",
+      "median_ms": {
+        "warpcc": 0.0958,
+        "warpcc_native": 0.1225,
+        "ftlc_0_4_24": 0.4527,
+        "gcc_O3": 0.2321,
+        "gcc_O3_native": 0.2285
+      },
+      "speedup_vs_ftlc": 3.7,
+      "speedup_vs_sys": 1.87
+    },
+    "i32_wide_mac": {
+      "elements": 1048576,
+      "checksum": "0001258ef2e10532",
+      "median_ms": {
+        "warpcc": 0.0939,
+        "warpcc_native": 0.12,
+        "ftlc_0_4_24": 0.2692,
+        "gcc_O3": 0.2367,
+        "gcc_O3_native": 0.2262
+      },
+      "speedup_vs_ftlc": 2.24,
+      "speedup_vs_sys": 1.89
+    },
+    "u8_sad": {
+      "elements": 4194304,
+      "checksum": "000000001554158f",
+      "median_ms": {
+        "warpcc": 0.1387,
+        "warpcc_native": 0.1431,
+        "ftlc_0_4_24": 1.6926,
+        "gcc_O3": 0.1474,
+        "gcc_O3_native": 0.1407
+      },
+      "speedup_vs_ftlc": 11.83,
+      "speedup_vs_sys": 0.98
+    },
+    "i32_arith_select": {
+      "elements": 1048576,
+      "checksum": "85a1e40887757796",
+      "median_ms": {
+        "warpcc": 0.136,
+        "warpcc_native": 0.175,
+        "ftlc_0_4_24": 0.603,
+        "gcc_O3": 0.1722,
+        "gcc_O3_native": 0.1405
+      },
+      "speedup_vs_ftlc": 3.45,
+      "speedup_vs_sys": 0.8
+    },
+    "u8_search": {
+      "elements": 4194304,
+      "checksum": "00000000003ffff9",
+      "median_ms": {
+        "warpcc": 0.1069,
+        "warpcc_native": 0.1122,
+        "ftlc_0_4_24": 1.2325,
+        "gcc_O3": 1.0835,
+        "gcc_O3_native": 1.071
+      },
+      "speedup_vs_ftlc": 10.98,
+      "speedup_vs_sys": 9.55
+    },
+    "q12_predicate_scan": {
+      "elements": 4194304,
+      "checksum": "00000000000154c5",
+      "median_ms": {
+        "warpcc": 8.1175,
+        "warpcc_native": 8.0115,
+        "ftlc_0_4_24": 7.5624,
+        "gcc_O3": 7.8528,
+        "gcc_O3_native": 7.7688
+      },
+      "speedup_vs_ftlc": 0.94,
+      "speedup_vs_sys": 0.97
+    }
+  }
+}

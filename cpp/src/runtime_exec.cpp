@@ -548,6 +548,9 @@ Session::CompileArtifact Session::compile_cpp(
     std::vector<std::string> cmd;
     if (is_ftl_family) {
         cmd = {comp_bin, "-std=c++23", "-O3", "--cache=off", "--diagnostics-format=json"};
+#if defined(__linux__) && defined(__aarch64__)
+        if (b == "warpcc" && explicit_out_path.empty()) cmd.push_back("-march=native");
+#endif
         if (emit_facts) cmd.push_back("--facts=" + tmp_facts);
         cmd.push_back(tmp_src);
         cmd.push_back("-o");

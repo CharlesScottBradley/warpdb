@@ -1,0 +1,148 @@
+{
+  "platform": "macos_arm64",
+  "arch": "arm64",
+  "cpu_count": 18,
+  "primary_warpcc": "warpcc",
+  "reference_sys_cc": "clang_O3",
+  "checksum_parity": "100%_bit_exact",
+  "compile_median_ms": {
+    "warpcc": 16.25,
+    "warpcc_v81": 16.59,
+    "ftlc_0_4_24": 15.48,
+    "clang_O3": 371.75
+  },
+  "kernels": {
+    "fp32_fma_saxpy": {
+      "elements": 1048576,
+      "checksum": "c0780000c0a80000",
+      "median_ms": {
+        "warpcc": 0.1038,
+        "warpcc_v81": 0.1027,
+        "ftlc_0_4_24": 0.2424,
+        "clang_O3": 0.0992
+      },
+      "speedup_vs_ftlc": 2.34,
+      "speedup_vs_sys": 0.96
+    },
+    "fp64_fma_daxpy": {
+      "elements": 524288,
+      "checksum": "c008800000000000",
+      "median_ms": {
+        "warpcc": 0.0962,
+        "warpcc_v81": 0.0955,
+        "ftlc_0_4_24": 0.1193,
+        "clang_O3": 0.0901
+      },
+      "speedup_vs_ftlc": 1.24,
+      "speedup_vs_sys": 0.94
+    },
+    "fp32_dot": {
+      "elements": 1048576,
+      "checksum": "000000004a5e7f30",
+      "median_ms": {
+        "warpcc": 0.5653,
+        "warpcc_v81": 0.5535,
+        "ftlc_0_4_24": 0.6065,
+        "clang_O3": 0.5199
+      },
+      "speedup_vs_ftlc": 1.07,
+      "speedup_vs_sys": 0.92
+    },
+    "i8_sdot": {
+      "elements": 4194304,
+      "checksum": "00000000ff8c40cd",
+      "median_ms": {
+        "warpcc": 0.0664,
+        "warpcc_v81": 0.18,
+        "ftlc_0_4_24": 0.8502,
+        "clang_O3": 0.0919
+      },
+      "speedup_vs_ftlc": 12.8,
+      "speedup_vs_sys": 1.38
+    },
+    "u8_udot": {
+      "elements": 4194304,
+      "checksum": "00000000df7d30cd",
+      "median_ms": {
+        "warpcc": 0.0723,
+        "warpcc_v81": 0.1814,
+        "ftlc_0_4_24": 0.8643,
+        "clang_O3": 0.0889
+      },
+      "speedup_vs_ftlc": 11.95,
+      "speedup_vs_sys": 1.23
+    },
+    "i16_q15_mac": {
+      "elements": 2097152,
+      "checksum": "000000001f4130eb",
+      "median_ms": {
+        "warpcc": 0.0877,
+        "warpcc_v81": 0.0885,
+        "ftlc_0_4_24": 0.4469,
+        "clang_O3": 0.0705
+      },
+      "speedup_vs_ftlc": 5.1,
+      "speedup_vs_sys": 0.8
+    },
+    "i32_wide_mac": {
+      "elements": 1048576,
+      "checksum": "0001258ef2e10532",
+      "median_ms": {
+        "warpcc": 0.0886,
+        "warpcc_v81": 0.0883,
+        "ftlc_0_4_24": 0.2258,
+        "clang_O3": 0.0722
+      },
+      "speedup_vs_ftlc": 2.55,
+      "speedup_vs_sys": 0.81
+    },
+    "u8_sad": {
+      "elements": 4194304,
+      "checksum": "000000001554158f",
+      "median_ms": {
+        "warpcc": 0.1209,
+        "warpcc_v81": 0.1206,
+        "ftlc_0_4_24": 1.3593,
+        "clang_O3": 0.1094
+      },
+      "speedup_vs_ftlc": 11.24,
+      "speedup_vs_sys": 0.9
+    },
+    "i32_arith_select": {
+      "elements": 1048576,
+      "checksum": "85a1e40887757796",
+      "median_ms": {
+        "warpcc": 0.123,
+        "warpcc_v81": 0.1221,
+        "ftlc_0_4_24": 0.5494,
+        "clang_O3": 0.1092
+      },
+      "speedup_vs_ftlc": 4.47,
+      "speedup_vs_sys": 0.89
+    },
+    "u8_search": {
+      "elements": 4194304,
+      "checksum": "00000000003ffff9",
+      "median_ms": {
+        "warpcc": 0.064,
+        "warpcc_v81": 0.0675,
+        "ftlc_0_4_24": 0.967,
+        "clang_O3": 0.9614
+      },
+      "speedup_vs_ftlc": 15.11,
+      "speedup_vs_sys": 15.02
+    },
+    "q12_predicate_scan": {
+      "elements": 4194304,
+      "checksum": "00000000000154c5",
+      "median_ms": {
+        "warpcc": 10.172,
+        "warpcc_v81": 9.9473,
+        "ftlc_0_4_24": 9.4173,
+        "clang_O3": 10.0265
+      },
+      "speedup_vs_ftlc": 0.93,
+      "speedup_vs_sys": 0.99
+    }
+  }
+}

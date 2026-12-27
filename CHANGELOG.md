@@ -2,6 +2,16 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [1.1.0-fixd] - 2026-12-26
+
+### Added & Validated (`warpcc` Fix D ARM64 NEON Auto-Vectorization, `ccmp` + Range Fusion, & `-march=native` ARM64 Linux Integration)
+- **ARM64 Linux Local JIT `-march=native` for `--backend warpcc` (`cpp/src/runtime_exec.cpp`, `src/warpdb/compiler.py`):**
+  - Passes `-march=native` when compiling local ARM64 Linux JIT queries with `--backend warpcc`, unlocking `FEAT_DotProd` (`sdot`/`udot`) on capable ARM64 Linux CPUs while keeping stock `ftlc` and portable standalone `warpdb compile` exports unchanged.
+- **Dual-Platform Fix D Validation (`FIX_D_VERDICT.md`, `results/warpcc_neon_shootout_{macos,linux_a64}.json`, `results/v1_1_fixd_tpch_{macos,linux_a64}.json`):**
+  - Validated `warpcc` Fix D (166/166 bit-exact NEON encodings, full 128-bit `fmla`/Q1.15 `smlal`/`sdot`/`udot`/`uabd`/`cmeq`+`shrn`/`bsl`/`addv`/`addp`/SLP/zero-store vectorization, `ccmp` preservation + pure-compare branch combining + overflow-safe range folding, and `SegEvent::DefLocal` block-local dead spill-store elision) with zero regressions across `660 / 660` macOS and `659 / 659` applicable ARM64 Linux `pytest` tests, `1,050 / 1,050` differential SQL fuzz queries on `warpcc` vs. `DuckDB` on both platforms, and `44 / 44` TPC-H `--diff-opt` checks (`22 ftlc` + `22 warpcc`) on both platforms.
+  - Locked 11-kernel ARM64 NEON + `ccmp` shootout (`100%` bit-exact checksum parity): up to `15.11x` (`u8_search`) and `12.80x` (`i8_sdot`, `1.38x` faster than Clang) over stock `ftlc 0.4.24` on Apple Silicon macOS at `22.9x` faster compile than Clang; up to `11.83x` (`u8_sad`) and `4.47x` faster than `GCC -O3 -march=native` (`i8_sdot`) on ARM64 Linux at `66.3x` faster compile than GCC.
+  - Locked 22-query TPC-H SF10 shootout: ARM64 Linux idle `warpcc` reaches **`528.75 ms`** total warm (**`3.005x` geomean** vs. `DuckDB`, **`22/22` sweep**; **`4.113x`** vs. `Polars`; **beats `GCC -O3` `544.09 ms` total** at `23.89 ms` compile, `38.8x` faster compile); Apple Silicon macOS `warpcc` drops from `429.32 ms` to **`399.17 ms`** (**`2.189x` geomean** vs. `DuckDB`, `21/22` wins; **`2.716x`** vs. `Polars`; **`1.043x`** vs. `FTLC`; **`0.898x`** geomean / `0.906x` total of `Clang -O3` at `22.22 ms` compile, `27.8x` faster compile; `Q12` improves `1.50x` over stock `FTLC`).
+
 ## [1.1.0] - 2026-12-26
 
 ### Added & Optimized (7 General FTLC-Native Codegen & Planner Upgrades + First-Class `warpcc` Backend)
