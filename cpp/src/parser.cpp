@@ -261,6 +261,35 @@ public:
             expect(TokKind::Eof);
             return out;
         }
+        if (check_kw("SUMMARIZE")) {
+            next();
+            out.kind = ParsedStmt::Kind::Summarize;
+            if (match(TokKind::LParen)) {
+                out.query = parse_query();
+                expect(TokKind::RParen, "')'");
+            } else if (check_kw("SELECT") || check_kw("WITH") || check_kw("VALUES")) {
+                out.query = parse_query();
+            } else if (check(TokKind::StrLit) ||
+                       ((check_kw("READ_PARQUET") || check_kw("READ_CSV") || check_kw("READ_CSV_AUTO") ||
+                         check_kw("READ_JSON") || check_kw("READ_NDJSON") || check_kw("READ_JSON_AUTO") ||
+                         check_kw("READ_NDJSON_AUTO") || check_kw("DELTA_SCAN") || check_kw("ICEBERG_SCAN") ||
+                         check_kw("GENERATE_SERIES") || check_kw("RANGE")) && cur(1).kind == TokKind::LParen)) {
+                auto q = std::make_shared<QueryStmt>();
+                auto s = std::make_shared<SelectStmt>();
+                auto star = std::make_shared<ExprAst>();
+                star->kind = ExprAst::Kind::Star;
+                s->items.push_back({star, ""});
+                s->has_from = true;
+                s->from = parse_table_source();
+                q->branches.push_back(std::move(s));
+                out.query = std::move(q);
+            } else {
+                out.target_name = parse_ident_name();
+            }
+            match(TokKind::Semicolon);
+            expect(TokKind::Eof);
+            return out;
+        }
         if (check_kw("DROP")) {
             next();
             if (match_kw("TABLE")) out.kind = ParsedStmt::Kind::DropTable;
@@ -1069,6 +1098,27 @@ private:
             if (ts.alias.empty()) ts.alias = file_stem_alias(ts.file_path);
             return ts;
         }
+        if ((check_kw("GENERATE_SERIES") || check_kw("RANGE")) && cur(1).kind == TokKind::LParen) {
+            ts.tvf_name = to_lower(next().text);
+            expect(TokKind::LParen, "'('");
+            if (!check(TokKind::RParen)) {
+                for (;;) {
+                    ts.tvf_args.push_back(parse_expr());
+                    if (!match(TokKind::Comma)) break;
+                }
+            }
+            expect(TokKind::RParen, "')'");
+            ts.alias = parse_optional_alias();
+            if (ts.alias.empty()) ts.alias = ts.tvf_name;
+            if (match(TokKind::LParen)) {
+                for (;;) {
+                    ts.col_aliases.push_back(parse_ident_name());
+                    if (!match(TokKind::Comma)) break;
+                }
+                expect(TokKind::RParen, "')'");
+            }
+            return ts;
+        }
         ts.table_name = parse_ident_name();
         ts.alias = parse_optional_alias();
         if (ts.alias.empty()) ts.alias = ts.table_name;
@@ -1077,6 +1127,42 @@ private:
 
     SelectStmtPtr parse_select() {
         auto s = std::make_shared<SelectStmt>();
+        if (match_kw("VALUES")) {
+            TableSourceAst vts;
+            vts.alias = "_values";
+            for (;;) {
+                expect(TokKind::LParen, "'('");
+                std::vector<ExprAstPtr> row;
+                if (!check(TokKind::RParen)) {
+                    for (;;) {
+                        row.push_back(parse_expr());
+                        if (!match(TokKind::Comma)) break;
+                    }
+                }
+                expect(TokKind::RParen, "')'");
+                if (row.empty()) err("Empty VALUES row is not allowed");
+                vts.values_rows.push_back(std::move(row));
+                if (!match(TokKind::Comma)) break;
+            }
+            auto star = std::make_shared<ExprAst>();
+            star->kind = ExprAst::Kind::Star;
+            s->items.push_back({star, ""});
+            s->has_from = true;
+            s->from = std::move(vts);
+            if (match_kw("ORDER")) {
+                expect_kw("BY");
+                s->order_by = parse_order_list();
+            }
+            if (match_kw("LIMIT")) {
+                if (!check(TokKind::IntLit)) err("Expected integer after LIMIT");
+                s->limit = std::strtoll(next().text.c_str(), nullptr, 10);
+            }
+            if (match_kw("OFFSET")) {
+                if (!check(TokKind::IntLit)) err("Expected integer after OFFSET");
+                s->offset = std::strtoll(next().text.c_str(), nullptr, 10);
+            }
+            return s;
+        }
         expect_kw("SELECT");
         if (match_kw("DISTINCT")) s->distinct = true;
         else match_kw("ALL");
@@ -1825,17 +1911,49 @@ private:
         }
         if (match_kw("INTERVAL")) {
             int64_t val = 0;
+            std::string unit;
             if (check(TokKind::StrLit)) {
-                val = std::strtoll(next().text.c_str(), nullptr, 10);
+                std::string raw = next().text;
+                const char* p = raw.c_str();
+                while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
+                char* endp = nullptr;
+                val = std::strtoll(p, &endp, 10);
+                if (endp == p) err("Invalid INTERVAL literal: '" + raw + "'");
+                while (*endp && std::isspace(static_cast<unsigned char>(*endp))) ++endp;
+                const char* ustart = endp;
+                while (*endp && std::isalpha(static_cast<unsigned char>(*endp))) ++endp;
+                if (endp > ustart) {
+                    unit = to_upper(std::string(ustart, static_cast<size_t>(endp - ustart)));
+                    while (*endp && std::isspace(static_cast<unsigned char>(*endp))) ++endp;
+                    if (*endp != '\0') err("Unexpected trailing characters in INTERVAL literal: '" + raw + "'");
+                } else {
+                    unit = to_upper(parse_ident_name());
+                }
             } else if (check(TokKind::IntLit)) {
                 val = std::strtoll(next().text.c_str(), nullptr, 10);
+                unit = to_upper(parse_ident_name());
             } else if (match(TokKind::Minus) && check(TokKind::IntLit)) {
                 val = -std::strtoll(next().text.c_str(), nullptr, 10);
+                unit = to_upper(parse_ident_name());
+            } else if (match(TokKind::Plus) && check(TokKind::IntLit)) {
+                val = std::strtoll(next().text.c_str(), nullptr, 10);
+                unit = to_upper(parse_ident_name());
             } else {
                 err("Expected interval value");
             }
-            std::string unit = to_upper(parse_ident_name());
             if (!unit.empty() && unit.back() == 'S') unit.pop_back();
+            if (unit == "US" || unit == "USEC") unit = "MICROSECOND";
+            else if (unit == "MS" || unit == "MSEC") unit = "MILLISECOND";
+            else if (unit == "SEC") unit = "SECOND";
+            else if (unit == "MIN") unit = "MINUTE";
+            else if (unit == "HR") unit = "HOUR";
+            else if (unit == "MON") unit = "MONTH";
+            else if (unit == "YR") unit = "YEAR";
+            if (unit != "MICROSECOND" && unit != "MILLISECOND" && unit != "SECOND" &&
+                unit != "MINUTE" && unit != "HOUR" && unit != "DAY" &&
+                unit != "WEEK" && unit != "MONTH" && unit != "YEAR") {
+                err("Unsupported INTERVAL unit: " + unit);
+            }
             auto n = std::make_shared<ExprAst>();
             n->kind = ExprAst::Kind::LitInterval;
             n->ival = val;
@@ -1956,6 +2074,51 @@ private:
                                 fn->args.push_back(parse_expr());
                                 if (!match(TokKind::Comma)) break;
                             }
+                        }
+                    } else if (fn->sval == "LIST_TRANSFORM" || fn->sval == "ARRAY_TRANSFORM" ||
+                               fn->sval == "LIST_FILTER" || fn->sval == "ARRAY_FILTER") {
+                        fn->args.push_back(parse_expr());
+                        if (match(TokKind::Comma)) {
+                            auto parse_lambda_arg = [&]() -> ExprAstPtr {
+                                // Support: x -> expr, (x) -> expr, and lambda x: expr
+                                if (check_kw("LAMBDA") && (cur(1).kind == TokKind::Ident || cur(1).kind == TokKind::QuotedIdent) &&
+                                    cur(2).kind == TokKind::Colon) {
+                                    next(); // LAMBDA
+                                    std::string pname = next().text;
+                                    next(); // ':'
+                                    auto lam = std::make_shared<ExprAst>();
+                                    lam->kind = ExprAst::Kind::Lambda;
+                                    lam->sval = std::move(pname);
+                                    lam->left = parse_expr();
+                                    return lam;
+                                }
+                                if ((check(TokKind::Ident) || check(TokKind::QuotedIdent)) &&
+                                    cur(1).kind == TokKind::Arrow) {
+                                    std::string pname = next().text;
+                                    next(); // '->'
+                                    auto lam = std::make_shared<ExprAst>();
+                                    lam->kind = ExprAst::Kind::Lambda;
+                                    lam->sval = std::move(pname);
+                                    lam->left = parse_expr();
+                                    return lam;
+                                }
+                                if (check(TokKind::LParen) &&
+                                    (cur(1).kind == TokKind::Ident || cur(1).kind == TokKind::QuotedIdent) &&
+                                    cur(2).kind == TokKind::RParen &&
+                                    cur(3).kind == TokKind::Arrow) {
+                                    next(); // '('
+                                    std::string pname = next().text;
+                                    next(); // ')'
+                                    next(); // '->'
+                                    auto lam = std::make_shared<ExprAst>();
+                                    lam->kind = ExprAst::Kind::Lambda;
+                                    lam->sval = std::move(pname);
+                                    lam->left = parse_expr();
+                                    return lam;
+                                }
+                                return parse_expr();
+                            };
+                            fn->args.push_back(parse_lambda_arg());
                         }
                     } else {
                         for (;;) {

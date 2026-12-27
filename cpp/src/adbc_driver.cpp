@@ -619,9 +619,9 @@ AdbcStatusCode warp_conn_get_info(
     // Return vendor metadata cleanly as Arrow table
     std::vector<std::pair<uint32_t, std::string>> all_info = {
         {ADBC_INFO_VENDOR_NAME, "WarpDB"},
-        {ADBC_INFO_VENDOR_VERSION, "1.3.0"},
+        {ADBC_INFO_VENDOR_VERSION, "1.4.0"},
         {ADBC_INFO_DRIVER_NAME, "WarpDB ADBC Driver"},
-        {ADBC_INFO_DRIVER_VERSION, "1.3.0"},
+        {ADBC_INFO_DRIVER_VERSION, "1.4.0"},
         {ADBC_INFO_DRIVER_ARROW_VERSION, "1.1.0"},
     };
     std::ostringstream sql;

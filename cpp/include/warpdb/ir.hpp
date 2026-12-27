@@ -27,7 +27,7 @@ struct UdfSpec {
         if (is_aggregate) {
             std::string out = "namespace " + cpp_fn_name + " {\n";
             if (!helpers.empty()) out += helpers + "\n";
-            out += body + "\n} // namespace " + cpp_fn_name;
+            out += "// WARPDB_UDF_START:" + name + "\n" + body + "\n// WARPDB_UDF_END:" + name + "\n} // namespace " + cpp_fn_name;
             if (checked_attr) {
                 // Transitive [[warpdb::udf]] entrypoints auditing State, update, merge, finalize, and helpers.
                 out += "\n[[warpdb::udf]] static inline void _warp_chk_u_" + cpp_fn_name + "(" + cpp_fn_name + "::State& _s";
@@ -52,7 +52,7 @@ struct UdfSpec {
             if (i > 0) out += ", ";
             out += std::string(cpp_type_name(args[i].second)) + " " + args[i].first;
         }
-        out += ") {\n" + body + "\n}";
+        out += ") {\n// WARPDB_UDF_START:" + name + "\n" + body + "\n// WARPDB_UDF_END:" + name + "\n}";
         return out;
     }
 };
@@ -81,6 +81,7 @@ struct ExprIR {
         StageScalarRef,
         NestedFunc,
         UnnestElemRef,
+        LambdaParamRef,
     };
 
     __int128 i128val = 0;

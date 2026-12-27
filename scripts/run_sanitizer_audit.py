@@ -612,6 +612,70 @@ int main() {
             assert "ADBC_SAN_OK" in proc_adbc.stdout, proc_adbc.stdout
             checks_passed.append("adbc_driver_sanitizer")
 
+        # Check 9: v1.4.0 daily-driver idioms, tiny-table eval tier, multi-statement, and psql catalog introspection
+        sql_v14 = (
+            "CREATE TABLE dd_t (id BIGINT NOT NULL, grp VARCHAR, val DOUBLE, d DATE);"
+            "INSERT INTO dd_t VALUES (1, '  a  ', 10.5, DATE '2026-01-01'), (2, 'xxbxx', NULL, DATE '2026-01-10'), (3, 'a', 29.5, DATE '2026-02-01');"
+            "DELETE FROM dd_t WHERE id = 2;"
+            "INSERT INTO dd_t VALUES (4, 'c', 50.0, DATE '2026-03-01');"
+            "SELECT grp, COUNT(*), SUM(val), AVG(val), MIN(d + INTERVAL '7 days') FROM dd_t GROUP BY grp ORDER BY grp;"
+            "SELECT * FROM (VALUES (1, 'x'), (2, 'y')) AS vt(k, v) ORDER BY k;"
+            "SELECT * FROM generate_series(1, 10, 2);"
+            "SELECT * FROM range(DATE '2026-01-01', DATE '2026-01-05', INTERVAL '1 day');"
+            "SUMMARIZE dd_t;"
+            "SELECT ltrim('  hi  '), rtrim('  hi  '), btrim('xxhixx', 'x'), "
+            "string_split('a,b,c', ','), map_keys(MAP {'a': 1, 'b': 2}), map_values(MAP {'a': 1, 'b': 2}), "
+            "map_entries(MAP {'a': 1, 'b': 2}), list_transform([1, 2, 3], x -> x * 10), list_filter([1, 2, 3, 4], x -> x % 2 = 0);"
+            "SELECT x, first_value(x) OVER (ORDER BY x), last_value(x) OVER (ORDER BY x), "
+            "nth_value(x, 2) OVER (ORDER BY x), ntile(2) OVER (ORDER BY x), "
+            "percent_rank() OVER (ORDER BY x), cume_dist() OVER (ORDER BY x) "
+            "FROM (VALUES (10), (20), (20), (30)) AS wt(x) ORDER BY x;"
+        )
+        _, out_v14, _ = _run_cli(bin_path, ["--db", str(tmp / "dd_san_db"), "--format", "csv", "-c", sql_v14], env, "daily_driver_eval_and_idioms")
+        assert "10,10,10,,1,0,0.25" in out_v14 or "10,10,10" in out_v14, f"Unexpected v1.4 sanitizer output: {out_v14!r}"
+
+        # Also exercise psql-style pg_catalog & information_schema.columns introspection under sanitizer
+        pport2 = _free_port()
+        pg_proc2 = subprocess.Popen(
+            [str(bin_path), "serve", str(tmp / "dd_san_db"), "--host", "127.0.0.1", "--port", str(pport2), "--threads", "2", "--allow-cpp-udf"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            _wait_tcp(pport2, timeout_s=15.0)
+            import psycopg  # type: ignore
+
+            with psycopg.connect(f"host=127.0.0.1 port={pport2} user=warpdb dbname=warpdb", autocommit=True) as pcon2:
+                pcon2.execute("CREATE VIEW dd_v AS SELECT * FROM dd_t")
+                pcon2.execute("CREATE FUNCTION dd_f(x DOUBLE) RETURNS DOUBLE LANGUAGE CPP AS $$ return x + 1.0; $$")
+                c_rows = pcon2.execute("SELECT table_name, column_name, data_type FROM information_schema.columns").fetchall()
+                assert any(r[0] == "dd_t" and r[1] == "id" for r in c_rows)
+                p_rows = pcon2.execute(
+                    "SELECT n.nspname, p.proname, pg_catalog.pg_get_function_result(p.oid), "
+                    "pg_catalog.pg_get_function_arguments(p.oid), p.prokind "
+                    "FROM pg_catalog.pg_proc p LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace"
+                ).fetchall()
+                assert any(r[1] == "dd_f" for r in p_rows)
+                r_rows = pcon2.execute(
+                    "SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c "
+                    "LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE c.relname OPERATOR(pg_catalog.~) '^(dd_t)$'"
+                ).fetchall()
+                assert len(r_rows) == 1
+                oid = r_rows[0][0]
+                a_rows = pcon2.execute(
+                    f"SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), '', a.attnotnull, '', '', '', a.attstorage "
+                    f"FROM pg_catalog.pg_attribute a WHERE a.attrelid = '{oid}'"
+                ).fetchall()
+                assert len(a_rows) == 4
+        finally:
+            pg_proc2.terminate()
+            _, pg_err2 = pg_proc2.communicate(timeout=15)
+            _check_san_output("pgwire_psql_introspection_san", pg_err2, 0, expect_zero=False)
+        checks_passed.append("daily_driver_eval_and_idioms")
+
     return {
         "mode": mode,
         "status": "pass",

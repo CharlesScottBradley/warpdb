@@ -1,3 +1,4 @@
+#include "warpdb/parser.hpp"
 #include "warpdb/pgwire.hpp"
 
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <optional>
 #include <poll.h>
 #include <random>
+#include <regex.h>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -408,58 +410,7 @@ std::string trim_sql(std::string_view s) {
     return std::string(s.substr(a, b - a));
 }
 
-// Split semicolon-delimited SQL statements respecting '...', "...", and $$...$$
-std::vector<std::string> split_sql_statements(std::string_view sql) {
-    std::vector<std::string> stmts;
-    size_t start = 0;
-    size_t i = 0;
-    bool in_sq = false, in_dq = false, in_dollar = false;
-    while (i < sql.size()) {
-        char c = sql[i];
-        if (in_dollar) {
-            if (c == '$' && i + 1 < sql.size() && sql[i + 1] == '$') {
-                in_dollar = false;
-                i += 2;
-                continue;
-            }
-            ++i;
-            continue;
-        }
-        if (in_sq) {
-            if (c == '\'' && i + 1 < sql.size() && sql[i + 1] == '\'') { i += 2; continue; }
-            if (c == '\'') in_sq = false;
-            ++i;
-            continue;
-        }
-        if (in_dq) {
-            if (c == '"') in_dq = false;
-            ++i;
-            continue;
-        }
-        if (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
-            while (i < sql.size() && sql[i] != '\n') ++i;
-            continue;
-        }
-        if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
-            i += 2;
-            while (i + 1 < sql.size() && !(sql[i] == '*' && sql[i + 1] == '/')) ++i;
-            if (i + 1 < sql.size()) i += 2;
-            continue;
-        }
-        if (c == '\'') { in_sq = true; ++i; continue; }
-        if (c == '"') { in_dq = true; ++i; continue; }
-        if (c == '$' && i + 1 < sql.size() && sql[i + 1] == '$') { in_dollar = true; i += 2; continue; }
-        if (c == ';') {
-            std::string part = trim_sql(sql.substr(start, i - start));
-            if (!part.empty()) stmts.push_back(std::move(part));
-            start = i + 1;
-        }
-        ++i;
-    }
-    std::string tail = trim_sql(sql.substr(start));
-    if (!tail.empty()) stmts.push_back(std::move(tail));
-    return stmts;
-}
+// Uses warpdb::split_sql_statements() from warpdb/parser.hpp
 
 std::string first_sql_keyword(std::string_view s) {
     size_t i = 0;
@@ -471,7 +422,8 @@ std::string first_sql_keyword(std::string_view s) {
 
 std::string make_command_tag(const std::string& sql, const ResultTable& tbl) {
     std::string kw = first_sql_keyword(sql);
-    if (kw == "SELECT" || kw == "WITH" || kw == "SHOW" || kw == "PRAGMA" || kw == "DESCRIBE" || kw == "EXPLAIN") {
+    if (kw == "SELECT" || kw == "WITH" || kw == "SHOW" || kw == "PRAGMA" ||
+        kw == "DESCRIBE" || kw == "DESC" || kw == "EXPLAIN" || kw == "SUMMARIZE" || kw == "VALUES") {
         return "SELECT " + std::to_string(tbl.num_rows);
     }
     auto dml_count = [&]() -> int64_t {
@@ -502,7 +454,8 @@ std::string make_command_tag(const std::string& sql, const ResultTable& tbl) {
 
 bool is_row_returning_sql(const std::string& sql) {
     std::string kw = first_sql_keyword(sql);
-    return kw == "SELECT" || kw == "WITH" || kw == "SHOW" || kw == "PRAGMA" || kw == "DESCRIBE" || kw == "EXPLAIN";
+    return kw == "SELECT" || kw == "WITH" || kw == "SHOW" || kw == "PRAGMA" ||
+           kw == "DESCRIBE" || kw == "DESC" || kw == "EXPLAIN" || kw == "SUMMARIZE" || kw == "VALUES";
 }
 
 void push_gs_col(ResultColumn& rc, std::string_view s) {
@@ -522,12 +475,154 @@ ResultTable make_single_text_table(const std::string& col_name, const std::strin
     return rt;
 }
 
-// Handle Postgres catalog / startup introspection queries cleanly
+std::string warp_type_to_pg_typename(WarpType dt, int32_t prec = 0, int32_t scale = 0) {
+    switch (dt) {
+        case WarpType::BOOL: return "boolean";
+        case WarpType::INT32: return "integer";
+        case WarpType::INT64: return "bigint";
+        case WarpType::FLOAT32: return "real";
+        case WarpType::FLOAT64: return "double precision";
+        case WarpType::DATE32: return "date";
+        case WarpType::TIME: return "time without time zone";
+        case WarpType::TIMESTAMP: return "timestamp without time zone";
+        case WarpType::TIMESTAMPTZ: return "timestamp with time zone";
+        case WarpType::DECIMAL64:
+        case WarpType::DECIMAL128:
+            if (prec > 0) return "numeric(" + std::to_string(prec) + "," + std::to_string(scale) + ")";
+            return "numeric";
+        case WarpType::DICT_STRING:
+        case WarpType::GERMAN_STRING: return "text";
+        case WarpType::LIST: return "json";
+        case WarpType::STRUCT: return "json";
+        case WarpType::MAP: return "json";
+    }
+    return "text";
+}
+
+struct PgRelEntry {
+    int32_t oid = 0;
+    char relkind = 'r'; // 'r' table, 'v' view
+    std::string name;
+    std::shared_ptr<TableMeta> meta;
+    std::string view_sql;
+};
+
+std::vector<PgRelEntry> build_pg_relations(const Session& sess) {
+    std::vector<PgRelEntry> rels;
+    std::vector<std::string> tkeys;
+    tkeys.reserve(sess.tables().size());
+    for (const auto& kv : sess.tables()) tkeys.push_back(kv.first);
+    std::sort(tkeys.begin(), tkeys.end());
+    int32_t next_oid = 10000;
+    for (const auto& k : tkeys) {
+        const auto& tm = sess.tables().at(k);
+        PgRelEntry e;
+        e.oid = next_oid++;
+        e.relkind = 'r';
+        e.name = tm->name;
+        e.meta = tm;
+        rels.push_back(std::move(e));
+    }
+    std::vector<std::string> vkeys;
+    vkeys.reserve(sess.views().size());
+    for (const auto& kv : sess.views()) vkeys.push_back(kv.first);
+    std::sort(vkeys.begin(), vkeys.end());
+    for (const auto& k : vkeys) {
+        PgRelEntry e;
+        e.oid = next_oid++;
+        e.relkind = 'v';
+        e.name = k;
+        e.view_sql = sess.views().at(k);
+        rels.push_back(std::move(e));
+    }
+    return rels;
+}
+
+std::string normalize_sql_ws(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    bool in_ws = false;
+    for (unsigned char c : s) {
+        if (std::isspace(c)) {
+            if (!in_ws && !out.empty()) { out.push_back(' '); in_ws = true; }
+        } else {
+            out.push_back(static_cast<char>(std::tolower(c)));
+            in_ws = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+std::optional<std::string> extract_pg_regex_pattern(const std::string& norm_sql, std::string_view col_hint) {
+    size_t search_from = norm_sql.find(" where ");
+    if (search_from == std::string::npos) search_from = 0;
+    size_t pos = norm_sql.find(col_hint, search_from);
+    if (pos == std::string::npos) return std::nullopt;
+    size_t tilde = norm_sql.find('~', pos);
+    if (tilde == std::string::npos || tilde > pos + 48) return std::nullopt;
+    size_t q1 = norm_sql.find('\'', tilde);
+    if (q1 == std::string::npos) return std::nullopt;
+    size_t q2 = norm_sql.find('\'', q1 + 1);
+    if (q2 == std::string::npos) return std::nullopt;
+    return norm_sql.substr(q1 + 1, q2 - q1 - 1);
+}
+
+bool match_pg_pattern(const std::string& name, const std::optional<std::string>& pat) {
+    if (!pat.has_value() || pat->empty()) return true;
+    if (pat->size() > 256) return false;
+    regex_t rx;
+    if (::regcomp(&rx, pat->c_str(), REG_EXTENDED | REG_ICASE | REG_NOSUB) == 0) {
+        int rc = ::regexec(&rx, name.c_str(), 0, nullptr, 0);
+        ::regfree(&rx);
+        return rc == 0;
+    }
+    return to_lower(name) == to_lower(*pat);
+}
+
+std::optional<int32_t> extract_pg_oid_filter(const std::string& norm_sql) {
+    static const char* kKeys[] = {"c.oid = '", "c.oid = ", "a.attrelid = '", "a.attrelid = ", "oid = '", "oid = "};
+    for (const char* k : kKeys) {
+        size_t pos = norm_sql.find(k);
+        if (pos != std::string::npos) {
+            size_t p = pos + std::strlen(k);
+            char* ep = nullptr;
+            long v = std::strtol(norm_sql.c_str() + p, &ep, 10);
+            if (ep != norm_sql.c_str() + p && v >= 10000) return static_cast<int32_t>(v);
+        }
+    }
+    return std::nullopt;
+}
+
+std::string format_pretty_bytes(uint64_t bytes) {
+    char buf[64];
+    if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.1f GB", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+    } else if (bytes >= 1024ULL * 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+    } else if (bytes >= 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%llu kB", static_cast<unsigned long long>(bytes / 1024ULL));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%llu bytes", static_cast<unsigned long long>(bytes));
+    }
+    return buf;
+}
+
+ResultTable make_empty_text_cols(std::initializer_list<const char*> names) {
+    ResultTable rt;
+    for (const char* nm : names) {
+        ResultColumn c; c.name = nm; c.dtype = WarpType::GERMAN_STRING;
+        rt.columns.push_back(std::move(c));
+    }
+    return rt;
+}
+
+// Handle Postgres catalog / psql backslash / BI introspection queries cleanly
 std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     const std::string& sql,
     const Session& sess,
     const std::string& db_name) {
-    std::string low = to_lower(trim_sql(sql));
+    std::string low = normalize_sql_ws(sql);
     std::string kw = first_sql_keyword(sql);
 
     if (kw == "DEALLOCATE") {
@@ -541,7 +636,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     }
 
     if (low == "select version()" || low == "select pg_catalog.version()") {
-        return std::make_pair(make_single_text_table("version", "PostgreSQL 16.0 on WarpDB 1.3.0 (native C++23)"),
+        return std::make_pair(make_single_text_table("version", "PostgreSQL 16.0 on WarpDB 1.4.0 (native C++23)"),
                               std::string("SELECT 1"));
     }
     if (low == "select current_database()" || low == "select pg_catalog.current_database()") {
@@ -552,7 +647,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
         return std::make_pair(make_single_text_table("current_schema", "public"), std::string("SELECT 1"));
     }
     if (low == "show server_version") {
-        return std::make_pair(make_single_text_table("server_version", "16.0 (WarpDB 1.3.0)"), std::string("SHOW"));
+        return std::make_pair(make_single_text_table("server_version", "16.0 (WarpDB 1.4.0)"), std::string("SHOW"));
     }
     if (low == "show transaction_isolation" || low == "show default_transaction_isolation") {
         return std::make_pair(make_single_text_table("transaction_isolation", "read committed"), std::string("SHOW"));
@@ -564,8 +659,65 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
         return std::make_pair(make_single_text_table("client_encoding", "UTF8"), std::string("SHOW"));
     }
 
-    // Minimal pg_tables & information_schema.tables catalog view
-    if (kw == "SELECT" && (low.contains("pg_tables") || low.contains("information_schema.tables"))) {
+    if (kw != "SELECT") return std::nullopt;
+
+    // 1. information_schema.columns (DBeaver, DataGrip, SQLAlchemy, psycopg introspection)
+    if (low.contains("information_schema.columns")) {
+        std::optional<std::string> filter_tbl;
+        size_t wp = low.find("table_name = '");
+        if (wp != std::string::npos) {
+            size_t s = wp + 14;
+            size_t e = low.find('\'', s);
+            if (e != std::string::npos) filter_tbl = low.substr(s, e - s);
+        }
+        ResultTable rt;
+        ResultColumn c_sch;  c_sch.name = "table_schema";     c_sch.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_tbl;  c_tbl.name = "table_name";       c_tbl.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_col;  c_col.name = "column_name";      c_col.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_ord;  c_ord.name = "ordinal_position"; c_ord.dtype = WarpType::INT32;
+        ResultColumn c_null; c_null.name = "is_nullable";     c_null.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_dt;   c_dt.name = "data_type";         c_dt.dtype = WarpType::GERMAN_STRING;
+
+        auto rels = build_pg_relations(sess);
+        for (const auto& r : rels) {
+            if (r.relkind != 'r' || !r.meta) continue;
+            if (filter_tbl.has_value() && to_lower(r.name) != to_lower(*filter_tbl)) continue;
+            for (size_t ci = 0; ci < r.meta->columns.size(); ++ci) {
+                const auto& cm = r.meta->columns[ci];
+                push_gs_col(c_sch, "public");
+                push_gs_col(c_tbl, r.name);
+                push_gs_col(c_col, cm.name);
+                int32_t ord = static_cast<int32_t>(ci + 1);
+                c_ord.data.insert(c_ord.data.end(), reinterpret_cast<const uint8_t*>(&ord), reinterpret_cast<const uint8_t*>(&ord) + 4);
+                push_gs_col(c_null, cm.has_nulls ? "YES" : "NO");
+                push_gs_col(c_dt, warp_type_to_pg_typename(cm.dtype, cm.decimal_precision, cm.decimal_scale));
+                ++rt.num_rows;
+            }
+        }
+        size_t from_pos = low.find(" from ");
+        std::string proj = (from_pos != std::string::npos) ? low.substr(6, from_pos - 6) : "*";
+        bool want_all = proj.contains('*');
+        bool w_sch  = want_all || proj.contains("table_schema");
+        bool w_tbl  = want_all || proj.contains("table_name");
+        bool w_col  = want_all || proj.contains("column_name");
+        bool w_ord  = want_all || proj.contains("ordinal_position");
+        bool w_null = want_all || proj.contains("is_nullable");
+        bool w_dt   = want_all || proj.contains("data_type");
+        if (!w_sch && !w_tbl && !w_col && !w_ord && !w_null && !w_dt) {
+            w_sch = w_tbl = w_col = w_ord = w_null = w_dt = true;
+        }
+        rt.columns.clear();
+        if (w_sch) rt.columns.push_back(std::move(c_sch));
+        if (w_tbl) rt.columns.push_back(std::move(c_tbl));
+        if (w_col) rt.columns.push_back(std::move(c_col));
+        if (w_ord) rt.columns.push_back(std::move(c_ord));
+        if (w_null) rt.columns.push_back(std::move(c_null));
+        if (w_dt) rt.columns.push_back(std::move(c_dt));
+        return std::make_pair(std::move(rt), "SELECT " + std::to_string(rt.num_rows));
+    }
+
+    // 2. pg_tables & information_schema.tables catalog view
+    if (low.contains("pg_tables") || low.contains("information_schema.tables")) {
         bool info_sch = low.contains("information_schema");
         size_t from_pos = low.find(" from ");
         std::string proj = (from_pos != std::string::npos) ? low.substr(6, from_pos - 6) : "*";
@@ -579,13 +731,12 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
         ResultColumn c_sch; c_sch.name = info_sch ? "table_schema" : "schemaname"; c_sch.dtype = WarpType::GERMAN_STRING;
         ResultColumn c_nm;  c_nm.name  = info_sch ? "table_name" : "tablename";   c_nm.dtype  = WarpType::GERMAN_STRING;
         ResultColumn c_tp;  c_tp.name  = info_sch ? "table_type" : "tableowner";  c_tp.dtype  = WarpType::GERMAN_STRING;
-        std::vector<std::string> tnames;
-        for (const auto& kv : sess.tables()) tnames.push_back(kv.second->name);
-        std::sort(tnames.begin(), tnames.end());
-        for (const auto& tn : tnames) {
+        auto rels = build_pg_relations(sess);
+        for (const auto& r : rels) {
+            if (!info_sch && r.relkind != 'r') continue;
             if (want_sch) push_gs_col(c_sch, "public");
-            if (want_nm) push_gs_col(c_nm, tn);
-            if (want_tp) push_gs_col(c_tp, info_sch ? "BASE TABLE" : "warpdb");
+            if (want_nm) push_gs_col(c_nm, r.name);
+            if (want_tp) push_gs_col(c_tp, info_sch ? (r.relkind == 'v' ? "VIEW" : "BASE TABLE") : "warpdb");
             ++rt.num_rows;
         }
         if (want_sch) rt.columns.push_back(std::move(c_sch));
@@ -594,8 +745,272 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
         return std::make_pair(std::move(rt), "SELECT " + std::to_string(rt.num_rows));
     }
 
-    // Minimal pg_type catalog view
-    if (kw == "SELECT" && low.contains("pg_type")) {
+    // 3. psql \l (pg_database)
+    if (low.contains("pg_database")) {
+        ResultTable rt;
+        rt.num_rows = 1;
+        auto add_col = [&](const char* nm, const std::string& val) {
+            ResultColumn c; c.name = nm; c.dtype = WarpType::GERMAN_STRING;
+            push_gs_col(c, val);
+            rt.columns.push_back(std::move(c));
+        };
+        add_col("Name", db_name.empty() ? "warpdb" : db_name);
+        add_col("Owner", "warpdb");
+        add_col("Encoding", "UTF8");
+        if (low.contains("datlocprovider")) add_col("Locale Provider", "libc");
+        add_col("Collate", "C");
+        add_col("Ctype", "C");
+        if (low.contains("daticulocale")) add_col("Locale", "");
+        if (low.contains("daticurules")) add_col("ICU Rules", "");
+        add_col("Access privileges", "");
+        if (low.contains("pg_database_size")) add_col("Size", "0 bytes");
+        if (low.contains("pg_tablespace")) add_col("Tablespace", "pg_default");
+        if (low.contains("shobj_description")) add_col("Description", "WarpDB compiled analytical engine");
+        return std::make_pair(std::move(rt), std::string("SELECT 1"));
+    }
+
+    // 4. psql \df (pg_proc: lists live inline C++23 UDFs and UDAFs)
+    if (low.contains("pg_proc")) {
+        auto pat = extract_pg_regex_pattern(low, "p.proname");
+        ResultTable rt;
+        ResultColumn c_sch; c_sch.name = "Schema"; c_sch.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_nm;  c_nm.name = "Name"; c_nm.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_ret; c_ret.name = "Result data type"; c_ret.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_arg; c_arg.name = "Argument data types"; c_arg.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_tp;  c_tp.name = "Type"; c_tp.dtype = WarpType::GERMAN_STRING;
+        std::vector<std::string> unames;
+        for (const auto& kv : sess.udfs()) unames.push_back(kv.first);
+        std::sort(unames.begin(), unames.end());
+        for (const auto& k : unames) {
+            const auto& u = sess.udfs().at(k);
+            if (!u || !match_pg_pattern(u->name, pat)) continue;
+            push_gs_col(c_sch, "public");
+            push_gs_col(c_nm, u->name);
+            push_gs_col(c_ret, warp_type_to_pg_typename(u->ret_type));
+            std::string args_s;
+            for (size_t i = 0; i < u->args.size(); ++i) {
+                if (i) args_s += ", ";
+                args_s += u->args[i].first + " " + warp_type_to_pg_typename(u->args[i].second);
+            }
+            push_gs_col(c_arg, args_s);
+            push_gs_col(c_tp, u->is_aggregate ? "agg" : "func");
+            ++rt.num_rows;
+        }
+        rt.columns = {std::move(c_sch), std::move(c_nm), std::move(c_ret), std::move(c_arg), std::move(c_tp)};
+        return std::make_pair(std::move(rt), "SELECT " + std::to_string(rt.num_rows));
+    }
+
+    // 5. Auxiliary \d / \d+ catalog tables (check BEFORE pg_class / pg_attribute because they join them!)
+    if (low.contains("pg_publication")) {
+        return std::make_pair(make_empty_text_cols({"pubname", "prqual", "prattrs"}), std::string("SELECT 0"));
+    }
+    if (low.contains("pg_constraint")) {
+        return std::make_pair(make_empty_text_cols({"conname", "ontable", "condef"}), std::string("SELECT 0"));
+    }
+    if (low.contains("pg_index") && !low.contains("relhasindex")) {
+        return std::make_pair(make_empty_text_cols({"relname", "indisprimary", "indisunique", "indisclustered", "indisvalid", "pg_get_indexdef"}), std::string("SELECT 0"));
+    }
+    if (low.contains("pg_inherits")) {
+        return std::make_pair(make_empty_text_cols({"oid"}), std::string("SELECT 0"));
+    }
+    if (low.contains("pg_policy")) {
+        return std::make_pair(make_empty_text_cols({"polname", "polpermissive", "roles", "qual", "withcheck", "cmd"}), std::string("SELECT 0"));
+    }
+    if (low.contains("pg_statistic_ext")) {
+        return std::make_pair(make_empty_text_cols({"oid", "stxrelid", "nsp", "stxname", "columns"}), std::string("SELECT 0"));
+    }
+    if (low.contains("pg_rewrite") || low.contains("pg_trigger") || low.contains("pg_rules")) {
+        return std::make_pair(make_empty_text_cols({"name"}), std::string("SELECT 0"));
+    }
+    if (low.contains("pg_get_viewdef")) {
+        auto oid_f = extract_pg_oid_filter(low);
+        auto rels = build_pg_relations(sess);
+        std::string vsql;
+        for (const auto& r : rels) {
+            if (r.relkind == 'v' && (!oid_f.has_value() || r.oid == *oid_f)) { vsql = r.view_sql; break; }
+        }
+        return std::make_pair(make_single_text_table("pg_get_viewdef", vsql), std::string("SELECT 1"));
+    }
+
+    // 6. psql \d <table> / \d+ <table> step 3: pg_attribute column listing
+    if (low.contains("pg_attribute")) {
+        auto oid_f = extract_pg_oid_filter(low);
+        auto rels = build_pg_relations(sess);
+        const PgRelEntry* target = nullptr;
+        if (oid_f.has_value()) {
+            for (const auto& r : rels) {
+                if (r.oid == *oid_f) { target = &r; break; }
+            }
+        }
+        bool verbose = low.contains("attstorage");
+        ResultTable rt;
+        ResultColumn c_nm;   c_nm.name = "attname"; c_nm.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_tp;   c_tp.name = "format_type"; c_tp.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_def;  c_def.name = "default"; c_def.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_nn;   c_nn.name = "attnotnull"; c_nn.dtype = WarpType::BOOL;
+        ResultColumn c_coll; c_coll.name = "attcollation"; c_coll.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_id;   c_id.name = "attidentity"; c_id.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_gen;  c_gen.name = "attgenerated"; c_gen.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_sto;  c_sto.name = "attstorage"; c_sto.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_cmp;  c_cmp.name = "attcompression"; c_cmp.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_stat; c_stat.name = "attstattarget"; c_stat.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_desc; c_desc.name = "description"; c_desc.dtype = WarpType::GERMAN_STRING;
+
+        if (target && target->meta) {
+            for (const auto& cm : target->meta->columns) {
+                push_gs_col(c_nm, cm.name);
+                push_gs_col(c_tp, warp_type_to_pg_typename(cm.dtype, cm.decimal_precision, cm.decimal_scale));
+                push_gs_col(c_def, "");
+                c_nn.data.push_back(cm.has_nulls ? 0 : 1);
+                push_gs_col(c_coll, "");
+                push_gs_col(c_id, "");
+                push_gs_col(c_gen, "");
+                if (verbose) {
+                    bool is_var = is_string(cm.dtype) || is_nested(cm.dtype);
+                    push_gs_col(c_sto, is_var ? "x" : "p");
+                    push_gs_col(c_cmp, "");
+                    push_gs_col(c_stat, "");
+                    push_gs_col(c_desc, "");
+                }
+                ++rt.num_rows;
+            }
+        }
+        rt.columns = {std::move(c_nm), std::move(c_tp), std::move(c_def), std::move(c_nn),
+                      std::move(c_coll), std::move(c_id), std::move(c_gen)};
+        if (verbose) {
+            rt.columns.push_back(std::move(c_sto));
+            rt.columns.push_back(std::move(c_cmp));
+            rt.columns.push_back(std::move(c_stat));
+            rt.columns.push_back(std::move(c_desc));
+        }
+        return std::make_pair(std::move(rt), "SELECT " + std::to_string(rt.num_rows));
+    }
+
+    // 7. psql \d <table> step 2: pg_class metadata detail (SELECT c.relchecks, c.relkind, ...)
+    if (low.contains("pg_class") && low.contains("c.relchecks")) {
+        auto oid_f = extract_pg_oid_filter(low);
+        auto rels = build_pg_relations(sess);
+        const PgRelEntry* target = nullptr;
+        if (oid_f.has_value()) {
+            for (const auto& r : rels) {
+                if (r.oid == *oid_f) { target = &r; break; }
+            }
+        }
+        ResultTable rt;
+        auto add_col = [&](const char* nm, const std::string& val, bool has_row) {
+            ResultColumn c; c.name = nm; c.dtype = WarpType::GERMAN_STRING;
+            if (has_row) push_gs_col(c, val);
+            rt.columns.push_back(std::move(c));
+        };
+        bool found = (target != nullptr);
+        std::string rk = found ? std::string(1, target->relkind) : "r";
+        std::string am = (found && target->relkind == 'r') ? "warpdb" : "";
+        add_col("relchecks", "0", found);
+        add_col("relkind", rk, found);
+        add_col("relhasindex", "f", found);
+        add_col("relhasrules", "f", found);
+        add_col("relhastriggers", "f", found);
+        add_col("relrowsecurity", "f", found);
+        add_col("relforcerowsecurity", "f", found);
+        add_col("relhasoids", "f", found);
+        add_col("relispartition", "f", found);
+        add_col("reloptions", "", found);
+        add_col("reltablespace", "0", found);
+        add_col("reloftype", "", found);
+        add_col("relpersistence", "p", found);
+        add_col("relreplident", "d", found);
+        add_col("amname", am, found);
+        rt.num_rows = found ? 1 : 0;
+        return std::make_pair(std::move(rt), "SELECT " + std::to_string(rt.num_rows));
+    }
+
+    // 8. psql \d <table> step 1: relation OID lookup (SELECT c.oid, n.nspname, c.relname FROM pg_class ...)
+    if (low.contains("pg_class") && low.contains("select c.oid")) {
+        auto pat = extract_pg_regex_pattern(low, "c.relname");
+        auto rels = build_pg_relations(sess);
+        ResultTable rt;
+        ResultColumn c_oid; c_oid.name = "oid"; c_oid.dtype = WarpType::INT32;
+        ResultColumn c_nsp; c_nsp.name = "nspname"; c_nsp.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_rel; c_rel.name = "relname"; c_rel.dtype = WarpType::GERMAN_STRING;
+        for (const auto& r : rels) {
+            if (!match_pg_pattern(r.name, pat)) continue;
+            c_oid.data.insert(c_oid.data.end(), reinterpret_cast<const uint8_t*>(&r.oid),
+                              reinterpret_cast<const uint8_t*>(&r.oid) + 4);
+            push_gs_col(c_nsp, "public");
+            push_gs_col(c_rel, r.name);
+            ++rt.num_rows;
+        }
+        rt.columns = {std::move(c_oid), std::move(c_nsp), std::move(c_rel)};
+        return std::make_pair(std::move(rt), "SELECT " + std::to_string(rt.num_rows));
+    }
+
+    // 9. psql \dt, \dt+, \dv, \d (no arg) relation list from pg_class
+    if (low.contains("pg_class")) {
+        bool want_tables = true;
+        bool want_views = true;
+        size_t in_pos = low.find("relkind in (");
+        if (in_pos != std::string::npos) {
+            size_t end_p = low.find(')', in_pos);
+            std::string klist = (end_p != std::string::npos) ? low.substr(in_pos, end_p - in_pos + 1) : "";
+            want_tables = klist.contains("'r'");
+            want_views = klist.contains("'v'");
+        }
+        auto pat = extract_pg_regex_pattern(low, "c.relname");
+        bool verbose = low.contains("pg_table_size") || low.contains("relpersistence");
+        auto rels = build_pg_relations(sess);
+
+        ResultTable rt;
+        ResultColumn c_sch;  c_sch.name = "Schema"; c_sch.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_nm;   c_nm.name = "Name"; c_nm.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_tp;   c_tp.name = "Type"; c_tp.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_own;  c_own.name = "Owner"; c_own.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_per;  c_per.name = "Persistence"; c_per.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_am;   c_am.name = "Access method"; c_am.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_sz;   c_sz.name = "Size"; c_sz.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_desc; c_desc.name = "Description"; c_desc.dtype = WarpType::GERMAN_STRING;
+
+        for (const auto& r : rels) {
+            if (r.relkind == 'r' && !want_tables) continue;
+            if (r.relkind == 'v' && !want_views) continue;
+            if (!match_pg_pattern(r.name, pat)) continue;
+            push_gs_col(c_sch, "public");
+            push_gs_col(c_nm, r.name);
+            push_gs_col(c_tp, r.relkind == 'v' ? "view" : "table");
+            push_gs_col(c_own, "warpdb");
+            if (verbose) {
+                push_gs_col(c_per, "permanent");
+                push_gs_col(c_am, r.relkind == 'r' ? "warpdb" : "");
+                uint64_t est_b = 0;
+                if (r.meta) est_b = static_cast<uint64_t>(r.meta->num_rows) * static_cast<uint64_t>(std::max<size_t>(1, r.meta->columns.size())) * 8ULL;
+                push_gs_col(c_sz, r.relkind == 'r' ? format_pretty_bytes(est_b) : "0 bytes");
+                push_gs_col(c_desc, "");
+            }
+            ++rt.num_rows;
+        }
+        rt.columns = {std::move(c_sch), std::move(c_nm), std::move(c_tp), std::move(c_own)};
+        if (verbose) {
+            rt.columns.push_back(std::move(c_per));
+            rt.columns.push_back(std::move(c_am));
+            rt.columns.push_back(std::move(c_sz));
+            rt.columns.push_back(std::move(c_desc));
+        }
+        return std::make_pair(std::move(rt), "SELECT " + std::to_string(rt.num_rows));
+    }
+
+    // 10. psql \dn (pg_namespace)
+    if (low.contains("pg_namespace")) {
+        ResultTable rt;
+        rt.num_rows = 1;
+        ResultColumn c_nm;  c_nm.name = "Name"; c_nm.dtype = WarpType::GERMAN_STRING;
+        ResultColumn c_own; c_own.name = "Owner"; c_own.dtype = WarpType::GERMAN_STRING;
+        push_gs_col(c_nm, "public");
+        push_gs_col(c_own, "warpdb");
+        rt.columns = {std::move(c_nm), std::move(c_own)};
+        return std::make_pair(std::move(rt), std::string("SELECT 1"));
+    }
+
+    // 11. Minimal pg_type catalog view
+    if (low.contains("pg_type")) {
         struct PgTy { int32_t oid; const char* name; };
         static constexpr PgTy kTypes[] = {
             {kOidBool, "bool"}, {kOidInt8, "int8"}, {kOidInt2, "int2"}, {kOidInt4, "int4"},
@@ -876,7 +1291,7 @@ void handle_client(int cfd, PgWireConfig cfg) {
         put_i32_be(ok, 0);
         if (!send_msg(cfd, 'R', ok)) return;
     }
-    send_param_status(cfd, "server_version", "16.0 (WarpDB 1.3.0)");
+    send_param_status(cfd, "server_version", "16.0 (WarpDB 1.4.0)");
     send_param_status(cfd, "server_encoding", "UTF8");
     send_param_status(cfd, "client_encoding", "UTF8");
     send_param_status(cfd, "DateStyle", "ISO, MDY");
@@ -1239,7 +1654,7 @@ int run_pgwire_server(const PgWireConfig& cfg) {
     }
 
     if (!cfg.quiet) {
-        std::printf("WarpDB 1.3.0 pgwire v3 server listening on %s:%d (db=%s)\n",
+        std::printf("WarpDB 1.4.0 pgwire v3 server listening on %s:%d (db=%s)\n",
                     cfg.host.c_str(), cfg.port, cfg.db_dir.empty() ? ":memory:" : cfg.db_dir.c_str());
         std::fflush(stdout);
     }

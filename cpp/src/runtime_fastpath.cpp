@@ -15,21 +15,53 @@
 
 namespace warpdb {
 
-namespace {
+namespace runtime_detail {
 
+namespace {
 constexpr uint64_t kWarpShmMagicFast = 0x5741525053484D31ULL;
 
-struct ConstVal {
-    __int128 i128val = 0;
-    int64_t ival = 0;
-    double dval = 0.0;
-    std::string sval;
-    WarpType dtype = WarpType::INT64;
-    int32_t dec_prec = 0;
-    int32_t dec_scale = 0;
-    bool bval = false;
-    bool is_null = false;
-};
+int32_t add_months_civil(int32_t days, int32_t delta_months) {
+    int64_t z = static_cast<int64_t>(days) + 719468LL;
+    int64_t era = (z >= 0 ? z : z - 146096LL) / 146097LL;
+    uint32_t doe = static_cast<uint32_t>(z - era * 146097LL);
+    uint32_t yoe = (doe - doe / 1460U + doe / 36524U - doe / 146096U) / 365U;
+    int64_t y = static_cast<int64_t>(yoe) + era * 400LL;
+    uint32_t doy = doe - (365U * yoe + yoe / 4U - yoe / 100U);
+    uint32_t mp = (5U * doy + 2U) / 153U;
+    int32_t d = static_cast<int32_t>(doy - (153U * mp + 2U) / 5U + 1U);
+    int32_t m = static_cast<int32_t>(mp < 10U ? mp + 3U : mp - 9U);
+    y += (m <= 2) ? 1 : 0;
+    int64_t tm = y * 12LL + (m - 1) + delta_months;
+    int64_t ny = tm / 12LL;
+    int32_t nm = static_cast<int32_t>(tm % 12LL);
+    if (nm < 0) { nm += 12; --ny; }
+    nm += 1;
+    static constexpr int32_t mdays[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    bool leap = ((ny % 4 == 0) && (ny % 100 != 0)) || (ny % 400 == 0);
+    int32_t dim = (nm == 2 && leap) ? 29 : mdays[nm - 1];
+    if (d > dim) d = dim;
+    int64_t cy = ny - (nm <= 2 ? 1 : 0);
+    int64_t cera = (cy >= 0 ? cy : cy - 399LL) / 400LL;
+    uint32_t cyoe = static_cast<uint32_t>(cy - cera * 400LL);
+    uint32_t cdoy = (153U * static_cast<uint32_t>(nm > 2 ? nm - 3 : nm + 9) + 2U) / 5U + static_cast<uint32_t>(d - 1);
+    uint32_t cdoe = cyoe * 365U + cyoe / 4U - cyoe / 100U + cdoy;
+    return static_cast<int32_t>(cera * 146097LL + static_cast<int64_t>(cdoe) - 719468LL);
+}
+
+std::string trim_str_impl(const std::string& s, const std::string* chars, bool do_l, bool do_r) {
+    size_t lo = 0, hi = s.size();
+    if (!chars) {
+        if (do_l) while (lo < hi && std::isspace(static_cast<unsigned char>(s[lo]))) ++lo;
+        if (do_r) while (hi > lo && std::isspace(static_cast<unsigned char>(s[hi - 1]))) --hi;
+    } else {
+        uint8_t lut[256] = {};
+        for (unsigned char c : *chars) lut[c] = 1;
+        if (do_l) while (lo < hi && lut[static_cast<unsigned char>(s[lo])]) ++lo;
+        if (do_r) while (hi > lo && lut[static_cast<unsigned char>(s[hi - 1])]) --hi;
+    }
+    return s.substr(lo, hi - lo);
+}
+}  // namespace
 
 double cv_as_double(const ConstVal& v) {
     switch (v.dtype) {
@@ -221,10 +253,68 @@ bool eval_const_expr(const ExprAstPtr& e, const std::map<int32_t, ParamValue>& p
             return false;
         }
         case ExprAst::Kind::Binary: {
+            const std::string& op = e->sval;
+            if ((op == "+" || op == "-") && e->right && e->right->kind == ExprAst::Kind::LitInterval) {
+                ConstVal l;
+                if (!eval_const_expr(e->left, params, l)) return false;
+                if (l.is_null) { out = l; return true; }
+                int64_t delta = (op == "-") ? -e->right->ival : e->right->ival;
+                std::string unit = e->right->sval;
+                auto unit_us = [](const std::string& u, int64_t d, int64_t& us_out) -> bool {
+                    if (u == "MICROSECOND") { us_out = d; return true; }
+                    if (u == "MILLISECOND") { us_out = d * 1000LL; return true; }
+                    if (u == "SECOND") { us_out = d * 1000000LL; return true; }
+                    if (u == "MINUTE") { us_out = d * 60000000LL; return true; }
+                    if (u == "HOUR") { us_out = d * 3600000000LL; return true; }
+                    if (u == "DAY") { us_out = d * 86400000000LL; return true; }
+                    if (u == "WEEK") { us_out = d * 7LL * 86400000000LL; return true; }
+                    return false;
+                };
+                if (is_timestamp(l.dtype)) {
+                    out = l;
+                    int64_t dus = 0;
+                    if (unit_us(unit, delta, dus)) {
+                        out.ival = l.ival + dus;
+                    } else if (unit == "MONTH" || unit == "YEAR") {
+                        int64_t days = l.ival / 86400000000LL;
+                        int64_t rem = l.ival % 86400000000LL;
+                        if (rem < 0) { rem += 86400000000LL; --days; }
+                        int32_t nd = add_months_civil(static_cast<int32_t>(days), static_cast<int32_t>(unit == "YEAR" ? delta * 12 : delta));
+                        out.ival = static_cast<int64_t>(nd) * 86400000000LL + rem;
+                    } else {
+                        return false;
+                    }
+                    return true;
+                }
+                if (l.dtype == WarpType::TIME) {
+                    int64_t dus = 0;
+                    if (!unit_us(unit, delta, dus)) return false;
+                    out = l;
+                    out.ival = l.ival + dus;
+                    return true;
+                }
+                if (l.dtype == WarpType::DATE32) {
+                    if (unit == "WEEK") { unit = "DAY"; delta *= 7; }
+                    int64_t dus = 0;
+                    if (unit == "HOUR" || unit == "MINUTE" || unit == "SECOND" || unit == "MILLISECOND" || unit == "MICROSECOND") {
+                        unit_us(unit, delta, dus);
+                        out = ConstVal{};
+                        out.dtype = WarpType::TIMESTAMP;
+                        out.ival = l.ival * 86400000000LL + dus;
+                        return true;
+                    }
+                    out = l;
+                    if (unit == "DAY") out.ival = l.ival + delta;
+                    else if (unit == "MONTH") out.ival = add_months_civil(static_cast<int32_t>(l.ival), static_cast<int32_t>(delta));
+                    else if (unit == "YEAR") out.ival = add_months_civil(static_cast<int32_t>(l.ival), static_cast<int32_t>(delta * 12));
+                    else return false;
+                    return true;
+                }
+                return false;
+            }
             ConstVal l, r;
             if (!eval_const_expr(e->left, params, l)) return false;
             if (!eval_const_expr(e->right, params, r)) return false;
-            const std::string& op = e->sval;
             if (op == "AND") {
                 out = ConstVal{};
                 out.dtype = WarpType::BOOL;
@@ -334,6 +424,9 @@ bool eval_const_expr(const ExprAstPtr& e, const std::map<int32_t, ParamValue>& p
                         int64_t v = std::stoll(a.sval, &idx);
                         while (idx < a.sval.size() && std::isspace(static_cast<unsigned char>(a.sval[idx]))) ++idx;
                         if (idx != a.sval.size()) throw std::invalid_argument("trailing");
+                        out.ival = (target == WarpType::INT32) ? static_cast<int32_t>(v) : v;
+                    } else if (is_float(a.dtype)) {
+                        int64_t v = static_cast<int64_t>(std::llrint(a.dval));
                         out.ival = (target == WarpType::INT32) ? static_cast<int32_t>(v) : v;
                     } else {
                         int64_t v = cv_as_int64(a);
@@ -466,6 +559,22 @@ bool eval_const_expr(const ExprAstPtr& e, const std::map<int32_t, ParamValue>& p
                 out.dtype = WarpType::GERMAN_STRING;
                 if (a.is_null) { out.is_null = true; return true; }
                 out.sval = to_upper(cv_as_string(a));
+                return true;
+            }
+            if ((fn == "TRIM" || fn == "BTRIM" || fn == "LTRIM" || fn == "RTRIM") &&
+                (e->args.size() == 1 || e->args.size() == 2)) {
+                ConstVal a;
+                if (!eval_const_expr(e->args[0], params, a)) return false;
+                ConstVal ch;
+                bool has_ch = (e->args.size() == 2);
+                if (has_ch && !eval_const_expr(e->args[1], params, ch)) return false;
+                out = ConstVal{};
+                out.dtype = WarpType::GERMAN_STRING;
+                if (a.is_null || (has_ch && ch.is_null)) { out.is_null = true; return true; }
+                bool do_l = (fn != "RTRIM");
+                bool do_r = (fn != "LTRIM");
+                std::string cs = has_ch ? cv_as_string(ch) : std::string();
+                out.sval = trim_str_impl(cv_as_string(a), has_ch ? &cs : nullptr, do_l, do_r);
                 return true;
             }
             if (fn == "ABS" && e->args.size() == 1) {
@@ -702,7 +811,7 @@ bool slice_disk_column(
         ::close(dfd);
         if (!ok) return false;
         static constexpr double kPow10[5] = {1.0, 10.0, 100.0, 1000.0, 10000.0};
-        double inv = 1.0 / kPow10[std::clamp(cm.phys_scale, 0, 4)];
+        double denom = kPow10[std::clamp(cm.phys_scale, 0, 4)];
         rc.data.resize(static_cast<size_t>(count) * 8);
         auto* out_d = reinterpret_cast<double*>(rc.data.data());
         for (int64_t i = 0; i < count; ++i) {
@@ -710,7 +819,7 @@ bool slice_disk_column(
             if (w == 1) sv = raw[static_cast<size_t>(i)];
             else if (w == 2) { int16_t v = 0; std::memcpy(&v, raw.data() + static_cast<size_t>(i) * 2, 2); sv = v; }
             else { int32_t v = 0; std::memcpy(&v, raw.data() + static_cast<size_t>(i) * 4, 4); sv = v; }
-            out_d[i] = static_cast<double>(sv) * inv;
+            out_d[i] = static_cast<double>(sv) / denom;
         }
         return true;
     }
@@ -879,7 +988,7 @@ bool slice_shm_column(
     return true;
 }
 
-}  // namespace
+}  // namespace runtime_detail
 
 std::optional<ExecResult> Session::try_execute_fastpath(
     const SelectStmt& stmt,
@@ -908,10 +1017,10 @@ std::optional<ExecResult> Session::try_execute_fastpath(
         rt.num_rows = 1;
         rt.columns.reserve(stmt.items.size());
         for (size_t i = 0; i < stmt.items.size(); ++i) {
-            ConstVal cv;
-            if (!eval_const_expr(stmt.items[i].expr, opts.params, cv)) return std::nullopt;
-            std::string cname = stmt.items[i].alias.empty() ? ("col_" + std::to_string(i)) : stmt.items[i].alias;
-            rt.columns.push_back(const_val_to_column(cname, cv));
+            runtime_detail::ConstVal cv;
+            if (!runtime_detail::eval_const_expr(stmt.items[i].expr, opts.params, cv)) return std::nullopt;
+            std::string cname = stmt.items[i].alias.empty() ? infer_default_col_name(stmt.items[i].expr, i) : stmt.items[i].alias;
+            rt.columns.push_back(runtime_detail::const_val_to_column(cname, cv));
         }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         ExecResult er;
@@ -954,7 +1063,7 @@ std::optional<ExecResult> Session::try_execute_fastpath(
                     ResultTable rt;
                     rt.num_rows = 1;
                     ResultColumn rc;
-                    rc.name = stmt.items[0].alias.empty() ? "count_star" : stmt.items[0].alias;
+                    rc.name = stmt.items[0].alias.empty() ? infer_default_col_name(stmt.items[0].expr, 0) : stmt.items[0].alias;
                     rc.dtype = WarpType::INT64;
                     rc.data.assign(reinterpret_cast<const uint8_t*>(&cnt), reinterpret_cast<const uint8_t*>(&cnt) + 8);
                     rt.columns.push_back(std::move(rc));
@@ -1002,7 +1111,7 @@ std::optional<ExecResult> Session::try_execute_fastpath(
             ResultTable rt;
             rt.num_rows = 1;
             ResultColumn rc;
-            rc.name = stmt.items[0].alias.empty() ? "count_star" : stmt.items[0].alias;
+            rc.name = stmt.items[0].alias.empty() ? infer_default_col_name(stmt.items[0].expr, 0) : stmt.items[0].alias;
             rc.dtype = WarpType::INT64;
             int64_t cnt = tm.live_rows();
             rc.data.assign(reinterpret_cast<const uint8_t*>(&cnt), reinterpret_cast<const uint8_t*>(&cnt) + 8);
@@ -1075,7 +1184,7 @@ std::optional<ExecResult> Session::try_execute_fastpath(
         bool ok = true;
         const auto* base = static_cast<const uint8_t*>(ptr);
         for (size_t i = 0; i < proj.size(); ++i) {
-            if (!slice_shm_column(base, sz, tm.columns[static_cast<size_t>(proj[i].first)], start_row, count, proj[i].second, rt.columns[i])) {
+            if (!runtime_detail::slice_shm_column(base, sz, tm.columns[static_cast<size_t>(proj[i].first)], start_row, count, proj[i].second, rt.columns[i])) {
                 ok = false;
                 break;
             }
@@ -1084,7 +1193,7 @@ std::optional<ExecResult> Session::try_execute_fastpath(
         if (!ok) return std::nullopt;
     } else {
         for (size_t i = 0; i < proj.size(); ++i) {
-            if (!slice_disk_column(tm, tm.columns[static_cast<size_t>(proj[i].first)], start_row, count, proj[i].second, rt.columns[i])) {
+            if (!runtime_detail::slice_disk_column(tm, tm.columns[static_cast<size_t>(proj[i].first)], start_row, count, proj[i].second, rt.columns[i])) {
                 return std::nullopt;
             }
         }

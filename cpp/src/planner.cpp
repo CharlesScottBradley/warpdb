@@ -169,13 +169,21 @@ struct Binder {
     // Projected STRUCT child columns (synthetic col_index >= 10000 per slot -> child ColumnMeta)
     std::map<std::pair<int32_t, int32_t>, ColumnMeta> synth_cols;
     std::map<std::tuple<int32_t, int32_t, std::vector<int32_t>>, int32_t> struct_path_to_synth;
-    int32_t next_synth_col = 10000;
     // 1-level UNNEST state (either SELECT UNNEST(...) or FROM ..., UNNEST(...) AS alias(col))
     std::string unnest_alias_lower;
     std::string unnest_col_lower;
     ExprIRPtr* unnest_expr_out = nullptr;
     TypeDesc* unnest_elem_type_out = nullptr;
     bool* has_unnest_out = nullptr;
+    // Active lambda parameter bindings for LIST_TRANSFORM / LIST_FILTER
+    struct LambdaParamBinding {
+        std::string name_lower;
+        std::string cpp_var;
+        TypeDesc td;
+    };
+    std::vector<LambdaParamBinding> lambda_params;
+    int32_t next_synth_col = 10000;
+    int32_t next_lambda_id = 0;
 
     const ColumnMeta& lookup_col_meta(int32_t slot, int32_t ci) const {
         auto sit = synth_cols.find({slot, ci});
@@ -299,6 +307,38 @@ struct Binder {
             }
             auto it = alias_to_slot.find(to_lower(tname));
             if (it == alias_to_slot.end()) {
+                // Check if tname is a lambda parameter of type STRUCT (e.g. LIST_TRANSFORM(arr, s -> s.field))
+                std::string tl = to_lower(tname);
+                for (auto lit = lambda_params.rbegin(); lit != lambda_params.rend(); ++lit) {
+                    if (lit->name_lower == tl && lit->td.dtype == WarpType::STRUCT) {
+                        std::string fl = to_lower(cname);
+                        int32_t fidx = -1;
+                        for (size_t fi = 0; fi < lit->td.children.size(); ++fi) {
+                            if (to_lower(lit->td.children[fi].field_name) == fl) { fidx = static_cast<int32_t>(fi); break; }
+                        }
+                        if (fidx < 0 || static_cast<size_t>(fidx) >= lit->td.children.size()) {
+                            throw std::runtime_error("STRUCT lambda parameter '" + tname + "' has no field '" + cname + "'");
+                        }
+                        auto lp = std::make_shared<ExprIR>();
+                        lp->kind = ExprIR::Kind::LambdaParamRef;
+                        lp->sval = lit->cpp_var;
+                        lp->dtype = lit->td.dtype;
+                        lp->nested_type = lit->td;
+                        lp->nullable = true;
+                        const auto& ftd = lit->td.children[static_cast<size_t>(fidx)];
+                        auto fe = std::make_shared<ExprIR>();
+                        fe->kind = ExprIR::Kind::NestedFunc;
+                        fe->op = "FIELD_ACCESS";
+                        fe->args = {lp};
+                        fe->ival = fidx;
+                        fe->dtype = ftd.dtype;
+                        fe->nested_type = ftd;
+                        fe->decimal_precision = ftd.decimal_precision;
+                        fe->decimal_scale = ftd.decimal_scale;
+                        fe->nullable = true;
+                        return fe;
+                    }
+                }
                 // Check if tname is actually a STRUCT column in scope (e.g. SELECT s.a FROM t)
                 ExprIRPtr struct_base;
                 try { struct_base = bind_col("", tname); } catch (...) {}
@@ -313,6 +353,24 @@ struct Binder {
                 throw std::runtime_error("Column '" + cname + "' not found in table '" + tname + "'");
             }
         } else {
+            // Check active lambda parameters first (innermost scope shadows outer columns)
+            if (!lambda_params.empty()) {
+                std::string cl = to_lower(cname);
+                for (auto lit = lambda_params.rbegin(); lit != lambda_params.rend(); ++lit) {
+                    if (lit->name_lower == cl) {
+                        auto lp = std::make_shared<ExprIR>();
+                        lp->kind = ExprIR::Kind::LambdaParamRef;
+                        lp->sval = lit->cpp_var;
+                        lp->dtype = lit->td.dtype;
+                        lp->nested_type = lit->td;
+                        lp->decimal_precision = lit->td.decimal_precision;
+                        lp->decimal_scale = lit->td.decimal_scale;
+                        lp->nullable = true;
+                        lp->col_name = cname;
+                        return lp;
+                    }
+                }
+            }
             std::vector<std::pair<int32_t, int32_t>> matches;
             for (const auto& s : slots) {
                 if (s.semi_or_anti) continue;
@@ -1086,6 +1144,36 @@ struct Binder {
                         ws.func = fn;
                         ws.dtype = WarpType::INT64;
                         ws.nullable = false;
+                    } else if (fn == "NTILE") {
+                        if (a->args.size() != 1 || a->args[0]->kind != ExprAst::Kind::LitInt) {
+                            throw std::runtime_error("NTILE requires a positive integer literal argument");
+                        }
+                        if (a->args[0]->ival <= 0) {
+                            throw std::runtime_error("NTILE argument must be positive");
+                        }
+                        ws.func = "NTILE";
+                        ws.lag_offset = a->args[0]->ival;
+                        ws.dtype = WarpType::INT64;
+                        ws.nullable = false;
+                    } else if (fn == "PERCENT_RANK" || fn == "CUME_DIST") {
+                        ws.func = fn;
+                        ws.dtype = WarpType::FLOAT64;
+                        ws.nullable = false;
+                    } else if (fn == "FIRST_VALUE" || fn == "LAST_VALUE" || fn == "NTH_VALUE") {
+                        ws.func = fn;
+                        if (fn == "NTH_VALUE") {
+                            if (a->args.size() != 2 || a->args[1]->kind != ExprAst::Kind::LitInt) {
+                                throw std::runtime_error("NTH_VALUE requires (expr, n) with integer literal n");
+                            }
+                            ws.lag_offset = a->args[1]->ival;
+                        } else if (a->args.size() != 1) {
+                            throw std::runtime_error(fn + " requires 1 argument");
+                        }
+                        ws.arg = bind(a->args[0], allow_agg, false);
+                        ws.dtype = ws.arg->dtype;
+                        ws.decimal_precision = ws.arg->decimal_precision;
+                        ws.decimal_scale = ws.arg->decimal_scale;
+                        ws.nullable = true;
                     } else if (fn == "LAG" || fn == "LEAD") {
                         ws.func = fn;
                         if (a->args.empty()) throw std::runtime_error(fn + " requires at least 1 argument");
@@ -1734,6 +1822,74 @@ struct Binder {
                     e->nullable = l1->nullable || l2->nullable;
                     return e;
                 }
+                if (fn == "STRING_SPLIT" || fn == "STR_SPLIT") {
+                    if (a->args.size() != 2) throw std::runtime_error(fn + " requires 2 arguments");
+                    auto s = bind(a->args[0], allow_agg, allow_win);
+                    auto d = bind(a->args[1], allow_agg, allow_win);
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::NestedFunc;
+                    e->op = "STRING_SPLIT";
+                    e->args = {s, d};
+                    e->dtype = WarpType::LIST;
+                    e->nested_type = TypeDesc::list_of(TypeDesc::scalar(WarpType::GERMAN_STRING));
+                    e->nullable = s->nullable || d->nullable;
+                    return e;
+                }
+                if (fn == "MAP_KEYS" || fn == "MAP_VALUES" || fn == "MAP_ENTRIES") {
+                    if (a->args.size() != 1) throw std::runtime_error(fn + " requires 1 MAP argument");
+                    auto m = bind(a->args[0], allow_agg, allow_win);
+                    if (m->dtype != WarpType::MAP) throw std::runtime_error(fn + " argument must be a MAP");
+                    TypeDesc ktd = (!m->nested_type.children.empty() && !m->nested_type.children[0].children.empty())
+                                       ? m->nested_type.children[0].children[0]
+                                       : TypeDesc::scalar(WarpType::GERMAN_STRING);
+                    TypeDesc vtd = (!m->nested_type.children.empty() && m->nested_type.children[0].children.size() >= 2)
+                                       ? m->nested_type.children[0].children[1]
+                                       : TypeDesc::scalar(WarpType::INT64);
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::NestedFunc;
+                    e->op = fn;
+                    e->args = {m};
+                    e->dtype = WarpType::LIST;
+                    if (fn == "MAP_KEYS") {
+                        e->nested_type = TypeDesc::list_of(ktd);
+                    } else if (fn == "MAP_VALUES") {
+                        e->nested_type = TypeDesc::list_of(vtd);
+                    } else {
+                        TypeDesc kf = ktd; kf.field_name = "key";
+                        TypeDesc vf = vtd; vf.field_name = "value";
+                        e->nested_type = TypeDesc::list_of(TypeDesc::struct_of({std::move(kf), std::move(vf)}));
+                    }
+                    e->nullable = m->nullable;
+                    return e;
+                }
+                if (fn == "LIST_TRANSFORM" || fn == "ARRAY_TRANSFORM" || fn == "LIST_FILTER" || fn == "ARRAY_FILTER") {
+                    if (a->args.size() != 2 || !a->args[1] || a->args[1]->kind != ExprAst::Kind::Lambda) {
+                        throw std::runtime_error(fn + " requires (list, x -> expr)");
+                    }
+                    auto arr = bind(a->args[0], allow_agg, allow_win);
+                    if (arr->dtype != WarpType::LIST) throw std::runtime_error(fn + " first argument must be a LIST");
+                    TypeDesc elem_td = arr->nested_type.children.empty() ? TypeDesc::scalar(WarpType::INT64) : arr->nested_type.children[0];
+                    std::string cpp_var = "_lp_" + std::to_string(next_lambda_id++);
+                    lambda_params.push_back({to_lower(a->args[1]->sval), cpp_var, elem_td});
+                    ExprIRPtr body_ir;
+                    try {
+                        body_ir = bind(a->args[1]->left, false, false);
+                    } catch (...) {
+                        lambda_params.pop_back();
+                        throw;
+                    }
+                    lambda_params.pop_back();
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::NestedFunc;
+                    bool is_filt = (fn == "LIST_FILTER" || fn == "ARRAY_FILTER");
+                    e->op = is_filt ? "LIST_FILTER" : "LIST_TRANSFORM";
+                    e->sval = cpp_var;
+                    e->args = {arr, body_ir};
+                    e->dtype = WarpType::LIST;
+                    e->nested_type = is_filt ? arr->nested_type : TypeDesc::list_of(infer_expr_type_desc(body_ir));
+                    e->nullable = arr->nullable;
+                    return e;
+                }
                 if (fn == "MAP_EXTRACT" || fn == "ELEMENT_AT" || fn == "MAP_EXTRACT_VALUE") {
                     if (a->args.size() != 2) throw std::runtime_error(fn + " requires 2 arguments");
                     auto m = bind(a->args[0], allow_agg, allow_win);
@@ -1769,10 +1925,13 @@ struct Binder {
                     e->nullable = arg->nullable;
                     return e;
                 }
-                if (fn == "SUBSTRING" || fn == "SUBSTR" || fn == "LOWER" || fn == "UPPER" || fn == "TRIM" || fn == "CONCAT") {
+                if (fn == "SUBSTRING" || fn == "SUBSTR" || fn == "LOWER" || fn == "UPPER" ||
+                    fn == "TRIM" || fn == "BTRIM" || fn == "LTRIM" || fn == "RTRIM" || fn == "CONCAT") {
                     auto e = std::make_shared<ExprIR>();
                     e->kind = ExprIR::Kind::StringFunc;
-                    e->op = (fn == "SUBSTR") ? "SUBSTRING" : fn;
+                    if (fn == "SUBSTR") e->op = "SUBSTRING";
+                    else if (fn == "BTRIM") e->op = "TRIM";
+                    else e->op = fn;
                     e->dtype = WarpType::GERMAN_STRING;
                     bool any_n = false;
                     for (const auto& arg_a : a->args) {
@@ -1845,6 +2004,8 @@ struct Binder {
                 e->nullable = false;
                 return e;
             }
+            case ExprAst::Kind::Lambda:
+                throw std::runtime_error("Lambda expression is only valid inside LIST_TRANSFORM / LIST_FILTER");
             case ExprAst::Kind::MapLit: {
                 auto e = std::make_shared<ExprIR>();
                 e->kind = ExprIR::Kind::NestedFunc;
@@ -3010,7 +3171,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
 
         // Probe-bind all ON clauses inside the clique + WHERE to discover single-table filters & equi-join edges
         std::map<int32_t, WarpType> tmp_params;
-        Binder probe_b{{}, {}, udfs_, tmp_params, nullptr, nullptr, {}, nullptr, using_cols_lower, {}, {}, 10000, "", "", nullptr, nullptr, nullptr};
+        Binder probe_b{{}, {}, udfs_, tmp_params, nullptr, nullptr, {}, nullptr, using_cols_lower, {}, {}, "", "", nullptr, nullptr, nullptr, {}, 10000, 0};
         for (size_t m = 0; m < M; ++m) probe_b.slots.push_back({nodes[m].alias, nodes[m].table, static_cast<int32_t>(m), false, false});
         for (size_t k = clique_joins; k < raw_joins.size(); ++k) {
             bool is_sa = (raw_joins[k].join_type == "SEMI" || raw_joins[k].join_type == "ANTI");
@@ -3137,7 +3298,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     plan.probe_table = probe_tbl;
     plan.probe_alias = probe_alias;
 
-    Binder binder{{}, {}, udfs_, plan.params, nullptr, nullptr, {}, nullptr, using_cols_lower, {}, {}, 10000, "", "", nullptr, nullptr, nullptr};
+    Binder binder{{}, {}, udfs_, plan.params, nullptr, nullptr, {}, nullptr, using_cols_lower, {}, {}, "", "", nullptr, nullptr, nullptr, {}, 10000, 0};
     binder.unnest_expr_out = &plan.unnest_expr;
     binder.unnest_elem_type_out = &plan.unnest_elem_type;
     binder.has_unnest_out = &plan.has_unnest;
@@ -3635,8 +3796,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         auto oir = binder.bind(item.expr, has_agg, has_win);
         std::string oname = item.alias;
         if (oname.empty()) {
-            if (item.expr->kind == ExprAst::Kind::Column) oname = item.expr->sval;
-            else oname = "c" + std::to_string(oi);
+            oname = infer_default_col_name(item.expr, oi);
         }
         OutputCol oc;
         oc.name = oname;

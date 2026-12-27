@@ -114,7 +114,7 @@ def Binary(string: Union[bytes, bytearray, str]) -> bytes:
     return str(string).encode("utf-8")
 
 
-_ROW_RETURNING_KW = frozenset({"SELECT", "WITH", "SHOW", "PRAGMA", "DESCRIBE", "DESC", "EXPLAIN"})
+_ROW_RETURNING_KW = frozenset({"SELECT", "WITH", "SHOW", "PRAGMA", "DESCRIBE", "DESC", "EXPLAIN", "SUMMARIZE", "VALUES"})
 _DML_COUNT_KW = frozenset({"INSERT", "UPDATE", "DELETE"})
 _FIRST_KW_RE = re.compile(r"^\s*(?:--[^\n]*\n\s*|/\*.*?\*/\s*)*([A-Za-z_]+)", re.DOTALL)
 
@@ -122,6 +122,75 @@ _FIRST_KW_RE = re.compile(r"^\s*(?:--[^\n]*\n\s*|/\*.*?\*/\s*)*([A-Za-z_]+)", re
 def _first_keyword(sql: str) -> str:
     m = _FIRST_KW_RE.match(sql)
     return m.group(1).upper() if m else ""
+
+
+def _last_statement_keyword(sql: str) -> str:
+    """Return the leading SQL keyword of the last non-empty statement in a `;`-separated script."""
+    parts: List[str] = []
+    start = 0
+    i = 0
+    n = len(sql)
+    in_sq = False
+    in_dq = False
+    in_dollar = False
+    while i < n:
+        ch = sql[i]
+        if in_dollar:
+            if ch == "$" and i + 1 < n and sql[i + 1] == "$":
+                in_dollar = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_sq:
+            if ch == "'" and i + 1 < n and sql[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            j = sql.find("\n", i)
+            if j == -1:
+                break
+            i = j + 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            j = sql.find("*/", i + 2)
+            if j == -1:
+                break
+            i = j + 2
+            continue
+        if ch == "$" and i + 1 < n and sql[i + 1] == "$":
+            in_dollar = True
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            i += 1
+            continue
+        if ch == ";":
+            seg = sql[start:i].strip()
+            if seg:
+                parts.append(seg)
+            start = i + 1
+        i += 1
+    tail = sql[start:].strip()
+    if tail:
+        parts.append(tail)
+    if not parts:
+        return _first_keyword(sql)
+    return _first_keyword(parts[-1])
 
 
 def _rewrite_param_placeholders(sql: str) -> str:
@@ -276,7 +345,7 @@ class Cursor:
     ) -> "Cursor":
         self._check_open()
         sql_text = _rewrite_param_placeholders(operation) if parameters is not None else operation
-        kw = _first_keyword(sql_text)
+        kw = _last_statement_keyword(sql_text)
         try:
             res = self._con.sql(sql_text, params=parameters)
         except Exception as exc:

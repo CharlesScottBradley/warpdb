@@ -2301,6 +2301,87 @@ void Codegen::emit_window_pipeline() {
                  << "                for (size_t k = p_lo; k < p_hi; ++k) {\n"
                  << "                    if (k > p_lo && !(" << emit_order_eq("k - 1", "k") << ")) ++drnk;\n"
                  << "                    buf[k].w" << w << " = drnk;\n                }\n";
+        } else if (ws.func == "NTILE") {
+            out_ << "                int64_t pn = static_cast<int64_t>(p_hi - p_lo);\n"
+                 << "                int64_t nb = " << ws.lag_offset << "LL;\n"
+                 << "                int64_t base_sz = pn / nb;\n"
+                 << "                int64_t rem = pn % nb;\n"
+                 << "                int64_t big_lim = rem * (base_sz + 1);\n"
+                 << "                for (size_t k = p_lo; k < p_hi; ++k) {\n"
+                 << "                    int64_t pos = static_cast<int64_t>(k - p_lo);\n"
+                 << "                    buf[k].w" << w << " = (pos < big_lim) ? (pos / (base_sz + 1) + 1) : (rem + (pos - big_lim) / (base_sz > 0 ? base_sz : 1) + 1);\n"
+                 << "                }\n";
+        } else if (ws.func == "PERCENT_RANK") {
+            out_ << "                int64_t pn = static_cast<int64_t>(p_hi - p_lo);\n"
+                 << "                int64_t rnk = 1;\n"
+                 << "                for (size_t k = p_lo; k < p_hi; ++k) {\n"
+                 << "                    if (k > p_lo && !(" << emit_order_eq("k - 1", "k") << ")) rnk = static_cast<int64_t>(k - p_lo + 1);\n"
+                 << "                    buf[k].w" << w << " = (pn <= 1) ? 0.0 : (static_cast<double>(rnk - 1) / static_cast<double>(pn - 1));\n"
+                 << "                }\n";
+        } else if (ws.func == "CUME_DIST") {
+            out_ << "                double pnd = static_cast<double>(p_hi - p_lo);\n"
+                 << "                for (size_t k = p_lo; k < p_hi; ) {\n"
+                 << "                    size_t peer_hi = k + 1;\n";
+            if (!ws.order_by.empty()) {
+                out_ << "                    while (peer_hi < p_hi && (" << emit_order_eq("k", "peer_hi") << ")) ++peer_hi;\n";
+            } else {
+                out_ << "                    peer_hi = p_hi;\n";
+            }
+            out_ << "                    double cd = static_cast<double>(peer_hi - p_lo) / pnd;\n"
+                 << "                    for (size_t j = k; j < peer_hi; ++j) buf[j].w" << w << " = cd;\n"
+                 << "                    k = peer_hi;\n                }\n";
+        } else if (ws.func == "FIRST_VALUE" || ws.func == "LAST_VALUE" || ws.func == "NTH_VALUE") {
+            bool is_whole_part = (ws.frame_start.kind == FrameBoundAst::Kind::UnboundedPreceding &&
+                                  ws.frame_end.kind == FrameBoundAst::Kind::UnboundedFollowing);
+            bool is_running_default = (ws.frame_start.kind == FrameBoundAst::Kind::UnboundedPreceding &&
+                                       ws.frame_end.kind == FrameBoundAst::Kind::CurrentRow && !ws.has_frame);
+            auto emit_pick = [&](const std::string& ind, const std::string& dst_idx, const std::string& flo_s, const std::string& fhi_s) {
+                std::string tgt_s;
+                if (ws.func == "FIRST_VALUE") tgt_s = flo_s;
+                else if (ws.func == "LAST_VALUE") tgt_s = fhi_s;
+                else tgt_s = "(" + flo_s + " + " + std::to_string(ws.lag_offset - 1) + "LL)";
+                out_ << ind << "int64_t _tgt = " << tgt_s << ";\n";
+                if (ws.func == "NTH_VALUE" && ws.lag_offset <= 0) {
+                    out_ << ind << "buf[" << dst_idx << "].wv" << w << " = 0;\n";
+                } else {
+                    out_ << ind << "if ((" << flo_s << ") <= (" << fhi_s << ") && _tgt >= (" << flo_s << ") && _tgt <= (" << fhi_s << ")) {\n"
+                         << ind << "    buf[" << dst_idx << "].w" << w << " = buf[static_cast<size_t>(_tgt)].wa" << w << ";\n"
+                         << ind << "    buf[" << dst_idx << "].wv" << w << " = " << (ws.arg->nullable ? ("buf[static_cast<size_t>(_tgt)].wav" + w) : "1") << ";\n"
+                         << ind << "} else {\n"
+                         << ind << "    buf[" << dst_idx << "].wv" << w << " = 0;\n"
+                         << ind << "}\n";
+                }
+            };
+            if (is_whole_part) {
+                out_ << "                for (size_t k = p_lo; k < p_hi; ++k) {\n";
+                emit_pick("                    ", "k", "static_cast<int64_t>(p_lo)", "static_cast<int64_t>(p_hi) - 1");
+                out_ << "                }\n";
+            } else if (is_running_default) {
+                out_ << "                for (size_t k = p_lo; k < p_hi; ) {\n"
+                     << "                    size_t peer_hi = k + 1;\n";
+                if (!ws.order_by.empty()) {
+                    out_ << "                    while (peer_hi < p_hi && (" << emit_order_eq("k", "peer_hi") << ")) ++peer_hi;\n";
+                }
+                out_ << "                    for (size_t j = k; j < peer_hi; ++j) {\n";
+                emit_pick("                        ", "j", "static_cast<int64_t>(p_lo)", "static_cast<int64_t>(peer_hi) - 1");
+                out_ << "                    }\n                    k = peer_hi;\n                }\n";
+            } else {
+                auto bound_expr = [](const FrameBoundAst& fb) -> std::string {
+                    switch (fb.kind) {
+                        case FrameBoundAst::Kind::UnboundedPreceding: return "static_cast<int64_t>(p_lo)";
+                        case FrameBoundAst::Kind::UnboundedFollowing: return "static_cast<int64_t>(p_hi) - 1";
+                        case FrameBoundAst::Kind::CurrentRow: return "static_cast<int64_t>(k)";
+                        case FrameBoundAst::Kind::Preceding: return "static_cast<int64_t>(k) - " + std::to_string(fb.offset) + "LL";
+                        case FrameBoundAst::Kind::Following: return "static_cast<int64_t>(k) + " + std::to_string(fb.offset) + "LL";
+                    }
+                    return "static_cast<int64_t>(k)";
+                };
+                out_ << "                for (size_t k = p_lo; k < p_hi; ++k) {\n"
+                     << "                    int64_t flo = std::max<int64_t>(static_cast<int64_t>(p_lo), " << bound_expr(ws.frame_start) << ");\n"
+                     << "                    int64_t fhi = std::min<int64_t>(static_cast<int64_t>(p_hi) - 1, " << bound_expr(ws.frame_end) << ");\n";
+                emit_pick("                    ", "k", "flo", "fhi");
+                out_ << "                }\n";
+            }
         } else if (ws.func == "LAG" || ws.func == "LEAD") {
             int64_t off = (ws.func == "LAG") ? -ws.lag_offset : ws.lag_offset;
             out_ << "                for (size_t k = p_lo; k < p_hi; ++k) {\n"

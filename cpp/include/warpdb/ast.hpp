@@ -73,6 +73,7 @@ struct ExprAst {
         MapLit,
         Subscript,
         FieldAccess,
+        Lambda,
     };
 
     int64_t ival = 0;
@@ -113,6 +114,9 @@ struct TableSourceAst {
     ExprAstPtr unnest_expr;  // non-null for FROM UNNEST(...) / CROSS JOIN UNNEST(...)
     std::string alias;
     std::vector<std::string> col_aliases;
+    std::vector<std::vector<ExprAstPtr>> values_rows; // FROM (VALUES (...), (...))
+    std::string tvf_name;                             // "generate_series" or "range"
+    std::vector<ExprAstPtr> tvf_args;
     int64_t time_travel_version = -1;  // Delta VERSION AS OF / version => N
     int64_t time_travel_snapshot = -1; // Iceberg SNAPSHOT AS OF / snapshot_id => ID
 };
@@ -276,6 +280,7 @@ struct ParsedStmt {
         CopyTo,
         ShowTables,
         DescribeTable,
+        Summarize,
         Explain,
         ExplainAnalyze,
     };
@@ -298,5 +303,91 @@ struct ParsedStmt {
     bool if_exists_or_not_exists = false;
     bool temporary = false;
 };
+
+inline std::string format_expr_short_name(const ExprAstPtr& e, int depth = 0) {
+    if (!e || depth > 4) return "";
+    switch (e->kind) {
+        case ExprAst::Kind::Column:
+            return e->sval;
+        case ExprAst::Kind::FieldAccess:
+            return e->sval;
+        case ExprAst::Kind::Star:
+            return "*";
+        case ExprAst::Kind::LitDate:
+            return "DATE '" + e->sval + "'";
+        case ExprAst::Kind::LitTimestamp:
+        case ExprAst::Kind::LitTimestamptz:
+            return "TIMESTAMP '" + e->sval + "'";
+        case ExprAst::Kind::LitInterval:
+            return "INTERVAL '" + std::to_string(e->ival) + " " + to_lower(e->sval) + "'";
+        case ExprAst::Kind::LitNull:
+            return "NULL";
+        case ExprAst::Kind::LitBool:
+            return e->bval ? "true" : "false";
+        case ExprAst::Kind::LitInt:
+            return std::to_string(e->ival);
+        case ExprAst::Kind::LitFloat: {
+            char buf[48];
+            std::snprintf(buf, sizeof(buf), "%.10g", e->dval);
+            return std::string(buf);
+        }
+        case ExprAst::Kind::LitString:
+            return "'" + e->sval + "'";
+        case ExprAst::Kind::FuncCall: {
+            std::string fn = to_lower(e->sval);
+            if (fn == "count" && !e->distinct && !e->filter_expr && !e->window.has_value() &&
+                (e->args.empty() || (e->args.size() == 1 && e->args[0] && e->args[0]->kind == ExprAst::Kind::Star))) {
+                return "count_star()";
+            }
+            std::string out = fn + "(";
+            if (e->distinct) out += "DISTINCT ";
+            for (size_t i = 0; i < e->args.size(); ++i) {
+                if (i) out += ", ";
+                std::string a = format_expr_short_name(e->args[i], depth + 1);
+                if (a.empty()) return "";
+                out += a;
+            }
+            out += ")";
+            return out;
+        }
+        case ExprAst::Kind::Unary: {
+            std::string a = format_expr_short_name(e->left, depth + 1);
+            if (a.empty()) return "";
+            if (e->sval == "-" || e->sval == "+") return e->sval + a;
+            if (e->sval == "NOT") return "NOT " + a;
+            if (e->sval == "IS_NULL") return a + " IS NULL";
+            if (e->sval == "IS_NOT_NULL") return a + " IS NOT NULL";
+            return "";
+        }
+        case ExprAst::Kind::Binary: {
+            std::string l = format_expr_short_name(e->left, depth + 1);
+            std::string r = format_expr_short_name(e->right, depth + 1);
+            if (l.empty() || r.empty()) return "";
+            return l + " " + e->sval + " " + r;
+        }
+        case ExprAst::Kind::Cast: {
+            std::string a = format_expr_short_name(e->left, depth + 1);
+            if (a.empty()) return "";
+            return "CAST(" + a + " AS " + e->sval + ")";
+        }
+        case ExprAst::Kind::Subscript: {
+            std::string l = format_expr_short_name(e->left, depth + 1);
+            std::string r = format_expr_short_name(e->right, depth + 1);
+            if (l.empty() || r.empty()) return "";
+            return l + "[" + r + "]";
+        }
+        default:
+            return "";
+    }
+}
+
+inline std::string infer_default_col_name(const ExprAstPtr& e, size_t oi) {
+    if (!e) return "c" + std::to_string(oi);
+    if (e->kind == ExprAst::Kind::Column) return e->sval;
+    if (e->kind == ExprAst::Kind::FieldAccess && !e->sval.empty()) return e->sval;
+    std::string s = format_expr_short_name(e, 0);
+    if (!s.empty() && s.size() <= 40) return s;
+    return "c" + std::to_string(oi);
+}
 
 }  // namespace warpdb

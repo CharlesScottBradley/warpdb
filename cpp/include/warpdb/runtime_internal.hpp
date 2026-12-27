@@ -119,6 +119,39 @@ private:
 
 namespace runtime_detail {
 
+struct ConstVal {
+    __int128 i128val = 0;
+    int64_t ival = 0;
+    double dval = 0.0;
+    std::string sval;
+    WarpType dtype = WarpType::INT64;
+    int32_t dec_prec = 0;
+    int32_t dec_scale = 0;
+    bool bval = false;
+    bool is_null = false;
+};
+
+double cv_as_double(const ConstVal& v);
+int64_t cv_as_int64(const ConstVal& v);
+std::string cv_as_string(const ConstVal& v);
+bool eval_const_expr(const ExprAstPtr& e, const std::map<int32_t, ParamValue>& params, ConstVal& out);
+ResultColumn const_val_to_column(const std::string& name, const ConstVal& cv);
+bool slice_disk_column(
+    const TableMeta& tm,
+    const ColumnMeta& cm,
+    int64_t start_row,
+    int64_t count,
+    const std::string& out_name,
+    ResultColumn& rc);
+bool slice_shm_column(
+    const uint8_t* shm_base,
+    size_t shm_len,
+    const ColumnMeta& cm,
+    int64_t start_row,
+    int64_t count,
+    const std::string& out_name,
+    ResultColumn& rc);
+
 std::string find_in_path(const std::string& exe);
 std::string hash_hex_128(std::string_view s);
 std::string make_temp_dir(const char* prefix);

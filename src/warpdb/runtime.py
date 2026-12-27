@@ -482,7 +482,7 @@ class Connection:
             finally:
                 del frame
         opts: Dict[str, Any] = {
-            "backend": backend or self.backend,
+            "backend": backend or "",
             "use_cache": bool(use_cache),
             "emit_facts": bool(emit_facts),
             "threads": int(threads if threads is not None else (self.threads or 0)),

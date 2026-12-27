@@ -141,6 +141,9 @@ public:
     const std::string& db_dir() const { return db_dir_; }
     const std::unordered_map<std::string, std::shared_ptr<TableMeta>>& tables() const { return tables_; }
     const std::unordered_map<std::string, std::string>& views() const { return views_; }
+    const std::unordered_map<std::string, std::shared_ptr<UdfSpec>>& udfs() const { return udfs_; }
+    int64_t jit_threshold() const { return jit_threshold_; }
+    void set_jit_threshold(int64_t rows) { jit_threshold_ = rows < 0 ? 0 : rows; }
     void import_file_as_table(const std::string& file_path, const std::string& table_name, const std::string& format = "");
     void close_workers();
     void cancel();
@@ -173,6 +176,7 @@ private:
     size_t out_shm_bytes_ = 0;
     uint64_t tmp_seq_ = 0;
     uint64_t memory_limit_bytes_ = 0;
+    int64_t jit_threshold_ = 8192;
     volatile uint32_t* cancel_flag_ptr_ = nullptr;
     uint8_t* out_shm_ptr_ = nullptr;
     std::unordered_map<std::string, std::shared_ptr<TableMeta>> tables_;
@@ -293,7 +297,12 @@ private:
         std::vector<std::string>& temp_dirs,
         const SelectStmt* ctx_stmt = nullptr,
         const std::map<int32_t, ParamValue>* params = nullptr);
+    ExecResult execute_single_stmt(const std::string& sql, const ExecOptions& opts);
     std::optional<ExecResult> try_execute_fastpath(
+        const SelectStmt& stmt,
+        const ExecOptions& opts,
+        const std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables);
+    std::optional<ExecResult> try_execute_tiny_eval(
         const SelectStmt& stmt,
         const ExecOptions& opts,
         const std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables);

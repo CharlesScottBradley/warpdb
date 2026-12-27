@@ -2,6 +2,26 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [1.4.0] - 2026-12-27
+
+### Added & Validated (Daily-Driver SQL Ergonomics & Diagnostics, Native `psql`/BI Catalog Introspection, & Tiered Sub-Millisecond Tiny-Table Evaluator)
+- **Multi-Statement `Session::execute()`, Default Column Names, C++ UDF Diagnostics, & Display Hygiene (`cpp/include/warpdb/{parser,ast}.hpp`, `cpp/src/{runtime_exec,planner,runtime_fastpath,codegen_core,cli_main}.cpp`, `src/warpdb/dbapi.py`):**
+  - Lifted quote/comment/`$$...$$`-aware `split_sql_statements()` into `parser.hpp` and executed `;`-separated SQL scripts sequentially inside `Session::execute()` across Python (`con.sql()`, DB-API `cur.execute()`), Rust (`warpdb-rs`), Node.js (`@warpdb/node`), ADBC, CLI `-c`, and `pgwire`, rejecting multi-statement scripts when positional bind parameters are provided.
+  - Added `infer_default_col_name()` across compiled, fast-path, and `eval` paths so unaliased projections emit readable SQL labels (`count_star()`, `sum(x)`, `field`, compact expressions `<= 40` chars) instead of `col0`/`col1`.
+  - Added `// WARPDB_UDF_START:<name>` / `// WARPDB_UDF_END:<name>` sentinel mapping in `Session::compile_cpp()` to rewrite C++23 UDF/UDAF compiler errors into relative UDF line/column numbers with source snippet and caret (`^`), stripping temp build paths.
+  - Added `SIGPIPE` ignore in `cli_main.cpp` for piped CLI usage and `\n`/`\r`/`\t` escaping in ASCII `box`/`table` renderers while keeping `csv`/`json` output raw.
+- **Daily-Driver SQL Idioms (`cpp/src/{parser,planner,codegen_core,codegen_expr,codegen_agg,runtime_exec,runtime_fastpath}.cpp`, `cpp/include/warpdb/codegen_internal.hpp`):**
+  - Fixed `INTERVAL '7 days'` / `INTERVAL '-3 hours'` parsing and unit validation; added standalone `VALUES (...)` and `(VALUES ...) AS t(a, b)`, `GENERATE_SERIES(...)` and `RANGE(...)` table-valued functions (integer and temporal with `INTERVAL`) materialized via RAII zero-disk SHM, and `SUMMARIZE <table>` / `SUMMARIZE (<query>)`.
+  - Added `LTRIM`/`RTRIM`/`BTRIM`/2-arg `TRIM`, `STRING_SPLIT`/`STR_SPLIT`, `MAP_KEYS`/`MAP_VALUES`/`MAP_ENTRIES`/`CARDINALITY`, `LIST_TRANSFORM`/`LIST_FILTER` lambdas (`x -> expr`, `(x) -> expr`, and `lambda x: expr`, including nested lambdas and struct field access), and window functions `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, `NTILE`, `PERCENT_RANK`, and `CUME_DIST` with exact `DuckDB 2.0.1` peer-group tie and frame parity.
+  - Fixed a pre-existing `TRY_CAST(dict_string AS BIGINT)` codegen preamble omission in `codegen_internal.hpp`.
+- **Native `psql` & BI Tool Catalog Introspection (`cpp/src/pgwire.cpp`):**
+  - Added deterministic OID assignment (`10000 + idx`) across sorted live tables and views, live `pg_class`/`pg_attribute`/`pg_namespace`/`pg_database`/`pg_proc` catalog emulation covering `psql 18.1` `\dt`, `\dt+`, `\dv`, `\d`, `\d <table>`, `\d+ <table>`, `\dn`, `\l`, and `\df` (exposing registered C++23 UDFs and UDAFs), plus projection-aware `information_schema.columns`.
+  - Replaced `<regex>` with POSIX `<regex.h>` (`REG_EXTENDED | REG_ICASE | REG_NOSUB`, `256`-byte pattern cap) for exact PostgreSQL ERE matching and warning-free `g++ 13` ASan builds.
+- **Tiered Sub-Millisecond Tiny-Table Evaluator (`cpp/src/runtime_eval.cpp`, `Makefile`, `src/warpdb/runtime.py`, `tests/test_v1_4_daily_driver.py`, `bench/run_v1_4_daily_driver_bench.py`, `results/v1_4_daily_driver_*.json`, `V1_4_VERDICT.md`):**
+  - Added an in-process zero-compile evaluator (`SET jit_threshold = 8192`, `PRAGMA jit_threshold`, env `WARPDB_JIT_THRESHOLD`; `0` forces compilation) sharing `SQLPlanner::plan_select()` for exact typing/DECIMAL/naming parity across `.warpdb` v1-v4 (including v4 tombstones and multi-segment tables), SHM, `VALUES`, `GENERATE_SERIES`, `RANGE`, and small CSV/Parquet inputs.
+  - Verified **`260 / 260`** 3-way differential parity queries (`eval == compiled == DuckDB 2.0.1`), **`693 / 693` PASS** on macOS and **`692 / 692` applicable PASS** (`1` skipped for absent `psql`) on ARM64 Linux, `2,100/2,100` fuzz (`ftlc` + `warpcc`), Rust + Node.js tests, isolated wheel verification on both platforms, and **`9/9` ASan/UBSan/LSan checks (`0` findings)**.
+  - Locked idle 10-query cold exploratory shootout (`results/v1_4_daily_driver_{macos,linux_a64}.json`): **`4.843 ms`** vs. `1,464.548 ms` compiled (**`302.41x`**) and `9.230 ms` DuckDB (**`1.91x`**, `9/10` wins) on Apple Silicon macOS; **`4.242 ms`** vs. `176.733 ms` compiled (**`41.66x`**) and `14.711 ms` DuckDB (**`3.47x`**, `10/10` clean sweep) on ARM64 Linux, while `5/5` TPC-H SF1 queries compile cleanly via `ftlc`.
+
 ## [1.3.0] - 2026-12-27
 
 ### Added & Validated (Track 3 Cross-Arch CI & x86_64 AVX2 Validation + Track 4: Nested Columnar Types, Delta Lake & Apache Iceberg Readers, ADBC 1.1.0 + Flight, & Rust / Node.js Bindings)

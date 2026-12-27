@@ -244,6 +244,7 @@ def test_struct_field_projection_pushdown_and_zero_flat_regression(tmp_path: Pat
     assert unused_child["data_file"] not in push_src
 
     w_flat = warpdb.connect(db_dir, cache_dir=c_flat)
+    w_flat.sql("SET jit_threshold = 0")
     assert w_flat.sql("SELECT SUM(v) FROM flat_t WHERE k > 1").fetchall() == [(50.0,)]
     flat_cpps = list(c_flat.glob("q_*.cpp"))
     assert len(flat_cpps) == 1

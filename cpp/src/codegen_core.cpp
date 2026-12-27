@@ -700,6 +700,29 @@ while (lo < hi && std::isspace(static_cast<unsigned char>(s[lo]))) ++lo;
 while (hi > lo && std::isspace(static_cast<unsigned char>(s[hi - 1]))) --hi;
 return gs_make_owned(s + lo, hi - lo);
 }
+static inline GSView gs_ltrim(const GSView& g) {
+char tbuf[12]; const char* s = gs_bytes(g, tbuf);
+uint32_t lo = 0, hi = g.len;
+while (lo < hi && std::isspace(static_cast<unsigned char>(s[lo]))) ++lo;
+return gs_make_owned(s + lo, hi - lo);
+}
+static inline GSView gs_rtrim(const GSView& g) {
+char tbuf[12]; const char* s = gs_bytes(g, tbuf);
+uint32_t lo = 0, hi = g.len;
+while (hi > lo && std::isspace(static_cast<unsigned char>(s[hi - 1]))) --hi;
+return gs_make_owned(s + lo, hi - lo);
+}
+static inline GSView gs_trim_chars(const GSView& g, const GSView& chars, bool do_l, bool do_r) {
+char tbuf[12], cbuf[12];
+const char* s = gs_bytes(g, tbuf);
+const char* cs = gs_bytes(chars, cbuf);
+uint8_t lut[256] = {};
+for (uint32_t i = 0; i < chars.len; ++i) lut[static_cast<unsigned char>(cs[i])] = 1;
+uint32_t lo = 0, hi = g.len;
+if (do_l) while (lo < hi && lut[static_cast<unsigned char>(s[lo])]) ++lo;
+if (do_r) while (hi > lo && lut[static_cast<unsigned char>(s[hi - 1])]) --hi;
+return gs_make_owned(s + lo, hi - lo);
+}
 static inline GSView gs_substr(const GSView& g, int32_t start1, int32_t cnt) {
 if (cnt <= 0) return GSView{};
 char tbuf[12]; const char* s = gs_bytes(g, tbuf);
@@ -1679,6 +1702,58 @@ static inline WarpNested wn_map_extract(const WarpNested& m, const WarpNested& k
     }
     return out;
 }
+static inline WarpNested wn_map_keys(const WarpNested& m) {
+    WarpNested out; out.tag = 5;
+    if (m.tag != 7) return out;
+    out.elems.reserve(m.elems.size() / 2);
+    for (size_t i = 0; i + 1 < m.elems.size(); i += 2) out.elems.push_back(m.elems[i]);
+    return out;
+}
+static inline WarpNested wn_map_values(const WarpNested& m) {
+    WarpNested out; out.tag = 5;
+    if (m.tag != 7) return out;
+    out.elems.reserve(m.elems.size() / 2);
+    for (size_t i = 0; i + 1 < m.elems.size(); i += 2) out.elems.push_back(m.elems[i + 1]);
+    return out;
+}
+static inline WarpNested wn_map_entries(const WarpNested& m) {
+    WarpNested out; out.tag = 5;
+    if (m.tag != 7) return out;
+    out.elems.reserve(m.elems.size() / 2);
+    for (size_t i = 0; i + 1 < m.elems.size(); i += 2) {
+        WarpNested entry;
+        entry.tag = 6;
+        entry.keys = {"key", "value"};
+        entry.elems.push_back(m.elems[i]);
+        entry.elems.push_back(m.elems[i + 1]);
+        out.elems.push_back(std::move(entry));
+    }
+    return out;
+}
+static inline WarpNested wn_string_split(const GSView& s, const GSView& delim) {
+    WarpNested out; out.tag = 5;
+    char ts[12], td[12];
+    const char* sp = gs_bytes(s, ts);
+    const char* dp = gs_bytes(delim, td);
+    if (delim.len == 0) {
+        out.elems.reserve(s.len);
+        for (uint32_t i = 0; i < s.len; ++i) {
+            WarpNested el; el.tag = 4; el.sval.assign(sp + i, 1);
+            out.elems.push_back(std::move(el));
+        }
+        return out;
+    }
+    size_t pos = 0;
+    for (;;) {
+        const char* hit = (pos <= s.len) ? warp_memmem(sp + pos, s.len - pos, dp, delim.len) : nullptr;
+        size_t seg_end = hit ? static_cast<size_t>(hit - sp) : s.len;
+        WarpNested el; el.tag = 4; el.sval.assign(sp + pos, seg_end - pos);
+        out.elems.push_back(std::move(el));
+        if (!hit) break;
+        pos = seg_end + delim.len;
+    }
+    return out;
+}
 static inline WarpNested wn_map_from_lists(const WarpNested& ks, const WarpNested& vs) {
     WarpNested out; out.tag = 7;
     if (ks.tag != 5 || vs.tag != 5) return wn_null();
@@ -2454,6 +2529,7 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                 out_ << ind << "{ char _b[64]; std::snprintf(_b, sizeof(_b), \"%.6f\", double(rows[i].c" << oi << ")); cells[i][" << vi << "] = _b; }\n";
             }
             if (oc.expr->nullable) out_ << "                }\n";
+            out_ << "                { std::string& _cs = cells[i][" << vi << "]; if (_cs.find_first_of(\"\\n\\r\\t\") != std::string::npos) { std::string _es; _es.reserve(_cs.size() + 4); for (char _ch : _cs) { if (_ch == '\\n') _es += \"\\\\n\"; else if (_ch == '\\r') _es += \"\\\\r\"; else if (_ch == '\\t') _es += \"\\\\t\"; else _es.push_back(_ch); } _cs.swap(_es); } }\n";
             out_ << "                if (cells[i][" << vi << "].size() > widths[" << vi << "]) widths[" << vi << "] = cells[i][" << vi << "].size();\n";
         }
         out_ << "            }\n"

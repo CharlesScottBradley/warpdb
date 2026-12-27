@@ -107,6 +107,11 @@ Session::Session(
     bool persistent_workers,
     size_t max_workers)
     : max_workers_(max_workers > 0 ? max_workers : 1), threads_(threads), persistent_workers_(persistent_workers) {
+    if (const char* jte = std::getenv("WARPDB_JIT_THRESHOLD"); jte && *jte) {
+        char* ep = nullptr;
+        long long v = std::strtoll(jte, &ep, 10);
+        if (ep != jte) jit_threshold_ = v < 0 ? 0 : static_cast<int64_t>(v);
+    }
     if (db_dir.empty()) {
         db_dir_ = make_temp_dir("warpdb_db_");
         owns_tmp_db_ = true;

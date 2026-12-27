@@ -145,7 +145,8 @@ inline bool col_meta_uses_gs_recursive(const ColumnMeta& cm) {
 
 inline bool expr_uses_nested(const ExprIRPtr& e) {
     if (!e) return false;
-    if (is_nested(e->dtype) || e->kind == ExprIR::Kind::NestedFunc || e->kind == ExprIR::Kind::UnnestElemRef) return true;
+    if (is_nested(e->dtype) || e->kind == ExprIR::Kind::NestedFunc ||
+        e->kind == ExprIR::Kind::UnnestElemRef || e->kind == ExprIR::Kind::LambdaParamRef) return true;
     if (expr_uses_nested(e->left) || expr_uses_nested(e->right)) return true;
     for (const auto& a : e->args) if (expr_uses_nested(a)) return true;
     for (const auto& w : e->whens) if (expr_uses_nested(w.first) || expr_uses_nested(w.second)) return true;
@@ -181,6 +182,7 @@ inline bool plan_uses_nested_types(const QueryPlan& p) {
 inline bool expr_uses_german_or_strfunc(const ExprIRPtr& e) {
     if (!e) return false;
     if (e->dtype == WarpType::GERMAN_STRING || e->kind == ExprIR::Kind::StringFunc) return true;
+    if (e->kind == ExprIR::Kind::Cast && e->left && is_string(e->left->dtype)) return true;
     if (e->kind == ExprIR::Kind::Binary && e->left && e->right &&
         e->left->dtype == WarpType::DICT_STRING && e->right->dtype == WarpType::DICT_STRING &&
         !e->left->dict_values.empty() && !e->right->dict_values.empty() &&

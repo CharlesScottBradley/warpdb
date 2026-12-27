@@ -1,6 +1,8 @@
 #include "warpdb/runtime_internal.hpp"
 #include <atomic>
 #include <cmath>
+#include <sys/mman.h>
+#include <unordered_set>
 
 namespace warpdb {
 
@@ -670,6 +672,114 @@ Session::CompileArtifact Session::compile_cpp(
             }
         }
         djson += "]";
+
+        // Map diagnostics back to user C++ UDF/UDAF body lines when possible (stripping temp paths)
+        struct UdfSpan { std::string name; int64_t start_line = 0; int64_t end_line = 0; };
+        std::vector<std::string> src_lines;
+        std::vector<UdfSpan> spans;
+        {
+            std::istringstream sss(cpp_src);
+            std::string l;
+            int64_t lno = 0;
+            UdfSpan cur{};
+            bool in_span = false;
+            while (std::getline(sss, l)) {
+                ++lno;
+                src_lines.push_back(l);
+                if (l.rfind("// WARPDB_UDF_START:", 0) == 0) {
+                    cur = UdfSpan{l.substr(20), lno + 1, lno};
+                    in_span = true;
+                } else if (in_span && l.rfind("// WARPDB_UDF_END:", 0) == 0) {
+                    cur.end_line = lno - 1;
+                    spans.push_back(cur);
+                    in_span = false;
+                }
+            }
+        }
+        auto find_udf_span = [&](int64_t ln_num) -> const UdfSpan* {
+            for (const auto& sp : spans) {
+                if (ln_num >= sp.start_line && ln_num <= sp.end_line + 1) return &sp;
+            }
+            return nullptr;
+        };
+        std::ostringstream nice_udf_err;
+        int nice_hits = 0;
+        if (!spans.empty()) {
+            if (is_ftl_family && djson.size() > 2) {
+                try {
+                    auto jarr = parse_json(djson);
+                    if (jarr.is_array()) {
+                        for (const auto& dobj : jarr.arr) {
+                            if (!dobj.is_object()) continue;
+                            std::string sev = (dobj.has("severity") && dobj.at("severity").is_string()) ? dobj.at("severity").sval : "error";
+                            if (sev != "error" && sev != "fatal") continue;
+                            int64_t ln_num = (dobj.has("line") && dobj.at("line").is_number()) ? dobj.at("line").as_int() : 0;
+                            int64_t col_num = (dobj.has("column") && dobj.at("column").is_number())
+                                                  ? dobj.at("column").as_int()
+                                                  : ((dobj.has("col") && dobj.at("col").is_number()) ? dobj.at("col").as_int() : 0);
+                            std::string msg = (dobj.has("message") && dobj.at("message").is_string()) ? dobj.at("message").sval : "";
+                            const UdfSpan* sp = find_udf_span(ln_num);
+                            if (sp && !msg.empty()) {
+                                int64_t rel_ln = std::max<int64_t>(1, ln_num - sp->start_line + 1);
+                                nice_udf_err << "C++ UDF '" << sp->name << "' compile error (line " << rel_ln;
+                                if (col_num > 0) nice_udf_err << ", col " << col_num;
+                                nice_udf_err << "): " << msg << "\n";
+                                if (ln_num >= 1 && static_cast<size_t>(ln_num) <= src_lines.size()) {
+                                    const std::string& code_ln = src_lines[static_cast<size_t>(ln_num - 1)];
+                                    nice_udf_err << "  " << code_ln << "\n";
+                                    if (col_num > 0 && static_cast<size_t>(col_num) <= code_ln.size() + 2) {
+                                        nice_udf_err << "  " << std::string(static_cast<size_t>(col_num - 1), ' ') << "^\n";
+                                    }
+                                }
+                                if (++nice_hits >= 4) break;
+                            }
+                        }
+                    }
+                } catch (...) {
+                    // Fall back to stderr text scan below
+                }
+            }
+            if (nice_hits == 0) {
+                std::istringstream eiss(sr.stderr_str);
+                std::string eln;
+                while (std::getline(eiss, eln)) {
+                    size_t ep = eln.find(": error:");
+                    if (ep == std::string::npos) continue;
+                    std::string prefix = eln.substr(0, ep);
+                    std::string msg = eln.substr(ep + 8);
+                    while (!msg.empty() && msg[0] == ' ') msg.erase(msg.begin());
+                    // Parse trailing :line:col or :line
+                    size_t c2 = prefix.rfind(':');
+                    if (c2 == std::string::npos) continue;
+                    size_t c1 = prefix.rfind(':', c2 - 1);
+                    int64_t ln_num = 0, col_num = 0;
+                    if (c1 != std::string::npos && std::isdigit(static_cast<unsigned char>(prefix[c1 + 1]))) {
+                        ln_num = std::strtoll(prefix.c_str() + c1 + 1, nullptr, 10);
+                        col_num = std::strtoll(prefix.c_str() + c2 + 1, nullptr, 10);
+                    } else if (std::isdigit(static_cast<unsigned char>(prefix[c2 + 1]))) {
+                        ln_num = std::strtoll(prefix.c_str() + c2 + 1, nullptr, 10);
+                    }
+                    const UdfSpan* sp = find_udf_span(ln_num);
+                    if (sp && !msg.empty()) {
+                        int64_t rel_ln = std::max<int64_t>(1, ln_num - sp->start_line + 1);
+                        nice_udf_err << "C++ UDF '" << sp->name << "' compile error (line " << rel_ln;
+                        if (col_num > 0) nice_udf_err << ", col " << col_num;
+                        nice_udf_err << "): " << msg << "\n";
+                        if (ln_num >= 1 && static_cast<size_t>(ln_num) <= src_lines.size()) {
+                            const std::string& code_ln = src_lines[static_cast<size_t>(ln_num - 1)];
+                            nice_udf_err << "  " << code_ln << "\n";
+                            if (col_num > 0 && static_cast<size_t>(col_num) <= code_ln.size() + 2) {
+                                nice_udf_err << "  " << std::string(static_cast<size_t>(col_num - 1), ' ') << "^\n";
+                            }
+                        }
+                        if (++nice_hits >= 4) break;
+                    }
+                }
+            }
+        }
+        if (nice_hits > 0) {
+            throw CompileError("WarpDB compilation failed (" + b + "):\n" + nice_udf_err.str(), djson);
+        }
         throw CompileError("WarpDB compilation failed (" + b + ", exit " + std::to_string(sr.exit_code) + "):\n" + sr.stderr_str, djson);
     }
 
@@ -1048,6 +1158,545 @@ ResultTable make_status_table(const std::string& col_name, const std::string& va
     return rt;
 }
 
+int32_t add_months_date_rt(int32_t days, int32_t delta_months) {
+    int64_t z = static_cast<int64_t>(days) + 719468LL;
+    int64_t era = (z >= 0 ? z : z - 146096LL) / 146097LL;
+    uint32_t doe = static_cast<uint32_t>(z - era * 146097LL);
+    uint32_t yoe = (doe - doe / 1460U + doe / 36524U - doe / 146096U) / 365U;
+    int64_t y = static_cast<int64_t>(yoe) + era * 400LL;
+    uint32_t doy = doe - (365U * yoe + yoe / 4U - yoe / 100U);
+    uint32_t mp = (5U * doy + 2U) / 153U;
+    int32_t d = static_cast<int32_t>(doy - (153U * mp + 2U) / 5U + 1U);
+    int32_t m = static_cast<int32_t>(mp < 10U ? mp + 3U : mp - 9U);
+    y += (m <= 2) ? 1 : 0;
+    int64_t tm = y * 12LL + (m - 1) + delta_months;
+    int64_t ny = tm / 12LL;
+    int32_t nm = static_cast<int32_t>(tm % 12LL);
+    if (nm < 0) { nm += 12; --ny; }
+    nm += 1;
+    static constexpr int32_t mdays[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    bool leap = ((ny % 4 == 0) && (ny % 100 != 0)) || (ny % 400 == 0);
+    int32_t dim = (nm == 2 && leap) ? 29 : mdays[nm - 1];
+    if (d > dim) d = dim;
+    int64_t cy = ny - (nm <= 2 ? 1 : 0);
+    int64_t cera = (cy >= 0 ? cy : cy - 399LL) / 400LL;
+    uint32_t cyoe = static_cast<uint32_t>(cy - cera * 400LL);
+    uint32_t cdoy = (153U * static_cast<uint32_t>(nm > 2 ? nm - 3 : nm + 9) + 2U) / 5U + static_cast<uint32_t>(d - 1);
+    uint32_t cdoe = cyoe * 365U + cyoe / 4U - cyoe / 100U + cdoy;
+    return static_cast<int32_t>(cera * 146097LL + static_cast<int64_t>(cdoe) - 719468LL);
+}
+
+std::string readable_sql_type(const ResultColumn& rc) {
+    switch (rc.dtype) {
+        case WarpType::BOOL: return "BOOLEAN";
+        case WarpType::INT32: return "INTEGER";
+        case WarpType::INT64: return "BIGINT";
+        case WarpType::FLOAT32: return "FLOAT";
+        case WarpType::FLOAT64: return "DOUBLE";
+        case WarpType::DATE32: return "DATE";
+        case WarpType::TIMESTAMP: return "TIMESTAMP";
+        case WarpType::TIMESTAMPTZ: return "TIMESTAMPTZ";
+        case WarpType::TIME: return "TIME";
+        case WarpType::DECIMAL64:
+        case WarpType::DECIMAL128:
+            return "DECIMAL(" + std::to_string(rc.decimal_precision > 0 ? rc.decimal_precision : 18) + "," +
+                   std::to_string(rc.decimal_scale) + ")";
+        case WarpType::DICT_STRING:
+        case WarpType::GERMAN_STRING: return "VARCHAR";
+        case WarpType::LIST: return "LIST";
+        case WarpType::STRUCT: return "STRUCT";
+        case WarpType::MAP: return "MAP";
+    }
+    return "UNKNOWN";
+}
+
+ResultTable build_values_result(
+    const std::vector<std::vector<ExprAstPtr>>& rows_ast,
+    const std::vector<std::string>& col_aliases,
+    const std::map<int32_t, ParamValue>& params) {
+    if (rows_ast.empty()) throw std::runtime_error("VALUES requires at least one row");
+    size_t ncols = rows_ast[0].size();
+    size_t nrows = rows_ast.size();
+    std::vector<std::vector<runtime_detail::ConstVal>> grid(nrows, std::vector<runtime_detail::ConstVal>(ncols));
+    for (size_t r = 0; r < nrows; ++r) {
+        if (rows_ast[r].size() != ncols) {
+            throw std::runtime_error("VALUES rows must all have the same number of columns");
+        }
+        for (size_t c = 0; c < ncols; ++c) {
+            if (!runtime_detail::eval_const_expr(rows_ast[r][c], params, grid[r][c])) {
+                throw std::runtime_error("VALUES expressions must be constant or parameter expressions");
+            }
+        }
+    }
+    ResultTable rt;
+    rt.num_rows = static_cast<int64_t>(nrows);
+    rt.columns.resize(ncols);
+    for (size_t c = 0; c < ncols; ++c) {
+        WarpType dt = WarpType::INT64;
+        int32_t dec_p = 0, dec_s = 0;
+        bool have_t = false;
+        bool any_null = false;
+        for (size_t r = 0; r < nrows; ++r) {
+            const auto& cv = grid[r][c];
+            if (cv.is_null) { any_null = true; continue; }
+            if (!have_t) {
+                dt = cv.dtype; dec_p = cv.dec_prec; dec_s = cv.dec_scale; have_t = true;
+            } else if (dt != cv.dtype) {
+                if (is_string(dt) || is_string(cv.dtype)) {
+                    dt = WarpType::GERMAN_STRING;
+                } else if ((dt == WarpType::DATE32 && is_timestamp(cv.dtype)) ||
+                           (is_timestamp(dt) && cv.dtype == WarpType::DATE32)) {
+                    dt = WarpType::TIMESTAMP;
+                } else if (is_decimal(dt) && is_decimal(cv.dtype)) {
+                    dec_s = std::max(dec_s, cv.dec_scale);
+                    dec_p = std::min(38, std::max(dec_p, cv.dec_prec));
+                    dt = (dec_p <= 18) ? WarpType::DECIMAL64 : WarpType::DECIMAL128;
+                } else {
+                    dt = promote_numeric(dt, cv.dtype);
+                }
+            }
+        }
+        if (dt == WarpType::DICT_STRING) dt = WarpType::GERMAN_STRING;
+        auto& rc = rt.columns[c];
+        rc.name = (c < col_aliases.size() && !col_aliases[c].empty()) ? col_aliases[c] : ("col" + std::to_string(c + 1));
+        rc.dtype = dt;
+        rc.decimal_precision = dec_p;
+        rc.decimal_scale = dec_s;
+        rc.nullable = any_null;
+        if (any_null) rc.valid.resize(nrows, 1);
+        for (size_t r = 0; r < nrows; ++r) {
+            const auto& cv = grid[r][c];
+            if (cv.is_null) {
+                if (any_null) rc.valid[r] = 0;
+                if (dt == WarpType::GERMAN_STRING) {
+                    GermanString z{};
+                    rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&z), reinterpret_cast<const uint8_t*>(&z) + sizeof(GermanString));
+                } else {
+                    rc.data.insert(rc.data.end(), warp_type_itemsize(dt), static_cast<uint8_t>(0));
+                }
+                continue;
+            }
+            switch (dt) {
+                case WarpType::BOOL:
+                    rc.data.push_back(cv.bval ? 1 : 0);
+                    break;
+                case WarpType::INT32: {
+                    int32_t v = static_cast<int32_t>(runtime_detail::cv_as_int64(cv));
+                    rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&v), reinterpret_cast<const uint8_t*>(&v) + 4);
+                    break;
+                }
+                case WarpType::DATE32: {
+                    int32_t v = static_cast<int32_t>(cv.ival);
+                    rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&v), reinterpret_cast<const uint8_t*>(&v) + 4);
+                    break;
+                }
+                case WarpType::INT64: {
+                    int64_t v = runtime_detail::cv_as_int64(cv);
+                    rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&v), reinterpret_cast<const uint8_t*>(&v) + 8);
+                    break;
+                }
+                case WarpType::TIMESTAMP:
+                case WarpType::TIMESTAMPTZ: {
+                    int64_t v = (cv.dtype == WarpType::DATE32) ? (cv.ival * 86400000000LL) : cv.ival;
+                    rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&v), reinterpret_cast<const uint8_t*>(&v) + 8);
+                    break;
+                }
+                case WarpType::TIME: {
+                    int64_t v = cv.ival;
+                    rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&v), reinterpret_cast<const uint8_t*>(&v) + 8);
+                    break;
+                }
+                case WarpType::DECIMAL64: {
+                    int64_t v = (cv.dtype == WarpType::DECIMAL64 && cv.dec_scale == dec_s)
+                                    ? cv.ival
+                                    : static_cast<int64_t>(parse_decimal_i128(runtime_detail::cv_as_string(cv), dec_s));
+                    rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&v), reinterpret_cast<const uint8_t*>(&v) + 8);
+                    break;
+                }
+                case WarpType::DECIMAL128: {
+                    __int128 v = (cv.dtype == WarpType::DECIMAL128 && cv.dec_scale == dec_s)
+                                     ? cv.i128val
+                                     : parse_decimal_i128(runtime_detail::cv_as_string(cv), dec_s);
+                    rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&v), reinterpret_cast<const uint8_t*>(&v) + 16);
+                    break;
+                }
+                case WarpType::FLOAT32: {
+                    float v = static_cast<float>(runtime_detail::cv_as_double(cv));
+                    rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&v), reinterpret_cast<const uint8_t*>(&v) + 4);
+                    break;
+                }
+                case WarpType::FLOAT64: {
+                    double v = runtime_detail::cv_as_double(cv);
+                    rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&v), reinterpret_cast<const uint8_t*>(&v) + 8);
+                    break;
+                }
+                case WarpType::GERMAN_STRING:
+                case WarpType::DICT_STRING: {
+                    GermanString g = gs_encode(runtime_detail::cv_as_string(cv), rc.blob);
+                    rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&g), reinterpret_cast<const uint8_t*>(&g) + sizeof(GermanString));
+                    break;
+                }
+                case WarpType::LIST:
+                case WarpType::STRUCT:
+                case WarpType::MAP:
+                    throw std::runtime_error("Nested types inside VALUES are not yet supported");
+            }
+        }
+    }
+    return rt;
+}
+
+ResultTable build_tvf_series_result(
+    const std::string& tvf_name,
+    const std::vector<ExprAstPtr>& args,
+    const std::vector<std::string>& col_aliases,
+    const std::map<int32_t, ParamValue>& params) {
+    bool inclusive = (tvf_name == "generate_series");
+    if (args.empty() || args.size() > 3) {
+        throw std::runtime_error(tvf_name + " expects 1, 2, or 3 arguments");
+    }
+    std::string col_name = (!col_aliases.empty() && !col_aliases[0].empty()) ? col_aliases[0] : tvf_name;
+    runtime_detail::ConstVal a0;
+    if (!runtime_detail::eval_const_expr(args[0], params, a0)) {
+        throw std::runtime_error(tvf_name + " arguments must be constant or parameter expressions");
+    }
+    if (a0.is_null) {
+        ResultTable empty;
+        ResultColumn rc; rc.name = col_name; rc.dtype = WarpType::INT64;
+        empty.columns.push_back(std::move(rc));
+        return empty;
+    }
+
+    if (a0.dtype == WarpType::DATE32 || is_timestamp(a0.dtype)) {
+        if (args.size() < 2) throw std::runtime_error(tvf_name + " with DATE/TIMESTAMP requires at least (start, stop)");
+        runtime_detail::ConstVal a1;
+        if (!runtime_detail::eval_const_expr(args[1], params, a1)) {
+            throw std::runtime_error(tvf_name + " stop argument must be constant");
+        }
+        int64_t step_val = 1;
+        std::string step_unit = "DAY";
+        if (args.size() == 3) {
+            if (!args[2] || args[2]->kind != ExprAst::Kind::LitInterval) {
+                throw std::runtime_error(tvf_name + " temporal step must be an INTERVAL literal");
+            }
+            step_val = args[2]->ival;
+            step_unit = args[2]->sval;
+        }
+        if (step_val == 0) throw std::runtime_error(tvf_name + " step cannot be 0");
+        bool subday = (step_unit == "HOUR" || step_unit == "MINUTE" || step_unit == "SECOND" ||
+                       step_unit == "MILLISECOND" || step_unit == "MICROSECOND");
+        bool use_date = (a0.dtype == WarpType::DATE32 && a1.dtype == WarpType::DATE32 && !subday);
+        ResultTable rt;
+        ResultColumn rc;
+        rc.name = col_name;
+        rc.dtype = use_date ? WarpType::DATE32 : WarpType::TIMESTAMP;
+        if (a1.is_null) {
+            rt.columns.push_back(std::move(rc));
+            return rt;
+        }
+        constexpr int64_t kMaxSeriesRows = 10000000LL;
+        if (use_date) {
+            int32_t cur = static_cast<int32_t>(a0.ival);
+            int32_t stop = static_cast<int32_t>(a1.ival);
+            while ((step_val > 0) ? (inclusive ? (cur <= stop) : (cur < stop))
+                                  : (inclusive ? (cur >= stop) : (cur > stop))) {
+                if (rt.num_rows >= kMaxSeriesRows) throw std::runtime_error(tvf_name + " exceeded maximum 10M rows");
+                rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&cur), reinterpret_cast<const uint8_t*>(&cur) + 4);
+                ++rt.num_rows;
+                if (step_unit == "DAY") cur += static_cast<int32_t>(step_val);
+                else if (step_unit == "WEEK") cur += static_cast<int32_t>(step_val * 7);
+                else if (step_unit == "MONTH") cur = add_months_date_rt(cur, static_cast<int32_t>(step_val));
+                else if (step_unit == "YEAR") cur = add_months_date_rt(cur, static_cast<int32_t>(step_val * 12));
+                else throw std::runtime_error("Unsupported INTERVAL unit in " + tvf_name + ": " + step_unit);
+            }
+        } else {
+            int64_t cur = (a0.dtype == WarpType::DATE32) ? (a0.ival * 86400000000LL) : a0.ival;
+            int64_t stop = (a1.dtype == WarpType::DATE32) ? (a1.ival * 86400000000LL) : a1.ival;
+            int64_t dus = 0;
+            bool is_us = true;
+            if (step_unit == "MICROSECOND") dus = step_val;
+            else if (step_unit == "MILLISECOND") dus = step_val * 1000LL;
+            else if (step_unit == "SECOND") dus = step_val * 1000000LL;
+            else if (step_unit == "MINUTE") dus = step_val * 60000000LL;
+            else if (step_unit == "HOUR") dus = step_val * 3600000000LL;
+            else if (step_unit == "DAY") dus = step_val * 86400000000LL;
+            else if (step_unit == "WEEK") dus = step_val * 7LL * 86400000000LL;
+            else if (step_unit == "MONTH" || step_unit == "YEAR") is_us = false;
+            else throw std::runtime_error("Unsupported INTERVAL unit in " + tvf_name + ": " + step_unit);
+            while ((step_val > 0) ? (inclusive ? (cur <= stop) : (cur < stop))
+                                  : (inclusive ? (cur >= stop) : (cur > stop))) {
+                if (rt.num_rows >= kMaxSeriesRows) throw std::runtime_error(tvf_name + " exceeded maximum 10M rows");
+                rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&cur), reinterpret_cast<const uint8_t*>(&cur) + 8);
+                ++rt.num_rows;
+                if (is_us) {
+                    cur += dus;
+                } else {
+                    int64_t days = cur / 86400000000LL;
+                    int64_t rem = cur % 86400000000LL;
+                    if (rem < 0) { rem += 86400000000LL; --days; }
+                    int32_t nd = add_months_date_rt(static_cast<int32_t>(days), static_cast<int32_t>(step_unit == "YEAR" ? step_val * 12 : step_val));
+                    cur = static_cast<int64_t>(nd) * 86400000000LL + rem;
+                }
+            }
+        }
+        rt.columns.push_back(std::move(rc));
+        return rt;
+    }
+
+    int64_t start = 0, stop = 0, step = 1;
+    if (args.size() == 1) {
+        start = 0;
+        stop = runtime_detail::cv_as_int64(a0);
+    } else {
+        start = runtime_detail::cv_as_int64(a0);
+        runtime_detail::ConstVal a1;
+        if (!runtime_detail::eval_const_expr(args[1], params, a1)) {
+            throw std::runtime_error(tvf_name + " stop argument must be constant");
+        }
+        if (a1.is_null) {
+            ResultTable empty;
+            ResultColumn rc; rc.name = col_name; rc.dtype = WarpType::INT64;
+            empty.columns.push_back(std::move(rc));
+            return empty;
+        }
+        stop = runtime_detail::cv_as_int64(a1);
+        if (args.size() == 3) {
+            runtime_detail::ConstVal a2;
+            if (!runtime_detail::eval_const_expr(args[2], params, a2)) {
+                throw std::runtime_error(tvf_name + " step argument must be constant");
+            }
+            if (a2.is_null) {
+                ResultTable empty;
+                ResultColumn rc; rc.name = col_name; rc.dtype = WarpType::INT64;
+                empty.columns.push_back(std::move(rc));
+                return empty;
+            }
+            step = runtime_detail::cv_as_int64(a2);
+        }
+    }
+    if (step == 0) throw std::runtime_error(tvf_name + " step cannot be 0");
+    ResultTable rt;
+    ResultColumn rc;
+    rc.name = col_name;
+    rc.dtype = WarpType::INT64;
+    int64_t count = 0;
+    if (step > 0) {
+        if ((inclusive && start <= stop) || (!inclusive && start < stop)) {
+            __int128 diff = static_cast<__int128>(stop) - static_cast<__int128>(start);
+            __int128 n = inclusive ? (diff / step + 1) : ((diff - 1) / step + 1);
+            if (n > 100000000) throw std::runtime_error(tvf_name + " exceeded maximum 100M rows");
+            count = static_cast<int64_t>(n);
+        }
+    } else {
+        if ((inclusive && start >= stop) || (!inclusive && start > stop)) {
+            __int128 diff = static_cast<__int128>(start) - static_cast<__int128>(stop);
+            __int128 neg_step = -static_cast<__int128>(step);
+            __int128 n = inclusive ? (diff / neg_step + 1) : ((diff - 1) / neg_step + 1);
+            if (n > 100000000) throw std::runtime_error(tvf_name + " exceeded maximum 100M rows");
+            count = static_cast<int64_t>(n);
+        }
+    }
+    rt.num_rows = count;
+    rc.data.resize(static_cast<size_t>(count) * sizeof(int64_t));
+    auto* dst = reinterpret_cast<int64_t*>(rc.data.data());
+    for (int64_t i = 0; i < count; ++i) dst[i] = start + i * step;
+    rt.columns.push_back(std::move(rc));
+    return rt;
+}
+
+ResultTable summarize_result_table(const ResultTable& src) {
+    ResultTable out;
+    ResultColumn c_name; c_name.name = "column_name"; c_name.dtype = WarpType::GERMAN_STRING;
+    ResultColumn c_type; c_type.name = "column_type"; c_type.dtype = WarpType::GERMAN_STRING;
+    ResultColumn c_min;  c_min.name = "min"; c_min.dtype = WarpType::GERMAN_STRING; c_min.nullable = true;
+    ResultColumn c_max;  c_max.name = "max"; c_max.dtype = WarpType::GERMAN_STRING; c_max.nullable = true;
+    ResultColumn c_uniq; c_uniq.name = "approx_unique"; c_uniq.dtype = WarpType::INT64;
+    ResultColumn c_avg;  c_avg.name = "avg"; c_avg.dtype = WarpType::GERMAN_STRING; c_avg.nullable = true;
+    ResultColumn c_std;  c_std.name = "std"; c_std.dtype = WarpType::GERMAN_STRING; c_std.nullable = true;
+    ResultColumn c_cnt;  c_cnt.name = "count"; c_cnt.dtype = WarpType::INT64;
+    ResultColumn c_npct; c_npct.name = "null_percentage"; c_npct.dtype = WarpType::GERMAN_STRING;
+
+    auto push_gs = [](ResultColumn& col, const std::string& s, bool is_null = false) {
+        if (col.nullable) col.valid.push_back(is_null ? 0 : 1);
+        GermanString g = is_null ? GermanString{} : gs_encode(s, col.blob);
+        col.data.insert(col.data.end(), reinterpret_cast<const uint8_t*>(&g),
+                        reinterpret_cast<const uint8_t*>(&g) + sizeof(GermanString));
+    };
+    auto push_i64 = [](ResultColumn& col, int64_t v) {
+        col.data.insert(col.data.end(), reinterpret_cast<const uint8_t*>(&v),
+                        reinterpret_cast<const uint8_t*>(&v) + 8);
+    };
+    auto fmt_dbl = [](double d) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.6g", d);
+        return std::string(buf);
+    };
+
+    int64_t nr = src.num_rows;
+    for (const auto& col : src.columns) {
+        push_gs(c_name, col.name);
+        push_gs(c_type, readable_sql_type(col));
+        push_i64(c_cnt, nr);
+
+        int64_t null_cnt = 0;
+        int64_t non_null = 0;
+        double mean = 0.0, m2 = 0.0;
+        bool is_num = (col.dtype == WarpType::INT32 || col.dtype == WarpType::INT64 ||
+                       col.dtype == WarpType::FLOAT32 || col.dtype == WarpType::FLOAT64 ||
+                       col.dtype == WarpType::DECIMAL64 || col.dtype == WarpType::DECIMAL128);
+        bool has_mm = false;
+        double min_d = 0.0, max_d = 0.0;
+        int64_t min_i = 0, max_i = 0;
+        __int128 min_128 = 0, max_128 = 0;
+        std::string min_s, max_s;
+        std::unordered_set<std::string> uniq_s;
+        std::unordered_set<int64_t> uniq_i;
+        std::unordered_set<uint64_t> uniq_u;
+
+        for (int64_t r = 0; r < nr; ++r) {
+            if (col.nullable && static_cast<size_t>(r) < col.valid.size() && col.valid[static_cast<size_t>(r)] == 0) {
+                ++null_cnt;
+                continue;
+            }
+            ++non_null;
+            if (is_nested(col.dtype)) continue;
+            switch (col.dtype) {
+                case WarpType::BOOL: {
+                    int64_t v = col.data[static_cast<size_t>(r)] ? 1 : 0;
+                    uniq_i.insert(v);
+                    if (!has_mm) { min_i = max_i = v; has_mm = true; }
+                    else { if (v < min_i) min_i = v; if (v > max_i) max_i = v; }
+                    break;
+                }
+                case WarpType::INT32:
+                case WarpType::DATE32: {
+                    int64_t v = static_cast<int64_t>(reinterpret_cast<const int32_t*>(col.data.data())[r]);
+                    uniq_i.insert(v);
+                    if (!has_mm) { min_i = max_i = v; has_mm = true; }
+                    else { if (v < min_i) min_i = v; if (v > max_i) max_i = v; }
+                    if (is_num) {
+                        double x = static_cast<double>(v);
+                        double d1 = x - mean; mean += d1 / static_cast<double>(non_null); m2 += d1 * (x - mean);
+                    }
+                    break;
+                }
+                case WarpType::INT64:
+                case WarpType::TIMESTAMP:
+                case WarpType::TIMESTAMPTZ:
+                case WarpType::TIME:
+                case WarpType::DECIMAL64: {
+                    int64_t v = reinterpret_cast<const int64_t*>(col.data.data())[r];
+                    uniq_i.insert(v);
+                    if (!has_mm) { min_i = max_i = v; has_mm = true; }
+                    else { if (v < min_i) min_i = v; if (v > max_i) max_i = v; }
+                    if (is_num) {
+                        double x = (col.dtype == WarpType::DECIMAL64)
+                                       ? (static_cast<double>(v) / static_cast<double>(pow10_i64(col.decimal_scale)))
+                                       : static_cast<double>(v);
+                        double d1 = x - mean; mean += d1 / static_cast<double>(non_null); m2 += d1 * (x - mean);
+                    }
+                    break;
+                }
+                case WarpType::DECIMAL128: {
+                    __int128 v = reinterpret_cast<const __int128*>(col.data.data())[r];
+                    uniq_s.insert(i128_to_string(v));
+                    if (!has_mm) { min_128 = max_128 = v; has_mm = true; }
+                    else { if (v < min_128) min_128 = v; if (v > max_128) max_128 = v; }
+                    double x = static_cast<double>(v) / static_cast<double>(pow10_i128(col.decimal_scale));
+                    double d1 = x - mean; mean += d1 / static_cast<double>(non_null); m2 += d1 * (x - mean);
+                    break;
+                }
+                case WarpType::FLOAT32:
+                case WarpType::FLOAT64: {
+                    double v = (col.dtype == WarpType::FLOAT32)
+                                   ? static_cast<double>(reinterpret_cast<const float*>(col.data.data())[r])
+                                   : reinterpret_cast<const double*>(col.data.data())[r];
+                    uint64_t bits = 0; std::memcpy(&bits, &v, 8);
+                    uniq_u.insert(bits);
+                    if (!has_mm) { min_d = max_d = v; has_mm = true; }
+                    else { if (v < min_d) min_d = v; if (v > max_d) max_d = v; }
+                    double d1 = v - mean; mean += d1 / static_cast<double>(non_null); m2 += d1 * (v - mean);
+                    break;
+                }
+                case WarpType::DICT_STRING: {
+                    int32_t cd = reinterpret_cast<const int32_t*>(col.data.data())[r];
+                    std::string sv = (cd >= 0 && static_cast<size_t>(cd) < col.dict_values.size())
+                                         ? col.dict_values[static_cast<size_t>(cd)] : "";
+                    uniq_s.insert(sv);
+                    if (!has_mm) { min_s = max_s = sv; has_mm = true; }
+                    else { if (sv < min_s) min_s = sv; if (sv > max_s) max_s = sv; }
+                    break;
+                }
+                case WarpType::GERMAN_STRING: {
+                    std::string sv = gs_decode(reinterpret_cast<const GermanString*>(col.data.data())[r], col.blob.data());
+                    uniq_s.insert(sv);
+                    if (!has_mm) { min_s = max_s = sv; has_mm = true; }
+                    else { if (sv < min_s) min_s = sv; if (sv > max_s) max_s = sv; }
+                    break;
+                }
+                case WarpType::LIST:
+                case WarpType::STRUCT:
+                case WarpType::MAP:
+                    break;
+            }
+        }
+
+        if (!has_mm) {
+            push_gs(c_min, "", true);
+            push_gs(c_max, "", true);
+        } else if (col.dtype == WarpType::BOOL) {
+            push_gs(c_min, min_i ? "true" : "false");
+            push_gs(c_max, max_i ? "true" : "false");
+        } else if (col.dtype == WarpType::INT32 || col.dtype == WarpType::INT64) {
+            push_gs(c_min, std::to_string(min_i));
+            push_gs(c_max, std::to_string(max_i));
+        } else if (col.dtype == WarpType::DATE32) {
+            push_gs(c_min, format_date_literal(static_cast<int32_t>(min_i)));
+            push_gs(c_max, format_date_literal(static_cast<int32_t>(max_i)));
+        } else if (col.dtype == WarpType::TIMESTAMP || col.dtype == WarpType::TIMESTAMPTZ) {
+            push_gs(c_min, format_timestamp_literal(min_i, col.dtype == WarpType::TIMESTAMPTZ));
+            push_gs(c_max, format_timestamp_literal(max_i, col.dtype == WarpType::TIMESTAMPTZ));
+        } else if (col.dtype == WarpType::TIME) {
+            push_gs(c_min, format_time_literal(min_i));
+            push_gs(c_max, format_time_literal(max_i));
+        } else if (col.dtype == WarpType::DECIMAL64) {
+            push_gs(c_min, format_decimal_i128(static_cast<__int128>(min_i), col.decimal_scale));
+            push_gs(c_max, format_decimal_i128(static_cast<__int128>(max_i), col.decimal_scale));
+        } else if (col.dtype == WarpType::DECIMAL128) {
+            push_gs(c_min, format_decimal_i128(min_128, col.decimal_scale));
+            push_gs(c_max, format_decimal_i128(max_128, col.decimal_scale));
+        } else if (col.dtype == WarpType::FLOAT32 || col.dtype == WarpType::FLOAT64) {
+            push_gs(c_min, fmt_dbl(min_d));
+            push_gs(c_max, fmt_dbl(max_d));
+        } else {
+            push_gs(c_min, min_s);
+            push_gs(c_max, max_s);
+        }
+
+        int64_t uniq = static_cast<int64_t>(std::max({uniq_s.size(), uniq_i.size(), uniq_u.size()}));
+        push_i64(c_uniq, uniq);
+
+        if (is_num && non_null > 0) {
+            push_gs(c_avg, fmt_dbl(mean));
+            if (non_null >= 2) push_gs(c_std, fmt_dbl(std::sqrt(m2 / static_cast<double>(non_null - 1))));
+            else push_gs(c_std, "", true);
+        } else {
+            push_gs(c_avg, "", true);
+            push_gs(c_std, "", true);
+        }
+
+        char pbuf[32];
+        double pct = (nr > 0) ? (100.0 * static_cast<double>(null_cnt) / static_cast<double>(nr)) : 0.0;
+        std::snprintf(pbuf, sizeof(pbuf), "%.2f%%", pct);
+        push_gs(c_npct, pbuf);
+        ++out.num_rows;
+    }
+
+    out.columns = {std::move(c_name), std::move(c_type), std::move(c_min), std::move(c_max),
+                   std::move(c_uniq), std::move(c_avg), std::move(c_std), std::move(c_cnt), std::move(c_npct)};
+    return out;
+}
+
 }  // namespace
 
 ExprAstPtr Session::resolve_subqueries_in_expr(
@@ -1375,8 +2024,60 @@ ExecResult Session::execute_select_stmt(
     double extra_exec_ms = 0.0;
     double extra_wall_ms = 0.0;
     std::vector<std::string> temp_dirs;
+    std::vector<std::shared_ptr<TableMeta>> temp_shms;
+    struct ShmGuard {
+        std::vector<std::shared_ptr<TableMeta>>& shms;
+        ~ShmGuard() {
+            for (auto& tm : shms) {
+                if (tm && tm->shm_fd >= 0) {
+                    ::close(tm->shm_fd);
+                    tm->shm_fd = -1;
+                }
+            }
+        }
+    } shm_guard{temp_shms};
+
+    auto store_ephemeral_rt = [&](const ResultTable& rt, const std::string& prefix) -> std::string {
+        std::string tname = prefix + std::to_string(++tmp_seq_);
+        if (rt.num_rows <= 65536) {
+            auto stm = pack_result_to_shm(tname, rt);
+            temp_shms.push_back(stm);
+            scope_tables[tname] = std::move(stm);
+        } else {
+            std::string tdir = db_dir_ + "/" + tname;
+            temp_dirs.push_back(tdir);
+            scope_tables[tname] = write_result_as_table(rt, tdir, tname);
+        }
+        return tname;
+    };
 
     auto materialize_source = [&](TableSourceAst& ts) {
+        if (!ts.values_rows.empty()) {
+            ResultTable vrt = build_values_result(ts.values_rows, ts.col_aliases, opts.params);
+            ts.table_name = store_ephemeral_rt(vrt, "_val_");
+            ts.values_rows.clear();
+            return;
+        }
+        if (!ts.tvf_name.empty()) {
+            ResultTable trt = build_tvf_series_result(ts.tvf_name, ts.tvf_args, ts.col_aliases, opts.params);
+            ts.table_name = store_ephemeral_rt(trt, "_tvf_");
+            ts.tvf_name.clear();
+            ts.tvf_args.clear();
+            return;
+        }
+        if (ts.subquery && ts.subquery->ctes.empty() && ts.subquery->branches.size() == 1 &&
+            ts.subquery->outer_order_by.empty() && !ts.subquery->outer_limit.has_value() && ts.subquery->outer_offset == 0) {
+            const auto& br = *ts.subquery->branches[0];
+            if (br.has_from && !br.from.values_rows.empty() && br.joins.empty() &&
+                !br.where_expr && br.group_by.empty() && !br.having_expr && br.order_by.empty() &&
+                !br.limit.has_value() && br.offset == 0 && !br.distinct &&
+                br.items.size() == 1 && br.items[0].expr && br.items[0].expr->kind == ExprAst::Kind::Star) {
+                ResultTable vrt = build_values_result(br.from.values_rows, ts.col_aliases, opts.params);
+                ts.table_name = store_ephemeral_rt(vrt, "_val_");
+                ts.subquery.reset();
+                return;
+            }
+        }
         // Expand direct file source ('file.parquet' / 'file.csv')
         if (!ts.file_path.empty()) {
             materialize_file_source(ts, scope_tables, temp_dirs, &resolved, &opts.params);
@@ -1449,6 +2150,15 @@ ExecResult Session::execute_select_stmt(
     resolved.where_expr = resolve_subqueries_in_expr(resolved.where_expr, opts, scope_tables, &resolved, &temp_dirs, &extra_compile_ms, &extra_exec_ms, &extra_wall_ms);
     resolved.having_expr = resolve_subqueries_in_expr(resolved.having_expr, opts, scope_tables, nullptr, &temp_dirs, &extra_compile_ms, &extra_exec_ms, &extra_wall_ms);
     for (auto& it : resolved.items) it.expr = resolve_subqueries_in_expr(it.expr, opts, scope_tables, nullptr, &temp_dirs, &extra_compile_ms, &extra_exec_ms, &extra_wall_ms);
+
+    // Tiered Execution: Tiny-Table Zero-Compile Evaluator (VALUES, GENERATE_SERIES, RANGE, small files, and tiny tables in < 1 ms)
+    if (auto te = try_execute_tiny_eval(resolved, opts, scope_tables)) {
+        for (const auto& td : temp_dirs) remove_dir_quiet(td);
+        te->stats.compile_ms += extra_compile_ms;
+        te->stats.exec_ms += extra_exec_ms;
+        te->stats.wall_exec_ms += extra_wall_ms;
+        return *te;
+    }
 
     auto t_ppc0 = std::chrono::steady_clock::now();
     auto apply_mem_limit = [&](QueryPlan& qp) {
@@ -2054,6 +2764,7 @@ bool Session::try_build_multistage_plan(
         }
 
         auto lower_source = [&](TableSourceAst& ts) -> bool {
+            if (!ts.values_rows.empty() || !ts.tvf_name.empty()) return false;
             if (!ts.file_path.empty()) {
                 materialize_file_source(ts, local_tables, temp_dirs, &resolved, &opts.params);
                 return true;
@@ -2849,8 +3560,28 @@ ExecResult Session::execute_query_stmt(
         prepare_v4_scope_tables(scope_tables, has_complex);
     }
 
+    // Tiered Execution: Sub-millisecond Tiny-Table In-Process Evaluator before multi-stage codegen
+    if (jit_threshold_ > 0 && !opts.emit_facts && opts.use_cache && opts.use_worker != 1 && opts.backend.empty() &&
+        qstmt.ctes.empty() && qstmt.branches.size() == 1 &&
+        qstmt.outer_order_by.empty() && !qstmt.outer_limit.has_value() && qstmt.outer_offset == 0) {
+        const auto& b0 = *qstmt.branches[0];
+        if (b0.joins.empty() && b0.has_from && b0.from.file_path.empty() && !b0.from.subquery &&
+            b0.from.values_rows.empty() && b0.from.tvf_name.empty() && !b0.from.unnest_expr) {
+            if (auto te = try_execute_tiny_eval(b0, opts, scope_tables)) {
+                return *te;
+            }
+        }
+    }
+
     // Fast-path: Single-Binary Multi-Stage In-RAM Fusion (zero temp disk, 1 compile, persistent --serve worker)
-    {
+    // Skip multi-stage fusion for single-table direct file sources when jit_threshold_ > 0 so small files hit tiny eval cleanly.
+    bool allow_multistage = true;
+    if (jit_threshold_ > 0 && !opts.emit_facts && opts.use_cache && opts.use_worker != 1 && opts.backend.empty() &&
+        qstmt.ctes.empty() && qstmt.branches.size() == 1 && qstmt.branches[0]->joins.empty() &&
+        !qstmt.branches[0]->from.file_path.empty()) {
+        allow_multistage = false;
+    }
+    if (allow_multistage) {
         std::vector<std::string> msp_temps;
         MultiStagePlan msp;
         auto t_p0 = std::chrono::steady_clock::now();
@@ -3194,6 +3925,44 @@ static void push_dml_val_to_col(ResultColumn& rc, const DmlLitVal& v, size_t row
 }
 
 ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
+    auto parts = split_sql_statements(sql);
+    if (parts.empty()) {
+        ExecResult er;
+        er.stats.backend = "fastpath";
+        er.stats.num_compiles = 0;
+        return er;
+    }
+    if (parts.size() == 1) {
+        return execute_single_stmt(parts[0], opts);
+    }
+    if (!opts.params.empty()) {
+        throw std::runtime_error("Parameterized execution supports a single SQL statement");
+    }
+    ExecResult last_res;
+    double tot_ppc = 0.0, tot_comp = 0.0, tot_exec = 0.0, tot_wall = 0.0;
+    int32_t tot_compiles = 0;
+    int64_t tot_http_req = 0, tot_http_bytes = 0;
+    for (const auto& part : parts) {
+        last_res = execute_single_stmt(part, opts);
+        tot_ppc += last_res.stats.parse_plan_codegen_ms;
+        tot_comp += last_res.stats.compile_ms;
+        tot_exec += last_res.stats.exec_ms;
+        tot_wall += last_res.stats.wall_exec_ms;
+        tot_compiles += last_res.stats.num_compiles;
+        tot_http_req += last_res.stats.http_requests;
+        tot_http_bytes += last_res.stats.http_bytes_read;
+    }
+    last_res.stats.parse_plan_codegen_ms = tot_ppc;
+    last_res.stats.compile_ms = tot_comp;
+    last_res.stats.exec_ms = tot_exec;
+    last_res.stats.wall_exec_ms = tot_wall;
+    last_res.stats.num_compiles = tot_compiles;
+    last_res.stats.http_requests = tot_http_req;
+    last_res.stats.http_bytes_read = tot_http_bytes;
+    return last_res;
+}
+
+ExecResult Session::execute_single_stmt(const std::string& sql, const ExecOptions& opts) {
     clear_cancel();
     last_http_stats_ = HttpStats{};
     auto t_parse0 = std::chrono::steady_clock::now();
@@ -3246,6 +4015,10 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             threads_ = nt;
         } else if (k == "backend") {
             backend_ = vl;
+        } else if (k == "jit_threshold") {
+            int64_t jt = static_cast<int64_t>(std::strtoll(v.c_str(), nullptr, 10));
+            if (jt < 0) throw std::runtime_error("jit_threshold must be >= 0");
+            jit_threshold_ = jt;
         } else if (k == "http_verify_ssl") {
             http_verify_ssl_ = (vl == "true" || vl == "1" || vl == "on");
         } else if (k == "http_ca_bundle") {
@@ -3357,11 +4130,23 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             rc.data.assign(reinterpret_cast<const uint8_t*>(&nt), reinterpret_cast<const uint8_t*>(&nt) + 8);
             rt.columns.push_back(std::move(rc));
             er.table = std::move(rt);
+        } else if (pn == "jit_threshold") {
+            if (!arg.empty()) {
+                int64_t jt = static_cast<int64_t>(std::strtoll(arg.c_str(), nullptr, 10));
+                if (jt < 0) throw std::runtime_error("jit_threshold must be >= 0");
+                jit_threshold_ = jt;
+            }
+            ResultTable rt; rt.num_rows = 1;
+            ResultColumn rc; rc.name = "jit_threshold"; rc.dtype = WarpType::INT64;
+            int64_t jt = jit_threshold_;
+            rc.data.assign(reinterpret_cast<const uint8_t*>(&jt), reinterpret_cast<const uint8_t*>(&jt) + 8);
+            rt.columns.push_back(std::move(rc));
+            er.table = std::move(rt);
         } else if (pn == "temp_directory") {
             if (!arg.empty()) { temp_directory_ = arg; ensure_dir(temp_directory_); }
             er.table = make_status_table("temp_directory", temp_directory_);
         } else if (pn == "version") {
-            er.table = make_status_table("version", "1.3.0");
+            er.table = make_status_table("version", "1.4.0");
         } else if (pn == "secrets") {
             // Never return key_id, secret, or session_token values
             ResultTable rt;
@@ -3981,6 +4766,83 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
         rt.columns = {std::move(cn), std::move(ct), std::move(cnu)};
         ExecResult er;
         er.table = std::move(rt);
+        er.stats.rows_returned = er.table.num_rows;
+        return er;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::Summarize) {
+        auto t0 = std::chrono::steady_clock::now();
+        ExecResult src_er;
+        if (parsed.query) {
+            src_er = execute_query_stmt(*parsed.query, opts, tables_);
+        } else {
+            std::string lname = to_lower(parsed.target_name);
+            auto vit = views_.find(lname);
+            auto tit = tables_.find(lname);
+            if (tit == tables_.end() && vit != views_.end()) {
+                ParsedStmt vp = parse_sql(vit->second);
+                src_er = execute_query_stmt(*vp.query, opts, tables_);
+            } else if (tit != tables_.end()) {
+                auto tm = tit->second;
+                if (tm->format_version >= 4 && !tm->v4_root_dir.empty()) {
+                    tm = open_v4_table_meta(tm->v4_root_dir, tm->name);
+                    tables_[lname] = tm;
+                }
+                if (tm->needs_v4_materialize() && !tm->v4_root_dir.empty()) {
+                    src_er.table = v4_read_live_table(tm->v4_root_dir);
+                } else if (tm->num_rows <= 262144 && !table_has_nested_cols(*tm)) {
+                    ResultTable rt;
+                    rt.num_rows = tm->num_rows;
+                    bool loaded = false;
+                    if (tm->is_inmem_shm && tm->shm_fd >= 0) {
+                        struct stat st{};
+                        if (::fstat(tm->shm_fd, &st) == 0 && st.st_size > 0) {
+                            void* ptr = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED, tm->shm_fd, 0);
+                            if (ptr != MAP_FAILED) {
+                                loaded = true;
+                                rt.columns.resize(tm->columns.size());
+                                for (size_t c = 0; c < tm->columns.size(); ++c) {
+                                    if (!runtime_detail::slice_shm_column(
+                                            static_cast<const uint8_t*>(ptr), static_cast<size_t>(st.st_size),
+                                            tm->columns[c], 0, tm->num_rows, tm->columns[c].name, rt.columns[c])) {
+                                        loaded = false;
+                                        break;
+                                    }
+                                }
+                                ::munmap(ptr, static_cast<size_t>(st.st_size));
+                            }
+                        }
+                    } else if (!tm->is_inmem_shm && tm->deleted_count == 0) {
+                        loaded = true;
+                        rt.columns.resize(tm->columns.size());
+                        for (size_t c = 0; c < tm->columns.size(); ++c) {
+                            if (!runtime_detail::slice_disk_column(*tm, tm->columns[c], 0, tm->num_rows, tm->columns[c].name, rt.columns[c])) {
+                                loaded = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (loaded) {
+                        src_er.table = std::move(rt);
+                    } else {
+                        ParsedStmt sq = parse_sql("SELECT * FROM \"" + parsed.target_name + "\"");
+                        src_er = execute_query_stmt(*sq.query, opts, tables_);
+                    }
+                } else {
+                    ParsedStmt sq = parse_sql("SELECT * FROM \"" + parsed.target_name + "\"");
+                    src_er = execute_query_stmt(*sq.query, opts, tables_);
+                }
+            } else {
+                throw std::runtime_error("Unknown table or view in SUMMARIZE: " + parsed.target_name);
+            }
+        }
+        ExecResult er;
+        er.table = summarize_result_table(src_er.table);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        er.stats = src_er.stats;
+        if (er.stats.backend.empty()) er.stats.backend = "eval";
+        er.stats.exec_ms = ms;
+        er.stats.wall_exec_ms = ms;
         er.stats.rows_returned = er.table.num_rows;
         return er;
     }

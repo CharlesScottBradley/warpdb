@@ -181,6 +181,8 @@ def fuzz_env(tmp_path_factory: pytest.TempPathFactory):
     root = tmp_path_factory.mktemp("fuzz_diff")
     fb = os.environ.get("WARPDB_FUZZ_BACKEND") or None
     wcon = warpdb.connect(db_dir=root / "wdb", backend=fb)
+    # Force compiled codegen path so the 2,100-query fuzzer exercises 100% of FTLC/warpcc IR + codegen
+    wcon.sql("SET jit_threshold = 0")
     dcon = duckdb.connect()
     t_main, t_dim, t_aux, t_sorted = _build_fuzz_tables()
     wcon.register("t_main", t_main, string_mode="german")

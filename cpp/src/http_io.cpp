@@ -798,7 +798,7 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_http_raw(
         if (!tgt.query.empty()) req_target += "?" + tgt.query;
         req << method << " " << req_target << " HTTP/1.1\r\n"
             << "Host: " << tgt.host_header << "\r\n"
-            << "User-Agent: WarpDB/1.3.0\r\n"
+            << "User-Agent: WarpDB/1.4.0\r\n"
             << "Connection: keep-alive\r\n";
         if (!range_hdr.empty()) req << "Range: " << range_hdr << "\r\n";
         if (!tgt.bearer_token.empty()) req << "Authorization: Bearer " << tgt.bearer_token << "\r\n";
