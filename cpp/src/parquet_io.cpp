@@ -283,8 +283,9 @@ struct ThriftReader {
     int64_t read_i64() { return read_zigzag(); }
 
     std::string read_binary() {
-        size_t n = static_cast<size_t>(read_varint());
-        if (pos + n > len) throw std::runtime_error("Parquet binary EOF");
+        uint64_t raw_n = read_varint();
+        if (raw_n > len - pos) throw std::runtime_error("Parquet binary EOF");
+        size_t n = static_cast<size_t>(raw_n);
         std::string s(reinterpret_cast<const char*>(data + pos), n);
         pos += n;
         return s;
@@ -308,7 +309,10 @@ struct ThriftReader {
         count = (sz == 15) ? static_cast<uint32_t>(read_varint()) : static_cast<uint32_t>(sz);
     }
 
-    void skip(uint8_t ftype) {
+    static constexpr int kMaxThriftDepth = 64;
+
+    void skip(uint8_t ftype, int depth = 0) {
+        if (depth > kMaxThriftDepth) throw std::runtime_error("Parquet Thrift maximum nesting depth exceeded");
         switch (ftype) {
             case T_BOOL_TRUE:
             case T_BOOL_FALSE:
@@ -322,34 +326,39 @@ struct ThriftReader {
                 read_varint();
                 return;
             case T_DOUBLE:
-                if (pos + 8 > len) throw std::runtime_error("Parquet double EOF");
+                if (len - pos < 8) throw std::runtime_error("Parquet double EOF");
                 pos += 8;
                 return;
             case T_BINARY: {
-                size_t n = static_cast<size_t>(read_varint());
-                if (pos + n > len) throw std::runtime_error("Parquet skip binary EOF");
-                pos += n;
+                uint64_t raw_n = read_varint();
+                if (raw_n > len - pos) throw std::runtime_error("Parquet skip binary EOF");
+                pos += static_cast<size_t>(raw_n);
                 return;
             }
             case T_LIST:
             case T_SET: {
                 uint8_t et = 0; uint32_t cnt = 0;
                 read_list_header(et, cnt);
-                for (uint32_t i = 0; i < cnt; ++i) skip(et);
+                if (et != T_BOOL_TRUE && et != T_BOOL_FALSE && cnt > len - pos) {
+                    throw std::runtime_error("Parquet Thrift list count exceeds buffer");
+                }
+                for (uint32_t i = 0; i < cnt; ++i) skip(et, depth + 1);
                 return;
             }
             case T_MAP: {
-                uint32_t cnt = static_cast<uint32_t>(read_varint());
-                if (cnt == 0) return;
+                uint64_t raw_cnt = read_varint();
+                if (raw_cnt == 0) return;
+                if (raw_cnt > len - pos) throw std::runtime_error("Parquet Thrift map count exceeds buffer");
+                uint32_t cnt = static_cast<uint32_t>(raw_cnt);
                 uint8_t kt_vt = read_u8();
                 uint8_t kt = (kt_vt >> 4) & 0x0FU;
                 uint8_t vt = kt_vt & 0x0FU;
-                for (uint32_t i = 0; i < cnt; ++i) { skip(kt); skip(vt); }
+                for (uint32_t i = 0; i < cnt; ++i) { skip(kt, depth + 1); skip(vt, depth + 1); }
                 return;
             }
             case T_STRUCT: {
                 int16_t last = 0, fid = 0; uint8_t ft = 0;
-                while (read_field_header(last, fid, ft)) skip(ft);
+                while (read_field_header(last, fid, ft)) skip(ft, depth + 1);
                 return;
             }
             default:
@@ -423,6 +432,7 @@ struct ThriftWriter {
 // Compression Codecs (UNCOMPRESSED, SNAPPY, pure-C++23 GZIP & ZSTD)
 // =========================================================================
 void snappy_decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& dst) {
+    constexpr uint64_t kMaxSnappyPageBytes = 256ULL * 1024ULL * 1024ULL;
     size_t pos = 0;
     uint64_t uncomp_len = 0;
     int shift = 0;
@@ -431,6 +441,10 @@ void snappy_decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
         uncomp_len |= static_cast<uint64_t>(b & 0x7FU) << shift;
         if ((b & 0x80U) == 0) break;
         shift += 7;
+        if (shift > 63) throw std::runtime_error("Snappy varint overflow");
+    }
+    if (uncomp_len > kMaxSnappyPageBytes) {
+        throw std::runtime_error("Snappy uncompressed length exceeds 256 MiB page limit");
     }
     dst.clear();
     dst.reserve(static_cast<size_t>(uncomp_len));
@@ -438,19 +452,21 @@ void snappy_decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
         uint8_t tag = src[pos++];
         uint8_t typ = tag & 0x03U;
         if (typ == 0) {
-            uint32_t len = (tag >> 2) & 0x3FU;
+            uint64_t len = (tag >> 2) & 0x3FU;
             if (len < 60) {
                 len += 1;
             } else {
-                uint32_t extra = len - 59;
-                if (pos + extra > src_len) throw std::runtime_error("Snappy literal EOF");
+                uint32_t extra = static_cast<uint32_t>(len - 59);
+                if (extra > src_len - pos) throw std::runtime_error("Snappy literal EOF");
                 len = 0;
-                for (uint32_t k = 0; k < extra; ++k) len |= static_cast<uint32_t>(src[pos++]) << (8 * k);
+                for (uint32_t k = 0; k < extra; ++k) len |= static_cast<uint64_t>(src[pos++]) << (8 * k);
                 len += 1;
             }
-            if (pos + len > src_len) throw std::runtime_error("Snappy literal copy EOF");
-            dst.insert(dst.end(), src + pos, src + pos + len);
-            pos += len;
+            if (len > src_len - pos || len > kMaxSnappyPageBytes - dst.size()) {
+                throw std::runtime_error("Snappy literal copy EOF or size limit exceeded");
+            }
+            dst.insert(dst.end(), src + pos, src + pos + static_cast<size_t>(len));
+            pos += static_cast<size_t>(len);
         } else {
             uint32_t len = 0;
             uint32_t off = 0;
@@ -459,18 +475,19 @@ void snappy_decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
                 len = ((tag >> 2) & 0x07U) + 4;
                 off = (static_cast<uint32_t>(tag & 0xE0U) << 3) | src[pos++];
             } else if (typ == 2) {
-                if (pos + 2 > src_len) throw std::runtime_error("Snappy copy2 EOF");
+                if (src_len - pos < 2) throw std::runtime_error("Snappy copy2 EOF");
                 len = ((tag >> 2) & 0x3FU) + 1;
                 off = static_cast<uint32_t>(src[pos]) | (static_cast<uint32_t>(src[pos + 1]) << 8);
                 pos += 2;
             } else {
-                if (pos + 4 > src_len) throw std::runtime_error("Snappy copy4 EOF");
+                if (src_len - pos < 4) throw std::runtime_error("Snappy copy4 EOF");
                 len = ((tag >> 2) & 0x3FU) + 1;
                 off = static_cast<uint32_t>(src[pos]) | (static_cast<uint32_t>(src[pos + 1]) << 8) |
                       (static_cast<uint32_t>(src[pos + 2]) << 16) | (static_cast<uint32_t>(src[pos + 3]) << 24);
                 pos += 4;
             }
             if (off == 0 || off > dst.size()) throw std::runtime_error("Snappy invalid back-reference");
+            if (len > kMaxSnappyPageBytes - dst.size()) throw std::runtime_error("Snappy output exceeds 256 MiB page limit");
             size_t base = dst.size() - off;
             for (uint32_t k = 0; k < len; ++k) dst.push_back(dst[base + k]);
         }

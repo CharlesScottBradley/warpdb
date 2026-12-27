@@ -159,6 +159,8 @@ public:
     void set_allow_cpp_udf(bool allow) { udf_policy_ = allow ? UdfPolicy::Unrestricted : UdfPolicy::Off; }
     UdfPolicy udf_policy() const { return udf_policy_; }
     void set_udf_policy(UdfPolicy p) { udf_policy_ = p; }
+    bool allow_local_io() const { return allow_local_io_; }
+    void set_allow_local_io(bool allow) { allow_local_io_ = allow; }
     bool backend_has_plugin(const std::string& backend, const std::string& plugin_name) const;
     CodegenOptions codegen_options_for(const std::string& backend, bool has_udfs) const;
     bool in_transaction() const { return in_tx_; }
@@ -217,6 +219,7 @@ private:
     bool http_cache_ = true;
     bool persistent_workers_ = true;
     bool owns_tmp_db_ = false;
+    bool allow_local_io_ = true;
     UdfPolicy udf_policy_ = UdfPolicy::Unrestricted;
     bool in_tx_ = false;
     bool tx_views_modified_ = false;

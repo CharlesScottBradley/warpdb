@@ -215,7 +215,7 @@ void Session::import_file_as_table(const std::string& file_path, const std::stri
         }
     }
     std::string lname = to_lower(table_name);
-    std::string dest = db_dir_ + "/" + lname;
+    std::string dest = runtime_detail::safe_table_dir_path(db_dir_, lname);
     close_workers();
     remove_dir_quiet(dest);
     HttpSessionContext hctx = make_http_ctx(&last_http_stats_);
@@ -255,6 +255,9 @@ void Session::materialize_file_source(
     const SelectStmt* ctx_stmt,
     const std::map<int32_t, ParamValue>* params) {
     bool remote = is_remote_url(ts.file_path);
+    if (!remote && !allow_local_io_) {
+        throw std::runtime_error("insufficient_privilege: local file scan is disabled on this network server (start with --allow-local-io to enable)");
+    }
     bool is_lakehouse = (ts.file_format == "delta" || ts.file_format == "iceberg");
     std::vector<std::string> matched = is_lakehouse ? std::vector<std::string>{ts.file_path} : expand_file_glob(ts.file_path);
     std::ostringstream key_ss;
@@ -475,12 +478,12 @@ void Session::tx_stash_dropped_table(const std::string& lower_name, const std::s
     tx_snapshot_table_before_write(lower_name);
     auto it = tx_undo_.find(lower_name);
     if (it != tx_undo_.end() && it->second.existed && it->second.trash_dir.empty()) {
-        std::string trash = db_dir_ + "/_tx_trash_" + std::to_string(++tmp_seq_) + "_" + lower_name;
+        std::string trash = db_dir_ + "/_tx_trash_" + std::to_string(++tmp_seq_) + "_" + hash_hex_128(lower_name);
         remove_dir_quiet(trash);
         if (::rename(dir_path.c_str(), trash.c_str()) == 0) {
             it->second.trash_dir = trash;
         }
-    } else if (dir_path.rfind(db_dir_ + "/", 0) == 0) {
+    } else if (runtime_detail::safe_dir_inside_db(db_dir_, dir_path)) {
         remove_dir_quiet(dir_path);
     }
 }
@@ -531,13 +534,15 @@ void Session::rollback_transaction() {
         invalidate_v4_cache(u.dir_path);
         if (!u.existed) {
             tables_.erase(u.lower_name);
-            if (!u.dir_path.empty() && u.dir_path.rfind(db_dir_ + "/", 0) == 0) {
+            if (!u.dir_path.empty() && runtime_detail::safe_dir_inside_db(db_dir_, u.dir_path)) {
                 remove_dir_quiet(u.dir_path);
             }
         } else {
             if (!u.trash_dir.empty()) {
                 // Remove any replacement table created under the same name, then move original back
-                remove_dir_quiet(u.dir_path);
+                if (runtime_detail::safe_dir_inside_db(db_dir_, u.dir_path)) {
+                    remove_dir_quiet(u.dir_path);
+                }
                 ::rename(u.trash_dir.c_str(), u.dir_path.c_str());
             }
             if (u.has_v4_snap) {
@@ -907,8 +912,19 @@ void Session::register_cpp_udf(
     if (udf_policy_ == UdfPolicy::Checked && !backend_has_plugin(backend_, "warpdb")) {
         throw std::runtime_error("insufficient_privilege: --udf-policy=checked requires a plugin-enabled warpcc backend with the 'warpdb' capability plugin");
     }
+    std::string lname = to_lower(name);
+    runtime_detail::validate_cpp_identifier(lname, "UDF name");
+    for (const auto& a : args) {
+        runtime_detail::validate_cpp_identifier(a.first, "UDF parameter name");
+    }
+    if (udf_policy_ == UdfPolicy::Checked) {
+        runtime_detail::validate_checked_udf_source(body, false, "UDF body", false);
+        if (!helpers.empty()) {
+            runtime_detail::validate_checked_udf_source(helpers, true, "UDF helpers", false);
+        }
+    }
     auto spec = std::make_shared<UdfSpec>();
-    spec->name = to_lower(name);
+    spec->name = lname;
     spec->cpp_fn_name = "warp_udf_" + spec->name;
     spec->args = args;
     spec->ret_type = ret_type;
@@ -930,8 +946,19 @@ void Session::register_cpp_udaf(
     if (udf_policy_ == UdfPolicy::Checked && !backend_has_plugin(backend_, "warpdb")) {
         throw std::runtime_error("insufficient_privilege: --udf-policy=checked requires a plugin-enabled warpcc backend with the 'warpdb' capability plugin");
     }
+    std::string lname = to_lower(name);
+    runtime_detail::validate_cpp_identifier(lname, "UDAF name");
+    for (const auto& a : args) {
+        runtime_detail::validate_cpp_identifier(a.first, "UDAF parameter name");
+    }
+    if (udf_policy_ == UdfPolicy::Checked) {
+        runtime_detail::validate_checked_udf_source(body, true, "UDAF body", false);
+        if (!helpers.empty()) {
+            runtime_detail::validate_checked_udf_source(helpers, true, "UDAF helpers", false);
+        }
+    }
     auto spec = std::make_shared<UdfSpec>();
-    spec->name = to_lower(name);
+    spec->name = lname;
     spec->cpp_fn_name = "warp_udaf_" + spec->name;
     spec->args = args;
     spec->ret_type = ret_type;
@@ -942,6 +969,314 @@ void Session::register_cpp_udaf(
 }
 
 namespace runtime_detail {
+
+void validate_safe_table_name(std::string_view name) {
+    if (name.empty()) {
+        throw std::runtime_error("Invalid table name: name cannot be empty");
+    }
+    if (name.size() > 128) {
+        throw std::runtime_error("Invalid table name: exceeds 128 characters");
+    }
+    if (name == "." || name == ".." || name[0] == '.') {
+        throw std::runtime_error("Invalid table name '" + std::string(name) + "': leading '.' or relative path segments are forbidden");
+    }
+    for (size_t i = 0; i < name.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(name[i]);
+        if (c == '/' || c == '\\' || c == '\0' || c < 0x20U || c == 0x7FU) {
+            throw std::runtime_error("Invalid table name '" + std::string(name) + "': path separators and control characters are forbidden");
+        }
+        if (c == '.' && i + 1 < name.size() && name[i + 1] == '.') {
+            throw std::runtime_error("Invalid table name '" + std::string(name) + "': '..' is forbidden");
+        }
+    }
+}
+
+std::string safe_table_dir_path(const std::string& db_dir, std::string_view lower_name) {
+    validate_safe_table_name(lower_name);
+    std::filesystem::path base = std::filesystem::weakly_canonical(std::filesystem::path(db_dir));
+    std::filesystem::path target = std::filesystem::weakly_canonical(base / std::string(lower_name));
+    if (target.parent_path() != base) {
+        throw std::runtime_error("Invalid table name '" + std::string(lower_name) + "': resolves outside database directory");
+    }
+    return db_dir + "/" + std::string(lower_name);
+}
+
+bool safe_dir_inside_db(const std::string& db_dir, const std::string& dir_path) {
+    if (db_dir.empty() || dir_path.empty()) return false;
+    std::error_code ec1, ec2;
+    std::filesystem::path base = std::filesystem::weakly_canonical(std::filesystem::path(db_dir), ec1);
+    std::filesystem::path target = std::filesystem::weakly_canonical(std::filesystem::path(dir_path), ec2);
+    if (ec1 || ec2) return false;
+    if (target == base) return false;
+    std::string bs = base.string();
+    std::string ts = target.string();
+    while (bs.size() > 1 && bs.back() == '/') bs.pop_back();
+    return ts.rfind(bs + "/", 0) == 0;
+}
+
+void validate_cpp_identifier(std::string_view id, const char* label) {
+    if (id.empty() || id.size() > 128) {
+        throw std::runtime_error(std::string("Invalid ") + label + ": must be 1..128 ASCII identifier characters");
+    }
+    auto is_alpha = [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    };
+    auto is_alnum = [&](unsigned char c) {
+        return is_alpha(c) || (c >= '0' && c <= '9');
+    };
+    if (!is_alpha(static_cast<unsigned char>(id[0]))) {
+        throw std::runtime_error(std::string("Invalid ") + label + " '" + std::string(id) + "': must start with an ASCII letter or '_'");
+    }
+    for (unsigned char c : id) {
+        if (!is_alnum(c)) {
+            throw std::runtime_error(std::string("Invalid ") + label + " '" + std::string(id) + "': contains non-identifier characters");
+        }
+    }
+    static const std::set<std::string_view> kKeywords = {
+        "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break",
+        "case", "catch", "char", "char8_t", "char16_t", "char32_t", "class", "compl", "concept",
+        "const", "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await",
+        "co_return", "co_yield", "decltype", "default", "delete", "do", "double", "dynamic_cast",
+        "else", "enum", "explicit", "export", "extern", "false", "float", "for", "friend", "goto",
+        "if", "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq",
+        "nullptr", "operator", "or", "or_eq", "private", "protected", "public", "register",
+        "reinterpret_cast", "requires", "return", "short", "signed", "sizeof", "static",
+        "static_assert", "static_cast", "struct", "switch", "template", "this", "thread_local",
+        "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
+        "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq", "main"
+    };
+    if (kKeywords.contains(id)) {
+        throw std::runtime_error(std::string("Invalid ") + label + " '" + std::string(id) + "': reserved C++ keyword");
+    }
+}
+
+void validate_checked_udf_source(std::string_view src, bool is_aggregate, const char* label, bool strict_keywords) {
+    auto reject = [&](const std::string& reason) {
+        throw std::runtime_error("insufficient_privilege: [[warpdb::udf]] rejected " + std::string(label) + ": " + reason);
+    };
+    if (src.size() > 65536) {
+        reject("source exceeds 64 KiB limit");
+    }
+    for (unsigned char c : src) {
+        if (c == '\0') reject("embedded NUL byte is forbidden");
+    }
+
+    int brace_depth = 0;
+    bool at_line_start = true;
+    bool in_struct_state = false;
+    int struct_state_depth = -1;
+    std::string prev_tok;
+    std::string cur_stmt_head;
+    bool cur_stmt_is_constexpr = false;
+    bool cur_stmt_is_func_or_type = false;
+
+    size_t i = 0;
+    const size_t n = src.size();
+    while (i < n) {
+        char c = src[i];
+        // Handle line-splice backslash-newline as suspicious if paired with preprocessor
+        if (c == '\n') {
+            at_line_start = true;
+            ++i;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v') {
+            ++i;
+            continue;
+        }
+        // Single-line comment
+        if (c == '/' && i + 1 < n && src[i + 1] == '/') {
+            i += 2;
+            while (i < n && src[i] != '\n') ++i;
+            continue;
+        }
+        // Block comment
+        if (c == '/' && i + 1 < n && src[i + 1] == '*') {
+            i += 2;
+            bool closed = false;
+            while (i + 1 < n) {
+                if (src[i] == '*' && src[i + 1] == '/') {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                if (src[i] == '\n') at_line_start = true;
+                ++i;
+            }
+            if (!closed) reject("unterminated block comment");
+            continue;
+        }
+        // Preprocessor directive check at start of line (including #: digraph %: and trigraph ??=)
+        if (at_line_start) {
+            if (c == '#' ||
+                (c == '%' && i + 1 < n && src[i + 1] == ':') ||
+                (c == '?' && i + 2 < n && src[i + 1] == '?' && src[i + 2] == '=')) {
+                reject("preprocessor directives (#include/#define/#pragma) are forbidden");
+            }
+        }
+        at_line_start = false;
+
+        // Raw string literal R"delim(...)delim"
+        if (c == 'R' && i + 1 < n && src[i + 1] == '"') {
+            size_t dstart = i + 2;
+            size_t lp = src.find('(', dstart);
+            if (lp == std::string_view::npos || lp - dstart > 16) {
+                reject("malformed raw string literal");
+            }
+            std::string delim = ")" + std::string(src.substr(dstart, lp - dstart)) + "\"";
+            size_t end_p = src.find(delim, lp + 1);
+            if (end_p == std::string_view::npos) {
+                reject("unterminated raw string literal");
+            }
+            i = end_p + delim.size();
+            prev_tok = "\"\"";
+            continue;
+        }
+        // Quoted string or char literal
+        if (c == '"' || c == '\'') {
+            char q = c;
+            ++i;
+            bool closed = false;
+            while (i < n) {
+                if (src[i] == '\\' && i + 1 < n) {
+                    i += 2;
+                    continue;
+                }
+                if (src[i] == q) {
+                    ++i;
+                    closed = true;
+                    break;
+                }
+                if (src[i] == '\n') reject("unterminated string or character literal");
+                ++i;
+            }
+            if (!closed) reject("unterminated string or character literal");
+            prev_tok = "\"\"";
+            continue;
+        }
+        // C++ attribute [[ ... ]] check
+        if (c == '[' && i + 1 < n && src[i + 1] == '[') {
+            size_t end_a = src.find("]]", i + 2);
+            if (end_a == std::string_view::npos) reject("unterminated attribute");
+            std::string_view attr_body = src.substr(i + 2, end_a - (i + 2));
+            if (attr_body.contains("gnu") ||
+                attr_body.contains("clang") ||
+                attr_body.contains("constructor") ||
+                attr_body.contains("destructor") ||
+                attr_body.contains("init_priority") ||
+                attr_body.contains("section")) {
+                reject("compiler attribute '[[" + std::string(attr_body) + "]]' is forbidden");
+            }
+            i = end_a + 2;
+            continue;
+        }
+        // Braces (with strict depth tracking against breakout)
+        if (c == '{') {
+            ++brace_depth;
+            if (is_aggregate && prev_tok == "State" && brace_depth == 1) {
+                in_struct_state = true;
+                struct_state_depth = brace_depth;
+            }
+            prev_tok = "{";
+            ++i;
+            continue;
+        }
+        if (c == '}') {
+            if (in_struct_state && brace_depth == struct_state_depth) {
+                in_struct_state = false;
+                struct_state_depth = -1;
+            }
+            --brace_depth;
+            if (brace_depth < 0) {
+                reject("unbalanced closing brace '}' attempting scope breakout");
+            }
+            if (brace_depth == 0) {
+                cur_stmt_head.clear();
+                cur_stmt_is_constexpr = false;
+                cur_stmt_is_func_or_type = false;
+            }
+            prev_tok = "}";
+            ++i;
+            continue;
+        }
+        if (c == ';') {
+            if (is_aggregate && brace_depth == 0 && !cur_stmt_head.empty()) {
+                if (!cur_stmt_is_func_or_type && !cur_stmt_is_constexpr) {
+                    reject("namespace-scope non-constexpr variable declaration is forbidden in checked UDAF");
+                }
+            }
+            cur_stmt_head.clear();
+            cur_stmt_is_constexpr = false;
+            cur_stmt_is_func_or_type = false;
+            prev_tok = ";";
+            ++i;
+            continue;
+        }
+        if (c == '~' && in_struct_state && brace_depth == struct_state_depth) {
+            reject("user-defined destructor inside UDAF State is forbidden");
+        }
+        // Identifiers / keywords
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+            size_t st = i;
+            while (i < n && ((src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z') ||
+                             (src[i] >= '0' && src[i] <= '9') || src[i] == '_')) {
+                ++i;
+            }
+            std::string_view tok = src.substr(st, i - st);
+            if (tok == "__attribute__" || tok == "__attribute" || tok == "thread_local" ||
+                (strict_keywords && (tok == "asm" || tok == "__asm" || tok == "__asm__" || tok == "extern"))) {
+                reject("keyword '" + std::string(tok) + "' is forbidden");
+            }
+            if (is_aggregate && brace_depth == 0) {
+                if (cur_stmt_head.empty()) cur_stmt_head = std::string(tok);
+                if (tok == "constexpr" || tok == "consteval") cur_stmt_is_constexpr = true;
+                if (tok == "struct" || tok == "class" || tok == "using" || tok == "typedef" || tok == "enum") {
+                    cur_stmt_is_func_or_type = true;
+                }
+            }
+            if (in_struct_state && brace_depth == struct_state_depth && tok == "State") {
+                size_t j = i;
+                while (j < n && (src[j] == ' ' || src[j] == '\t' || src[j] == '\n' || src[j] == '\r')) ++j;
+                if (j < n && src[j] == '(') {
+                    reject("user-defined constructor on UDAF State is forbidden");
+                }
+            }
+            prev_tok = std::string(tok);
+            continue;
+        }
+        if (c == '(' && is_aggregate && brace_depth == 0) {
+            // Function declaration/definition if '(' appears before '=' at namespace scope
+            if (prev_tok != "=" && !cur_stmt_head.empty()) {
+                // Only mark as function if no '=' was seen in this top-level decl yet
+                if (prev_tok != "(" && prev_tok != ",") {
+                    cur_stmt_is_func_or_type = true;
+                }
+            }
+        }
+        if (c == '=' && is_aggregate && brace_depth == 0 && !cur_stmt_is_constexpr && !cur_stmt_is_func_or_type) {
+            reject("namespace-scope non-constexpr variable initializer is forbidden in checked UDAF");
+        }
+        prev_tok.assign(1, c);
+        ++i;
+    }
+    if (brace_depth != 0) {
+        reject("unbalanced braces in C++ body");
+    }
+}
+
+std::string sanitize_compiler_diag(std::string text, const std::string& tmp_src, const std::string& cache_dir) {
+    auto replace_all = [&](const std::string& from, const std::string& to) {
+        if (from.empty()) return;
+        size_t pos = 0;
+        while ((pos = text.find(from, pos)) != std::string::npos) {
+            text.replace(pos, from.size(), to);
+            pos += to.size();
+        }
+    };
+    replace_all(tmp_src, "<warpdb_query.cpp>");
+    replace_all(cache_dir, "<cache>");
+    return text;
+}
 
 static bool ast_lit_to_pq(const ExprAstPtr& e, const std::map<int32_t, ParamValue>* params, int64_t& iv, double& dv, std::string& sv, bool& is_flt, bool& is_str) {
     if (!e) return false;

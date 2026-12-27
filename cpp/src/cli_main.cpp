@@ -195,15 +195,15 @@ std::string trim_ws(std::string_view s) {
 
 void print_help() {
     std::puts(
-        "WarpDB Native C++23 Analytical SQL Engine (v1.4.0)\n"
+        "WarpDB Native C++23 Analytical SQL Engine (v1.4.1)\n"
         "Usage:\n"
         "  warpdb --version\n"
         "  warpdb [db_dir]                                                # Interactive SQL REPL\n"
-        "  warpdb serve [db_dir] [--host 127.0.0.1] [--port 5432] [--backend ftlc|warpcc|clang|gcc] [--threads N] [--udf-policy=off|checked|unrestricted] [--allow-cpp-udf]\n"
-        "  warpdb [query] [--db <dir>] [--table name=dir ...] -c \"SQL\" [--format box|table|csv|json] [--backend ftlc|warpcc|clang|gcc]\n"
+        "  warpdb serve [db_dir] [--host 127.0.0.1] [--port 5432] [--backend ftlc|warpcc|clang|gcc] [--threads N] [--udf-policy=off|checked|unrestricted] [--allow-cpp-udf] [--allow-local-io|--no-local-io] [--password <pw>] [--max-connections N]\n"
+        "  warpdb [query] [--db <dir>] [--table name=dir ...] -c \"SQL\" [--emit-cpp] [--format box|table|csv|json] [--backend ftlc|warpcc|clang|gcc]\n"
         "  warpdb import <file.parquet|file.csv> --as <name> --db <dir> [--format parquet|csv]\n"
         "  warpdb compile <query.sql | -c \"SQL\"> --table name=dir ... -o <out_bin> [--backend ftlc|warpcc|clang|gcc]\n"
-        "  warpdb explain [--analyze] [--db <dir>] [--table name=dir ...] -c \"SQL\"\n"
+        "  warpdb explain [--analyze] [--emit-cpp] [--db <dir>] [--table name=dir ...] -c \"SQL\"\n"
         "  warpdb info --db <dir>\n"
         "\nREPL Dot-Commands:\n"
         "  .tables              List registered tables and views\n"
@@ -241,7 +241,7 @@ void print_schema(const warpdb::Session& sess, const std::string& filter_tbl) {
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
     if (argc >= 2 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-V") == 0)) {
-        std::puts("warpdb 1.4.0 (native C++23)");
+        std::puts("warpdb 1.4.1 (native C++23)");
         return 0;
     }
     if (argc >= 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
@@ -271,8 +271,13 @@ int main(int argc, char** argv) {
     std::string import_as;
     std::string import_fmt;
     bool analyze = false;
+    bool emit_cpp = false;
     bool quiet = false;
     bool allow_cpp_udf = false;
+    bool allow_local_io = false;
+    bool allow_local_io_explicit = false;
+    std::string serve_password;
+    int32_t max_connections = 128;
     warpdb::UdfPolicy udf_policy = warpdb::UdfPolicy::Off;
     bool udf_policy_explicit = false;
     std::vector<std::pair<std::string, std::string>> tables;
@@ -284,13 +289,18 @@ int main(int argc, char** argv) {
         else if (a == "--host" && i + 1 < argc) serve_host = argv[++i];
         else if (a == "--port" && i + 1 < argc) serve_port = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
         else if (a == "--threads" && i + 1 < argc) serve_threads = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
+        else if (a == "--max-connections" && i + 1 < argc) max_connections = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
+        else if (a == "--password" && i + 1 < argc) serve_password = argv[++i];
         else if (a == "--format" && i + 1 < argc) { format = argv[++i]; format_explicit = true; import_fmt = format; }
         else if ((a == "-c" || a == "--sql") && i + 1 < argc) sql = argv[++i];
         else if ((a == "-o" || a == "--output") && i + 1 < argc) out_bin = argv[++i];
         else if (a == "--as" && i + 1 < argc) import_as = argv[++i];
         else if (a == "--analyze") analyze = true;
+        else if (a == "--emit-cpp") emit_cpp = true;
         else if (a == "--quiet") quiet = true;
         else if (a == "--allow-cpp-udf") allow_cpp_udf = true;
+        else if (a == "--allow-local-io") { allow_local_io = true; allow_local_io_explicit = true; }
+        else if (a == "--no-local-io" || a == "--disable-local-io") { allow_local_io = false; allow_local_io_explicit = true; }
         else if (a.starts_with("--udf-policy=")) {
             udf_policy = warpdb::parse_udf_policy(a.substr(13));
             udf_policy_explicit = true;
@@ -333,6 +343,10 @@ int main(int argc, char** argv) {
         pcfg.threads = serve_threads;
         pcfg.quiet = quiet;
         pcfg.allow_cpp_udf = allow_cpp_udf;
+        pcfg.allow_local_io = allow_local_io;
+        pcfg.allow_local_io_explicit = allow_local_io_explicit;
+        pcfg.password = serve_password;
+        pcfg.max_connections = max_connections;
         pcfg.udf_policy = udf_policy_explicit ? udf_policy : (allow_cpp_udf ? warpdb::UdfPolicy::Unrestricted : warpdb::UdfPolicy::Off);
         return warpdb::run_pgwire_server(pcfg);
     }
@@ -393,11 +407,50 @@ int main(int argc, char** argv) {
 
         if (mode == "explain") {
             if (sql.empty()) { std::fprintf(stderr, "warpdb explain requires -c \"SQL\"\n"); return 2; }
+            if (emit_cpp) {
+                std::string cpp_src = sess.generate_cpp_for_sql(sql, false);
+                std::fwrite(cpp_src.data(), 1, cpp_src.size(), stdout);
+                if (cpp_src.empty() || cpp_src.back() != '\n') std::putchar('\n');
+                return 0;
+            }
             std::string q = std::string(analyze ? "EXPLAIN ANALYZE " : "EXPLAIN ") + sql;
             auto res = sess.execute(q);
             if (res.table.num_rows > 0 && !res.table.columns.empty()) {
                 std::puts(format_cell(res.table.columns[0], 0).c_str());
             }
+            return 0;
+        }
+
+        if (emit_cpp && !sql.empty()) {
+            // Support setup statements (CREATE FUNCTION / CREATE TABLE / ...) before emitting C++ for the final SELECT
+            std::vector<std::string> stmts;
+            std::string cur;
+            bool in_sq = false, in_dq = false, in_dollar = false;
+            for (size_t i = 0; i < sql.size(); ++i) {
+                char c = sql[i];
+                if (!in_sq && !in_dq && c == '$' && i + 1 < sql.size() && sql[i + 1] == '$') {
+                    in_dollar = !in_dollar; cur += "$$"; ++i; continue;
+                }
+                if (!in_dollar) {
+                    if (c == '\'' && !in_dq) { in_sq = !in_sq; cur.push_back(c); continue; }
+                    if (c == '"' && !in_sq) { in_dq = !in_dq; cur.push_back(c); continue; }
+                    if (c == ';' && !in_sq && !in_dq) {
+                        size_t s0 = cur.find_first_not_of(" \t\r\n");
+                        if (s0 != std::string::npos) stmts.push_back(cur.substr(s0));
+                        cur.clear(); continue;
+                    }
+                }
+                cur.push_back(c);
+            }
+            size_t s0 = cur.find_first_not_of(" \t\r\n");
+            if (s0 != std::string::npos) stmts.push_back(cur.substr(s0));
+            if (stmts.empty()) { std::fprintf(stderr, "warpdb --emit-cpp requires a SQL SELECT query\n"); return 2; }
+            for (size_t si = 0; si + 1 < stmts.size(); ++si) {
+                (void)sess.execute(stmts[si]);
+            }
+            std::string cpp_src = sess.generate_cpp_for_sql(stmts.back(), false);
+            std::fwrite(cpp_src.data(), 1, cpp_src.size(), stdout);
+            if (cpp_src.empty() || cpp_src.back() != '\n') std::putchar('\n');
             return 0;
         }
 
@@ -462,7 +515,7 @@ int main(int argc, char** argv) {
         if (!format_explicit) format = "box";
         bool timer_on = false;
         if (!quiet) {
-            std::printf("WarpDB 1.4.0 interactive SQL shell (backend=%s, type .help or .quit)\n", sess.default_backend().c_str());
+            std::printf("WarpDB 1.4.1 interactive SQL shell (backend=%s, type .help or .quit)\n", sess.default_backend().c_str());
             std::fflush(stdout);
         }
         std::string buf;

@@ -986,6 +986,7 @@ struct EvalContext {
                 }
                 if (e->op == "%") {
                     if (r.i64 == 0) { out.is_null = true; return out; }
+                    if (l.i64 == INT64_MIN && r.i64 == -1) { out.i64 = 0; return out; }
                     out.i64 = l.i64 % r.i64;
                     return out;
                 }

@@ -54,8 +54,10 @@ public:
     }
 
 private:
+    static constexpr int kMaxJsonDepth = 128;
     std::string_view s_;
     size_t pos_;
+    int depth_ = 0;
 
     void skip_ws() {
         while (pos_ < s_.size() && (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\n' || s_[pos_] == '\r')) {
@@ -66,6 +68,11 @@ private:
     char peek() const { return pos_ < s_.size() ? s_[pos_] : '\0'; }
 
     JsonValue parse_val() {
+        if (++depth_ > kMaxJsonDepth) {
+            --depth_;
+            throw std::runtime_error("Maximum JSON nesting depth (128) exceeded");
+        }
+        struct Pop { int& d; ~Pop() { --d; } } pop{depth_};
         skip_ws();
         char c = peek();
         if (c == '{') return parse_obj();

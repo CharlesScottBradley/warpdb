@@ -29,9 +29,9 @@ inline std::string cpp_escape(std::string_view s) {
             case '\r': out += "\\r"; break;
             case '\t': out += "\\t"; break;
             default:
-                if (c < 0x20) {
+                if (c < 0x20 || c == 0x7F) {
                     char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\x%02x", static_cast<unsigned>(c));
+                    std::snprintf(buf, sizeof(buf), "\\%03o", static_cast<unsigned>(c));
                     out += buf;
                 } else {
                     out.push_back(static_cast<char>(c));
@@ -293,6 +293,7 @@ inline bool plan_uses_regex_funcs(const QueryPlan& p) { return plan_uses_op_pref
 
 inline bool re_plugin_pattern_compatible(std::string_view pat) {
     if (pat.empty() || pat.size() > 512) return false;
+    if (pat.front() == '`' || pat.back() == '`') return false;
     for (size_t i = 0; i < pat.size(); ++i) {
         unsigned char c = static_cast<unsigned char>(pat[i]);
         if (c == 0 || c == '\r' || c == '\n') return false;

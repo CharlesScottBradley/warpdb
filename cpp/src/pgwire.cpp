@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -636,7 +637,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     }
 
     if (low == "select version()" || low == "select pg_catalog.version()") {
-        return std::make_pair(make_single_text_table("version", "PostgreSQL 16.0 on WarpDB 1.4.0 (native C++23)"),
+        return std::make_pair(make_single_text_table("version", "PostgreSQL 16.0 on WarpDB 1.4.1 (native C++23)"),
                               std::string("SELECT 1"));
     }
     if (low == "select current_database()" || low == "select pg_catalog.current_database()") {
@@ -647,7 +648,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
         return std::make_pair(make_single_text_table("current_schema", "public"), std::string("SELECT 1"));
     }
     if (low == "show server_version") {
-        return std::make_pair(make_single_text_table("server_version", "16.0 (WarpDB 1.4.0)"), std::string("SHOW"));
+        return std::make_pair(make_single_text_table("server_version", "16.0 (WarpDB 1.4.1)"), std::string("SHOW"));
     }
     if (low == "show transaction_isolation" || low == "show default_transaction_isolation") {
         return std::make_pair(make_single_text_table("transaction_isolation", "read committed"), std::string("SHOW"));
@@ -1205,6 +1206,7 @@ struct PreparedStmt {
 
 struct PortalState {
     std::string stmt_name;
+    std::string sql;
     std::map<int32_t, ParamValue> params;
     std::vector<int16_t> res_formats;
     std::optional<ExecResult> cached_exec;
@@ -1212,6 +1214,19 @@ struct PortalState {
     bool executed = false;
     bool described = false;
 };
+
+bool is_loopback_bind_host(std::string_view h) {
+    return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]";
+}
+
+bool const_time_eq(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    }
+    return diff == 0;
+}
 
 void handle_client(int cfd, PgWireConfig cfg) {
     struct FdGuard {
@@ -1221,6 +1236,13 @@ void handle_client(int cfd, PgWireConfig cfg) {
 
     int one = 1;
     ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    if (cfg.io_timeout_sec > 0) {
+        struct timeval tv{};
+        tv.tv_sec = cfg.io_timeout_sec;
+        tv.tv_usec = 0;
+        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
 
     // Startup handshake loop (handles SSLRequest / GSSENCRequest / CancelRequest / StartupMessage)
     std::string db_name = "warpdb";
@@ -1265,6 +1287,37 @@ void handle_client(int cfd, PgWireConfig cfg) {
         return;
     }
 
+    std::string req_pw = cfg.password;
+    if (req_pw.empty()) {
+        if (const char* ep = std::getenv("WARPDB_PASSWORD"); ep && *ep) req_pw = ep;
+    }
+    if (!req_pw.empty()) {
+        // AuthenticationCleartextPassword (auth code 3)
+        std::vector<uint8_t> auth_req;
+        put_i32_be(auth_req, 3);
+        if (!send_msg(cfd, 'R', auth_req)) return;
+        uint8_t phdr[5];
+        if (!sock_read_exact(cfd, phdr, 5)) return;
+        if (static_cast<char>(phdr[0]) != 'p') {
+            send_error(cfd, "28P01", "password authentication failed");
+            return;
+        }
+        int32_t plen = get_i32_be(phdr + 1);
+        if (plen < 4 || plen > 4096) {
+            send_error(cfd, "28P01", "password authentication failed");
+            return;
+        }
+        size_t pbody_len = static_cast<size_t>(plen - 4);
+        std::vector<uint8_t> pbody(pbody_len);
+        if (pbody_len > 0 && !sock_read_exact(cfd, pbody.data(), pbody_len)) return;
+        std::string got_pw;
+        size_t ppos = 0;
+        if (!read_cstr_bounded(pbody.data(), pbody_len, ppos, got_pw) || !const_time_eq(got_pw, req_pw)) {
+            send_error(cfd, "28P01", "password authentication failed");
+            return;
+        }
+    }
+
     int32_t conn_pid = g_next_conn_pid.fetch_add(1, std::memory_order_relaxed);
     int32_t conn_key = generate_csprng_key();
 
@@ -1274,6 +1327,8 @@ void handle_client(int cfd, PgWireConfig cfg) {
         UdfPolicy pol = cfg.udf_policy;
         if (pol == UdfPolicy::Off && cfg.allow_cpp_udf) pol = UdfPolicy::Unrestricted;
         sess->set_udf_policy(pol);
+        bool local_io = cfg.allow_local_io_explicit ? cfg.allow_local_io : is_loopback_bind_host(cfg.host);
+        sess->set_allow_local_io(local_io);
     } catch (const std::exception& ex) {
         send_error(cfd, "08006", ex.what());
         return;
@@ -1291,7 +1346,7 @@ void handle_client(int cfd, PgWireConfig cfg) {
         put_i32_be(ok, 0);
         if (!send_msg(cfd, 'R', ok)) return;
     }
-    send_param_status(cfd, "server_version", "16.0 (WarpDB 1.4.0)");
+    send_param_status(cfd, "server_version", "16.0 (WarpDB 1.4.1)");
     send_param_status(cfd, "server_encoding", "UTF8");
     send_param_status(cfd, "client_encoding", "UTF8");
     send_param_status(cfd, "DateStyle", "ISO, MDY");
@@ -1312,11 +1367,11 @@ void handle_client(int cfd, PgWireConfig cfg) {
     std::unordered_map<std::string, PreparedStmt> stmts;
     std::unordered_map<std::string, PortalState> portals;
 
+    constexpr size_t kMaxStmtsPerConn = 1024;
+    constexpr size_t kMaxPortalsPerConn = 1024;
     auto exec_portal = [&](PortalState& portal) {
         if (portal.executed) return;
-        auto sit = stmts.find(portal.stmt_name);
-        if (sit == stmts.end()) throw std::runtime_error("Unknown prepared statement: " + portal.stmt_name);
-        const std::string& qsql = sit->second.sql;
+        const std::string& qsql = portal.sql;
         if (auto bi = try_handle_pg_builtin(qsql, *sess, db_name)) {
             portal.cached_builtin = std::move(*bi);
             portal.executed = true;
@@ -1418,6 +1473,9 @@ void handle_client(int cfd, PgWireConfig cfg) {
                         pos += 4;
                     }
                 }
+                if (!stmts.contains(sname) && stmts.size() >= kMaxStmtsPerConn) {
+                    throw std::runtime_error("Too many prepared statements on connection (limit 1024)");
+                }
                 stmts[sname] = std::move(ps);
                 send_msg(cfd, '1', {}); // ParseComplete
             } catch (const std::exception& ex) {
@@ -1443,6 +1501,7 @@ void handle_client(int cfd, PgWireConfig cfg) {
 
                 PortalState ps;
                 ps.stmt_name = sname;
+                ps.sql = sit->second.sql;
 
                 if (pos + 2 > body_len) throw std::runtime_error("Malformed Bind (param formats)");
                 uint16_t n_pf = get_u16_be(body.data() + pos); pos += 2;
@@ -1480,6 +1539,9 @@ void handle_client(int cfd, PgWireConfig cfg) {
                         ps.res_formats[k] = static_cast<int16_t>(get_u16_be(body.data() + pos)); pos += 2;
                     }
                 }
+                if (!portals.contains(pname) && portals.size() >= kMaxPortalsPerConn) {
+                    throw std::runtime_error("Too many active portals on connection (limit 1024)");
+                }
                 portals[pname] = std::move(ps);
                 send_msg(cfd, '2', {}); // BindComplete
             } catch (const std::exception& ex) {
@@ -1514,7 +1576,7 @@ void handle_client(int cfd, PgWireConfig cfg) {
                     PortalState& ps = pit->second;
                     exec_portal(ps);
                     ps.described = true;
-                    const std::string& qsql = stmts.at(ps.stmt_name).sql;
+                    const std::string& qsql = ps.sql;
                     if (ps.cached_builtin.has_value()) {
                         if (!ps.cached_builtin->first.columns.empty()) {
                             send_row_description(cfd, ps.cached_builtin->first, ps.res_formats);
@@ -1547,7 +1609,7 @@ void handle_client(int cfd, PgWireConfig cfg) {
                 auto pit = portals.find(pname);
                 if (pit == portals.end()) throw std::runtime_error("Unknown portal: " + pname);
                 PortalState& ps = pit->second;
-                const std::string& qsql = stmts.at(ps.stmt_name).sql;
+                const std::string& qsql = ps.sql;
                 if (qsql.empty()) {
                     send_msg(cfd, 'I', {});
                     continue;
@@ -1654,12 +1716,22 @@ int run_pgwire_server(const PgWireConfig& cfg) {
     }
 
     if (!cfg.quiet) {
-        std::printf("WarpDB 1.4.0 pgwire v3 server listening on %s:%d (db=%s)\n",
+        std::printf("WarpDB 1.4.1 pgwire v3 server listening on %s:%d (db=%s)\n",
                     cfg.host.c_str(), cfg.port, cfg.db_dir.empty() ? ":memory:" : cfg.db_dir.c_str());
         std::fflush(stdout);
     }
+    const char* env_pw = std::getenv("WARPDB_PASSWORD");
+    bool has_pw = !cfg.password.empty() || (env_pw && *env_pw);
+    if (!is_loopback_bind_host(cfg.host) && !has_pw) {
+        std::fprintf(stderr, "warpdb serve WARNING: binding non-loopback address %s without --password/WARPDB_PASSWORD (local file I/O is disabled by default)\n",
+                     cfg.host.c_str());
+    }
 
-    std::vector<std::thread> workers;
+    int32_t max_conns = cfg.max_connections > 0 ? cfg.max_connections : 128;
+    std::mutex active_mu;
+    std::condition_variable active_cv;
+    int32_t active_workers = 0;
+
     while (!g_pgwire_stop.load(std::memory_order_acquire)) {
         struct pollfd pfd{};
         pfd.fd = lfd;
@@ -1671,14 +1743,37 @@ int run_pgwire_server(const PgWireConfig& cfg) {
             socklen_t slen = sizeof(ss);
             int cfd = ::accept(lfd, reinterpret_cast<struct sockaddr*>(&ss), &slen);
             if (cfd >= 0) {
-                workers.emplace_back([cfd, cfg]() { handle_client(cfd, cfg); });
+                bool accepted = false;
+                {
+                    std::lock_guard<std::mutex> lk(active_mu);
+                    if (active_workers < max_conns) {
+                        ++active_workers;
+                        accepted = true;
+                    }
+                }
+                if (!accepted) {
+                    send_error(cfd, "53300", "too many connections");
+                    ::close(cfd);
+                    continue;
+                }
+                std::thread([cfd, cfg, &active_mu, &active_cv, &active_workers]() {
+                    try {
+                        handle_client(cfd, cfg);
+                    } catch (...) {}
+                    {
+                        std::lock_guard<std::mutex> lk(active_mu);
+                        --active_workers;
+                    }
+                    active_cv.notify_all();
+                }).detach();
             }
         }
     }
 
     ::close(lfd);
-    for (auto& th : workers) {
-        if (th.joinable()) th.join();
+    {
+        std::unique_lock<std::mutex> lk(active_mu);
+        active_cv.wait(lk, [&]() { return active_workers == 0; });
     }
     return 0;
 }

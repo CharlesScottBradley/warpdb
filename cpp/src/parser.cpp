@@ -137,14 +137,17 @@ public:
             if (c == '\'') {
                 adv();
                 std::string str;
+                bool closed = false;
                 while (pos_ < s_.size()) {
                     char ch = adv();
                     if (ch == '\'') {
                         if (pos_ < s_.size() && s_[pos_] == '\'') { str.push_back(adv()); continue; }
+                        closed = true;
                         break;
                     }
                     str.push_back(ch);
                 }
+                if (!closed) err(ln, cl, "Unterminated string literal");
                 toks.push_back({TokKind::StrLit, str, str, ln, cl});
                 continue;
             }
@@ -152,14 +155,17 @@ public:
             if (c == '"') {
                 adv();
                 std::string id;
+                bool closed = false;
                 while (pos_ < s_.size()) {
                     char ch = adv();
                     if (ch == '"') {
                         if (pos_ < s_.size() && s_[pos_] == '"') { id.push_back(adv()); continue; }
+                        closed = true;
                         break;
                     }
                     id.push_back(ch);
                 }
+                if (!closed) err(ln, cl, "Unterminated quoted identifier");
                 toks.push_back({TokKind::QuotedIdent, id, to_upper(id), ln, cl});
                 continue;
             }
@@ -233,6 +239,20 @@ private:
 
 class Parser {
 public:
+    static constexpr int kMaxSqlDepth = 256;
+    struct DepthGuard {
+        int& d;
+        explicit DepthGuard(int& depth, const Token& tok) : d(depth) {
+            if (++d > kMaxSqlDepth) {
+                --d;
+                throw std::runtime_error(
+                    "SQL syntax error at " + std::to_string(tok.line) + ":" + std::to_string(tok.col) +
+                    ": maximum SQL nesting depth (256) exceeded");
+            }
+        }
+        ~DepthGuard() { --d; }
+    };
+
     explicit Parser(std::vector<Token> toks, std::string_view raw_sql = "") : toks_(std::move(toks)), raw_sql_(raw_sql) {}
 
     ParsedStmt parse_stmt() {
@@ -618,6 +638,7 @@ public:
 
 private:
     std::vector<Token> toks_;
+    int depth_ = 0;
     std::string_view raw_sql_;
     size_t i_ = 0;
 
@@ -873,6 +894,7 @@ private:
     }
 
     QueryStmtPtr parse_query() {
+        DepthGuard dg(depth_, cur());
         auto q = std::make_shared<QueryStmt>();
         if (match_kw("WITH")) {
             match_kw("RECURSIVE");
@@ -1126,6 +1148,7 @@ private:
     }
 
     SelectStmtPtr parse_select() {
+        DepthGuard dg(depth_, cur());
         auto s = std::make_shared<SelectStmt>();
         if (match_kw("VALUES")) {
             TableSourceAst vts;
@@ -1390,7 +1413,7 @@ private:
         return out;
     }
 
-    ExprAstPtr parse_expr() { return parse_or(); }
+    ExprAstPtr parse_expr() { DepthGuard dg(depth_, cur()); return parse_or(); }
 
     ExprAstPtr parse_or() {
         auto lhs = parse_and();
@@ -1627,6 +1650,7 @@ private:
     }
 
     ExprAstPtr parse_unary() {
+        DepthGuard dg(depth_, cur());
         if (match(TokKind::Minus)) {
             auto inner = parse_unary();
             if (inner->kind == ExprAst::Kind::LitInt) { inner->ival = -inner->ival; return inner; }
@@ -1758,6 +1782,7 @@ private:
     }
 
     ExprAstPtr parse_primary() {
+        DepthGuard dg(depth_, cur());
         if (match(TokKind::LBracket)) {
             auto n = std::make_shared<ExprAst>();
             n->kind = ExprAst::Kind::ListLit;

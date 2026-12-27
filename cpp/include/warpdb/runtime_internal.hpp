@@ -156,6 +156,12 @@ std::string find_in_path(const std::string& exe);
 std::string hash_hex_128(std::string_view s);
 std::string make_temp_dir(const char* prefix);
 void remove_dir_quiet(const std::string& p);
+void validate_safe_table_name(std::string_view name);
+std::string safe_table_dir_path(const std::string& db_dir, std::string_view lower_name);
+bool safe_dir_inside_db(const std::string& db_dir, const std::string& dir_path);
+void validate_cpp_identifier(std::string_view id, const char* label);
+void validate_checked_udf_source(std::string_view src, bool is_aggregate, const char* label, bool strict_keywords = true);
+std::string sanitize_compiler_diag(std::string text, const std::string& tmp_src, const std::string& cache_dir);
 void extract_pq_filter_preds(
     const ExprAstPtr& expr,
     const std::map<int32_t, ParamValue>* params,

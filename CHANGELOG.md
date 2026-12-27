@@ -2,6 +2,29 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [1.4.1] - 2026-12-27
+
+### Security Hardening, Bug Fixes, & Launch Readiness
+- **`[[warpdb::udf]]` Sandbox Defense-in-Depth (`cpp/include/warpdb/runtime_internal.hpp`, `cpp/src/{runtime_catalog,runtime_exec}.cpp`, and `warpcc` `plugins/warpdb/udf_guard.cpp`):**
+  - Strictly validated UDF/UDAF names and parameter names against `^[a-zA-Z_][a-zA-Z0-9_]*$` and rejected C++ keywords across SQL DDL and Python/C registration.
+  - Added a C++ lexer-aware pre-validation gate for `udf_policy=checked` blocking unbalanced brace breakouts, preprocessor directives (`#include`/`#define`/`#pragma`, digraph `%:` and trigraph `??=`), `asm`/`__attribute__`/`[[gnu::...]]`, namespace-scope non-`constexpr` initializers, and custom `State` constructors/destructors; re-validated on compilation when policy tightens and stripped host temp paths from compiler error diagnostics.
+  - Paired with `warpcc` `udf_guard.cpp` AST auditing of `warp_udaf_*` namespace variables, user `struct`/`class` constructors/destructors/default member initializers, and `[[gnu::constructor]]`/`[[gnu::destructor]]` escapes (`31 / 31` adversarial compile-time vectors blocked).
+- **Path Containment, Format String, & Network Hardening (`cpp/src/{codegen_core,lakehouse_io,pgwire,http_io,cli_main,adbc_driver}.cpp`, `src/warpdb/flight.py`, `bindings/node/src/addon.cc`):**
+  - Added centralized `validate_safe_table_name()` / `safe_table_dir_path()` / `safe_dir_inside_db()` rejecting `../`, `/`, `\`, leading `.`, and out-of-root paths across `CREATE TABLE`, `CREATE TABLE AS`, `ALTER TABLE RENAME`, `DROP TABLE`, `import_file_as_table`, CTE temp directories, and transaction rollback/cleanup.
+  - Replaced `std::printf` on user-supplied CSV column headers in generated standalone binaries (`codegen_core.cpp`) with `std::fputs`.
+  - Hardened `lakehouse_io.cpp` to block remote-to-local file inclusion in remote Delta/Iceberg manifests and `../` / out-of-root escapes in local Delta/Iceberg tables.
+  - Defaulted `WarpFlightServer` (`src/warpdb/flight.py`) to `udf_policy="off"` and `allow_shutdown=False`, validated `do_put` table names, replaced shared temp registration names with per-call UUIDs, and advertised bound hosts cleanly.
+  - Hardened `pgwire` (`cpp/src/pgwire.cpp`): fixed unbounded client thread vector growth via detached worker reaping + `max_connections` cap (`128`) + graceful drain, added `SO_RCVTIMEO`/`SO_SNDTIMEO` timeouts and per-connection `stmts`/`portals` caps (`1024`), snapshotted SQL inside `PortalState` at `Bind` (fixing `Close('S')` before `Execute('P')`), added `--allow-local-io` / `--no-local-io` (defaulting to disabled on non-loopback binds) and optional `--password` / `WARPDB_PASSWORD` cleartext authentication.
+  - Hardened `http_io.cpp`: passed `/usr/bin/curl` headers via stdin (`-K -`) so credentials never appear in `argv`, restricted protocols to `http,https`, stripped auth headers on cross-origin redirects, redacted URLs in all errors, and capped response body sizes (`512 MiB`).
+  - Replaced predictable `/tmp/warpdb_{adbc,node}_<pid>_<seq>` paths with `mkdtemp` (`0700`) and passed `mkstemp` FDs directly via `adddup2` in `posix_spawn_capture`.
+- **Parser, Parquet, Codegen, & Standalone Compile Fixes (`cpp/src/{parser,parquet_io,planner,codegen_expr,runtime_eval,runtime_exec}.cpp`, `cpp/include/warpdb/{json_mini,codegen_internal}.hpp`):**
+  - Added recursion depth guards to SQL parser (`256`), `JsonParser` (`128`), and Parquet `ThriftReader::skip` (`64`), preventing stack-overflow crashes on deeply nested inputs.
+  - Fixed integer overflow bounds checks (`n > len - pos`) in `ThriftReader` and added `shift > 63` and `256 MiB` page caps in `snappy_decompress`.
+  - Fixed unterminated `'...` / `"...` lexer handling, fixed `cpp_escape` hex-merging via fixed 3-digit octal (`\\%03o`), fixed leading/trailing backticks in `re_plugin_pattern_compatible`, guarded `% 0` -> `NULL` and `INT64_MIN % -1` -> `0` identically across `eval` and `compiled`, validated `SET backend` immediately, and fixed `warpdb compile` on mutable v4 tables by checkpointing/compacting active segments.
+- **Launch Polish (`README.md`, `docs/benchmarks.html`, `docs/milestones/`, `bench/demo_udaf.py`, `tests/test_v1_4_1_security_hardening.py`):**
+  - Added `--emit-cpp` flag on `warpdb query` and `warpdb explain` to inspect generated C++23 source directly.
+  - Added self-contained `bench/demo_udaf.py` reproducer, moved all 13 historical milestone verdicts into `docs/milestones/`, refreshed `docs/benchmarks.html` to `v1.4.1` (adding tiered `eval` cold shootout), rewrote `README.md` with cold/warm numbers and explicit trade-offs, and scrubbed a historical personal email from private git commit history (`91e95d0`).
+
 ## [1.4.0] - 2026-12-27
 
 ### Added & Validated (Daily-Driver SQL Ergonomics & Diagnostics, Native `psql`/BI Catalog Introspection, & Tiered Sub-Millisecond Tiny-Table Evaluator)

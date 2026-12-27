@@ -485,12 +485,13 @@ static bool try_write_for_int(
         write_file_bytes_aligned(path, nullptr, 0);
         return true;
     }
-    uint64_t span = static_cast<uint64_t>(gmax - gmin);
+    if (gmax < gmin) return false;
+    uint64_t span = static_cast<uint64_t>(gmax) - static_cast<uint64_t>(gmin);
     size_t orig_w = sizeof(T);
     if (span <= 255ULL && orig_w > 1) {
         std::vector<uint8_t> buf(static_cast<size_t>(n));
         for (int64_t i = 0; i < n; ++i) {
-            buf[static_cast<size_t>(i)] = (valid && valid[i] == 0) ? 0 : static_cast<uint8_t>(static_cast<int64_t>(data[i]) - gmin);
+            buf[static_cast<size_t>(i)] = (valid && valid[i] == 0) ? 0 : static_cast<uint8_t>(static_cast<uint64_t>(static_cast<int64_t>(data[i])) - static_cast<uint64_t>(gmin));
         }
         cm.phys_encoding = PhysEncoding::FOR_U8;
         cm.phys_base = gmin;
@@ -500,7 +501,7 @@ static bool try_write_for_int(
     if (span <= 65535ULL && orig_w > 2) {
         std::vector<uint16_t> buf(static_cast<size_t>(n));
         for (int64_t i = 0; i < n; ++i) {
-            buf[static_cast<size_t>(i)] = (valid && valid[i] == 0) ? 0 : static_cast<uint16_t>(static_cast<int64_t>(data[i]) - gmin);
+            buf[static_cast<size_t>(i)] = (valid && valid[i] == 0) ? 0 : static_cast<uint16_t>(static_cast<uint64_t>(static_cast<int64_t>(data[i])) - static_cast<uint64_t>(gmin));
         }
         cm.phys_encoding = PhysEncoding::FOR_U16;
         cm.phys_base = gmin;
@@ -510,7 +511,7 @@ static bool try_write_for_int(
     if (span <= 4294967295ULL && orig_w > 4) {
         std::vector<uint32_t> buf(static_cast<size_t>(n));
         for (int64_t i = 0; i < n; ++i) {
-            buf[static_cast<size_t>(i)] = (valid && valid[i] == 0) ? 0 : static_cast<uint32_t>(static_cast<int64_t>(data[i]) - gmin);
+            buf[static_cast<size_t>(i)] = (valid && valid[i] == 0) ? 0 : static_cast<uint32_t>(static_cast<uint64_t>(static_cast<int64_t>(data[i])) - static_cast<uint64_t>(gmin));
         }
         cm.phys_encoding = PhysEncoding::FOR_U32;
         cm.phys_base = gmin;

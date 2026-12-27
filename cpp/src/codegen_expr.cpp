@@ -1385,7 +1385,13 @@ std::pair<std::string, std::string> Codegen::emit_expr(
                 stmts.push_back("double " + sc + " = std::pow(10.0, double(" + rv + "));");
                 return {"(std::round(" + to_double_expr(e->left, lv) + " * " + sc + ") / " + sc + ")", both_ok};
             }
-            if (e->op == "%") return {"(int64_t(" + lv + ") % int64_t(" + rv + "))", both_ok};
+            if (e->op == "%") {
+                std::string ml = fresh("ml"), mr = fresh("mr"), mv = fresh("mv"), mok = fresh("mok");
+                stmts.push_back("int64_t " + ml + " = int64_t(" + lv + "); int64_t " + mr + " = int64_t(" + rv + ");");
+                stmts.push_back("bool " + mok + " = (" + both_ok + ") && (" + mr + " != 0LL);");
+                stmts.push_back("int64_t " + mv + " = (!" + mok + " || (" + ml + " == INT64_MIN && " + mr + " == -1LL)) ? 0LL : (" + ml + " % " + mr + ");");
+                return {mv, mok};
+            }
             if (is_decimal(e->dtype)) {
                 if (e->op == "+" || e->op == "-") {
                     std::string sl = rescale_to_dec(e->left, lv, e->dtype, e->decimal_scale);

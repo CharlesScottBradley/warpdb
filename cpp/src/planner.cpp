@@ -1103,6 +1103,9 @@ struct Binder {
                     e->dtype = WarpType::FLOAT64;
                 } else if (e->op == "%") {
                     e->dtype = WarpType::INT64;
+                    if (!(rhs->kind == ExprIR::Kind::Lit && !rhs->is_null && rhs->ival != 0)) {
+                        e->nullable = true;
+                    }
                 } else if ((is_decimal(lhs->dtype) || is_decimal(rhs->dtype)) && !is_float(lhs->dtype) && !is_float(rhs->dtype)) {
                     int32_t lp = is_decimal(lhs->dtype) ? (lhs->decimal_precision > 0 ? lhs->decimal_precision : (lhs->dtype == WarpType::DECIMAL128 ? 38 : 18)) : (lhs->dtype == WarpType::INT32 ? 10 : 18);
                     int32_t ls = is_decimal(lhs->dtype) ? lhs->decimal_scale : 0;

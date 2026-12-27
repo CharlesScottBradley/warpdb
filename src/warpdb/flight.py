@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import json
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Iterator, Optional, Union
+from urllib.parse import urlparse
 
 import pyarrow as pa
 import pyarrow.flight as pa_flight
 
 from .runtime import Connection, connect
+
+
+def _validate_flight_table_name(name: str) -> str:
+    if not name or len(name) > 128:
+        raise pa_flight.FlightServerError("Invalid table name: must be 1..128 characters")
+    if name in (".", "..") or name.startswith(".") or "/" in name or "\\" in name or ".." in name or "\x00" in name:
+        raise pa_flight.FlightServerError(f"Invalid table name (path traversal rejected): {name!r}")
+    return name
 
 
 class WarpFlightServer(pa_flight.FlightServerBase):
@@ -23,17 +33,23 @@ class WarpFlightServer(pa_flight.FlightServerBase):
         db_dir: Optional[Union[str, Path]] = None,
         backend: Optional[str] = None,
         threads: Optional[int] = None,
+        udf_policy: str = "off",
+        allow_shutdown: bool = False,
         connection: Optional[Connection] = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(location, **kwargs)
         self._location_uri = location
+        parsed_loc = urlparse(location)
+        self._advertised_scheme = parsed_loc.scheme or "grpc"
+        self._advertised_host = parsed_loc.hostname or "127.0.0.1"
+        self._allow_shutdown = bool(allow_shutdown)
         self._lock = threading.RLock()
         self._owns_con = connection is None
         self._con: Connection = (
             connection
             if connection is not None
-            else connect(db_dir=db_dir, backend=backend, threads=threads)
+            else connect(db_dir=db_dir, backend=backend, threads=threads, udf_policy=udf_policy)
         )
 
     @property
@@ -52,7 +68,7 @@ class WarpFlightServer(pa_flight.FlightServerBase):
                     pass
             return raw
         if descriptor.descriptor_type == pa_flight.DescriptorType.PATH and descriptor.path:
-            tname = descriptor.path[0].decode("utf-8")
+            tname = _validate_flight_table_name(descriptor.path[0].decode("utf-8"))
             q_ident = '"' + tname.replace('"', '""') + '"'
             return f"SELECT * FROM {q_ident}"
         raise pa_flight.FlightServerError("Unsupported FlightDescriptor; supply SQL command or table path")
@@ -67,7 +83,8 @@ class WarpFlightServer(pa_flight.FlightServerBase):
             res = self._con.sql(sql)
             tbl = res.arrow()
         ticket = pa_flight.Ticket(json.dumps({"sql": sql}).encode("utf-8"))
-        endpoints = [pa_flight.FlightEndpoint(ticket, [f"grpc://127.0.0.1:{self.port}"])]
+        ep_host = "127.0.0.1" if self._advertised_host in ("0.0.0.0", "::") else self._advertised_host
+        endpoints = [pa_flight.FlightEndpoint(ticket, [f"{self._advertised_scheme}://{ep_host}:{self.port}"])]
         return pa_flight.FlightInfo(
             tbl.schema,
             descriptor,
@@ -115,14 +132,22 @@ class WarpFlightServer(pa_flight.FlightServerBase):
                 table_name = raw
         if not table_name:
             raise pa_flight.FlightServerError("do_put requires target table name in descriptor path or command")
+        _validate_flight_table_name(table_name)
         tbl = reader.read_all()
         q_ident = '"' + table_name.replace('"', '""') + '"'
+        tmp_name = f"__flight_put_{uuid.uuid4().hex[:12]}"
         with self._lock:
-            self._con.register_arrow("__flight_put_tmp", tbl)
-            if mode == "append":
-                self._con.sql(f"INSERT INTO {q_ident} SELECT * FROM __flight_put_tmp")
-            else:
-                self._con.sql(f"CREATE OR REPLACE TABLE {q_ident} AS SELECT * FROM __flight_put_tmp")
+            self._con.register_arrow(tmp_name, tbl)
+            try:
+                if mode == "append":
+                    self._con.sql(f"INSERT INTO {q_ident} SELECT * FROM {tmp_name}")
+                else:
+                    self._con.sql(f"CREATE OR REPLACE TABLE {q_ident} AS SELECT * FROM {tmp_name}")
+            finally:
+                try:
+                    self._con.sql(f"DROP TABLE IF EXISTS {tmp_name}")
+                except Exception:
+                    pass
         writer.write(json.dumps({"table": table_name, "rows": int(tbl.num_rows)}).encode("utf-8"))
 
     def list_flights(
@@ -158,6 +183,8 @@ class WarpFlightServer(pa_flight.FlightServerBase):
             yield pa_flight.Result(json.dumps(payload).encode("utf-8"))
             return
         if action.type == "shutdown":
+            if not self._allow_shutdown:
+                raise pa_flight.FlightServerError("insufficient_privilege: Flight shutdown action is disabled by default")
             yield pa_flight.Result(b"shutting_down")
             threading.Thread(target=self.shutdown, daemon=True).start()
             return
@@ -176,10 +203,19 @@ def serve_flight(
     db_dir: Optional[Union[str, Path]] = None,
     backend: Optional[str] = None,
     threads: Optional[int] = None,
+    udf_policy: str = "off",
+    allow_shutdown: bool = False,
 ) -> None:
     """Start a blocking WarpDB Arrow Flight server until interrupted."""
     uri = f"grpc://{host}:{int(port)}"
-    server = WarpFlightServer(uri, db_dir=db_dir, backend=backend, threads=threads)
+    server = WarpFlightServer(
+        uri,
+        db_dir=db_dir,
+        backend=backend,
+        threads=threads,
+        udf_policy=udf_policy,
+        allow_shutdown=allow_shutdown,
+    )
     try:
         print(f"WarpDB Arrow Flight server listening on grpc://{host}:{server.port}", flush=True)
         server.serve()

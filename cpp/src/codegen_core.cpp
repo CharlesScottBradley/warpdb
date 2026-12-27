@@ -2545,7 +2545,7 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
              << "            }\n";
     }
     out_ << "        } else {\n"
-         << "            if (!g_no_header) std::printf(\"" << cpp_escape(hdr) << "\\n\");\n"
+         << "            if (!g_no_header) std::fputs(\"" << cpp_escape(hdr) << "\\n\", stdout);\n"
          << "            for (size_t i = 0; i < rows.size(); ++i) {\n";
     for (size_t vi = 0; vi < visible_out_indices_.size(); ++vi) {
         size_t oi = visible_out_indices_[vi];
@@ -2553,7 +2553,7 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
         if (vi) out_ << "                std::putchar(',');\n";
         std::string ind = "                ";
         if (oc.expr->nullable) {
-            out_ << "                if (!rows[i].v" << oi << ") { std::printf(\"NULL\"); } else {\n";
+            out_ << "                if (!rows[i].v" << oi << ") { std::fputs(\"NULL\", stdout); } else {\n";
             ind = "                    ";
         }
         WarpType dt = oc.expr->dtype;

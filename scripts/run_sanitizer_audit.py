@@ -676,6 +676,65 @@ int main() {
             _check_san_output("pgwire_psql_introspection_san", pg_err2, 0, expect_zero=False)
         checks_passed.append("daily_driver_eval_and_idioms")
 
+        # Check 10: v1.4.1 pre-release security hardening probes under sanitizer
+        sec_db = tmp / "sec_san_db"
+        # 10a: Deep SQL nesting (4000 parens), unterminated literals, invalid SET backend
+        deep_sql = "SELECT " + ("(" * 4000) + "1" + (")" * 4000)
+        _run_cli(bin_path, ["--db", str(sec_db), "-c", deep_sql], env, "sec_deep_sql_depth", expect_zero=False)
+        _run_cli(bin_path, ["--db", str(sec_db), "-c", "SELECT 'unterminated"], env, "sec_unterminated_str", expect_zero=False)
+        _run_cli(bin_path, ["--db", str(sec_db), "-c", 'SELECT "unterminated'], env, "sec_unterminated_ident", expect_zero=False)
+        _run_cli(bin_path, ["--db", str(sec_db), "-c", "SET backend = 'bogus_backend'"], env, "sec_bad_backend", expect_zero=False)
+        # 10b: Table path traversal rejection
+        _run_cli(bin_path, ["--db", str(sec_db), "-c", 'CREATE TABLE "../escape_tbl" (a INT)'], env, "sec_table_traversal", expect_zero=False)
+        # 10c: Deep JSON nesting (1000 levels) rejected cleanly without stack overflow
+        deep_json = tmp / "deep_san.json"
+        deep_json.write_text(("[" * 1000) + "1" + ("]" * 1000), encoding="utf-8")
+        _run_cli(bin_path, ["--db", str(sec_db), "-c", f"SELECT * FROM read_json('{deep_json}')"], env, "sec_deep_json", expect_zero=False)
+        # 10d: Crafted Parquet Thrift overflow & bad Snappy varint rejected cleanly without UB/OOM
+        bad_pq = tmp / "bad_thrift_san.parquet"
+        bad_thrift = b"\x18\xff\xff\xff\xff\x07"
+        bad_pq.write_bytes(b"PAR1" + bad_thrift + struct.pack("<I", len(bad_thrift)) + b"PAR1")
+        _run_cli(bin_path, ["--db", str(sec_db), "-c", f"SELECT * FROM read_parquet('{bad_pq}')"], env, "sec_bad_parquet", expect_zero=False)
+        # 10e: Delta ../ path traversal rejected cleanly
+        bad_dt = tmp / "bad_delta_san"
+        (bad_dt / "_delta_log").mkdir(parents=True)
+        (bad_dt / "_delta_log" / "00000000000000000000.json").write_text(
+            json.dumps({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}) + "\n"
+            + json.dumps({"metaData": {"id": "bd", "format": {"provider": "parquet"}, "schemaString": "{\"type\":\"struct\",\"fields\":[]}", "partitionColumns": []}}) + "\n"
+            + json.dumps({"add": {"path": "../../data.parquet", "partitionValues": {}, "size": 100, "modificationTime": 1, "dataChange": True}}) + "\n",
+            encoding="utf-8",
+        )
+        _run_cli(bin_path, ["--db", str(sec_db), "-c", f"SELECT * FROM delta_scan('{bad_dt}')"], env, "sec_delta_traversal", expect_zero=False)
+        # 10f: Modulo edge cases (% 0 -> NULL, INT64_MIN % -1 -> 0) across eval & compiled + --emit-cpp
+        sql_mod = (
+            "CREATE TABLE mod_t (a BIGINT, b BIGINT);"
+            "INSERT INTO mod_t VALUES (10, 0), (-9223372036854775807 - 1, -1), (10, 3);"
+            "SET jit_threshold = 8192;"
+            "SELECT a % b FROM mod_t ORDER BY b;"
+            "SET jit_threshold = 0;"
+            "SELECT a % b FROM mod_t ORDER BY b;"
+        )
+        _, out_mod, _ = _run_cli(bin_path, ["--db", str(sec_db), "--format", "csv", "-c", sql_mod], env, "sec_modulo_eval_compiled")
+        assert "0\n" in out_mod and "1\n" in out_mod, f"Unexpected modulo output: {out_mod!r}"
+        _, out_emit, _ = _run_cli(bin_path, ["query", "--db", str(sec_db), "--emit-cpp", "-c", "SELECT COUNT(*) FROM mod_t"], env, "sec_emit_cpp")
+        assert "int main(" in out_emit, "Expected generated C++ from --emit-cpp"
+        # 10g: Checked UDF structural escapes (brace breakout, #include, State dtor) rejected cleanly
+        _run_cli(
+            bin_path,
+            ["--db", str(sec_db), "--udf-policy", "checked", "-c", "CREATE FUNCTION bad_b(x INT) RETURNS INT LANGUAGE CPP AS $$ return x; } int main_esc(){return 0;} int f(int y){ return y; $$"],
+            env,
+            "sec_udf_brace_breakout",
+            expect_zero=False,
+        )
+        _run_cli(
+            bin_path,
+            ["--db", str(sec_db), "--udf-policy", "checked", "-c", "CREATE FUNCTION bad_inc(x INT) RETURNS INT LANGUAGE CPP AS $$ #include \"/etc/hosts\"\nreturn x; $$"],
+            env,
+            "sec_udf_preprocessor",
+            expect_zero=False,
+        )
+        checks_passed.append("v1_4_1_security_hardening")
+
     return {
         "mode": mode,
         "status": "pass",

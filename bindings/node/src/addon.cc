@@ -15,7 +15,6 @@
 
 namespace {
 
-std::atomic<uint64_t> g_node_tmp_seq{1};
 
 struct NodeConnWrap {
     warpdb_session_t* sess = nullptr;
@@ -166,8 +165,13 @@ napi_value js_open(napi_env env, napi_callback_info info) {
 
     std::string owned_tmp;
     if (db_dir.empty() || db_dir == ":memory:") {
-        uint64_t seq = g_node_tmp_seq.fetch_add(1, std::memory_order_relaxed);
-        db_dir = "/tmp/warpdb_node_" + std::to_string(static_cast<unsigned long long>(::getpid())) + "_" + std::to_string(seq);
+        char tmpl[] = "/tmp/warpdb_node_XXXXXX";
+        char* d = ::mkdtemp(tmpl);
+        if (!d) {
+            throw_warp_err(env, "mkdtemp failed for WarpDB Node session");
+            return nullptr;
+        }
+        db_dir = d;
         owned_tmp = db_dir;
     }
     std::error_code ec;

@@ -60,21 +60,26 @@ SpawnResult posix_spawn_capture(const std::vector<std::string>& args, bool captu
     char err_tmpl[] = "/tmp/warpdb_err_XXXXXX";
     int efd = ::mkstemp(err_tmpl);
     if (efd < 0) throw std::runtime_error("mkstemp failed for stderr");
-    ::close(efd);
 
     std::string out_path;
+    int ofd = -1;
     if (capture_stdout) {
         char out_tmpl[] = "/tmp/warpdb_out_XXXXXX";
-        int ofd = ::mkstemp(out_tmpl);
-        if (ofd < 0) { ::unlink(err_tmpl); throw std::runtime_error("mkstemp failed for stdout"); }
-        ::close(ofd);
+        ofd = ::mkstemp(out_tmpl);
+        if (ofd < 0) { ::close(efd); ::unlink(err_tmpl); throw std::runtime_error("mkstemp failed for stdout"); }
         out_path = out_tmpl;
     }
 
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, 2, err_tmpl, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    posix_spawn_file_actions_addopen(&actions, 1, capture_stdout ? out_path.c_str() : "/dev/null", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    posix_spawn_file_actions_adddup2(&actions, efd, 2);
+    posix_spawn_file_actions_addclose(&actions, efd);
+    if (capture_stdout) {
+        posix_spawn_file_actions_adddup2(&actions, ofd, 1);
+        posix_spawn_file_actions_addclose(&actions, ofd);
+    } else {
+        posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
+    }
 
     std::vector<char*> argv;
     argv.reserve(args.size() + 1);
@@ -84,6 +89,8 @@ SpawnResult posix_spawn_capture(const std::vector<std::string>& args, bool captu
     pid_t pid = 0;
     int rc = ::posix_spawn(&pid, exe.c_str(), &actions, nullptr, argv.data(), environ);
     posix_spawn_file_actions_destroy(&actions);
+    ::close(efd);
+    if (ofd >= 0) ::close(ofd);
 
     if (rc == 0) {
         int status = 0;
@@ -577,6 +584,17 @@ CodegenOptions Session::codegen_options_for(const std::string& backend, bool has
             if (!backend_has_plugin(b, "warpdb")) {
                 throw std::runtime_error("insufficient_privilege: udf_policy=checked requires a plugin-enabled warpcc backend with the 'warpdb' capability plugin");
             }
+            for (const auto& kv : udfs_) {
+                if (!kv.second) continue;
+                validate_cpp_identifier(kv.second->name, kv.second->is_aggregate ? "UDAF name" : "UDF name");
+                for (const auto& a : kv.second->args) {
+                    validate_cpp_identifier(a.first, "UDF parameter name");
+                }
+                validate_checked_udf_source(kv.second->body, kv.second->is_aggregate, kv.second->is_aggregate ? "UDAF body" : "UDF body");
+                if (!kv.second->helpers.empty()) {
+                    validate_checked_udf_source(kv.second->helpers, true, "UDF helpers");
+                }
+            }
             cg.checked_udf_attr = true;
         }
     }
@@ -778,9 +796,12 @@ Session::CompileArtifact Session::compile_cpp(
             }
         }
         if (nice_hits > 0) {
-            throw CompileError("WarpDB compilation failed (" + b + "):\n" + nice_udf_err.str(), djson);
+            throw CompileError("WarpDB compilation failed (" + b + "):\n" + nice_udf_err.str(),
+                               sanitize_compiler_diag(djson, tmp_src, cache_dir_));
         }
-        throw CompileError("WarpDB compilation failed (" + b + ", exit " + std::to_string(sr.exit_code) + "):\n" + sr.stderr_str, djson);
+        throw CompileError("WarpDB compilation failed (" + b + ", exit " + std::to_string(sr.exit_code) + "):\n" +
+                               sanitize_compiler_diag(sr.stderr_str, tmp_src, cache_dir_),
+                           sanitize_compiler_diag(djson, tmp_src, cache_dir_));
     }
 
     if (::rename(tmp_src.c_str(), src_path.c_str()) != 0) ::unlink(tmp_src.c_str());
@@ -3620,7 +3641,7 @@ ExecResult Session::execute_query_stmt(
                     cr.table.columns[ci].name = cte.col_aliases[ci];
                 }
             }
-            std::string cdir = db_dir_ + "/_cte_" + to_lower(cte.name) + "_" + std::to_string(++tmp_seq_);
+            std::string cdir = db_dir_ + "/_cte_" + hash_hex_128(to_lower(cte.name)) + "_" + std::to_string(++tmp_seq_);
             cte_dirs.push_back(cdir);
             local_tables[to_lower(cte.name)] = write_result_as_table(cr.table, cdir, cte.name);
         }
@@ -4007,6 +4028,9 @@ ExecResult Session::execute_single_stmt(const std::string& sql, const ExecOption
             memory_limit_bytes_ = parse_memory_limit_str(v);
             close_workers();
         } else if (k == "temp_directory") {
+            if (!allow_local_io_) {
+                throw std::runtime_error("insufficient_privilege: SET temp_directory is disabled on this network server (start with --allow-local-io to enable)");
+            }
             temp_directory_ = v;
             if (!temp_directory_.empty()) ensure_dir(temp_directory_);
         } else if (k == "threads") {
@@ -4014,6 +4038,9 @@ ExecResult Session::execute_single_stmt(const std::string& sql, const ExecOption
             if (nt < 0) throw std::runtime_error("threads must be >= 0");
             threads_ = nt;
         } else if (k == "backend") {
+            if (vl != "ftlc" && vl != "warpcc" && vl != "clang" && vl != "clang++" && vl != "gcc" && vl != "g++") {
+                throw std::runtime_error("Unsupported compiler backend: " + v);
+            }
             backend_ = vl;
         } else if (k == "jit_threshold") {
             int64_t jt = static_cast<int64_t>(std::strtoll(v.c_str(), nullptr, 10));
@@ -4022,6 +4049,9 @@ ExecResult Session::execute_single_stmt(const std::string& sql, const ExecOption
         } else if (k == "http_verify_ssl") {
             http_verify_ssl_ = (vl == "true" || vl == "1" || vl == "on");
         } else if (k == "http_ca_bundle") {
+            if (!allow_local_io_) {
+                throw std::runtime_error("insufficient_privilege: SET http_ca_bundle is disabled on this network server (start with --allow-local-io to enable)");
+            }
             for (unsigned char ch : v) {
                 if (ch == '\r' || ch == '\n' || ch == '\0' || ch < 0x20U || ch == 0x7FU) {
                     throw std::runtime_error("Invalid http_ca_bundle: control or newline characters are not permitted");
@@ -4146,7 +4176,7 @@ ExecResult Session::execute_single_stmt(const std::string& sql, const ExecOption
             if (!arg.empty()) { temp_directory_ = arg; ensure_dir(temp_directory_); }
             er.table = make_status_table("temp_directory", temp_directory_);
         } else if (pn == "version") {
-            er.table = make_status_table("version", "1.4.0");
+            er.table = make_status_table("version", "1.4.1");
         } else if (pn == "secrets") {
             // Never return key_id, secret, or session_token values
             ResultTable rt;
@@ -4257,6 +4287,7 @@ ExecResult Session::execute_single_stmt(const std::string& sql, const ExecOption
 
     if (parsed.kind == ParsedStmt::Kind::CreateTableDef) {
         std::string lname = to_lower(parsed.target_name);
+        std::string tdir = safe_table_dir_path(db_dir_, lname);
         if (tables_.contains(lname)) {
             if (parsed.if_exists_or_not_exists) {
                 ExecResult er; er.table = make_status_table("status", "exists:" + lname); er.stats.num_compiles = 0; er.stats.rows_returned = 1; return er;
@@ -4264,11 +4295,11 @@ ExecResult Session::execute_single_stmt(const std::string& sql, const ExecOption
             if (!parsed.replace) throw std::runtime_error("Table already exists: " + parsed.target_name);
             close_workers();
             auto old = tables_[lname];
-            std::string old_dir = !old->v4_root_dir.empty() ? old->v4_root_dir : (db_dir_ + "/" + lname);
+            std::string old_dir = !old->v4_root_dir.empty() ? old->v4_root_dir : tdir;
             if (!old->v4_root_dir.empty()) invalidate_v4_cache(old->v4_root_dir);
             if (in_tx_) {
                 tx_stash_dropped_table(lname, old_dir);
-            } else {
+            } else if (safe_dir_inside_db(db_dir_, old_dir)) {
                 remove_dir_quiet(old_dir);
             }
             tables_.erase(lname);
@@ -4276,7 +4307,6 @@ ExecResult Session::execute_single_stmt(const std::string& sql, const ExecOption
         std::vector<V4ColSchema> schema;
         schema.reserve(parsed.table_cols.size());
         for (const auto& cd : parsed.table_cols) schema.push_back(col_def_to_v4(cd));
-        std::string tdir = db_dir_ + "/" + lname;
         tx_record_new_table(lname, tdir);
         tables_[lname] = v4_create_table(tdir, lname, schema);
         ExecResult er;
@@ -4289,6 +4319,7 @@ ExecResult Session::execute_single_stmt(const std::string& sql, const ExecOption
 
     if (parsed.kind == ParsedStmt::Kind::CreateTableAs) {
         std::string lname = to_lower(parsed.target_name);
+        std::string tdir = safe_table_dir_path(db_dir_, lname);
         if (tables_.contains(lname)) {
             if (parsed.if_exists_or_not_exists) {
                 ExecResult er; er.table = make_status_table("status", "exists:" + lname); er.stats.num_compiles = 0; er.stats.rows_returned = 1; return er;
@@ -4296,11 +4327,11 @@ ExecResult Session::execute_single_stmt(const std::string& sql, const ExecOption
             if (!parsed.replace) throw std::runtime_error("Table already exists: " + parsed.target_name);
             close_workers();
             auto old = tables_[lname];
-            std::string old_dir = !old->v4_root_dir.empty() ? old->v4_root_dir : (db_dir_ + "/" + lname);
+            std::string old_dir = !old->v4_root_dir.empty() ? old->v4_root_dir : tdir;
             if (!old->v4_root_dir.empty()) invalidate_v4_cache(old->v4_root_dir);
             if (in_tx_) {
                 tx_stash_dropped_table(lname, old_dir);
-            } else {
+            } else if (safe_dir_inside_db(db_dir_, old_dir)) {
                 remove_dir_quiet(old_dir);
             }
             tables_.erase(lname);
@@ -4309,7 +4340,6 @@ ExecResult Session::execute_single_stmt(const std::string& sql, const ExecOption
         ExecOptions qopts = opts;
         qopts.use_worker = 0;
         auto qr = execute_query_stmt(*parsed.query, qopts, local_tables);
-        std::string tdir = db_dir_ + "/" + lname;
         tx_record_new_table(lname, tdir);
         tables_[lname] = v4_create_table_from_result(tdir, lname, qr.table);
         ExecResult er;
@@ -4569,7 +4599,7 @@ ExecResult Session::execute_single_stmt(const std::string& sql, const ExecOption
         } else if (parsed.alter_stmt.action == AlterTableStmt::Action::RenameTable) {
             std::string new_l = to_lower(parsed.alter_stmt.new_name);
             if (tables_.contains(new_l)) throw std::runtime_error("Target table already exists: " + parsed.alter_stmt.new_name);
-            std::string new_dir = db_dir_ + "/" + new_l;
+            std::string new_dir = safe_table_dir_path(db_dir_, new_l);
             if (::rename(root_dir.c_str(), new_dir.c_str()) != 0) {
                 throw std::runtime_error("Failed to rename table directory");
             }
@@ -4686,7 +4716,7 @@ ExecResult Session::execute_single_stmt(const std::string& sql, const ExecOption
         } else {
             tables_.erase(lname);
             if (old_tm->is_inmem_shm) unlink_table_shm(*old_tm);
-            else if (p.rfind(db_dir_ + "/", 0) == 0) remove_dir_quiet(p);
+            else if (safe_dir_inside_db(db_dir_, p)) remove_dir_quiet(p);
         }
         ExecResult er;
         er.table = make_status_table("status", "dropped_table:" + lname);
@@ -4848,6 +4878,9 @@ ExecResult Session::execute_single_stmt(const std::string& sql, const ExecOption
     }
 
     if (parsed.kind == ParsedStmt::Kind::CopyTo) {
+        if (!allow_local_io_) {
+            throw std::runtime_error("insufficient_privilege: COPY TO local filesystem is disabled on this network server (start with --allow-local-io to enable)");
+        }
         auto local_tables = tables_;
         ExecOptions qopts = opts;
         qopts.use_worker = 0;
@@ -5011,6 +5044,22 @@ std::string Session::generate_cpp_for_sql(
     ExecOptions opts;
     opts.params = params;
     auto local_tables = tables_;
+    // Ensure v4 mutable tables (WAL/multi-segment) are compacted into a single directly mappable segment
+    // so standalone compiled binaries (bake_table_paths=true) and --emit-cpp reference real segment files.
+    for (auto& kv : local_tables) {
+        if (kv.second && kv.second->format_version >= 4 && !kv.second->v4_root_dir.empty()) {
+            auto refreshed = open_v4_table_meta(kv.second->v4_root_dir, kv.second->name);
+            if (refreshed->needs_v4_materialize() && refreshed->num_rows > 0) {
+                invalidate_v4_cache(refreshed->v4_root_dir);
+                refreshed = v4_checkpoint(refreshed->v4_root_dir);
+                if (refreshed->needs_v4_materialize()) {
+                    refreshed = v4_vacuum(refreshed->v4_root_dir);
+                }
+            }
+            kv.second = refreshed;
+            tables_[kv.first] = refreshed;
+        }
+    }
     MultiStagePlan msp;
     std::vector<std::string> mtd;
     bool fused = false;
@@ -5026,7 +5075,7 @@ std::string Session::generate_cpp_for_sql(
         for (const auto& st : msp.stages) if (!st.plan.udfs_used.empty()) any_udfs = true;
         return generate_multistage_cpp(msp, bake_table_paths, bake_table_paths, codegen_options_for(backend_, any_udfs));
     }
-    SQLPlanner planner(tables_, udfs_);
+    SQLPlanner planner(local_tables, udfs_);
     QueryPlan plan = planner.plan_select(*parsed.query->branches[0], params);
     return generate_query_cpp(plan, bake_table_paths, bake_table_paths, codegen_options_for(backend_, !plan.udfs_used.empty()));
 }

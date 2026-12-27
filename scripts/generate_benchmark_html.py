@@ -1,4 +1,4 @@
-"""Generate the self-contained interactive WarpDB v1.3.0 HTML benchmark dashboard
+"""Generate the self-contained interactive WarpDB v1.4.1 HTML benchmark dashboard
 directly from locked cross-platform results JSON files across 3 architectures
 (ARM64 Linux, Apple Silicon macOS, and x86_64 Linux AVX2).
 """
@@ -33,6 +33,8 @@ def build_payload() -> dict:
     m6_mac = _load("m6_usability_macos.json")
     m2_lin = _load("m2_shootout_linux_a64.json")
     m2_mac = _load("m2_shootout_macos.json")
+    daily_lin = _load("v1_4_daily_driver_linux_a64.json")
+    daily_mac = _load("v1_4_daily_driver_macos.json")
 
     v1_lin = _load("v1_tpch_linux_a64.json")
     v1_fixd_lin = _load("v1_1_fixd_tpch_linux_a64.json")
@@ -271,7 +273,7 @@ def build_payload() -> dict:
     }
 
     return {
-        "version": "1.3.0",
+        "version": "1.4.1",
         "duckdb_version": tpch_lin["duckdb_version"],
         "polars_version": tpch_lin["polars_version"],
         "tpch": {
@@ -287,6 +289,10 @@ def build_payload() -> dict:
             "linux": extract_neon(neon_lin),
             "macos": extract_neon(neon_mac),
         },
+        "daily": {
+            "linux": daily_lin,
+            "macos": daily_mac,
+        },
         "progression": progression,
         "ecosystem": ecosystem,
     }
@@ -297,7 +303,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>WarpDB v1.3.0 Benchmarks</title>
+<title>WarpDB v1.4.1 Benchmarks</title>
 <style>
   :root {
     --bg-outer: #0b0d11;
@@ -696,7 +702,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <header>
     <div class="brand">
       <h1>warpdb</h1>
-      <div class="sub">Native C++23 Compiled Analytical SQL Engine &middot; v1.3.0 Benchmarks (3 Architectures)</div>
+      <div class="sub">Native C++23 Compiled Analytical SQL Engine &middot; v1.4.1 Benchmarks (3 Architectures)</div>
     </div>
     <div class="bauhaus" aria-hidden="true">
       <div class="bh-circle"></div>
@@ -706,13 +712,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </header>
 
   <div class="badges">
-    <span class="badge"><strong>MITNC-1.0</strong> WarpDB &middot; <strong>MIT</strong> warpcc</span>
+    <span class="badge"><strong>MITNC-1.0</strong> WarpDB (source-available) &middot; <strong>MIT</strong> <a href="https://github.com/CharlesScottBradley/warpcc" style="color:inherit;">warpcc</a></span>
     <span class="badge"><strong>3 Archs</strong> ARM64 Linux / Apple Silicon / x86_64 AVX2</span>
-    <span class="badge"><strong>682</strong> macOS / <strong>681</strong> Linux pytest</span>
+    <span class="badge"><strong>707</strong> macOS / <strong>706</strong> Linux pytest</span>
     <span class="badge"><strong>2,100/2,100</strong> diff fuzz</span>
     <span class="badge"><strong>44/44</strong> TPC-H --diff-opt</span>
-    <span class="badge"><strong>25/25</strong> [[warpdb::udf]] blocked</span>
-    <span class="badge"><strong>8/8</strong> ASan/UBSan/LSan (0 findings)</span>
+    <span class="badge"><strong>31/31</strong> [[warpdb::udf]] blocked</span>
+    <span class="badge"><strong>9/9</strong> ASan/UBSan/LSan (0 findings)</span>
     <span class="badge"><strong>$0.00</strong> cloud spend</span>
   </div>
 
@@ -731,7 +737,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="card-head">
       <div class="card-title-group">
         <h2>Executive Benchmark Summary</h2>
-        <p>Longer bar equals higher throughput / faster execution. All figures sourced directly from locked v1.3.0, v1.2.0, Fix D, and v1.0.0 JSON artifacts across ARM64 Linux, Apple Silicon macOS, and x86_64 Linux AVX2.</p>
+        <p>Longer bar equals higher throughput / faster execution. All figures sourced directly from locked v1.4.0, v1.3.0, v1.2.0, Fix D, and v1.0.0 JSON artifacts across ARM64 Linux, Apple Silicon macOS, and x86_64 Linux AVX2.</p>
       </div>
     </div>
     <div class="overview-cols" id="overview-cols"></div>
@@ -787,8 +793,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <table id="plug-table"></table>
     </div>
     <div class="callout-note">
-      <strong>Compile-Time Capability Gate (udf_policy=checked):</strong> Every user C++23 UDF and UDAF is tagged <code>[[warpdb::udf]]</code> and audited across its transitive call graph before code generation. <strong>25 / 25</strong> adversarial attack vectors (syscalls, inline assembly, raw pointer casts, file/socket/process calls, unallowlisted externs) are rejected at compile time in <code>warpcc</code> and <strong>18 / 18</strong> SQL UDF/UDAF attacks are blocked in WarpDB, while scalar math and safe German-string helpers (<code>gs_bytes</code>, <code>gs_upper</code>, <code>gs_lower</code>, <code>gs_make_owned</code>) execute at native speed.
+      <strong>Compile-Time Capability Gate (udf_policy=checked):</strong> Every user C++23 UDF and UDAF is pre-validated by a lexer-aware sandbox check (blocking brace breakouts, preprocessor <code>#include</code>, namespace static initializers, and <code>State</code> constructors/destructors) and audited across its transitive AST call graph in <code>warpcc</code> before code generation. <strong>31 / 31</strong> adversarial attack vectors are rejected at compile time in <code>warpcc</code> alongside full WarpDB SQL/UDAF security tests, while scalar math and safe German-string helpers execute at native speed.
     </div>
+  </section>
+
+  <!-- v1.4 Tiered Small-Table Cold Exploratory Shootout -->
+  <section class="card">
+    <div class="card-head">
+      <div class="card-title-group">
+        <h2>Tiered Small-Table Cold Shootout (&le; 8,192 Rows, 0 Compiles)</h2>
+        <p>Queries up to <code>SET jit_threshold = 8192</code> rows run directly in-process via the flat evaluator (<code>eval</code>) instead of spawning the compiler, beating DuckDB 2.0.1 cold across small exploratory workloads (<code>results/v1_4_daily_driver_*.json</code>).</p>
+      </div>
+      <div class="controls">
+        <div class="seg" id="daily-plat-seg">
+          <button class="active" data-val="linux">ARM64 Linux 20c</button>
+          <button data-val="macos">Apple Silicon macOS 18c</button>
+        </div>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table id="daily-table"></table>
+    </div>
+    <div class="callout-note" id="daily-note"></div>
   </section>
 
   <!-- Progression + NEON Shootout -->
@@ -847,8 +873,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <section class="card">
     <div class="card-head">
       <div class="card-title-group">
-        <h2>v1.3.0 Platform Capabilities: Nested Types, Lakehouse, ADBC/Flight, &amp; Multi-Language Bindings</h2>
-        <p>Zero-dependency C++23 additions verified with 0% flat-query performance regression and 0 sanitizer findings across ASan, UBSan, and LSan.</p>
+        <h2>v1.4.1 Platform Capabilities &amp; Security Hardening</h2>
+        <p>Zero-dependency C++23 core with two-tier execution, nested types, lakehouse readers, ADBC/Flight, Rust/Node bindings, and pre-release red-team hardening verified with 0 sanitizer findings across ASan, UBSan, and LSan.</p>
       </div>
     </div>
     <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; font-size: 13.2px; color: var(--text-secondary);">
@@ -897,7 +923,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   <footer>
     <div><strong>Longer bar = faster / better (relative throughput).</strong> Zero external CDN or JS dependencies. Generated from locked JSON artifacts in <code>results/</code>.</div>
-    <div>WarpDB v1.3.0 (MITNC-1.0) &middot; warpcc (MIT, independent fork of FTLC 0.4.24) &middot; Copyright 2026 Charles Scott Bradley</div>
+    <div>WarpDB v1.4.1 (MITNC-1.0, source-available) &middot; <a href="https://github.com/CharlesScottBradley/warpcc" style="color:inherit;">warpcc</a> (MIT fork of FTLC 0.4.28) &middot; Milestone audits in <code>docs/milestones/</code> &middot; Copyright 2026 Charles Scott Bradley</div>
   </footer>
 </div>
 
@@ -1404,8 +1430,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     [
       "Inline C++23 UDAF wavg(x, w)",
       "20M rows, 64 groups",
-      `${fmt(eco.udaf.macos.warpdb_exec_ms)} ms (${fmt(eco.udaf.macos.warpdb_rows_per_sec / 1e9)}B/s)`,
-      `${fmt(eco.udaf.linux.warpdb_exec_ms)} ms (${fmt(eco.udaf.linux.warpdb_rows_per_sec / 1e9)}B/s)`,
+      `${fmt(eco.udaf.macos.warpdb_exec_ms)} ms warm (${fmt(eco.udaf.macos.warpdb_compile_ms, 1)} ms compile, ${fmt(eco.udaf.macos.warpdb_rows_per_sec / 1e9)}B/s)`,
+      `${fmt(eco.udaf.linux.warpdb_exec_ms)} ms warm (${fmt(eco.udaf.linux.warpdb_compile_ms, 1)} ms compile, ${fmt(eco.udaf.linux.warpdb_rows_per_sec / 1e9)}B/s)`,
       `${fmt(eco.udaf.macos.speedup_vs_duckdb_python_udf_x, 0)}x / ${fmt(eco.udaf.linux.speedup_vs_duckdb_python_udf_x, 0)}x vs DuckDB Python UDF`,
     ],
     [
@@ -1458,15 +1484,39 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <td>${r[0]}</td><td>${r[1]}</td><td class="hl-teal">${r[2]}</td><td class="hl-gold">${r[3]}</td><td>${r[4]}</td>
   </tr>`).join("")}</tbody>`;
 
+  // 8. v1.4 Tiered Small-Table Cold Shootout
+  state.dailyPlat = "linux";
+  function renderDaily() {
+    const d = DATA.daily[state.dailyPlat];
+    const head = `<thead><tr>
+      <th>ID</th><th>Query</th><th>Rows</th><th>WarpDB eval (cold)</th><th>DuckDB 2.0.1 (cold)</th><th>Forced Compile (cold)</th><th>vs DuckDB</th>
+    </tr></thead>`;
+    const body = `<tbody>${d.queries.map(q => `<tr>
+      <td>${q.id}</td>
+      <td>${q.label}</td>
+      <td>${fmtInt(q.rows_in)}</td>
+      <td class="hl-gold">${fmt(q.eval_cold_ms, 3)} ms</td>
+      <td>${fmt(q.duckdb_cold_ms, 3)} ms</td>
+      <td>${fmt(q.compiled_cold_ms, 1)} ms</td>
+      <td><span class="pill ${q.speedup_eval_vs_duckdb >= 1.0 ? "teal" : "muted"}">${fmt(q.speedup_eval_vs_duckdb)}x</span></td>
+    </tr>`).join("")}</tbody>`;
+    document.getElementById("daily-table").innerHTML = head + body;
+    const sm = d.summary;
+    document.getElementById("daily-note").innerHTML =
+      `<strong>10-Query Cold Total (${state.dailyPlat === "linux" ? "ARM64 Linux 20c" : "Apple Silicon macOS 18c"}):</strong> <code>eval</code> finishes in <strong>${fmt(sm.eval_total_cold_ms, 3)} ms</strong> (0 compiles) vs. <code>DuckDB 2.0.1</code> <strong>${fmt(sm.duckdb_total_cold_ms, 3)} ms</strong> (<strong>${fmt(sm.total_speedup_eval_vs_duckdb)}x faster</strong>) and forced compilation <strong>${fmt(sm.compiled_total_cold_ms, 1)} ms</strong> (<strong>${fmt(sm.total_speedup_eval_vs_compiled, 1)}x faster</strong>).`;
+  }
+
   bindSeg("tpch-plat-seg", "tpchPlat", renderTpch);
   bindSeg("tpch-scale-seg", "tpchScale", renderTpch);
   bindSeg("tpch-metric-seg", "tpchMetric", renderTpch);
   bindSeg("plug-plat-seg", "plugPlat", renderPlugins);
+  bindSeg("daily-plat-seg", "dailyPlat", renderDaily);
   bindSeg("prog-plat-seg", "progPlat", renderProg);
   bindSeg("neon-plat-seg", "neonPlat", renderNeon);
 
   renderTpch();
   renderPlugins();
+  renderDaily();
   renderProg();
   renderNeon();
 })();

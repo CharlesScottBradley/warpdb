@@ -379,7 +379,7 @@ def test_http_remote_csv_and_ndjson(tmp_path: Path) -> None:
 def test_s3_sigv4_create_secret_redaction_and_pruning(tmp_path: Path) -> None:
     pq_path = tmp_path / "s3_events.parquet"
     _, raw = _make_partitioned_parquet(pq_path, n_groups=32, rows_per_rg=8192)
-    ak = "AKIAIOSFODNN7EXAMPLE"
+    ak = "TESTACCESSKEY0000001"
     sk = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
     reg = "us-west-2"
     srv = _RangeServer({"/analytics/events.parquet": raw}, require_sigv4=(ak, sk, reg))

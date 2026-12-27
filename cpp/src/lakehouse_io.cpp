@@ -56,39 +56,82 @@ std::string url_decode(std::string_view s) {
     return out;
 }
 
+std::string validate_contained_local_path(const std::string& root, const std::string& resolved) {
+    if (is_remote_url(resolved)) {
+        throw std::runtime_error("Lakehouse manifest entry '" + resolved + "' cannot redirect a local table to a remote URL");
+    }
+    std::string local_root = strip_file_scheme(root);
+    std::string local_res = strip_file_scheme(resolved);
+    if (local_res.contains('\0')) {
+        throw std::runtime_error("Lakehouse manifest path contains NUL byte");
+    }
+    std::error_code ec1, ec2;
+    std::filesystem::path croot = std::filesystem::weakly_canonical(std::filesystem::path(local_root), ec1);
+    std::filesystem::path cres = std::filesystem::weakly_canonical(std::filesystem::path(local_res), ec2);
+    if (ec1 || ec2) {
+        throw std::runtime_error("Invalid lakehouse path: " + local_res);
+    }
+    std::string rs = croot.string();
+    std::string ts = cres.string();
+    while (rs.size() > 1 && rs.back() == '/') rs.pop_back();
+    if (ts != rs && ts.rfind(rs + "/", 0) != 0) {
+        throw std::runtime_error("Lakehouse path traversal blocked: '" + resolved + "' escapes table root");
+    }
+    return local_res;
+}
+
 std::string join_uri(const std::string& root, const std::string& rel) {
     if (rel.empty()) return root;
-    if (is_remote_url(rel) || rel[0] == '/') return rel;
-    if (rel.rfind("file://", 0) == 0) return strip_file_scheme(rel);
-    std::string r = trim_slash(root);
-    if (!rel.empty() && rel[0] == '/') return r + rel;
-    return r + "/" + rel;
+    if (rel.contains('\0')) {
+        throw std::runtime_error("Lakehouse manifest path contains NUL byte");
+    }
+    if (is_remote_url(root)) {
+        if (is_remote_url(rel)) return rel;
+        if (rel.rfind("file://", 0) == 0 || rel[0] == '/') {
+            throw std::runtime_error("Remote lakehouse manifest cannot reference local path: " + rel);
+        }
+        // Reject '..' segments in remote relative paths
+        size_t pos = 0;
+        while (pos < rel.size()) {
+            size_t sl = rel.find('/', pos);
+            std::string_view seg = (sl == std::string::npos) ? std::string_view(rel).substr(pos) : std::string_view(rel).substr(pos, sl - pos);
+            if (seg == "..") {
+                throw std::runtime_error("Remote lakehouse path traversal blocked: " + rel);
+            }
+            if (sl == std::string::npos) break;
+            pos = sl + 1;
+        }
+        return trim_slash(root) + "/" + rel;
+    }
+    std::string cand;
+    if (rel.rfind("file://", 0) == 0) cand = strip_file_scheme(rel);
+    else if (is_remote_url(rel) || rel[0] == '/') cand = rel;
+    else cand = trim_slash(strip_file_scheme(root)) + "/" + rel;
+    return validate_contained_local_path(root, cand);
 }
 
 std::string resolve_iceberg_uri(const std::string& root, const std::string& p) {
     if (p.empty()) return root;
-    if (is_remote_url(p)) return p;
-    if (p.rfind("file://", 0) == 0) {
-        std::string local_p = strip_file_scheme(p);
-        if (is_remote_url(root)) {
-            // Re-anchor relative metadata/ or data/ path onto remote root if table was mirrored
+    if (p.contains('\0')) {
+        throw std::runtime_error("Iceberg manifest path contains NUL byte");
+    }
+    if (is_remote_url(root)) {
+        if (is_remote_url(p)) return p;
+        if (p.rfind("file://", 0) == 0 || p[0] == '/') {
+            std::string local_p = strip_file_scheme(p);
             size_t pos_m = local_p.find("/metadata/");
-            if (pos_m != std::string::npos) return trim_slash(root) + local_p.substr(pos_m);
+            if (pos_m != std::string::npos) return join_uri(root, local_p.substr(pos_m + 1));
             size_t pos_d = local_p.find("/data/");
-            if (pos_d != std::string::npos) return trim_slash(root) + local_p.substr(pos_d);
+            if (pos_d != std::string::npos) return join_uri(root, local_p.substr(pos_d + 1));
+            throw std::runtime_error("Remote Iceberg manifest cannot reference local path: " + p);
         }
-        return local_p;
+        return join_uri(root, p);
     }
-    if (!p.empty() && p[0] == '/') {
-        if (is_remote_url(root)) {
-            size_t pos_m = p.find("/metadata/");
-            if (pos_m != std::string::npos) return trim_slash(root) + p.substr(pos_m);
-            size_t pos_d = p.find("/data/");
-            if (pos_d != std::string::npos) return trim_slash(root) + p.substr(pos_d);
-        }
-        return p;
-    }
-    return join_uri(root, p);
+    std::string cand;
+    if (p.rfind("file://", 0) == 0) cand = strip_file_scheme(p);
+    else if (is_remote_url(p) || p[0] == '/') cand = p;
+    else cand = trim_slash(strip_file_scheme(root)) + "/" + p;
+    return validate_contained_local_path(root, cand);
 }
 
 bool fetch_bytes_optional(

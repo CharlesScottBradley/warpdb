@@ -288,7 +288,6 @@ std::string arrow_row_to_params_json(const ArrowSchema& schema, const ArrowArray
 // -------------------------------------------------------------------------
 // Core ADBC Objects: Database, Connection, Statement
 // -------------------------------------------------------------------------
-std::atomic<uint64_t> g_adbc_tmp_seq{1};
 
 struct WarpAdbcDatabase {
     std::string db_dir;
@@ -381,8 +380,13 @@ AdbcStatusCode warp_db_init(struct AdbcDatabase* database, struct AdbcError* err
     }
     auto* db = static_cast<WarpAdbcDatabase*>(database->private_data);
     if (db->db_dir.empty()) {
-        uint64_t seq = g_adbc_tmp_seq.fetch_add(1, std::memory_order_relaxed);
-        db->db_dir = "/tmp/warpdb_adbc_" + std::to_string(static_cast<unsigned long long>(::getpid())) + "_" + std::to_string(seq);
+        char tmpl[] = "/tmp/warpdb_adbc_XXXXXX";
+        char* d = ::mkdtemp(tmpl);
+        if (!d) {
+            set_adbc_error(error, "Failed to create private temporary directory for ADBC database");
+            return ADBC_STATUS_INTERNAL;
+        }
+        db->db_dir = d;
         db->owns_tmp_dir = true;
     }
     std::error_code ec;
@@ -619,9 +623,9 @@ AdbcStatusCode warp_conn_get_info(
     // Return vendor metadata cleanly as Arrow table
     std::vector<std::pair<uint32_t, std::string>> all_info = {
         {ADBC_INFO_VENDOR_NAME, "WarpDB"},
-        {ADBC_INFO_VENDOR_VERSION, "1.4.0"},
+        {ADBC_INFO_VENDOR_VERSION, "1.4.1"},
         {ADBC_INFO_DRIVER_NAME, "WarpDB ADBC Driver"},
-        {ADBC_INFO_DRIVER_VERSION, "1.4.0"},
+        {ADBC_INFO_DRIVER_VERSION, "1.4.1"},
         {ADBC_INFO_DRIVER_ARROW_VERSION, "1.1.0"},
     };
     std::ostringstream sql;

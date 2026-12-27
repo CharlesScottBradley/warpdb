@@ -62,7 +62,7 @@ def build_and_verify(out_dir: Path, *, verify: bool, rebuild: bool, keep_wheel: 
             host_sp = Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
             venv_sp = vdir / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
             subprocess.run(
-                [str(vpy), "-m", "pip", "install", "--no-deps", "--force-reinstall", str(whl)],
+                [str(vpy), "-m", "pip", "install", "--no-deps", "--force-reinstall", str(whl.resolve())],
                 cwd=td,
                 check=True,
             )
@@ -125,7 +125,7 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.out_dir:
-        out_dir = Path(args.out_dir)
+        out_dir = Path(args.out_dir).resolve()
         keep = True if not args.verify else args.keep
     else:
         out_dir = Path(tempfile.mkdtemp(prefix="warpdb_wheel_out_"))
