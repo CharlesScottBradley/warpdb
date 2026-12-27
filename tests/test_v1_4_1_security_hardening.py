@@ -536,3 +536,153 @@ def test_cli_emit_cpp_flag(tmp_path: Path):
     )
     assert p2.returncode == 0, p2.stderr
     assert "int main(" in p2.stdout
+
+
+# -------------------------------------------------------------------------
+# 9. Real-World Dogfood Regressions (v1.4.1):
+#    (a) JSON UTF-16 surrogate pairs (\ud83d\udd25 -> 🔥, lone surrogates -> U+FFFD)
+#    (b) GROUP BY on unique probe-table key (fd_tracked_slots slot-0 in JIT + eval)
+#    (c) SUBSTR/CAST/STRING_AGG on DATE32/TIMESTAMP/TIMESTAMPTZ/TIME (eval == JIT == standalone)
+# -------------------------------------------------------------------------
+def test_json_utf16_surrogate_pairs_jsonl_dict_and_extract(tmp_path: Path):
+    import pyarrow as pa
+
+    # Raw JSONL with escaped UTF-16 surrogate pairs (fire, blue heart) plus lone high/low surrogates
+    jsonl = tmp_path / "tweets.jsonl"
+    jsonl.write_text(
+        '{"id": 1, "text": "hot \\ud83d\\udd25 launch \\ud83d\\udc99"}\n'
+        '{"id": 2, "text": "rocket \\ud83d\\ude80 ok"}\n'
+        '{"id": 3, "text": "lone_hi \\ud83d lone_lo \\udd25 end"}\n',
+        encoding="utf-8",
+    )
+
+    with warpdb.connect(db_dir=str(tmp_path / "jdb")) as con:
+        rows = con.sql(f"SELECT id, text FROM read_json('{jsonl}') ORDER BY id").fetchall()
+        assert rows[0] == (1, "hot \U0001f525 launch \U0001f499")
+        assert rows[1] == (2, "rocket \U0001f680 ok")
+        assert rows[2] == (3, "lone_hi \ufffd lone_lo \ufffd end")
+
+        # SUMMARIZE must succeed cleanly with valid UTF-8
+        summ = con.sql(f"SUMMARIZE SELECT id, text FROM read_json('{jsonl}')").fetchall()
+        assert len(summ) == 2
+
+        # Registering with default string_mode="auto" writes DICT_STRING via json.dumps(ensure_ascii=True)
+        # and reads back via C++ json_mini.hpp
+        tbl = pa.table({"id": [1, 2], "text": ["fire \U0001f525", "heart \U0001f499"]})
+        con.register("t_dict", tbl)
+        for thr in (8192, 0):
+            con.sql(f"SET jit_threshold = {thr}")
+            drows = con.sql("SELECT id, text FROM t_dict ORDER BY id").fetchall()
+            assert drows == [(1, "fire \U0001f525"), (2, "heart \U0001f499")]
+
+        # Compiled json_extract_string / ->> with escaped surrogate pairs
+        con.sql("SET jit_threshold = 0")
+        con.sql("CREATE TABLE raw_j (id INT, doc VARCHAR)")
+        con.sql("""INSERT INTO raw_j VALUES (1, '{"msg":"hi \\ud83d\\udd25"}')""")
+        jrows = con.sql("SELECT id, json_extract_string(doc, '$.msg') FROM raw_j").fetchall()
+        assert jrows == [(1, "hi \U0001f525")]
+
+
+def test_group_by_unique_probe_key_fd_tracked_slot0(tmp_path: Path):
+    import duckdb
+    import pyarrow as pa
+
+    # Both sorted-unique (exercises sorted-stream GROUP BY) and unsorted-unique (exercises hash/radix GROUP BY)
+    tbl_sorted = pa.table(
+        {
+            "id": pa.array([101, 102, 103, 104, 105], type=pa.int64()),
+            "likes": pa.array([1, 25, 420, 7, 999], type=pa.int64()),
+            "bookmarks": pa.array([0, 3, 88, 1, 150], type=pa.int64()),
+            "views": pa.array([351, 1200, 54000, 810, 91000], type=pa.int64()),
+            "author": pa.array(["a", "b", "c", "d", "e"], type=pa.string()),
+        }
+    )
+    tbl_unsorted = pa.table(
+        {
+            "id": pa.array([305, 101, 404, 202, 505], type=pa.int64()),
+            "likes": pa.array([1, 25, 420, 7, 999], type=pa.int64()),
+            "bookmarks": pa.array([0, 3, 88, 1, 150], type=pa.int64()),
+            "views": pa.array([351, 1200, 54000, 810, 91000], type=pa.int64()),
+            "author": pa.array(["a", "b", "c", "d", "e"], type=pa.string()),
+        }
+    )
+    replies = pa.table(
+        {
+            "tweet_id": pa.array([101, 102, 102, 103, 103, 103, 105, 305, 404, 404, 505], type=pa.int64()),
+            "score": pa.array([10, 20, 30, 5, 15, 25, 100, 4, 8, 12, 50], type=pa.int64()),
+        }
+    )
+
+    dk = duckdb.connect()
+    dk.register("t_sorted", tbl_sorted)
+    dk.register("t_unsorted", tbl_unsorted)
+    dk.register("replies", replies)
+
+    queries = [
+        "SELECT id, likes, bookmarks, views, author, COUNT(*) AS n FROM t_sorted GROUP BY id, likes, bookmarks, views, author HAVING views > 500 ORDER BY id",
+        "SELECT id, likes, bookmarks, views, author, COUNT(*) AS n FROM t_unsorted GROUP BY id, likes, bookmarks, views, author HAVING likes >= 7 ORDER BY id",
+        "SELECT t.id, t.likes, t.views, COALESCE(SUM(r.score), 0) AS rsum FROM t_sorted t LEFT JOIN replies r ON t.id = r.tweet_id GROUP BY t.id, t.likes, t.views ORDER BY t.id",
+        "SELECT t.id, t.likes, t.views, SUM(r.score) AS rsum FROM t_unsorted t INNER JOIN replies r ON t.id = r.tweet_id GROUP BY t.id, t.likes, t.views ORDER BY t.id",
+    ]
+
+    with warpdb.connect(db_dir=str(tmp_path / "fddb")) as con:
+        con.register("t_sorted", tbl_sorted)
+        con.register("t_unsorted", tbl_unsorted)
+        con.register("replies", replies)
+        for q in queries:
+            expected = dk.execute(q).fetchall()
+            for thr in (8192, 0):
+                con.sql(f"SET jit_threshold = {thr}")
+                got = con.sql(q).fetchall()
+                assert got == expected, f"Mismatch at jit_threshold={thr} for {q}: {got} != {expected}"
+
+
+def test_substr_and_cast_on_temporal_types_eval_jit_and_standalone(tmp_path: Path):
+    csv_path = tmp_path / "events.csv"
+    csv_path.write_text(
+        "id,created_at,ev_date,ev_time\n"
+        "1,2026-12-08 09:15:30,2026-12-08,09:15:30\n"
+        "2,2026-12-08 18:45:00,2026-12-08,18:45:00\n"
+        "3,2026-12-09 01:02:03,2026-12-09,01:02:03\n"
+        "4,2026-12-10 23:59:59.5,2026-12-10,23:59:59.5\n",
+        encoding="utf-8",
+    )
+    db_dir = tmp_path / "ts_db"
+    imp = subprocess.run(
+        [str(CLI_BIN), "import", str(csv_path), "--as", "events", "--db", str(db_dir)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert imp.returncode == 0, imp.stderr
+
+    q_day = "SELECT SUBSTR(created_at, 1, 10) AS day, COUNT(*) AS n FROM events GROUP BY SUBSTR(created_at, 1, 10) ORDER BY day"
+    q_cast = "SELECT id, CAST(created_at AS VARCHAR), SUBSTR(ev_date, 1, 7), CAST(ev_time AS VARCHAR) FROM events ORDER BY id"
+
+    with warpdb.connect(db_dir=str(db_dir)) as con:
+        results_day = {}
+        results_cast = {}
+        for thr in (8192, 0):
+            con.sql(f"SET jit_threshold = {thr}")
+            results_day[thr] = con.sql(q_day).fetchall()
+            results_cast[thr] = con.sql(q_cast).fetchall()
+
+        assert results_day[8192] == [("2026-12-08", 2), ("2026-12-09", 1), ("2026-12-10", 1)]
+        assert results_day[0] == results_day[8192]
+        assert results_cast[0] == results_cast[8192]
+        assert results_cast[0][0] == (1, "2026-12-08 09:15:30", "2026-12", "09:15:30")
+        assert results_cast[0][3] == (4, "2026-12-10 23:59:59.5", "2026-12", "23:59:59.5")
+
+    # Also verify standalone `warpdb compile` produces the exact same 3 daily rows (not scientific-notation micros)
+    out_bin = tmp_path / "events_day_bin"
+    cp = subprocess.run(
+        [str(CLI_BIN), "compile", "--db", str(db_dir), "-o", str(out_bin), q_day],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert cp.returncode == 0, cp.stderr
+    rp = subprocess.run([str(out_bin), "--format", "csv", "--quiet"], capture_output=True, text=True, timeout=15)
+    assert rp.returncode == 0, rp.stderr
+    lines = [ln.strip() for ln in rp.stdout.strip().splitlines()]
+    assert lines == ["day,n", "2026-12-08,2", "2026-12-09,1", "2026-12-10,1"], lines

@@ -733,6 +733,36 @@ int main() {
             "sec_udf_preprocessor",
             expect_zero=False,
         )
+        # 10h: UTF-16 JSON surrogate pairs + unique-key GROUP BY (fd_tracked_slots slot-0) + SUBSTR(TIMESTAMP)
+        sur_jsonl = tmp / "surrogates_san.jsonl"
+        sur_jsonl.write_text(
+            '{"id":1,"msg":"ok \\ud83d\\udd25 \\ud83d\\udc99"}\n'
+            '{"id":2,"msg":"lone \\ud83d end"}\n',
+            encoding="utf-8",
+        )
+        _, out_sur, _ = _run_cli(
+            bin_path,
+            ["--db", str(sec_db), "--format", "csv", "-c", f"SELECT id, msg FROM read_json('{sur_jsonl}') ORDER BY id;"],
+            env,
+            "sec_json_surrogate_pairs",
+        )
+        assert "\U0001f525" in out_sur and "\U0001f499" in out_sur and "\ufffd" in out_sur, f"Unexpected surrogate output: {out_sur!r}"
+        sql_fd_setup = (
+            "CREATE TABLE ev_san (id BIGINT, likes BIGINT, ts TIMESTAMP);"
+            "INSERT INTO ev_san VALUES (1, 10, TIMESTAMP '2026-12-08 09:00:00'), (2, 200, TIMESTAMP '2026-12-09 10:00:00');"
+            "CHECKPOINT;"
+            "SET jit_threshold = 0;"
+            "SELECT id, likes, COUNT(*) FROM ev_san GROUP BY id, likes ORDER BY id;"
+        )
+        _, out_fd, _ = _run_cli(bin_path, ["--db", str(sec_db), "--format", "csv", "-c", sql_fd_setup], env, "sec_fd_slot0")
+        assert "2,200,1" in out_fd, f"Unexpected fd output: {out_fd!r}"
+        _, out_ts, _ = _run_cli(
+            bin_path,
+            ["--db", str(sec_db), "--format", "csv", "-c", "SET jit_threshold = 0; SELECT SUBSTR(ts, 1, 10), COUNT(*) FROM ev_san GROUP BY SUBSTR(ts, 1, 10) ORDER BY 1;"],
+            env,
+            "sec_substr_ts",
+        )
+        assert "2026-12-08,1" in out_ts and "2026-12-09,1" in out_ts, f"Unexpected ts output: {out_ts!r}"
         checks_passed.append("v1_4_1_security_hardening")
 
     return {

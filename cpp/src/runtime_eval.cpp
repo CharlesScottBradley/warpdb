@@ -1359,6 +1359,7 @@ std::optional<ExecResult> Session::try_execute_tiny_eval(
             struct GroupEntry {
                 std::vector<EvalVal> keys;
                 std::vector<EvalAggState> aggs;
+                int64_t rep_row = 0;
             };
             std::unordered_map<std::string, size_t> gmap;
             std::vector<GroupEntry> groups;
@@ -1386,7 +1387,7 @@ std::optional<ExecResult> Session::try_execute_tiny_eval(
                 if (it == gmap.end()) {
                     gi = groups.size();
                     gmap.emplace(std::move(gkey), gi);
-                    groups.push_back({std::move(gvals), std::vector<EvalAggState>(plan.aggregates.size())});
+                    groups.push_back({std::move(gvals), std::vector<EvalAggState>(plan.aggregates.size()), r});
                 } else {
                     gi = it->second;
                 }
@@ -1397,13 +1398,13 @@ std::optional<ExecResult> Session::try_execute_tiny_eval(
                 ctx.cur_gkeys = &ge.keys;
                 ctx.cur_aggs = &ge.aggs;
                 if (plan.having) {
-                    EvalVal hv = ctx.eval_expr(plan.having, 0);
+                    EvalVal hv = ctx.eval_expr(plan.having, ge.rep_row);
                     if (hv.is_null || hv.i64 == 0) continue;
                 }
                 std::vector<EvalVal> row_v;
                 row_v.reserve(n_all_cols);
                 for (const auto& oc : plan.outputs) {
-                    EvalVal ov = ctx.eval_expr(oc.expr, 0);
+                    EvalVal ov = ctx.eval_expr(oc.expr, ge.rep_row);
                     row_v.push_back(coerce_eval_val(ov, oc.expr->dtype, oc.decimal_precision, oc.decimal_scale, &oc.expr->dict_values));
                 }
                 out_rows.push_back(std::move(row_v));

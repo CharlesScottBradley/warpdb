@@ -924,6 +924,56 @@ static inline __int128 warp_try_parse_dec128(const GSView& g, int32_t scale, boo
     }
     if (uses_gs_ && uses_date_) {
         out_ << R"(
+static inline GSView gs_from_date32(int32_t days) {
+    int32_t y = 0; uint32_t m = 0, d = 0;
+    warp_civil_from_days(days, y, m, d);
+    char buf[32];
+    int n = std::snprintf(buf, sizeof(buf), "%04d-%02u-%02u", y, m, d);
+    return gs_make_owned(buf, n > 0 ? static_cast<uint32_t>(n) : 0U);
+}
+static inline GSView gs_from_time(int64_t us) {
+    if (us < 0) us = 0;
+    int64_t tot_s = us / 1000000LL;
+    int64_t frac = us % 1000000LL;
+    int64_t hh = tot_s / 3600LL;
+    int64_t mm = (tot_s % 3600LL) / 60LL;
+    int64_t ss = tot_s % 60LL;
+    char buf[48];
+    int n = 0;
+    if (frac == 0) {
+        n = std::snprintf(buf, sizeof(buf), "%02lld:%02lld:%02lld", static_cast<long long>(hh), static_cast<long long>(mm), static_cast<long long>(ss));
+    } else {
+        n = std::snprintf(buf, sizeof(buf), "%02lld:%02lld:%02lld.%06lld", static_cast<long long>(hh), static_cast<long long>(mm), static_cast<long long>(ss), static_cast<long long>(frac));
+        while (n > 9 && buf[n - 1] == '0') --n;
+    }
+    return gs_make_owned(buf, n > 0 ? static_cast<uint32_t>(n) : 0U);
+}
+static inline GSView gs_from_timestamp(int64_t us, bool with_tz) {
+    int64_t days = us / 86400000000LL;
+    int64_t rem = us % 86400000000LL;
+    if (rem < 0) { rem += 86400000000LL; --days; }
+    int32_t y = 0; uint32_t m = 0, d = 0;
+    warp_civil_from_days(static_cast<int32_t>(days), y, m, d);
+    int64_t tot_s = rem / 1000000LL;
+    int64_t frac = rem % 1000000LL;
+    int64_t hh = tot_s / 3600LL;
+    int64_t mm = (tot_s % 3600LL) / 60LL;
+    int64_t ss = tot_s % 60LL;
+    char buf[64];
+    int n = 0;
+    if (frac == 0) {
+        n = std::snprintf(buf, sizeof(buf), "%04d-%02u-%02u %02lld:%02lld:%02lld",
+                          y, m, d, static_cast<long long>(hh), static_cast<long long>(mm), static_cast<long long>(ss));
+    } else {
+        n = std::snprintf(buf, sizeof(buf), "%04d-%02u-%02u %02lld:%02lld:%02lld.%06lld",
+                          y, m, d, static_cast<long long>(hh), static_cast<long long>(mm), static_cast<long long>(ss), static_cast<long long>(frac));
+        while (n > 20 && buf[n - 1] == '0') --n;
+    }
+    if (with_tz && n > 0 && n + 3 < static_cast<int>(sizeof(buf))) {
+        buf[n++] = '+'; buf[n++] = '0'; buf[n++] = '0';
+    }
+    return gs_make_owned(buf, n > 0 ? static_cast<uint32_t>(n) : 0U);
+}
 static inline int32_t warp_try_parse_date(const GSView& g, bool& ok) {
     char tb[12]; const char* p = gs_bytes(g, tb);
     char buf[64]; size_t n = (g.len < 63) ? g.len : 63;
@@ -1205,6 +1255,20 @@ static inline GSView warp_json_extract(const GSView& doc, const GSView& path, bo
         bool has_esc = false;
         for (size_t k = 0; k < inner_len; ++k) if (ip[k] == '\\') { has_esc = true; break; }
         if (!has_esc) return gs_make_owned(ip, static_cast<uint32_t>(inner_len));
+        auto parse_hex4 = [&](size_t at, uint32_t& val) -> bool {
+            if (at + 4 > inner_len) return false;
+            uint32_t v = 0;
+            for (int j = 0; j < 4; ++j) {
+                char h = ip[at + static_cast<size_t>(j)];
+                v <<= 4;
+                if (h >= '0' && h <= '9') v |= static_cast<uint32_t>(h - '0');
+                else if (h >= 'a' && h <= 'f') v |= static_cast<uint32_t>(10 + h - 'a');
+                else if (h >= 'A' && h <= 'F') v |= static_cast<uint32_t>(10 + h - 'A');
+                else return false;
+            }
+            val = v;
+            return true;
+        };
         char* out = g_str_arena.alloc(inner_len);
         uint32_t ol = 0;
         for (size_t k = 0; k < inner_len; ++k) {
@@ -1213,6 +1277,43 @@ static inline GSView warp_json_extract(const GSView& doc, const GSView& path, bo
                 if (e == 'n') out[ol++] = '\n';
                 else if (e == 'r') out[ol++] = '\r';
                 else if (e == 't') out[ol++] = '\t';
+                else if (e == 'b') out[ol++] = '\b';
+                else if (e == 'f') out[ol++] = '\f';
+                else if (e == 'u') {
+                    uint32_t cp = 0;
+                    if (parse_hex4(k + 1, cp)) {
+                        k += 4;
+                        if (cp >= 0xD800U && cp <= 0xDBFFU) {
+                            uint32_t lo = 0;
+                            if (k + 6 < inner_len && ip[k + 1] == '\\' && ip[k + 2] == 'u' &&
+                                parse_hex4(k + 3, lo) && lo >= 0xDC00U && lo <= 0xDFFFU) {
+                                k += 6;
+                                cp = 0x10000U + ((cp - 0xD800U) << 10) + (lo - 0xDC00U);
+                            } else {
+                                cp = 0xFFFDU;
+                            }
+                        } else if (cp >= 0xDC00U && cp <= 0xDFFFU) {
+                            cp = 0xFFFDU;
+                        }
+                        if (cp < 0x80U) {
+                            out[ol++] = static_cast<char>(cp);
+                        } else if (cp < 0x800U) {
+                            out[ol++] = static_cast<char>(0xC0U | (cp >> 6));
+                            out[ol++] = static_cast<char>(0x80U | (cp & 0x3FU));
+                        } else if (cp < 0x10000U) {
+                            out[ol++] = static_cast<char>(0xE0U | (cp >> 12));
+                            out[ol++] = static_cast<char>(0x80U | ((cp >> 6) & 0x3FU));
+                            out[ol++] = static_cast<char>(0x80U | (cp & 0x3FU));
+                        } else {
+                            out[ol++] = static_cast<char>(0xF0U | (cp >> 18));
+                            out[ol++] = static_cast<char>(0x80U | ((cp >> 12) & 0x3FU));
+                            out[ol++] = static_cast<char>(0x80U | ((cp >> 6) & 0x3FU));
+                            out[ol++] = static_cast<char>(0x80U | (cp & 0x3FU));
+                        }
+                    } else {
+                        out[ol++] = e;
+                    }
+                }
                 else out[ol++] = e;
             } else {
                 out[ol++] = ip[k];

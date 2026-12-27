@@ -113,24 +113,49 @@ private:
                     case 'r': out.push_back('\r'); break;
                     case 't': out.push_back('\t'); break;
                     case 'u': {
-                        if (pos_ + 4 > s_.size()) throw std::runtime_error("Bad \\u escape");
-                        unsigned code = 0;
-                        for (int k = 0; k < 4; ++k) {
-                            char h = s_[pos_++];
-                            code <<= 4;
-                            if (h >= '0' && h <= '9') code |= static_cast<unsigned>(h - '0');
-                            else if (h >= 'a' && h <= 'f') code |= static_cast<unsigned>(h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') code |= static_cast<unsigned>(h - 'A' + 10);
+                        auto parse_hex4 = [&](size_t at, uint32_t& val) -> bool {
+                            if (at + 4 > s_.size()) return false;
+                            uint32_t v = 0;
+                            for (int k = 0; k < 4; ++k) {
+                                char h = s_[at + static_cast<size_t>(k)];
+                                v <<= 4;
+                                if (h >= '0' && h <= '9') v |= static_cast<uint32_t>(h - '0');
+                                else if (h >= 'a' && h <= 'f') v |= static_cast<uint32_t>(h - 'a' + 10);
+                                else if (h >= 'A' && h <= 'F') v |= static_cast<uint32_t>(h - 'A' + 10);
+                                else return false;
+                            }
+                            val = v;
+                            return true;
+                        };
+                        uint32_t code = 0;
+                        if (!parse_hex4(pos_, code)) throw std::runtime_error("Bad \\u escape");
+                        pos_ += 4;
+                        if (code >= 0xD800U && code <= 0xDBFFU) {
+                            uint32_t lo = 0;
+                            if (pos_ + 6 <= s_.size() && s_[pos_] == '\\' && s_[pos_ + 1] == 'u' &&
+                                parse_hex4(pos_ + 2, lo) && lo >= 0xDC00U && lo <= 0xDFFFU) {
+                                pos_ += 6;
+                                code = 0x10000U + ((code - 0xD800U) << 10) + (lo - 0xDC00U);
+                            } else {
+                                code = 0xFFFDU;
+                            }
+                        } else if (code >= 0xDC00U && code <= 0xDFFFU) {
+                            code = 0xFFFDU;
                         }
-                        if (code < 0x80) {
+                        if (code < 0x80U) {
                             out.push_back(static_cast<char>(code));
-                        } else if (code < 0x800) {
-                            out.push_back(static_cast<char>(0xC0 | (code >> 6)));
-                            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                        } else if (code < 0x800U) {
+                            out.push_back(static_cast<char>(0xC0U | (code >> 6)));
+                            out.push_back(static_cast<char>(0x80U | (code & 0x3FU)));
+                        } else if (code < 0x10000U) {
+                            out.push_back(static_cast<char>(0xE0U | (code >> 12)));
+                            out.push_back(static_cast<char>(0x80U | ((code >> 6) & 0x3FU)));
+                            out.push_back(static_cast<char>(0x80U | (code & 0x3FU)));
                         } else {
-                            out.push_back(static_cast<char>(0xE0 | (code >> 12)));
-                            out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
-                            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                            out.push_back(static_cast<char>(0xF0U | (code >> 18)));
+                            out.push_back(static_cast<char>(0x80U | ((code >> 12) & 0x3FU)));
+                            out.push_back(static_cast<char>(0x80U | ((code >> 6) & 0x3FU)));
+                            out.push_back(static_cast<char>(0x80U | (code & 0x3FU)));
                         }
                         break;
                     }

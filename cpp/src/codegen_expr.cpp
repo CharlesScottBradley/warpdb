@@ -708,6 +708,10 @@ std::pair<std::string, std::string> Codegen::emit_expr(
                 return "gs_from_cstr(kColDictStr_" + std::to_string(it->second) + "[" + cv + "])";
             }
         }
+        if (child->dtype == WarpType::DATE32) return "gs_from_date32(static_cast<int32_t>(" + cv + "))";
+        if (child->dtype == WarpType::TIMESTAMP) return "gs_from_timestamp(static_cast<int64_t>(" + cv + "), false)";
+        if (child->dtype == WarpType::TIMESTAMPTZ) return "gs_from_timestamp(static_cast<int64_t>(" + cv + "), true)";
+        if (child->dtype == WarpType::TIME) return "gs_from_time(static_cast<int64_t>(" + cv + "))";
         return "gs_from_num(" + to_double_expr(child, cv) + ")";
     };
 
@@ -927,8 +931,7 @@ std::pair<std::string, std::string> Codegen::emit_expr(
             }
             if (e->dtype == WarpType::BOOL) return {"uint8_t((" + av + ") != 0)", aok};
             if (e->dtype == WarpType::GERMAN_STRING) {
-                if (e->left->dtype == WarpType::GERMAN_STRING || e->left->dtype == WarpType::DICT_STRING) return {as_gs(e->left, av), aok};
-                return {"gs_from_num(" + to_double_expr(e->left, av) + ")", aok};
+                return {as_gs(e->left, av), aok};
             }
             if (is_decimal(e->dtype)) {
                 return {rescale_to_dec(e->left, av, e->dtype, e->decimal_scale), aok};

@@ -66,22 +66,46 @@ bool parse_json_str_raw(const char* p, size_t len, size_t& pos, std::string& out
                 case 'r': out.push_back('\r'); break;
                 case 't': out.push_back('\t'); break;
                 case 'u': {
-                    if (pos + 4 > len) return false;
+                    auto parse_hex4 = [&](size_t at, uint32_t& val) -> bool {
+                        if (at + 4 > len) return false;
+                        uint32_t v = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            char h = p[at + static_cast<size_t>(k)];
+                            v <<= 4;
+                            if (h >= '0' && h <= '9') v |= static_cast<uint32_t>(h - '0');
+                            else if (h >= 'a' && h <= 'f') v |= static_cast<uint32_t>(10 + h - 'a');
+                            else if (h >= 'A' && h <= 'F') v |= static_cast<uint32_t>(10 + h - 'A');
+                            else return false;
+                        }
+                        val = v;
+                        return true;
+                    };
                     uint32_t cp = 0;
-                    for (int k = 0; k < 4; ++k) {
-                        char h = p[pos++];
-                        cp <<= 4;
-                        if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
-                        else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(10 + h - 'a');
-                        else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(10 + h - 'A');
+                    if (!parse_hex4(pos, cp)) return false;
+                    pos += 4;
+                    if (cp >= 0xD800U && cp <= 0xDBFFU) {
+                        uint32_t lo = 0;
+                        if (pos + 6 <= len && p[pos] == '\\' && p[pos + 1] == 'u' && parse_hex4(pos + 2, lo) && lo >= 0xDC00U && lo <= 0xDFFFU) {
+                            pos += 6;
+                            cp = 0x10000U + ((cp - 0xD800U) << 10) + (lo - 0xDC00U);
+                        } else {
+                            cp = 0xFFFDU;
+                        }
+                    } else if (cp >= 0xDC00U && cp <= 0xDFFFU) {
+                        cp = 0xFFFDU;
                     }
                     if (cp < 0x80U) {
                         out.push_back(static_cast<char>(cp));
                     } else if (cp < 0x800U) {
                         out.push_back(static_cast<char>(0xC0U | (cp >> 6)));
                         out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-                    } else {
+                    } else if (cp < 0x10000U) {
                         out.push_back(static_cast<char>(0xE0U | (cp >> 12)));
+                        out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+                        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+                    } else {
+                        out.push_back(static_cast<char>(0xF0U | (cp >> 18)));
+                        out.push_back(static_cast<char>(0x80U | ((cp >> 12) & 0x3FU)));
                         out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
                         out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
                     }

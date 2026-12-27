@@ -162,7 +162,7 @@ WarpDB is engineered for analytical SQL, inline native C++23 UDFs/UDAFs, and sta
 
 ## Verification & Audit History
 
-- **`707` macOS / `706` ARM64 Linux automated tests passing** (`pytest`, `cargo test`, `node --test`) with `0` warnings under `-Wall -Wextra -Werror` across `ftlc`, `warpcc`, `clang++`, and `g++`.
+- **`710` macOS / `709` ARM64 Linux automated tests passing** (`pytest`, `cargo test`, `node --test`) with `0` warnings under `-Wall -Wextra -Werror` across `ftlc`, `warpcc`, `clang++`, and `g++`.
 - **`2,100 / 2,100`** differential SQL fuzzer queries vs. DuckDB (`ftlc` + `warpcc`), **`260 / 260`** 3-way `eval == compiled == DuckDB` parity queries, **`200 / 200`** `sqllogictest` cases, and **`44 / 44`** TPC-H `--diff-opt` O0-vs-O3 checks.
 - **`0` sanitizer findings** across `10/10` audit targets under ARM64 Linux `ASan + UBSan + LSan` and macOS `UBSan`.
 - Full milestone and pre-release red-team verdicts are archived in [docs/milestones/](docs/milestones/) (latest: [docs/milestones/V1_4_1_VERDICT.md](docs/milestones/V1_4_1_VERDICT.md)), and all reproducible benchmark scripts live in [bench/](bench/).

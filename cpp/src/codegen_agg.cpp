@@ -592,8 +592,22 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
             std::vector<std::string> sub2;
             auto [sv, sok] = emit_expr(a.arg2, sub2);
             for (const auto& s : sub2) stmts.push_back(in2 + s);
-            std::string gval = (a.arg->dtype == WarpType::GERMAN_STRING) ? av :
-                               ((a.arg->dtype == WarpType::DICT_STRING) ? ("gs_from_cstr(kColDictStr_" + std::to_string(col_dict_table_id_[std::to_string(a.arg->table_slot) + "." + std::to_string(a.arg->col_index)]) + "[" + av + "])") : ("gs_from_num(double(" + av + "))"));
+            std::string gval;
+            if (a.arg->dtype == WarpType::GERMAN_STRING) {
+                gval = av;
+            } else if (a.arg->dtype == WarpType::DICT_STRING) {
+                gval = "gs_from_cstr(kColDictStr_" + std::to_string(col_dict_table_id_[std::to_string(a.arg->table_slot) + "." + std::to_string(a.arg->col_index)]) + "[" + av + "])";
+            } else if (a.arg->dtype == WarpType::DATE32) {
+                gval = "gs_from_date32(static_cast<int32_t>(" + av + "))";
+            } else if (a.arg->dtype == WarpType::TIMESTAMP) {
+                gval = "gs_from_timestamp(static_cast<int64_t>(" + av + "), false)";
+            } else if (a.arg->dtype == WarpType::TIMESTAMPTZ) {
+                gval = "gs_from_timestamp(static_cast<int64_t>(" + av + "), true)";
+            } else if (a.arg->dtype == WarpType::TIME) {
+                gval = "gs_from_time(static_cast<int64_t>(" + av + "))";
+            } else {
+                gval = "gs_from_num(double(" + av + "))";
+            }
             stmts.push_back(in2 + "if (" + sok + ") { " + target_var + ".a" + aid + "_parts.push_back(" + gval + "); if (!" + target_var + ".a" + aid + "_has) { " + target_var + ".a" + aid + "_sep = " + sv + "; " + target_var + ".a" + aid + "_has = 1; } }");
         } else if (a.func == "STDDEV_SAMP" || a.func == "STDDEV_POP" || a.func == "VAR_SAMP" || a.func == "VAR_POP") {
             std::string xv = fresh("wx"), d1 = fresh("wd1"), d2 = fresh("wd2");
@@ -1008,13 +1022,15 @@ void Codegen::emit_global_agg_to_rows() {
 }
 
 void Codegen::emit_group_entry_to_row(const std::string& ind, int64_t topk_push) {
+    bool has_fd_slot0 = false;
     for (int32_t fds : p_.fd_tracked_slots) {
-        if (fds == 0) out_ << ind << "[[maybe_unused]] int64_t i = st.fd_r_0;\n";
+        if (fds == 0) { has_fd_slot0 = true; out_ << ind << "[[maybe_unused]] int64_t i = st.fd_r_0;\n"; }
         else out_ << ind << "[[maybe_unused]] int64_t r_" << fds << " = st.fd_r_" << fds << ";\n";
     }
+    const std::string r0_var = has_fd_slot0 ? "i" : "0";
     if (p_.having) {
         std::vector<std::string> hs;
-        auto [hv, hok] = emit_expr(p_.having, hs, "0", "st", "gk");
+        auto [hv, hok] = emit_expr(p_.having, hs, r0_var, "st", "gk");
         for (const auto& s : hs) out_ << ind << s << "\n";
         out_ << ind << "if (!((" << hok << ") && ((" << hv << ") != 0))) continue;\n";
     }
@@ -1028,7 +1044,7 @@ void Codegen::emit_group_entry_to_row(const std::string& ind, int64_t topk_push)
             continue;
         }
         std::vector<std::string> os;
-        auto [ov, ook] = emit_expr(p_.outputs[oi].expr, os, "0", "st", "gk");
+        auto [ov, ook] = emit_expr(p_.outputs[oi].expr, os, r0_var, "st", "gk");
         for (const auto& s : os) out_ << ind << s << "\n";
         std::string cv = (p_.outputs[oi].expr->dtype == WarpType::GERMAN_STRING) ? ov : ("static_cast<" + std::string(cpp_type_name(p_.outputs[oi].expr->dtype)) + ">(" + ov + ")");
         out_ << ind << "row.c" << oi << " = " << cv << ";\n";
@@ -1539,10 +1555,12 @@ void Codegen::emit_sorted_streaming_agg() {
     emit_probe_lz4_decls("        ");
     out_ << "        auto push_done = [&](GroupKey gk, AggState st) __attribute__((noinline)) {\n"
          << "            if (!ch.has_first) { ch.has_first = true; ch.first_k = gk; ch.first_st = st; return; }\n";
+    bool has_fd_slot0 = false;
     for (int32_t fds : p_.fd_tracked_slots) {
-        if (fds == 0) out_ << "            [[maybe_unused]] int64_t i = st.fd_r_0;\n";
+        if (fds == 0) { has_fd_slot0 = true; out_ << "            [[maybe_unused]] int64_t i = st.fd_r_0;\n"; }
         else out_ << "            [[maybe_unused]] int64_t r_" << fds << " = st.fd_r_" << fds << ";\n";
     }
+    const std::string r0_var = has_fd_slot0 ? "i" : "0";
     out_ << "            OutputRow row{};\n";
     for (size_t oi = 0; oi < p_.outputs.size(); ++oi) {
         auto lzit = lazy_out_col_.find(oi);
@@ -1553,7 +1571,7 @@ void Codegen::emit_sorted_streaming_agg() {
             continue;
         }
         std::vector<std::string> os;
-        auto [ov, ook] = emit_expr(p_.outputs[oi].expr, os, "0", "st", "gk");
+        auto [ov, ook] = emit_expr(p_.outputs[oi].expr, os, r0_var, "st", "gk");
         for (const auto& s : os) out_ << "            " << s << "\n";
         std::string cv = (p_.outputs[oi].expr->dtype == WarpType::GERMAN_STRING) ? ov : ("static_cast<" + std::string(cpp_type_name(p_.outputs[oi].expr->dtype)) + ">(" + ov + ")");
         out_ << "            row.c" << oi << " = " << cv << ";\n";
@@ -1569,7 +1587,7 @@ void Codegen::emit_sorted_streaming_agg() {
             else out_ << "            [[maybe_unused]] int64_t r_" << fds << " = st.fd_r_" << fds << ";\n";
         }
         std::vector<std::string> hs;
-        auto [hv, hok] = emit_expr(p_.having, hs, "0", "st", "gk");
+        auto [hv, hok] = emit_expr(p_.having, hs, r0_var, "st", "gk");
         for (const auto& s : hs) out_ << "            " << s << "\n";
         out_ << "            if (!((" << hok << ") && ((" << hv << ") != 0))) return;\n";
     }
@@ -1635,7 +1653,7 @@ void Codegen::emit_sorted_streaming_agg() {
     }
     if (p_.having) {
         std::vector<std::string> hs;
-        auto [hv, hok] = emit_expr(p_.having, hs, "0", "st", "gk");
+        auto [hv, hok] = emit_expr(p_.having, hs, r0_var, "st", "gk");
         for (const auto& s : hs) out_ << "        " << s << "\n";
         out_ << "        if (!((" << hok << ") && ((" << hv << ") != 0))) return;\n";
     }
@@ -1649,7 +1667,7 @@ void Codegen::emit_sorted_streaming_agg() {
             continue;
         }
         std::vector<std::string> os;
-        auto [ov, ook] = emit_expr(p_.outputs[oi].expr, os, "0", "st", "gk");
+        auto [ov, ook] = emit_expr(p_.outputs[oi].expr, os, r0_var, "st", "gk");
         for (const auto& s : os) out_ << "        " << s << "\n";
         std::string cv = (p_.outputs[oi].expr->dtype == WarpType::GERMAN_STRING) ? ov : ("static_cast<" + std::string(cpp_type_name(p_.outputs[oi].expr->dtype)) + ">(" + ov + ")");
         out_ << "        row.c" << oi << " = " << cv << ";\n";
