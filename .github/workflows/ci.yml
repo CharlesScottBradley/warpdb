@@ -30,15 +30,23 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install Python test dependencies
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          python -m pip install numpy pyarrow duckdb polars pytest "psycopg[binary]"
+          python -m pip install numpy pyarrow duckdb polars pytest "psycopg[binary]" adbc-driver-manager deltalake "pyiceberg[sql-sqlite]"
 
-      - name: Build native C++23 CLI and libwarpdb (fallback compiler verification)
+      - name: Build native C++23 CLI, libwarpdb, and libwarpdb_adbc (fallback compiler verification)
         run: |
           make clean
-          make all FTLC= CXX_SHARED=${{ matrix.cxx }}
+          make -j4 all FTLC= CXX_SHARED=${{ matrix.cxx }}
           ./build/warpdb --version
           ./build/warpdb --format csv -c "SELECT 20 + 22 AS ans"
 
@@ -49,7 +57,18 @@ jobs:
       - name: Install editable package and run test suite
         run: |
           python -m pip install --no-deps --no-build-isolation -e .
-          pytest -q tests/test_parity_duckdb.py tests/test_m2_german_strings.py tests/test_m2_joins_windows_asof.py tests/test_m2_native_cli_and_capi.py tests/test_m6a_types_shm_perf.py tests/test_m7_dml_wal_spill_cancel.py tests/test_m9_security_tx_dbapi_audit.py tests/test_sqllogictest.py tests/test_v1_2_plugins.py tests/test_v1_2_regfreq_fma.py
+          pytest -q tests/test_parity_duckdb.py tests/test_m2_german_strings.py tests/test_m2_joins_windows_asof.py tests/test_m2_native_cli_and_capi.py tests/test_m6a_types_shm_perf.py tests/test_m7_dml_wal_spill_cancel.py tests/test_m9_security_tx_dbapi_audit.py tests/test_sqllogictest.py tests/test_v1_2_plugins.py tests/test_v1_2_regfreq_fma.py tests/test_v1_3_nested_types.py tests/test_v1_3_lakehouse.py tests/test_v1_3_adbc_flight.py
+
+      - name: Build and test native Rust bindings (warpdb-rs)
+        run: |
+          cd bindings/rust
+          cargo test
+
+      - name: Build and test native Node.js N-API bindings (@warpdb/node)
+        run: |
+          cd bindings/node
+          node scripts/build_addon.mjs
+          node --test test/basic.test.mjs
 
   sanitizers:
     strategy:
@@ -80,6 +99,8 @@ jobs:
           python -m pip install numpy pyarrow "psycopg[binary]"
 
       - name: Build and run sanitizer audit (${{ matrix.mode }})
+        env:
+          WARPDB_SAN_CXX: ${{ matrix.cxx }}
         run: |
-          make ${{ matrix.mode }} CXX_SHARED=${{ matrix.cxx }}
+          make -j4 ${{ matrix.mode }} CXX_SHARED=${{ matrix.cxx }}
           python scripts/run_sanitizer_audit.py --mode ${{ matrix.mode }}

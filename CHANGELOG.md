@@ -2,6 +2,27 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [1.3.0] - 2026-12-27
+
+### Added & Validated (Track 3 Cross-Arch CI & x86_64 AVX2 Validation + Track 4: Nested Columnar Types, Delta Lake & Apache Iceberg Readers, ADBC 1.1.0 + Flight, & Rust / Node.js Bindings)
+- **Cross-Architecture CI & Native `x86_64` AVX2 Validation (`.github/workflows/{ci,x64_bench}.yml`, `scripts/verify_x64_docker.sh`, `results/v1_3_tpch_linux_x64.json`):**
+  - Stabilized 6-job cross-architecture CI across `ubuntu-latest (x86_64)`, `ubuntu-24.04-arm`, and `macos-15` (build+test and ASan/UBSan) and added parallel object compilation in `Makefile` sharing `CORE_SRCS` objects across `libwarpdb`, `libwarpdb_adbc`, and sanitizer builds.
+  - Verified `warpcc` `x64-linux` bit-exact self-hosting (`stage2 == stage3`, `27,137,552 B`), all 7 plugins (`25/25` UDF attacks blocked), and `50/50` WarpDB parity tests in local `linux/amd64` Docker.
+  - Locked native `x86_64` AVX2 2-vCPU SF1 TPC-H benchmark (`results/v1_3_tpch_linux_x64.json`): `22/22` parity (`max_diff <= 6.9e-18`), `WarpDB (FTLC 0.4.24)` = **`504.97 ms`** warm (**`2.778x`** geomean vs. DuckDB `1,214.56 ms` `21/22`, **`3.352x`** vs. Polars `1,603.17 ms` `22/22` sweep), `WarpDB (GCC -O3)` = `492.76 ms` (`2.988x`), `18.3x` faster compile (`81.86` vs. `1,499.42 ms`).
+- **Nested Columnar Types (`LIST`, `STRUCT`, `MAP`, `.warpdb` v5) (`cpp/include/warpdb/{types,storage,ast,ir,codegen_internal}.hpp`, `cpp/src/{storage,runtime_catalog,capi,parser,planner,codegen_*,runtime_*,parquet_io,json_io,csv_io,cli_main,pgwire}.cpp`, `src/warpdb/{types,runtime}.py`, `tests/test_v1_3_nested_types.py`):**
+  - Added recursive `TypeDesc`, additive `.warpdb` v5 nested columnar storage (preserving 100% compatibility with v1 through v4 flat tables), full 2-level/3-level Dremel repetition/definition Parquet reader & writer, nested JSON preservation with backward-compatible `json_extract*`/`->`/`->>`, bidirectional Arrow C Data Interface round-trip, `ARRAY_AGG`/`LIST`, 1-level `UNNEST` in `SELECT` and `FROM`, and `STRUCT` leaf projection pushdown verified to emit `0` nested runtime overhead on flat queries and pushed-down scalar struct fields.
+- **Native Open Lakehouse Readers: Delta Lake & Apache Iceberg (`cpp/include/warpdb/{avro_mini,lakehouse_io,parquet_io}.hpp`, `cpp/src/{lakehouse_io,parquet_io,runtime_catalog}.cpp`, `src/warpdb/runtime.py`, `tests/test_v1_3_lakehouse.py`):**
+  - Implemented zero-dependency `delta_scan()` / `read_delta()` (multi-commit `_delta_log`, Parquet checkpoints, `VERSION AS OF`, partition and stats JSON pruning, explicit rejection of active `deletionVectors`) and `iceberg_scan()` / `read_iceberg()` (v1/v2 `metadata.json`, pure-C++23 Avro OCF reader supporting `null`/`deflate`/`snappy`/`zstd`, `SNAPSHOT AS OF`, partition and lower/upper bounds pruning, explicit rejection of delete files), verified locally and over mock-S3 SigV4 `httpfs` against official `deltalake` and `pyiceberg` writers.
+- **Standard C Arrow ADBC 1.1.0 Driver & Arrow Flight Server (`cpp/include/warpdb/adbc.h`, `cpp/src/adbc_driver.cpp`, `src/warpdb/{flight,native,cli}.py`, `setup.py`, `scripts/build_wheel.py`, `Formula/warpdb.rb`, `tests/test_v1_3_adbc_flight.py`):**
+  - Built self-contained `build/libwarpdb_adbc.{dylib,so}` (preserving Apache-2.0 `adbc.h`), bundled into platform wheels and Homebrew formula, supporting `AdbcDriverInit` (`1.0.0`/`1.1.0`), transactions, `GetInfo`/`GetTableTypes`/`GetTableSchema`/`GetObjects`, prepared statements, parameter binding, bulk ingest, and nested Arrow streams; verified with `adbc-driver-manager` and `polars.read_database`.
+  - Added `WarpFlightServer` and `warpdb flight` CLI subcommand verified with `pyarrow.flight.FlightClient`.
+- **Native Rust (`warpdb-rs`) & Node.js (`@warpdb/node`) Bindings (`bindings/rust/`, `bindings/node/`):**
+  - Added zero-registry-dependency Rust crate (`license-file = "LICENSE"`, `MITNC-1.0`) with zero-copy Arrow C export and typed nested `Value` decoding (`cargo test` passing).
+  - Added zero-`node-gyp` C++23 Node.js N-API addon (`"license": "SEE LICENSE IN LICENSE"`, `MITNC-1.0`) compiling with `-Wall -Wextra -Werror` (`node --test` passing).
+- **Release Audit, 3-Arch Visuals, & Locked Idle Benchmarks (`scripts/{run_sanitizer_audit,generate_benchmark_card,generate_benchmark_html}.py`, `docs/{warpdb_v1_3_benchmarks.svg,warpdb_v1_3_benchmarks.png,benchmarks.html}`, `results/v1_3_*.json`, `V1_3_VERDICT.md`):**
+  - Expanded test suite to **`682 / 682` PASS** on macOS and **`681 / 681` applicable PASS** (`1` skipped for absent `psql`) on ARM64 Linux, plus `2,100/2,100` fuzz queries (`ftlc` + `warpcc`), `44/44` TPC-H `--diff-opt`, Rust + Node.js integration tests, and **`8/8` ASan/UBSan/LSan checks (`0` findings)**.
+  - Locked idle `v1.3.0` SF10 TPC-H (`0%` regression): ARM64 Linux `warpcc` **`500.58 ms`** (**`3.178x`** vs. DuckDB `22/22`, **`4.263x`** vs. Polars `22/22`, beats `GCC -O3` `507.06 ms` at `42.9x` faster compile); Apple Silicon macOS `warpcc` **`333.84 ms`** (new idle record, `2.360x` vs. DuckDB `21/22`, `3.169x` vs. Polars `22/22`, `27.3x` faster compile; `Clang -O3` **`299.30 ms`**, `22/22` sweep).
+
 ## [1.2.0] - 2026-12-27
 
 ### Added & Optimized (Milestone 10: Compile-Time DFA Regex & `[[warpdb::udf]]` Capability Gate, `warpcc` Track 2 Integration, & Top-Gap Join/Agg Codegen)

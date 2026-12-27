@@ -1,8 +1,8 @@
 # WarpDB
 
-**Native C++23 compiled analytical SQL engine powered by FTLC and `warpcc` (with automatic `clang++`/`g++` fallback), featuring zero-FFI inline C++23 UDFs and UDAFs, stateful crash-safe `.warpdb` v4 storage with multi-table `BEGIN`/`COMMIT`/`ROLLBACK` transactions, direct-on-compressed `.warpdb` v3 columnar codecs, remote `httpfs`/S3 SigV4 streaming Range-request Parquet, PostgreSQL wire protocol (`pgwire` v3) server mode, PEP 249 DB-API 2.0, composable lazy `WarpRelation`, standalone ETL binary compilation, full 22-query TPC-H coverage, and Umbra 16-byte German strings.**
+**Native C++23 compiled analytical SQL engine powered by FTLC and `warpcc` (with automatic `clang++`/`g++` fallback), featuring zero-FFI inline C++23 UDFs and UDAFs, nested columnar types (`LIST`/`STRUCT`/`MAP`), native Delta Lake and Apache Iceberg lakehouse readers, standard C Arrow ADBC 1.1.0 driver and Arrow Flight RPC server, native Rust (`warpdb-rs`) and Node.js (`@warpdb/node`) bindings, stateful crash-safe `.warpdb` v4/v5 storage with multi-table `BEGIN`/`COMMIT`/`ROLLBACK` transactions, direct-on-compressed `.warpdb` v3 columnar codecs, remote `httpfs`/S3 SigV4 streaming Range-request Parquet, PostgreSQL wire protocol (`pgwire` v3) server mode, PEP 249 DB-API 2.0, composable lazy `WarpRelation`, standalone ETL binary compilation, full 22-query TPC-H coverage, and Umbra 16-byte German strings.**
 
-**Version:** `1.2.0` | **License:** MIT + NO CLAUDE License (`MITNC-1.0`, SPDX `LicenseRef-MITNC-1.0`) | **Author:** Charles Scott Bradley (Copyright 2026)
+**Version:** `1.3.0` | **License:** MIT + NO CLAUDE License (`MITNC-1.0`, SPDX `LicenseRef-MITNC-1.0`) | **Author:** Charles Scott Bradley (Copyright 2026)
 
 ---
 
@@ -12,8 +12,10 @@ Analytical databases typically choose between vectorized interpretation (`DuckDB
 
 `WarpDB` implements its entire compressed columnar storage engine, Parquet v1/v2, JSON/NDJSON, and CSV I/O, SQL parser, algebraic and cost-based join-graph optimizer, subquery decorrelator, single-binary multi-stage Neumann C++23 code generator, persistent catalog, interactive REPL, `pgwire` v3 server, and compiler/session driver in zero-dependency C++23 (`cpp/`). Every SQL query (including multi-stage CTEs, derived tables, and correlated subqueries) and inline C++23 UDF/UDAF compiles directly into a single flat, morsel-driven multi-threaded C++23 standalone `mmap()` executable using Rysana's **FTLC** (`-std=c++23 -O3 --cache=off`) by default or **`--backend warpcc`** (independent MIT fork of FTLC with native ARM64 optimizations; `21.2-39.2 ms` median TPC-H compile, `29-32x` faster than Clang/GCC, `0` register spill slots across all 22 queries), or falling back automatically to system `clang++` or `g++` when neither is present:
 
-1. **Stateful `.warpdb` v4 Storage, Multi-Table Transactions, Direct-on-Compressed v3 Codecs, & Pure-C++23 Parquet/JSON/CSV Engine (`cpp/src/{storage,v4_storage,http_io,parquet_io,json_io,csv_io}.cpp`):**
+1. **Stateful `.warpdb` v4/v5 Storage, Nested Columnar Types, Lakehouse Readers, Direct-on-Compressed v3 Codecs, & Pure-C++23 Parquet/JSON/CSV Engine (`cpp/src/{storage,v4_storage,http_io,parquet_io,json_io,csv_io,lakehouse_io}.cpp`):**
    - Append-only multi-segment `.warpdb` v4 mutable tables with CRC32-checksummed binary `wal.bin`, per-segment 1-bit deletion tombstones (`tombstone.bin`, checked inline only when present), atomic `fsync -> rename -> fsync(dir)` epoch `manifest.json`, POSIX `flock` MVCC snapshots, `CHECKPOINT`, `VACUUM [ORDER BY]`, and real multi-statement, multi-table `BEGIN` / `COMMIT` / `ROLLBACK` transactions (including DDL rollback and automatic rollback on disconnect).
+   - Additive `.warpdb` v5 nested columnar storage (`LIST<T>`, `STRUCT<...>`, `MAP<K,V>`) with full 2-level/3-level Dremel repetition/definition Parquet reader & writer, nested JSON preservation, bidirectional Arrow C Data Interface round-trip, `UNNEST`, `ARRAY_AGG`/`LIST`, and `STRUCT` leaf projection pushdown that reads only referenced field files and emits `0` nested overhead on flat queries and pushed-down scalar struct fields.
+   - Native zero-dependency **Delta Lake (`delta_scan`) & Apache Iceberg (`iceberg_scan`)** readers supporting multi-commit `_delta_log`, Parquet checkpoints, pure-C++23 Avro OCF manifests (`null`, `deflate`, `snappy`, `zstd`), `VERSION AS OF` / `SNAPSHOT AS OF` time travel, partition and min/max stats pruning locally and over remote S3 SigV4 `httpfs`, and explicit errors on Delta `deletionVectors` and Iceberg delete files.
    - Contiguous 64-byte-aligned `.warpdb` v3 `mmap` segments with lossless per-column codecs (`CONSTANT`, `DICT_U8`/`U16`, `FOR_U8`/`U16`/`U32`, exact integer-scaled `SCALED_U8`/`I16`/`I32`, and parallel pure-C++23 `STR_LZ4`), `3.04x` compression over uncompressed v2 (`3.67 GiB` vs. `11.16 GiB` at TPC-H SF10), `TIMESTAMP`, `TIMESTAMPTZ`, `TIME`, `DECIMAL64`, `DECIMAL128`, native UTF-8 **Umbra 16-byte German strings**, `65,536`-row-group zone maps, and certified `is_sorted`/`is_unique` metadata.
    - Pure C++23 **Parquet v1/v2 Reader & Writer** (`UNCOMPRESSED`, `SNAPPY`, RFC-1951 `GZIP`, RFC-8878 `ZSTD` with zero `dlopen` in standalone FTLC CLI), streaming column projection, row-group statistics pruning, footer-only `COUNT(*)`, recursive `**` globs, Hive partition pruning, and remote `http://`, `https://`, `s3://`, `r2://`, and `hf://` Range-request reads with pure-C++23 AWS SigV4 signing, `CREATE SECRET`, CR/LF injection protection, and a 64 MB LRU block cache.
    - Pure C++23 **Parallel JSON/NDJSON & RFC-4180 CSV Engines** with compiled zero-allocation `json_extract*` / `->` / `->>`, zero-disk kernel SHM FD replacement scans over Python Arrow/Polars/Pandas/NumPy objects, and native `COPY TO` (Parquet, JSON/NDJSON, CSV).
@@ -21,9 +23,10 @@ Analytical databases typically choose between vectorized interpretation (`DuckDB
    - Recursive-descent and Pratt SQL parser supporting `SELECT [DISTINCT]`, `* EXCLUDE`/`REPLACE`, `QUALIFY`, `AGG(...) FILTER (WHERE ...)`, `GROUP BY ALL`, `ORDER BY ALL`, `ROLLUP`/`CUBE`/`GROUPING SETS`, `PIVOT`/`UNPIVOT`, `JOIN ... USING`, `TRY_CAST`, `CASE WHEN`, `COALESCE`, `NULLIF`, `IF`, `GREATEST`, `LEAST`, `BETWEEN`, `IN`, `LIKE`/`ILIKE`, `REGEXP_MATCHES`/`REGEXP_REPLACE`/`REGEXP_EXTRACT`/`REGEXP_COUNT`/`~`/`!~` (compiled into zero-allocation compile-time Thompson DFAs via `warpcc`'s `re` plugin on constant patterns, with hoisted `std::regex` fallback), `||`, SQL 3VL `NULL` logic, full temporal and decimal expressions, statistical/ordered aggregates (`STRING_AGG`, `STDDEV_*`, `VAR_*`, `MEDIAN`, `QUANTILE`, `PERCENTILE_CONT`, `ARG_MAX`, `ARG_MIN`, `FIRST`, `LAST`), `WITH` CTEs, `INNER`/`LEFT`/`RIGHT`/`FULL`/`SEMI`/`ANTI`/`CROSS`/`ASOF` joins, Window Functions, `UNION`/`INTERSECT`/`EXCEPT`, DML/DDL, `BEGIN`/`COMMIT`/`ROLLBACK`, `CREATE SECRET`, parameterized queries (`$1`, `?`, `%s`), zero-FFI inline C++23 scalar UDFs (`CREATE FUNCTION ... LANGUAGE CPP`), zero-FFI inline C++23 UDAFs (`CREATE AGGREGATE ... LANGUAGE CPP`), and compile-time `[[warpdb::udf]]` capability enforcement (`udf_policy=off|checked|unrestricted`).
    - **Zero-Compile Fast Path (`runtime_fastpath.cpp`):** Answers constant `SELECT`, unfiltered `COUNT(*)`, and unfiltered `LIMIT k` (`k <= 1024`) in `< 0.6 ms` cold with `0` compiles across `.warpdb`, SHM, and local or remote Parquet footers.
    - **Single-Binary Multi-Stage Fusion & FTLC-Native Codegen:** Compiles multi-stage CTEs, derived tables, and decorrelated subqueries into one in-RAM binary (`num_compiles == 1`, `temp_dirs_used == 0`), with constant folding, `OR`-interval coalescing, equivalence-class transitive closure, cascading Yannakakis semi-join reduction, late-build bushy join inversion with outer-slot hoisting, `EXTRACT(YEAR)` dense-array `GROUP BY`, certified `is_sorted` streaming `GROUP BY`, portable 64-bit SWAR-8 compressed predicate filtering (including `InList` and outer join-probe filtering), overflow-certified per-morsel `int64_t` + exact `__int128` accumulation with aggregate CSE, Pigeonhole Identity-Indexed Joins, key-aligned zero-atomic sorted witness scans, RG-hoisted `STR_LZ4` substring masks, 8/16-byte compact zero-init hash buckets, 64-row `WARP_PREFETCH` batch probing, zero-disk 16 MB kernel SHM output slab IPC, reusable join buffers, parallel Radix Top-K pushdown, 64-partition out-of-core spilling under `SET memory_limit`, and `< 3 ms` cooperative SHM cancellation.
-3. **Standalone CLI, Hardened `pgwire` v3 Server, & Python Client (`cpp/src/{cli_main,pgwire,capi}.cpp`, `src/warpdb/{dbapi,relation,runtime,native}.py`):**
+3. **Standalone CLI, Hardened `pgwire` v3 Server, ADBC 1.1.0 + Flight, & Multi-Language Clients (`cpp/src/{cli_main,pgwire,capi,adbc_driver}.cpp`, `src/warpdb/{dbapi,relation,runtime,native,flight}.py`, `bindings/{rust,node}`):**
    - `build/warpdb`: Zero-Python standalone CLI, interactive REPL, standalone `--stdin`/`--format` ETL binary compiler, and multi-client PostgreSQL wire protocol (`pgwire` v3) TCP server (`warpdb serve`, disabling network C++ UDF compilation by default unless `--allow-cpp-udf` is passed, with bounded frame parsing, `16 MB` frame cap, and OS CSPRNG cancel keys).
-   - `build/libwarpdb.{dylib,so}`: Stable C ABI (`cpp/include/warpdb/warpdb_c.h`) with bidirectional zero-copy Apache Arrow C Data Interface wrapped by a Python client supporting `warpdb.connect()`, `warpdb.sql()`, PEP 249 DB-API 2.0 (`con.cursor()`, `con.execute()`, `con.commit()`, `con.rollback()`), and composable lazy `WarpRelation` (`con.from_parquet().filter().aggregate().order().limit()`).
+   - `build/libwarpdb.{dylib,so}` & `build/libwarpdb_adbc.{dylib,so}`: Stable C ABI (`cpp/include/warpdb/warpdb_c.h`) with bidirectional zero-copy Apache Arrow C Data Interface AND standard C Arrow ADBC 1.1.0 driver (`cpp/include/warpdb/adbc.h`, Apache-2.0) compatible with `adbc-driver-manager` and `polars.read_database`, plus `warpdb flight` Arrow Flight RPC server.
+   - Multi-language clients: Python (`warpdb.connect()`, `warpdb.sql()`, PEP 249 DB-API 2.0, composable lazy `WarpRelation`, `con.from_delta()`, `con.from_iceberg()`), zero-dependency Rust crate (`bindings/rust`, `warpdb-rs`), and zero-`node-gyp` C++23 Node.js N-API addon (`bindings/node`, `@warpdb/node`).
 
 ---
 
@@ -35,15 +38,16 @@ Analytical databases typically choose between vectorized interpretation (`DuckDB
 make all
 # Uses ~/.ftlc/bin/ftlc or PATH ftlc if installed; otherwise builds cleanly with clang++/g++ (-std=c++23 -O3).
 # Produces:
-#   build/warpdb               (zero-Python standalone CLI, REPL, ETL compiler, and pgwire server)
-#   build/libwarpdb.{dylib,so} (C ABI shared library with Arrow C Data Interface)
+#   build/warpdb                    (zero-Python standalone CLI, REPL, ETL compiler, and pgwire server)
+#   build/libwarpdb.{dylib,so}      (C ABI shared library with Arrow C Data Interface)
+#   build/libwarpdb_adbc.{dylib,so} (standard C Arrow ADBC 1.1.0 driver)
 ```
 
 ### Building a Self-Contained Platform Python Wheel
 
 ```bash
 python scripts/build_wheel.py --verify --out-dir dist --keep
-# Bundles libwarpdb and the native warpdb CLI into a single py3-none-<platform>.whl
+# Bundles libwarpdb, libwarpdb_adbc, and the native warpdb CLI into a single py3-none-<platform>.whl
 ```
 
 ### Zero-Python Standalone CLI, REPL, Standalone ETL, & `pgwire` Server
@@ -101,26 +105,29 @@ with warpdb.connect() as con:
 
 ---
 
-## Verified `v1.2.0` Benchmarks & Audit (`ftlc 0.4.24` / `warpcc`, `$0.00` Cloud Spend)
+## Verified `v1.3.0` Benchmarks & Audit (3 Architectures, `$0.00` Cloud Spend)
 
-![WarpDB v1.2.0 Benchmark Overview](docs/warpdb_v1_2_benchmarks.png)
+![WarpDB v1.3.0 Benchmark Overview](docs/warpdb_v1_3_benchmarks.png)
 
-Full `v1.2.0` comparisons, per-query SF10 breakdowns, `10M`-row compile-time DFA regex tables, and kill-gate accounting are documented in [V1_2_VERDICT.md](V1_2_VERDICT.md) (with earlier milestones in [FIX_D_VERDICT.md](FIX_D_VERDICT.md) and [V1_1_VERDICT.md](V1_1_VERDICT.md)), backed by locked artifacts in [results/v1_2_tpch_macos.json](results/v1_2_tpch_macos.json), [results/v1_2_tpch_linux_a64.json](results/v1_2_tpch_linux_a64.json), [results/v1_2_plugins_macos.json](results/v1_2_plugins_macos.json), and [results/v1_2_plugins_linux_a64.json](results/v1_2_plugins_linux_a64.json) (all prior `v1.1.0`, `v1.0.0`, and Milestone 1 through 8 baselines remain untouched in `results/`). All comparisons run against warm in-memory `DuckDB 2.0.1`, `Polars 2.2.0`, and `psycopg 3.3.11`.
+Interactive 3-architecture benchmark explorer: [docs/benchmarks.html](docs/benchmarks.html). Full `v1.3.0` results and kill-gate accounting are documented in [V1_3_VERDICT.md](V1_3_VERDICT.md) (with earlier milestones in [V1_2_VERDICT.md](V1_2_VERDICT.md), [FIX_D_VERDICT.md](FIX_D_VERDICT.md), and [V1_1_VERDICT.md](V1_1_VERDICT.md)), backed by locked artifacts in [results/v1_3_tpch_macos.json](results/v1_3_tpch_macos.json), [results/v1_3_tpch_linux_a64.json](results/v1_3_tpch_linux_a64.json), [results/v1_3_tpch_linux_x64.json](results/v1_3_tpch_linux_x64.json), [results/v1_2_plugins_macos.json](results/v1_2_plugins_macos.json), and [results/v1_2_plugins_linux_a64.json](results/v1_2_plugins_linux_a64.json) (all prior `v1.2.0`, `v1.1.0`, `v1.0.0`, and Milestone 1 through 8 baselines remain untouched in `results/`). All comparisons run against warm in-memory `DuckDB 2.0.1`, `Polars 2.2.0`, and `psycopg 3.3.11`.
 
-- **Verification & Security Audit (`v1.2.0`):**
-  - **`669 / 669` tests PASS** on Apple Silicon macOS (`ftlc 0.4.24` + `warpcc` + `clang++`) and **`668 / 668` applicable PASS** (`1` skipped for absent `psql`) on ARM64 Linux (`ftlc 0.4.24` + `warpcc` + `g++`), with `0` compiler warnings under `-Wall -Wextra -Werror`.
+- **Verification & Security Audit (`v1.3.0`):**
+  - **`682 / 682` tests PASS** on Apple Silicon macOS (`ftlc 0.4.24` + `warpcc` + `clang++`) and **`681 / 681` applicable PASS** (`1` skipped for absent `psql`) on ARM64 Linux (`ftlc 0.4.24` + `warpcc` + `g++`), plus Rust `cargo test` and Node.js N-API `node --test`, with `0` compiler warnings under `-Wall -Wextra -Werror`.
   - **`200 / 200`** curated `sqllogictest` cases and **`2,100 / 2,100`** deterministic differential fuzzer queries (`1,050` on `ftlc` + `1,050` on `warpcc`) match `DuckDB 2.0.1` on both platforms, plus **`44 / 44`** TPC-H `--diff-opt` O0-vs-O3 UB checks (`22` on `ftlc` + `22` on `warpcc`) on both platforms.
   - **`[[warpdb::udf]]` Compile-Time Capability Gate (`udf_policy=checked`):** Blocks **`25 / 25`** adversarial C++ attacks in `warpcc` and **`18 / 18`** SQL UDF/UDAF attacks in WarpDB before code generation, while allowing pure math and safe German-string helpers.
-  - **`0` sanitizer findings** across ARM64 Linux `ASan + UBSan + LSan` (`detect_leaks=1:strict_string_checks=1`) and macOS `UBSan` (`-fno-sanitize-recover=all`).
-- **Official 22-Query TPC-H SF10 (60M `lineitem` rows) Shootout (`v1.2.0`):**
-  - **ARM64 Linux (`20` cores, idle host):**
-    - `WarpDB (warpcc, -march=native -ffp-contract=on)`: **`496.00 ms`** warm (**`3.252x` geomean** vs. DuckDB `1,389.61 ms`, **`22/22` clean sweep**; **`4.412x`** vs. Polars `2,035.40 ms`, **`22/22` clean sweep**; **`1.037x`** vs. stock FTLC `502.19 ms`; **beats `GCC -O3` (`497.53 ms`) on total SF10 time** at **`25.00 ms`** median compile, **`38.7x` faster** than GCC `967.70 ms`). On SF1: **`3.581x`** vs. DuckDB, **`4.338x`** vs. Polars, **`1.047x` geomean faster than `GCC -O3`** (`125.45 ms` vs. `129.37 ms`).
-    - `WarpDB (FTLC 0.4.24)`: **`502.19 ms`** warm (`3.135x` vs. DuckDB `22/22`, `4.253x` vs. Polars `22/22`, median compile **`23.95 ms`**).
-    - `WarpDB (GCC -O3)`: **`497.53 ms`** warm (`3.280x` vs. DuckDB `22/22`, median compile `967.70 ms`).
-  - **Apple Silicon macOS (`18` cores):**
-    - `WarpDB (warpcc, -ffp-contract=on)`: **`390.89 ms`** warm (**`2.199x` geomean** vs. DuckDB `807.67 ms`, **`21/22` wins**; **`2.950x`** vs. Polars `1,161.77 ms`, **`22/22` clean sweep**; median compile **`22.91 ms`**, **`28.9x` faster** than Clang `661.64 ms`). Standouts: `Q01` `8.89 ms` (beats Clang `9.53 ms`), `Q03` `18.05 ms` (beats Clang `18.70 ms`), `Q04` `20.95 ms` (beats Clang `23.36 ms`), `Q16` `20.18 ms` (`1.78x` faster than `v1.1` `35.87 ms`), `Q18` `18.91 ms` (`4.38x` vs. DuckDB), `Q19` `2.81 ms` (`14.35x` vs. DuckDB, `16.8x` vs. Polars).
-    - `WarpDB (FTLC 0.4.24)`: **`386.86 ms`** warm (`2.227x` vs. DuckDB `21/22`, `2.988x` vs. Polars `21/22`, median compile **`20.55 ms`**).
-    - `WarpDB (Clang -O3)`: **`316.91 ms`** warm (`2.622x` vs. DuckDB, **`22/22` clean sweep**).
+  - **`0` sanitizer findings** across `8/8` audit checks (DML/TX/DDL, I/O/UDF/UDAF, spill/joins/ASOF, httpfs/SigV4, hostile `pgwire`, nested Dremel/JSON, Delta/Iceberg Avro, and the C ADBC 1.1.0 driver) under ARM64 Linux `ASan + UBSan + LSan` (`detect_leaks=1:strict_string_checks=1`) and macOS `UBSan` (`-fno-sanitize-recover=all`).
+- **Official 22-Query TPC-H Shootout Across 3 Architectures (`v1.3.0`):**
+  - **ARM64 Linux (`20` cores, idle host, SF10 `60M` rows):**
+    - `WarpDB (warpcc, -march=native -ffp-contract=on)`: **`500.58 ms`** warm (**`3.178x` geomean** vs. DuckDB `1,386.19 ms`, **`22/22` clean sweep**; **`4.263x`** vs. Polars `2,035.52 ms`, **`22/22` clean sweep**; **beats `GCC -O3` (`507.06 ms`) on total SF10 time** at **`22.68 ms`** median compile, **`42.9x` faster** than GCC `972.89 ms`). On SF1: **`3.826x`** vs. DuckDB, **`4.609x`** vs. Polars, **`1.121x` geomean faster than `GCC -O3`** (`124.53 ms` vs. `129.41 ms`).
+    - `WarpDB (FTLC 0.4.24)`: **`513.54 ms`** warm (`3.127x` vs. DuckDB `22/22`, `4.196x` vs. Polars `22/22`, median compile **`22.29 ms`**).
+    - `WarpDB (GCC -O3)`: **`507.06 ms`** warm (`3.293x` vs. DuckDB `22/22`, median compile `972.89 ms`).
+  - **Apple Silicon macOS (`18` cores, idle host, SF10 `60M` rows):**
+    - `WarpDB (warpcc, -ffp-contract=on)`: **`333.84 ms`** warm (new idle record; **`2.360x` geomean** vs. DuckDB `759.84 ms`, **`21/22` wins**; **`3.169x`** vs. Polars `1,096.56 ms`, **`22/22` clean sweep**; **`+3.6%`** over stock FTLC `352.06 ms`; median compile **`21.70 ms`**, **`27.3x` faster** than Clang `591.39 ms`). Standouts: `Q01` `8.31 ms` (beats Clang `9.53 ms`), `Q03` `15.70 ms` (beats Clang `17.75 ms`), `Q12` `13.97 ms`, `Q19` `2.69 ms` (`14.04x` vs. DuckDB, `17.76x` vs. Polars).
+    - `WarpDB (FTLC 0.4.24)`: **`352.06 ms`** warm (`2.278x` vs. DuckDB `21/22`, `3.059x` vs. Polars `22/22`, median compile **`20.25 ms`**).
+    - `WarpDB (Clang -O3)`: **`299.30 ms`** warm (`2.627x` vs. DuckDB, **`22/22` clean sweep**).
+  - **x86_64 Linux AVX2 (`2` cores, native GitHub Actions runner, SF1 `6M` rows):**
+    - `WarpDB (FTLC 0.4.24)`: **`504.97 ms`** warm (**`2.778x` geomean** vs. DuckDB `1,214.56 ms`, **`21/22` wins**; **`3.352x`** vs. Polars `1,603.17 ms`, **`22/22` clean sweep**; median compile **`81.86 ms`**, **`18.3x` faster** than GCC `1,499.42 ms`).
+    - `WarpDB (GCC -O3)`: **`492.76 ms`** warm (`2.988x` vs. DuckDB `21/22`).
 - **Compile-Time DFA Regex Plugin (`10M` rows, `warpcc` `re` plugin vs. `DuckDB` RE2, `Polars`, and `std::regex`):**
   - `REGEXP_MATCHES` filter (`10M` rows): **`7.81 ms`** (`23.8 ms` compile) on macOS (**`4.00x`** vs. DuckDB `31.24 ms`, **`3.14x`** vs. Polars `24.54 ms`, **`24.22x`** vs. `ftlc` `std::regex` `189.03 ms`, `148.4x` vs. `Clang` `std::regex`); **`10.21 ms`** (`20.4 ms` compile) on ARM64 Linux (**`4.77x`** vs. DuckDB `48.70 ms`, **`3.77x`** vs. Polars `38.51 ms`, **`25.51x`** vs. `ftlc` `std::regex` `260.44 ms`).
   - Alternation + latency regex (`10M` rows): **`18.61 ms`** macOS (**`3.45x`** vs. DuckDB, `13.03x` vs. `std::regex`) and **`20.72 ms`** Linux (**`4.71x`** vs. DuckDB, `15.32x` vs. `std::regex`).
@@ -136,9 +143,10 @@ Full `v1.2.0` comparisons, per-query SF10 breakdowns, `10M`-row compile-time DFA
 
 ## Repository Layout
 
-- `cpp/include/warpdb/` & `cpp/src/`: Zero-dependency C++23 storage, `.warpdb` v4 WAL/MVCC/transactions, Parquet/JSON/CSV/HTTP/S3 I/O, SQL parser, optimizer, multi-stage Neumann codegen, `pgwire` v3 server, C ABI, and CLI/REPL.
-- `src/warpdb/`: Python client over `libwarpdb` (`native.py`, `runtime.py`, `dbapi.py`, `relation.py`, `storage.py`, `compiler.py`, `types.py`, `cli.py`).
-- `tests/`: `669` automated tests including M1 through M10 (`v1.2.0` plugins, UDF capability gate, `-ffp-contract`, `SmallDistinct`, and join/agg codegen suites), `200`-case `sqllogictest`, `1,050`-query seeded differential SQL fuzzer vs. `DuckDB` (verified on both `ftlc` and `warpcc`), security/protocol-bounds tests, multi-table transactions, PEP 249, `WarpRelation`, and concurrent MVCC stress.
-- `scripts/`: `build_native.py`, `build_wheel.py`, `run_sanitizer_audit.py`, and `generate_benchmark_card.py`.
-- `bench/` & `results/`: Reproducible benchmark suites (`bench/reproduce_all.sh`, `run_tpch_shootout.py`, `run_m10_plugins_bench.py`, `run_m8_ecosystem_bench.py`, and historical M1-M7 scripts) plus locked cross-platform JSON results.
-- `Formula/warpdb.rb`, `.github/workflows/ci.yml`, `setup.py`, `Makefile`, `V1_2_VERDICT.md`, `FIX_D_VERDICT.md`, `V1_1_VERDICT.md`, `V1_AUDIT_AND_VERDICT.md`, `CHANGELOG.md`, `LICENSE` (`MITNC-1.0`).
+- `cpp/include/warpdb/` & `cpp/src/`: Zero-dependency C++23 storage, `.warpdb` v4/v5 WAL/MVCC/transactions/nested types, Parquet/JSON/CSV/HTTP/S3/Avro/Delta/Iceberg I/O, SQL parser, optimizer, multi-stage Neumann codegen, `pgwire` v3 server, C ABI, ADBC 1.1.0 driver, and CLI/REPL.
+- `src/warpdb/`: Python client over `libwarpdb` (`native.py`, `runtime.py`, `dbapi.py`, `relation.py`, `storage.py`, `compiler.py`, `types.py`, `flight.py`, `cli.py`).
+- `bindings/rust/` & `bindings/node/`: Native zero-dependency Rust (`warpdb-rs`) and C++23 Node.js N-API (`@warpdb/node`) bindings.
+- `tests/`: `682` automated tests including M1 through `v1.3.0` (nested types, Delta/Iceberg, ADBC/Flight, plugins, UDF capability gate, `-ffp-contract`, join/agg codegen), `200`-case `sqllogictest`, `1,050`-query seeded differential SQL fuzzer vs. `DuckDB` (verified on both `ftlc` and `warpcc`), security/protocol-bounds tests, multi-table transactions, PEP 249, `WarpRelation`, and concurrent MVCC stress.
+- `scripts/`: `build_native.py`, `build_wheel.py`, `run_sanitizer_audit.py`, `generate_benchmark_card.py`, `generate_benchmark_html.py`, and `verify_x64_docker.sh`.
+- `bench/` & `results/`: Reproducible benchmark suites (`bench/reproduce_all.sh`, `run_tpch_shootout.py`, `run_m10_plugins_bench.py`, `run_m8_ecosystem_bench.py`, and historical M1-M7 scripts) plus locked 3-architecture JSON results.
+- `Formula/warpdb.rb`, `.github/workflows/{ci,x64_bench}.yml`, `setup.py`, `Makefile`, `V1_3_VERDICT.md`, `V1_2_VERDICT.md`, `FIX_D_VERDICT.md`, `V1_1_VERDICT.md`, `V1_AUDIT_AND_VERDICT.md`, `CHANGELOG.md`, `LICENSE` (`MITNC-1.0`).
