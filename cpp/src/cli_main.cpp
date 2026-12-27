@@ -177,11 +177,11 @@ std::string trim_ws(std::string_view s) {
 
 void print_help() {
     std::puts(
-        "WarpDB Native C++23 Analytical SQL Engine (v1.1.0)\n"
+        "WarpDB Native C++23 Analytical SQL Engine (v1.2.0)\n"
         "Usage:\n"
         "  warpdb --version\n"
         "  warpdb [db_dir]                                                # Interactive SQL REPL\n"
-        "  warpdb serve [db_dir] [--host 127.0.0.1] [--port 5432] [--backend ftlc|warpcc|clang|gcc] [--threads N] [--allow-cpp-udf]\n"
+        "  warpdb serve [db_dir] [--host 127.0.0.1] [--port 5432] [--backend ftlc|warpcc|clang|gcc] [--threads N] [--udf-policy=off|checked|unrestricted] [--allow-cpp-udf]\n"
         "  warpdb [query] [--db <dir>] [--table name=dir ...] -c \"SQL\" [--format box|table|csv|json] [--backend ftlc|warpcc|clang|gcc]\n"
         "  warpdb import <file.parquet|file.csv> --as <name> --db <dir> [--format parquet|csv]\n"
         "  warpdb compile <query.sql | -c \"SQL\"> --table name=dir ... -o <out_bin> [--backend ftlc|warpcc|clang|gcc]\n"
@@ -222,7 +222,7 @@ void print_schema(const warpdb::Session& sess, const std::string& filter_tbl) {
 
 int main(int argc, char** argv) {
     if (argc >= 2 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-V") == 0)) {
-        std::puts("warpdb 1.1.0 (native C++23)");
+        std::puts("warpdb 1.2.0 (native C++23)");
         return 0;
     }
     if (argc >= 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
@@ -254,6 +254,8 @@ int main(int argc, char** argv) {
     bool analyze = false;
     bool quiet = false;
     bool allow_cpp_udf = false;
+    warpdb::UdfPolicy udf_policy = warpdb::UdfPolicy::Off;
+    bool udf_policy_explicit = false;
     std::vector<std::pair<std::string, std::string>> tables;
 
     for (int i = start_i; i < argc; ++i) {
@@ -270,6 +272,13 @@ int main(int argc, char** argv) {
         else if (a == "--analyze") analyze = true;
         else if (a == "--quiet") quiet = true;
         else if (a == "--allow-cpp-udf") allow_cpp_udf = true;
+        else if (a.starts_with("--udf-policy=")) {
+            udf_policy = warpdb::parse_udf_policy(a.substr(13));
+            udf_policy_explicit = true;
+        } else if (a == "--udf-policy" && i + 1 < argc) {
+            udf_policy = warpdb::parse_udf_policy(argv[++i]);
+            udf_policy_explicit = true;
+        }
         else if (a == "--table" && i + 1 < argc) {
             std::string spec = argv[++i];
             size_t eq = spec.find('=');
@@ -305,6 +314,7 @@ int main(int argc, char** argv) {
         pcfg.threads = serve_threads;
         pcfg.quiet = quiet;
         pcfg.allow_cpp_udf = allow_cpp_udf;
+        pcfg.udf_policy = udf_policy_explicit ? udf_policy : (allow_cpp_udf ? warpdb::UdfPolicy::Unrestricted : warpdb::UdfPolicy::Off);
         return warpdb::run_pgwire_server(pcfg);
     }
 
@@ -433,7 +443,7 @@ int main(int argc, char** argv) {
         if (!format_explicit) format = "box";
         bool timer_on = false;
         if (!quiet) {
-            std::printf("WarpDB 1.1.0 interactive SQL shell (backend=%s, type .help or .quit)\n", sess.default_backend().c_str());
+            std::printf("WarpDB 1.2.0 interactive SQL shell (backend=%s, type .help or .quit)\n", sess.default_backend().c_str());
             std::fflush(stdout);
         }
         std::string buf;

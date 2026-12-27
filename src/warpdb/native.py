@@ -101,6 +101,9 @@ def get_lib() -> ctypes.CDLL:
     lib.warpdb_cancel.argtypes = [ctypes.c_void_p]
     lib.warpdb_cancel.restype = ctypes.c_int32
 
+    lib.warpdb_set_udf_policy.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.warpdb_set_udf_policy.restype = ctypes.c_int32
+
     lib.warpdb_default_backend.argtypes = [ctypes.c_void_p]
     lib.warpdb_default_backend.restype = ctypes.c_char_p
 

@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <string>
 
+#include "warpdb/runtime.hpp"
+
 namespace warpdb {
 
 struct PgWireConfig {
@@ -13,6 +15,7 @@ struct PgWireConfig {
     int32_t threads = 0;
     bool quiet = false;
     bool allow_cpp_udf = false;
+    UdfPolicy udf_policy = UdfPolicy::Off;
 };
 
 // Runs a multi-client zero-dependency PostgreSQL v3 wire-protocol TCP server.

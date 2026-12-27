@@ -164,6 +164,7 @@ class Connection:
         threads: Optional[int] = None,
         persistent_workers: bool = True,
         max_workers: int = 8,
+        udf_policy: Optional[str] = None,
     ) -> None:
         self._lib = get_lib()
         self._tmp_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
@@ -192,6 +193,12 @@ class Connection:
             raise RuntimeError(f"Failed to open WarpDB session: {msg}")
 
         self.backend = (self._lib.warpdb_default_backend(self._sess) or b"ftlc").decode("utf-8")
+        if udf_policy is not None:
+            rc_pol = self._lib.warpdb_set_udf_policy(self._sess, str(udf_policy).encode("utf-8"))
+            if rc_pol != 0:
+                msg, _ = last_error(self._lib)
+                raise ValueError(f"Failed to set udf_policy={udf_policy!r}: {msg}")
+        self.udf_policy = udf_policy or "unrestricted"
         self.tables: Dict[str, TableHandle] = _TableRegistry(self)
         self._shm_registry: Dict[str, Tuple[int, int]] = {}
         self._rel_seq: int = 0
@@ -545,6 +552,7 @@ def connect(
     cache_dir: Optional[Union[str, Path]] = None,
     threads: Optional[int] = None,
     persistent_workers: bool = True,
+    udf_policy: Optional[str] = None,
 ) -> Connection:
     return Connection(
         db_dir,
@@ -552,6 +560,7 @@ def connect(
         cache_dir=cache_dir,
         threads=threads,
         persistent_workers=persistent_workers,
+        udf_policy=udf_policy,
     )
 
 

@@ -54,6 +54,9 @@ void warpdb_close(warpdb_session_t* sess);
 // Cooperatively cancel any in-flight query on this session (safe to call from another thread or signal handler)
 int32_t warpdb_cancel(warpdb_session_t* sess);
 
+// Configure inline C++23 UDF/UDAF policy ("off", "checked", or "unrestricted")
+int32_t warpdb_set_udf_policy(warpdb_session_t* sess, const char* policy);
+
 const char* warpdb_default_backend(warpdb_session_t* sess);
 
 int32_t warpdb_register_table(warpdb_session_t* sess, const char* name, const char* dir_path);

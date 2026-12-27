@@ -304,9 +304,13 @@ x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
 return x ^ (x >> 31);
 }
 
-static inline uint64_t warp_mix_i64(uint64_t k) {
+static inline uint64_t warp_mix_i64_raw(uint64_t k) {
 uint64_t h = k * 0x9e3779b97f4a7c15ULL;
-h ^= (h >> 32);
+return h ^ (h >> 32);
+}
+
+static inline uint64_t warp_mix_i64(uint64_t k) {
+uint64_t h = warp_mix_i64_raw(k);
 return h ? h : 1ULL;
 }
 
@@ -992,25 +996,78 @@ static inline int64_t warp_strptime(const GSView& s, const GSView& fmt) {
     if (uses_regex_) {
         out_ << R"(#include <regex>
 #include <string>
-static inline uint8_t warp_regex_matches(const GSView& s, const GSView& pat) {
-    char ts[12], tp[12];
-    const char* sp = gs_bytes(s, ts);
-    const char* pp = gs_bytes(pat, tp);
-    std::string ss(sp, s.len);
-    std::regex re(pp, pat.len);
-    return std::regex_search(ss, re) ? uint8_t(1) : uint8_t(0);
+#include <unordered_map>
+static inline const std::regex& warp_cached_regex(const char* pp, uint32_t plen) {
+    static thread_local std::unordered_map<std::string, std::regex> tl_cache;
+    std::string key(pp, plen);
+    auto it = tl_cache.find(key);
+    if (it != tl_cache.end()) return it->second;
+    if (tl_cache.size() >= 64) tl_cache.clear();
+    auto ins = tl_cache.emplace(std::move(key), std::regex(pp, plen, std::regex::ECMAScript));
+    return ins.first->second;
 }
-static inline GSView warp_regex_replace(const GSView& s, const GSView& pat, const GSView& repl, bool global_flag) {
-    char ts[12], tp[12], tr[12];
+static inline uint8_t warp_regex_matches_rx(const GSView& s, const std::regex& rx) {
+    char ts[12];
     const char* sp = gs_bytes(s, ts);
+    return std::regex_search(sp, sp + s.len, rx) ? uint8_t(1) : uint8_t(0);
+}
+static inline uint8_t warp_regex_matches(const GSView& s, const GSView& pat) {
+    char tp[12];
     const char* pp = gs_bytes(pat, tp);
+    return warp_regex_matches_rx(s, warp_cached_regex(pp, pat.len));
+}
+static inline GSView warp_regex_replace_rx(const GSView& s, const std::regex& rx, const GSView& repl, bool global_flag) {
+    char ts[12], tr[12];
+    const char* sp = gs_bytes(s, ts);
     const char* rp = gs_bytes(repl, tr);
     std::string ss(sp, s.len);
-    std::regex re(pp, pat.len);
     std::string rep(rp, repl.len);
     auto flags = global_flag ? std::regex_constants::match_default : std::regex_constants::format_first_only;
-    std::string out = std::regex_replace(ss, re, rep, flags);
+    std::string out = std::regex_replace(ss, rx, rep, flags);
     return gs_make_owned(out.data(), static_cast<uint32_t>(out.size()));
+}
+static inline GSView warp_regex_replace(const GSView& s, const GSView& pat, const GSView& repl, bool global_flag) {
+    char tp[12];
+    const char* pp = gs_bytes(pat, tp);
+    return warp_regex_replace_rx(s, warp_cached_regex(pp, pat.len), repl, global_flag);
+}
+static inline GSView warp_regex_extract_rx(const GSView& s, const std::regex& rx, int64_t group_idx) {
+    char ts[12];
+    const char* sp = gs_bytes(s, ts);
+    std::cmatch m;
+    if (!std::regex_search(sp, sp + s.len, m, rx)) return GSView{};
+    if (group_idx < 0 || static_cast<size_t>(group_idx) >= m.size() || !m[static_cast<size_t>(group_idx)].matched) return GSView{};
+    auto sub = m[static_cast<size_t>(group_idx)];
+    return gs_make_owned(sub.first, static_cast<uint32_t>(sub.second - sub.first));
+}
+static inline GSView warp_regex_extract(const GSView& s, const GSView& pat, int64_t group_idx) {
+    char tp[12];
+    const char* pp = gs_bytes(pat, tp);
+    return warp_regex_extract_rx(s, warp_cached_regex(pp, pat.len), group_idx);
+}
+static inline int64_t warp_regex_count_rx(const GSView& s, const std::regex& rx) {
+    char ts[12];
+    const char* sp = gs_bytes(s, ts);
+    const char* se = sp + s.len;
+    int64_t cnt = 0;
+    std::cmatch m;
+    const char* cur = sp;
+    while (cur <= se && std::regex_search(cur, se, m, rx)) {
+        ++cnt;
+        const char* nxt = m[0].second;
+        if (nxt == cur) {
+            if (cur == se) break;
+            ++cur;
+        } else {
+            cur = nxt;
+        }
+    }
+    return cnt;
+}
+static inline int64_t warp_regex_count(const GSView& s, const GSView& pat) {
+    char tp[12];
+    const char* pp = gs_bytes(pat, tp);
+    return warp_regex_count_rx(s, warp_cached_regex(pp, pat.len));
 }
 )";
     }
@@ -1496,7 +1553,7 @@ __attribute__((noinline)) void load_parallel(const uint8_t* raw_file, int64_t n_
 void Codegen::emit_udfs_and_dicts(bool emit_udfs) {
     if (emit_udfs) {
         for (const auto& u : p_.udfs_used) {
-            out_ << u->emit_cpp() << "\n\n";
+            out_ << u->emit_cpp(opts_.checked_udf_attr) << "\n\n";
         }
     }
     // Output column dictionary ranks & strings
@@ -2595,8 +2652,8 @@ void Codegen::emit_hoist_worker_ptrs(const std::string& ind, bool include_active
 
 namespace warpdb {
 
-std::string generate_query_cpp(const QueryPlan& plan, bool bake_table_paths, bool bake_static_rgs) {
-    return codegen_detail::Codegen(plan, bake_table_paths, bake_static_rgs).generate();
+std::string generate_query_cpp(const QueryPlan& plan, bool bake_table_paths, bool bake_static_rgs, CodegenOptions cg_opts) {
+    return codegen_detail::Codegen(plan, bake_table_paths, bake_static_rgs, cg_opts).generate();
 }
 
 }  // namespace warpdb

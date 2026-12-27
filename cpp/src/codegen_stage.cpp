@@ -243,10 +243,10 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
 
 namespace warpdb {
 
-std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_paths, bool bake_static_rgs) {
+std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_paths, bool bake_static_rgs, CodegenOptions cg_opts) {
     if (msp.stages.empty()) throw std::runtime_error("Empty MultiStagePlan");
     if (msp.stages.size() == 1 && !msp.stages[0].is_scalar && !msp.stages[0].is_exists) {
-        return generate_query_cpp(msp.stages[0].plan, bake_table_paths, bake_static_rgs);
+        return generate_query_cpp(msp.stages[0].plan, bake_table_paths, bake_static_rgs, cg_opts);
     }
 
     bool any_gs = false, any_date = false, any_lz4 = false, any_json = false, any_regex = false, any_spill = (msp.memory_limit_bytes > 0);
@@ -258,7 +258,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         if (codegen_detail::plan_uses_date_funcs(st.plan)) any_date = true;
         if (codegen_detail::plan_uses_str_lz4(st.plan)) any_lz4 = true;
         if (codegen_detail::plan_uses_json_funcs(st.plan)) any_json = true;
-        if (codegen_detail::plan_uses_regex_funcs(st.plan)) any_regex = true;
+        if (codegen_detail::plan_needs_std_regex(st.plan, cg_opts.use_re_plugin)) any_regex = true;
         if (st.plan.memory_limit_bytes > 0) any_spill = true;
         for (const auto& u : st.plan.udfs_used) all_udfs[u->cpp_fn_name] = u;
         for (size_t s = 0; s < st.slot_inputs.size() && s < st.plan.cols_used_per_slot.size(); ++s) {
@@ -274,9 +274,9 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
     }
 
     std::ostringstream out;
-    out << codegen_detail::Codegen(msp.stages.back().plan, bake_table_paths).generate_preamble_only(any_gs, any_date, any_lz4, any_json, any_regex, any_spill);
+    out << codegen_detail::Codegen(msp.stages.back().plan, bake_table_paths, bake_static_rgs, cg_opts).generate_preamble_only(any_gs, any_date, any_lz4, any_json, any_regex, any_spill);
     for (const auto& kv : all_udfs) {
-        out << kv.second->emit_cpp() << "\n\n";
+        out << kv.second->emit_cpp(cg_opts.checked_udf_attr) << "\n\n";
     }
 
     // Shared parameter struct
@@ -354,7 +354,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
     // Emit each stage inside its own namespace with a static noinline runner
     for (size_t si = 0; si < msp.stages.size(); ++si) {
         bool is_final = (si + 1 == msp.stages.size());
-        out << codegen_detail::Codegen(msp.stages[si].plan, bake_table_paths, bake_static_rgs).generate_stage_namespace(msp.stages[si], msp, is_final, any_gs);
+        out << codegen_detail::Codegen(msp.stages[si].plan, bake_table_paths, bake_static_rgs, cg_opts).generate_stage_namespace(msp.stages[si], msp, is_final, any_gs);
     }
 
     // Unified main() with deduplicated mmap + single-pass run_once() + persistent --serve worker loop

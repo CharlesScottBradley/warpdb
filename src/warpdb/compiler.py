@@ -189,6 +189,8 @@ def compile_cpp_source(
     cmd: List[str]
     if is_ftl:
         cmd = [comp_bin, "-std=c++23", "-O3", "--diagnostics-format=json"]
+        if b == "warpcc":
+            cmd.append("-ffp-contract=on")
         if b == "warpcc" and output_path is None and sys.platform == "linux" and platform.machine() in ("aarch64", "arm64"):
             cmd.append("-march=native")
         if emit_facts:

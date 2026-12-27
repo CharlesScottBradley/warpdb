@@ -816,8 +816,11 @@ void Session::register_cpp_udf(
     WarpType ret_type,
     const std::string& body,
     const std::string& helpers) {
-    if (!allow_cpp_udf_) {
-        throw std::runtime_error("insufficient_privilege: inline C++ UDF compilation is disabled on this server (start with --allow-cpp-udf to enable)");
+    if (udf_policy_ == UdfPolicy::Off) {
+        throw std::runtime_error("insufficient_privilege: inline C++ UDF compilation is disabled on this server (start with --udf-policy=checked or --allow-cpp-udf to enable)");
+    }
+    if (udf_policy_ == UdfPolicy::Checked && !backend_has_plugin(backend_, "warpdb")) {
+        throw std::runtime_error("insufficient_privilege: --udf-policy=checked requires a plugin-enabled warpcc backend with the 'warpdb' capability plugin");
     }
     auto spec = std::make_shared<UdfSpec>();
     spec->name = to_lower(name);
@@ -836,8 +839,11 @@ void Session::register_cpp_udaf(
     WarpType ret_type,
     const std::string& body,
     const std::string& helpers) {
-    if (!allow_cpp_udf_) {
-        throw std::runtime_error("insufficient_privilege: inline C++ UDAF compilation is disabled on this server (start with --allow-cpp-udf to enable)");
+    if (udf_policy_ == UdfPolicy::Off) {
+        throw std::runtime_error("insufficient_privilege: inline C++ UDAF compilation is disabled on this server (start with --udf-policy=checked or --allow-cpp-udf to enable)");
+    }
+    if (udf_policy_ == UdfPolicy::Checked && !backend_has_plugin(backend_, "warpdb")) {
+        throw std::runtime_error("insufficient_privilege: --udf-policy=checked requires a plugin-enabled warpcc backend with the 'warpdb' capability plugin");
     }
     auto spec = std::make_shared<UdfSpec>();
     spec->name = to_lower(name);

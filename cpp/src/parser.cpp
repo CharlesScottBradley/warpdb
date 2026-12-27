@@ -40,6 +40,8 @@ enum class TokKind {
     DoubleColon,// ::
     Arrow,      // ->
     DoubleArrow,// ->>
+    Tilde,      // ~
+    NotTilde,   // !~
 };
 
 struct Token {
@@ -80,6 +82,8 @@ public:
             if (c == '%') { adv(); toks.push_back({TokKind::Percent, "%", "%", ln, cl}); continue; }
             if (c == '=') { adv(); toks.push_back({TokKind::Eq, "=", "=", ln, cl}); continue; }
             if (c == '!' && peek(1) == '=') { adv(); adv(); toks.push_back({TokKind::Neq, "!=", "!=", ln, cl}); continue; }
+            if (c == '!' && peek(1) == '~') { adv(); adv(); toks.push_back({TokKind::NotTilde, "!~", "!~", ln, cl}); continue; }
+            if (c == '~') { adv(); toks.push_back({TokKind::Tilde, "~", "~", ln, cl}); continue; }
             if (c == '<') {
                 if (peek(1) == '=') { adv(); adv(); toks.push_back({TokKind::Le, "<=", "<=", ln, cl}); continue; }
                 if (peek(1) == '>') { adv(); adv(); toks.push_back({TokKind::Neq, "<>", "<>", ln, cl}); continue; }
@@ -1287,6 +1291,24 @@ private:
             }
             if (neg) err("Unexpected NOT");
 
+            if (match(TokKind::Tilde) || match(TokKind::NotTilde)) {
+                bool is_not = (toks_[i_ - 1].kind == TokKind::NotTilde);
+                auto pat = parse_additive();
+                auto fn = std::make_shared<ExprAst>();
+                fn->kind = ExprAst::Kind::FuncCall;
+                fn->sval = "REGEXP_MATCHES";
+                fn->args = {lhs, pat};
+                if (is_not) {
+                    auto un = std::make_shared<ExprAst>();
+                    un->kind = ExprAst::Kind::Unary;
+                    un->sval = "NOT";
+                    un->left = fn;
+                    lhs = un;
+                } else {
+                    lhs = fn;
+                }
+                continue;
+            }
             std::string op;
             if (match(TokKind::Eq)) op = "=";
             else if (match(TokKind::Neq)) op = "!=";
@@ -1309,6 +1331,24 @@ private:
     ExprAstPtr parse_additive() {
         auto lhs = parse_multiplicative();
         for (;;) {
+            if (match(TokKind::Tilde) || match(TokKind::NotTilde)) {
+                bool is_not = (toks_[i_ - 1].kind == TokKind::NotTilde);
+                auto pat = parse_additive();
+                auto fn = std::make_shared<ExprAst>();
+                fn->kind = ExprAst::Kind::FuncCall;
+                fn->sval = "REGEXP_MATCHES";
+                fn->args = {lhs, pat};
+                if (is_not) {
+                    auto un = std::make_shared<ExprAst>();
+                    un->kind = ExprAst::Kind::Unary;
+                    un->sval = "NOT";
+                    un->left = fn;
+                    lhs = un;
+                } else {
+                    lhs = fn;
+                }
+                continue;
+            }
             std::string op;
             if (match(TokKind::Plus)) op = "+";
             else if (match(TokKind::Minus)) op = "-";
@@ -1327,6 +1367,24 @@ private:
     ExprAstPtr parse_multiplicative() {
         auto lhs = parse_unary();
         for (;;) {
+            if (match(TokKind::Tilde) || match(TokKind::NotTilde)) {
+                bool is_not = (toks_[i_ - 1].kind == TokKind::NotTilde);
+                auto pat = parse_additive();
+                auto fn = std::make_shared<ExprAst>();
+                fn->kind = ExprAst::Kind::FuncCall;
+                fn->sval = "REGEXP_MATCHES";
+                fn->args = {lhs, pat};
+                if (is_not) {
+                    auto un = std::make_shared<ExprAst>();
+                    un->kind = ExprAst::Kind::Unary;
+                    un->sval = "NOT";
+                    un->left = fn;
+                    lhs = un;
+                } else {
+                    lhs = fn;
+                }
+                continue;
+            }
             std::string op;
             if (match(TokKind::Star)) op = "*";
             else if (match(TokKind::Slash)) op = "/";

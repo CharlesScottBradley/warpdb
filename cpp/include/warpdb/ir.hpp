@@ -23,17 +23,30 @@ struct UdfSpec {
     WarpType ret_type = WarpType::FLOAT64;
     bool is_aggregate = false;
 
-    std::string emit_cpp() const {
+    std::string emit_cpp(bool checked_attr = false) const {
         if (is_aggregate) {
             std::string out = "namespace " + cpp_fn_name + " {\n";
             if (!helpers.empty()) out += helpers + "\n";
             out += body + "\n} // namespace " + cpp_fn_name;
+            if (checked_attr) {
+                // Transitive [[warpdb::udf]] entrypoints auditing State, update, merge, finalize, and helpers.
+                out += "\n[[warpdb::udf]] static inline void _warp_chk_u_" + cpp_fn_name + "(" + cpp_fn_name + "::State& _s";
+                for (size_t i = 0; i < args.size(); ++i) {
+                    out += ", " + std::string(cpp_type_name(args[i].second)) + " _a" + std::to_string(i);
+                }
+                out += ") { " + cpp_fn_name + "::update(_s";
+                for (size_t i = 0; i < args.size(); ++i) out += ", _a" + std::to_string(i);
+                out += "); }\n";
+                out += "[[warpdb::udf]] static inline void _warp_chk_m_" + cpp_fn_name + "(" + cpp_fn_name + "::State& _a, const " + cpp_fn_name + "::State& _b) { " + cpp_fn_name + "::merge(_a, _b); }\n";
+                out += "[[warpdb::udf]] static inline " + std::string(cpp_type_name(ret_type)) + " _warp_chk_f_" + cpp_fn_name + "(const " + cpp_fn_name + "::State& _s) { return " + cpp_fn_name + "::finalize(_s); }";
+            }
             return out;
         }
         std::string out;
         if (!helpers.empty()) {
             out += helpers + "\n";
         }
+        if (checked_attr) out += "[[warpdb::udf]] ";
         out += "static inline " + std::string(cpp_type_name(ret_type)) + " " + cpp_fn_name + "(";
         for (size_t i = 0; i < args.size(); ++i) {
             if (i > 0) out += ", ";

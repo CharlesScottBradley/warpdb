@@ -2,6 +2,23 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [1.2.0] - 2026-12-27
+
+### Added & Optimized (Milestone 10: Compile-Time DFA Regex & `[[warpdb::udf]]` Capability Gate, `warpcc` Track 2 Integration, & Top-Gap Join/Agg Codegen)
+- **Compile-Time DFA Regex & Extended Regex SQL Surface (`cpp/include/warpdb/{codegen,codegen_internal,ir}.hpp`, `cpp/src/{parser,planner,codegen_core,codegen_expr,codegen_stage,runtime_exec}.cpp`):**
+  - Added `~`, `!~`, `REGEXP_EXTRACT`, and `REGEXP_COUNT` alongside `REGEXP_MATCHES` and `REGEXP_REPLACE`.
+  - Under `--backend warpcc`, constant SQL regex patterns lower directly to zero-allocation compile-time Thompson DFAs via `warpcc`'s embedded `re` plugin (`re\`...\``), with hoisted `std::regex` fallback for dynamic patterns and non-plugin backends (`ftlc`, `clang++`, `g++`).
+  - Locked `10M`-row regex shootout (`results/v1_2_plugins_{macos,linux_a64}.json`, `100%` parity): `REGEXP_MATCHES` runs in **`7.81 ms`** (`23.8 ms` compile) on macOS (**`4.00x`** vs. DuckDB, **`3.14x`** vs. Polars, **`24.22x`** vs. `ftlc` `std::regex`) and **`10.21 ms`** (`20.4 ms` compile) on ARM64 Linux (**`4.77x`** vs. DuckDB, **`3.77x`** vs. Polars, **`25.51x`** vs. `ftlc` `std::regex`).
+- **Compile-Time `[[warpdb::udf]]` Capability Gate (`udf_policy=off|checked|unrestricted`) (`cpp/include/warpdb/{runtime,pgwire,warpdb_c}.h*`, `cpp/src/{runtime_catalog,runtime_exec,pgwire,capi,cli_main}.cpp`, `src/warpdb/{compiler,native,runtime}.py`):**
+  - Wired `UdfPolicy` across CLI (`--udf-policy`), SQL (`SET udf_policy`, `PRAGMA udf_policy`), Python (`warpdb.connect(..., udf_policy=...)`), C ABI, and `pgwire` (`off` by default on network servers).
+  - Under `udf_policy=checked`, stamps user UDFs and UDAFs with `[[warpdb::udf]]` verified by `warpcc`'s compile-time AST/call-graph plugin (`25/25` attacks blocked in `warpcc`, `18/18` SQL UDF/UDAF attacks blocked in WarpDB), and fixed `plan_uses_german_strings()` + `Kind::UdfCall` `dict_string` -> `GSView` argument promotion so safe German-string UDF helpers (`gs_bytes`, `gs_upper`, `gs_lower`, `gs_make_owned`) compile cleanly across all backends.
+- **`warpcc` Track 2 Integration & Top-Gap WarpDB Join/Agg Optimizations (`cpp/src/{codegen_core,codegen_agg,codegen_join,runtime_exec}.cpp`, `src/warpdb/compiler.py`):**
+  - Wired `-ffp-contract=on` on `warpcc` normal queries while enforcing strict `-ffp-contract=off` under `--diff-opt`, paired with `warpcc`'s `pr/a64-regfreq-fma` upgrades (scalar `fmadd`/`fmsub`/`fnmadd`/`fnmsub`, cold/grow-block `1/64` weighting, `reg_weight`, `Fold::Remat` inner-loop hoisting, `bics` subset-test fusion, and live-out branchy unrolling).
+  - Added `SmallDistinct` inline 8-slot buffer + parallel `COUNT(DISTINCT)` `finalize()` (`Q16` SF10 drops from `35.87 ms` to `20.18 ms` macOS and `43.95 ms` to `31.99 ms` Linux), register-resident streaming `GROUP BY ... HAVING`, overflow-certified `int64_t` `AggState`/`RadixItem` (`Q18` SF10 drops from `24.52 ms` to `18.91 ms` macOS and `26.20 ms` to `21.47 ms` Linux), hoisted `PerfectJoinTable::View`, direct `bit_contains`, `warp_mix_i64_raw`, `bloom_may_contain_on`, `resize + std::memset`, and dynamic `65,536`-row morsel stealing on `p1` (`JoinBuildTable`) and `p3` (`is_inverted_semi`).
+- **Dual-Platform Verification & Locked `v1.2.0` Benchmarks (`tests/{test_v1_2_plugins,test_v1_2_regfreq_fma}.py`, `bench/run_m10_plugins_bench.py`, `scripts/generate_benchmark_card.py`, `docs/warpdb_v1_2_benchmarks.{svg,png}`, `results/v1_2_*.json`, `V1_2_VERDICT.md`):**
+  - Expanded test suite to **`669 / 669` PASS** on Apple Silicon macOS and **`668 / 668` applicable PASS** (`1` skipped for absent `psql`) on ARM64 Linux (`0` warnings), with `2,100 / 2,100` differential SQL fuzz queries (`ftlc` + `warpcc`) and `44 / 44` TPC-H `--diff-opt` checks passing on both hosts.
+  - Locked idle ARM64 Linux TPC-H SF10: `WarpDB (warpcc)` breaks the `500 ms` barrier at **`496.00 ms`** warm (**`3.252x` geomean** vs. DuckDB, **`22/22` clean sweep**; **`4.412x`** vs. Polars, **`22/22` clean sweep**; beats `GCC -O3` `497.53 ms` total at `38.7x` faster compile). Apple Silicon macOS SF10: `WarpDB (warpcc)` `390.89 ms` (`2.199x` vs. DuckDB `21/22`, `2.950x` vs. Polars `22/22`, `28.9x` faster compile), `WarpDB (FTLC)` `386.86 ms` (`2.227x`), `WarpDB (Clang -O3)` `316.91 ms` (`2.622x`, `22/22` clean sweep).
+
 ## [1.1.0-fixd] - 2026-12-26
 
 ### Added & Validated (`warpcc` Fix D ARM64 NEON Auto-Vectorization, `ccmp` + Range Fusion, & `-march=native` ARM64 Linux Integration)

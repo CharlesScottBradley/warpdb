@@ -1412,6 +1412,33 @@ struct Binder {
                     e->nullable = any_n;
                     return e;
                 }
+                if (fn == "REGEXP_EXTRACT") {
+                    if (a->args.size() < 2 || a->args.size() > 3) throw std::runtime_error("REGEXP_EXTRACT requires 2 or 3 arguments");
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::StringFunc;
+                    e->op = "REGEXP_EXTRACT";
+                    e->dtype = WarpType::GERMAN_STRING;
+                    bool any_n = false;
+                    for (const auto& arg_a : a->args) {
+                        auto ai = bind(arg_a, allow_agg, allow_win);
+                        any_n = any_n || ai->nullable;
+                        e->args.push_back(ai);
+                    }
+                    e->nullable = any_n;
+                    return e;
+                }
+                if (fn == "REGEXP_COUNT") {
+                    if (a->args.size() != 2) throw std::runtime_error("REGEXP_COUNT requires 2 arguments");
+                    auto s = bind(a->args[0], allow_agg, allow_win);
+                    auto pat = bind(a->args[1], allow_agg, allow_win);
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::StringFunc;
+                    e->op = "REGEXP_COUNT";
+                    e->args = {s, pat};
+                    e->dtype = WarpType::INT64;
+                    e->nullable = s->nullable || pat->nullable;
+                    return e;
+                }
                 if (fn == "REPLACE" || fn == "SPLIT_PART" || fn == "LEFT" || fn == "RIGHT" ||
                     fn == "LPAD" || fn == "RPAD" || fn == "CONCAT_WS") {
                     auto e = std::make_shared<ExprIR>();

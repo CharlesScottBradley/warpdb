@@ -8,12 +8,36 @@
 #include <unordered_map>
 #include <vector>
 
+#include "warpdb/codegen.hpp"
 #include "warpdb/http_io.hpp"
 #include "warpdb/ir.hpp"
 #include "warpdb/storage.hpp"
 #include "warpdb/v4_storage.hpp"
 
 namespace warpdb {
+
+enum class UdfPolicy : uint8_t {
+    Off = 0,
+    Checked = 1,
+    Unrestricted = 2,
+};
+
+inline const char* udf_policy_name(UdfPolicy p) {
+    switch (p) {
+        case UdfPolicy::Off: return "off";
+        case UdfPolicy::Checked: return "checked";
+        case UdfPolicy::Unrestricted: return "unrestricted";
+    }
+    return "off";
+}
+
+inline UdfPolicy parse_udf_policy(std::string_view s) {
+    std::string lo = to_lower(s);
+    if (lo == "off" || lo == "none" || lo == "disabled") return UdfPolicy::Off;
+    if (lo == "checked" || lo == "static") return UdfPolicy::Checked;
+    if (lo == "unrestricted" || lo == "allow" || lo == "on") return UdfPolicy::Unrestricted;
+    throw std::runtime_error("Invalid udf_policy '" + std::string(s) + "' (expected off, checked, or unrestricted)");
+}
 
 struct CompileError : public std::runtime_error {
     std::string diagnostics_json;
@@ -128,8 +152,12 @@ public:
     void set_temp_directory(const std::string& dir) { temp_directory_ = dir; }
     int32_t threads() const { return threads_; }
     void set_threads(int32_t t) { threads_ = t; }
-    bool allow_cpp_udf() const { return allow_cpp_udf_; }
-    void set_allow_cpp_udf(bool allow) { allow_cpp_udf_ = allow; }
+    bool allow_cpp_udf() const { return udf_policy_ != UdfPolicy::Off; }
+    void set_allow_cpp_udf(bool allow) { udf_policy_ = allow ? UdfPolicy::Unrestricted : UdfPolicy::Off; }
+    UdfPolicy udf_policy() const { return udf_policy_; }
+    void set_udf_policy(UdfPolicy p) { udf_policy_ = p; }
+    bool backend_has_plugin(const std::string& backend, const std::string& plugin_name) const;
+    CodegenOptions codegen_options_for(const std::string& backend, bool has_udfs) const;
     bool in_transaction() const { return in_tx_; }
     void begin_transaction();
     void commit_transaction();
@@ -185,7 +213,7 @@ private:
     bool http_cache_ = true;
     bool persistent_workers_ = true;
     bool owns_tmp_db_ = false;
-    bool allow_cpp_udf_ = true;
+    UdfPolicy udf_policy_ = UdfPolicy::Unrestricted;
     bool in_tx_ = false;
     bool tx_views_modified_ = false;
 

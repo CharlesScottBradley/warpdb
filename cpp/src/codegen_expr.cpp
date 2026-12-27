@@ -1075,15 +1075,94 @@ std::pair<std::string, std::string> Codegen::emit_expr(
             }
             if (e->op == "REGEXP_MATCHES") {
                 auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                if (expr_can_use_re_plugin(e, opts_.use_re_plugin)) {
+                    std::string rv = fresh("rem");
+                    std::string gs = as_gs(e->args[0], sv);
+                    std::string re_lit = re_plugin_literal_expr(e->args[1]->sval);
+                    stmts.push_back("uint8_t " + rv + " = 0; if (" + sok + ") { GSView _g" + rv + " = " + gs + "; char _b" + rv + "[12]; const char* _p" + rv + " = gs_bytes(_g" + rv + ", _b" + rv + "); " + rv + " = " + re_lit + ".search(std::string_view(_p" + rv + ", _g" + rv + ".len)) ? uint8_t(1) : uint8_t(0); }");
+                    return {rv, sok};
+                }
+                if (e->args[1]->kind == ExprIR::Kind::Lit && !e->args[1]->is_null && e->args[1]->dtype == WarpType::GERMAN_STRING) {
+                    std::string rx = fresh("rx");
+                    stmts.push_back("static const std::regex " + rx + "(\"" + cpp_escape(e->args[1]->sval) + "\", " + std::to_string(e->args[1]->sval.size()) + "U, std::regex::ECMAScript);");
+                    return {"warp_regex_matches_rx(" + as_gs(e->args[0], sv) + ", " + rx + ")", sok};
+                }
                 auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
                 std::string ok = (sok == "true" && pok == "true") ? "true" : ("((" + sok + ") && (" + pok + "))");
                 return {"warp_regex_matches(" + as_gs(e->args[0], sv) + ", " + as_gs(e->args[1], pv) + ")", ok};
             }
+            if (e->op == "REGEXP_COUNT") {
+                auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                if (expr_can_use_re_plugin(e, opts_.use_re_plugin)) {
+                    std::string rv = fresh("rec");
+                    std::string gs = as_gs(e->args[0], sv);
+                    std::string re_lit = re_plugin_literal_expr(e->args[1]->sval);
+                    stmts.push_back("int64_t " + rv + " = 0; if (" + sok + ") { GSView _g" + rv + " = " + gs + "; char _b" + rv + "[12]; const char* _p" + rv + " = gs_bytes(_g" + rv + ", _b" + rv + "); " + rv + " = static_cast<int64_t>(" + re_lit + ".count(std::string_view(_p" + rv + ", _g" + rv + ".len))); }");
+                    return {rv, sok};
+                }
+                if (e->args[1]->kind == ExprIR::Kind::Lit && !e->args[1]->is_null && e->args[1]->dtype == WarpType::GERMAN_STRING) {
+                    std::string rx = fresh("rx");
+                    stmts.push_back("static const std::regex " + rx + "(\"" + cpp_escape(e->args[1]->sval) + "\", " + std::to_string(e->args[1]->sval.size()) + "U, std::regex::ECMAScript);");
+                    return {"warp_regex_count_rx(" + as_gs(e->args[0], sv) + ", " + rx + ")", sok};
+                }
+                auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                std::string ok = (sok == "true" && pok == "true") ? "true" : ("((" + sok + ") && (" + pok + "))");
+                return {"warp_regex_count(" + as_gs(e->args[0], sv) + ", " + as_gs(e->args[1], pv) + ")", ok};
+            }
+            if (e->op == "REGEXP_EXTRACT") {
+                auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                if (expr_can_use_re_plugin(e, opts_.use_re_plugin)) {
+                    int64_t gidx = (e->args.size() >= 3) ? e->args[2]->ival : 0;
+                    std::string rv = fresh("rex");
+                    std::string gs = as_gs(e->args[0], sv);
+                    std::string re_lit = re_plugin_literal_expr(e->args[1]->sval);
+                    if (gidx == 0) {
+                        stmts.push_back("GSView " + rv + "{}; if (" + sok + ") { GSView _g" + rv + " = " + gs + "; char _b" + rv + "[12]; const char* _p" + rv + " = gs_bytes(_g" + rv + ", _b" + rv + "); auto _f" + rv + " = " + re_lit + ".search(std::string_view(_p" + rv + ", _g" + rv + ".len)); if (_f" + rv + ") " + rv + " = gs_make_owned(_f" + rv + ".text.data(), static_cast<uint32_t>(_f" + rv + ".text.size())); }");
+                    } else {
+                        stmts.push_back("GSView " + rv + "{}; if (" + sok + ") { GSView _g" + rv + " = " + gs + "; char _b" + rv + "[12]; const char* _p" + rv + " = gs_bytes(_g" + rv + ", _b" + rv + "); auto _gr" + rv + " = " + re_lit + ".search_groups(std::string_view(_p" + rv + ", _g" + rv + ".len)); if (_gr" + rv + " && " + std::to_string(gidx) + "UL < _gr" + rv + ".size()) { auto _sv" + rv + " = _gr" + rv + "[" + std::to_string(gidx) + "UL]; " + rv + " = gs_make_owned(_sv" + rv + ".data(), static_cast<uint32_t>(_sv" + rv + ".size())); } }");
+                    }
+                    return {rv, sok};
+                }
+                std::string gval = "int64_t(0)", gok = "true";
+                if (e->args.size() >= 3) {
+                    auto p3 = emit_expr(e->args[2], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                    gval = "int64_t(" + p3.first + ")";
+                    gok = p3.second;
+                }
+                if (e->args[1]->kind == ExprIR::Kind::Lit && !e->args[1]->is_null && e->args[1]->dtype == WarpType::GERMAN_STRING) {
+                    std::string rx = fresh("rx");
+                    stmts.push_back("static const std::regex " + rx + "(\"" + cpp_escape(e->args[1]->sval) + "\", " + std::to_string(e->args[1]->sval.size()) + "U, std::regex::ECMAScript);");
+                    std::string ok = (sok == "true" && gok == "true") ? "true" : ("((" + sok + ") && (" + gok + "))");
+                    return {"warp_regex_extract_rx(" + as_gs(e->args[0], sv) + ", " + rx + ", " + gval + ")", ok};
+                }
+                auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                std::string ok = (sok == "true" && pok == "true" && gok == "true") ? "true" : ("((" + sok + ") && (" + pok + ") && (" + gok + "))");
+                return {"warp_regex_extract(" + as_gs(e->args[0], sv) + ", " + as_gs(e->args[1], pv) + ", " + gval + ")", ok};
+            }
             if (e->op == "REGEXP_REPLACE") {
                 auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
-                auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
-                auto [rv, rok] = emit_expr(e->args[2], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
                 bool gflag = (e->args.size() >= 4 && e->args[3]->kind == ExprIR::Kind::Lit && e->args[3]->sval.contains('g'));
+                if (expr_can_use_re_plugin(e, opts_.use_re_plugin)) {
+                    std::string rv = fresh("rer");
+                    std::string gs = as_gs(e->args[0], sv);
+                    std::string re_lit = re_plugin_literal_expr(e->args[1]->sval);
+                    std::string rep_lit = "\"" + cpp_escape(e->args[2]->sval) + "\"";
+                    std::string rep_len = std::to_string(e->args[2]->sval.size()) + "UL";
+                    if (!gflag) {
+                        stmts.push_back("GSView " + rv + "{}; if (" + sok + ") { GSView _g" + rv + " = " + gs + "; char _b" + rv + "[12]; const char* _p" + rv + " = gs_bytes(_g" + rv + ", _b" + rv + "); std::string_view _sv" + rv + "(_p" + rv + ", _g" + rv + ".len); auto _f" + rv + " = " + re_lit + ".search(_sv" + rv + "); if (!_f" + rv + ") { " + rv + " = _g" + rv + "; } else { std::string _o" + rv + "; _o" + rv + ".reserve(_sv" + rv + ".size() + " + rep_len + "); _o" + rv + ".append(_sv" + rv + ".data(), _f" + rv + ".begin); _o" + rv + ".append(" + rep_lit + ", " + rep_len + "); _o" + rv + ".append(_sv" + rv + ".data() + _f" + rv + ".end, _sv" + rv + ".size() - _f" + rv + ".end); " + rv + " = gs_make_owned(_o" + rv + ".data(), static_cast<uint32_t>(_o" + rv + ".size())); } }");
+                    } else {
+                        stmts.push_back("GSView " + rv + "{}; if (" + sok + ") { GSView _g" + rv + " = " + gs + "; char _b" + rv + "[12]; const char* _p" + rv + " = gs_bytes(_g" + rv + ", _b" + rv + "); std::string_view _sv" + rv + "(_p" + rv + ", _g" + rv + ".len); auto _it" + rv + " = " + re_lit + ".search(_sv" + rv + "); if (!_it" + rv + ") { " + rv + " = _g" + rv + "; } else { std::string _o" + rv + "; _o" + rv + ".reserve(_sv" + rv + ".size() + 16); size_t _cur" + rv + " = 0; for (re::Found _f" + rv + " : " + re_lit + ".find_all(_sv" + rv + ")) { _o" + rv + ".append(_sv" + rv + ".data() + _cur" + rv + ", _f" + rv + ".begin - _cur" + rv + "); _o" + rv + ".append(" + rep_lit + ", " + rep_len + "); _cur" + rv + " = _f" + rv + ".end; } _o" + rv + ".append(_sv" + rv + ".data() + _cur" + rv + ", _sv" + rv + ".size() - _cur" + rv + "); " + rv + " = gs_make_owned(_o" + rv + ".data(), static_cast<uint32_t>(_o" + rv + ".size())); } }");
+                    }
+                    return {rv, sok};
+                }
+                auto [rv, rok] = emit_expr(e->args[2], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                if (e->args[1]->kind == ExprIR::Kind::Lit && !e->args[1]->is_null && e->args[1]->dtype == WarpType::GERMAN_STRING) {
+                    std::string rx = fresh("rx");
+                    stmts.push_back("static const std::regex " + rx + "(\"" + cpp_escape(e->args[1]->sval) + "\", " + std::to_string(e->args[1]->sval.size()) + "U, std::regex::ECMAScript);");
+                    std::string ok = (sok == "true" && rok == "true") ? "true" : ("((" + sok + ") && (" + rok + "))");
+                    return {"warp_regex_replace_rx(" + as_gs(e->args[0], sv) + ", " + rx + ", " + as_gs(e->args[2], rv) + ", " + (gflag ? "true" : "false") + ")", ok};
+                }
+                auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
                 std::string ok = (sok == "true" && pok == "true" && rok == "true") ? "true" : ("((" + sok + ") && (" + pok + ") && (" + rok + "))");
                 return {"warp_regex_replace(" + as_gs(e->args[0], sv) + ", " + as_gs(e->args[1], pv) + ", " + as_gs(e->args[2], rv) + ", " + (gflag ? "true" : "false") + ")", ok};
             }
@@ -1494,7 +1573,11 @@ std::pair<std::string, std::string> Codegen::emit_expr(
             std::vector<std::string> avals, aoks;
             for (size_t ai = 0; ai < e->args.size(); ++ai) {
                 auto [av, aok] = emit_expr(e->args[ai], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
-                avals.push_back("static_cast<" + std::string(cpp_type_name(e->udf->args[ai].second)) + ">(" + av + ")");
+                if (e->udf->args[ai].second == WarpType::GERMAN_STRING) {
+                    avals.push_back(as_gs(e->args[ai], av));
+                } else {
+                    avals.push_back("static_cast<" + std::string(cpp_type_name(e->udf->args[ai].second)) + ">(" + av + ")");
+                }
                 if (aok != "true") aoks.push_back("(" + aok + ")");
             }
             std::string call = e->udf->cpp_fn_name + "(";
@@ -1510,7 +1593,7 @@ std::pair<std::string, std::string> Codegen::emit_expr(
                 std::string all_ok;
                 for (size_t ai = 0; ai < aoks.size(); ++ai) { if (ai > 0) all_ok += " && "; all_ok += aoks[ai]; }
                 stmts.push_back("bool " + okv + " = (" + all_ok + ");");
-                stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = " + okv + " ? " + call + " : " + std::string(cpp_type_name(e->dtype)) + "(0);");
+                stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = " + okv + " ? " + call + " : " + std::string(cpp_type_name(e->dtype)) + "{};");
                 res = {rv, okv};
             }
             if (!ck.empty()) (*cse)[ck] = res;

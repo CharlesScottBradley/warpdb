@@ -497,6 +497,66 @@ ExprAstPtr result_cell_to_lit(const ResultColumn& col, int64_t row) {
 
 using namespace runtime_detail;
 
+bool Session::backend_has_plugin(const std::string& backend, const std::string& plugin_name) const {
+    std::string b = to_lower(backend.empty() ? backend_ : backend);
+    if (b != "ftlc" && b != "warpcc") return false;
+    std::string comp_bin;
+    try {
+        comp_bin = resolve_compiler(b);
+    } catch (...) {
+        return false;
+    }
+    struct stat st{};
+    std::string cache_key = comp_bin;
+    if (::stat(comp_bin.c_str(), &st) == 0) {
+        cache_key += "|" + std::to_string(static_cast<long long>(st.st_size))
+                   + "|" + std::to_string(static_cast<long long>(st.st_mtime));
+    }
+    static std::mutex s_plug_mu;
+    static std::unordered_map<std::string, std::set<std::string>> s_plug_cache;
+    {
+        std::lock_guard<std::mutex> lk(s_plug_mu);
+        auto it = s_plug_cache.find(cache_key);
+        if (it != s_plug_cache.end()) return it->second.contains(plugin_name);
+    }
+    std::set<std::string> found;
+    SpawnResult sr = posix_spawn_capture({comp_bin, "--plugins"}, true);
+    if (sr.exit_code == 0) {
+        std::istringstream iss(sr.stdout_str);
+        std::string line;
+        while (std::getline(iss, line)) {
+            size_t p0 = line.find_first_not_of(" \t\r\n");
+            if (p0 == std::string::npos) continue;
+            size_t p1 = line.find_first_of(" \t\r\n", p0);
+            std::string pname = (p1 == std::string::npos) ? line.substr(p0) : line.substr(p0, p1 - p0);
+            if (!pname.empty() && pname != "no" && pname != "(none)") found.insert(pname);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(s_plug_mu);
+        s_plug_cache[cache_key] = found;
+    }
+    return found.contains(plugin_name);
+}
+
+CodegenOptions Session::codegen_options_for(const std::string& backend, bool has_udfs) const {
+    CodegenOptions cg;
+    std::string b = to_lower(backend.empty() ? backend_ : backend);
+    cg.use_re_plugin = backend_has_plugin(b, "re");
+    if (has_udfs) {
+        if (udf_policy_ == UdfPolicy::Off) {
+            throw std::runtime_error("insufficient_privilege: inline C++ UDF execution is disabled (udf_policy=off)");
+        }
+        if (udf_policy_ == UdfPolicy::Checked) {
+            if (!backend_has_plugin(b, "warpdb")) {
+                throw std::runtime_error("insufficient_privilege: udf_policy=checked requires a plugin-enabled warpcc backend with the 'warpdb' capability plugin");
+            }
+            cg.checked_udf_attr = true;
+        }
+    }
+    return cg;
+}
+
 Session::CompileArtifact Session::compile_cpp(
     const std::string& cpp_src,
     const std::string& backend,
@@ -548,6 +608,7 @@ Session::CompileArtifact Session::compile_cpp(
     std::vector<std::string> cmd;
     if (is_ftl_family) {
         cmd = {comp_bin, "-std=c++23", "-O3", "--cache=off", "--diagnostics-format=json"};
+        if (b == "warpcc") cmd.push_back("-ffp-contract=on");
 #if defined(__linux__) && defined(__aarch64__)
         if (b == "warpcc" && explicit_out_path.empty()) cmd.push_back("-march=native");
 #endif
@@ -1382,10 +1443,11 @@ ExecResult Session::execute_select_stmt(
     SQLPlanner planner(scope_tables, udfs_);
     QueryPlan plan = planner.plan_select(resolved, opts.params);
     apply_mem_limit(plan);
-    std::string cpp_src = generate_query_cpp(plan, false);
+    std::string b = opts.backend.empty() ? backend_ : opts.backend;
+    CodegenOptions cg_opts = codegen_options_for(b, !plan.udfs_used.empty());
+    std::string cpp_src = generate_query_cpp(plan, false, true, cg_opts);
     double ppc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ppc0).count();
 
-    std::string b = opts.backend.empty() ? backend_ : opts.backend;
     CompileArtifact art = compile_cpp(cpp_src, b, opts.use_cache, opts.emit_facts);
 
     int32_t th = (opts.threads > 0) ? opts.threads : threads_;
@@ -2061,10 +2123,13 @@ ExecResult Session::execute_multistage_plan(
         }
     }
     auto t_cg0 = std::chrono::steady_clock::now();
-    std::string cpp_src = generate_multistage_cpp(msp, false, true);
+    std::string b = opts.backend.empty() ? backend_ : opts.backend;
+    bool any_udfs = false;
+    for (const auto& st : msp.stages) if (!st.plan.udfs_used.empty()) any_udfs = true;
+    CodegenOptions cg_opts = codegen_options_for(b, any_udfs);
+    std::string cpp_src = generate_multistage_cpp(msp, false, true, cg_opts);
     ppc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cg0).count();
 
-    std::string b = opts.backend.empty() ? backend_ : opts.backend;
     CompileArtifact art = compile_cpp(cpp_src, b, opts.use_cache, opts.emit_facts);
 
     const auto& final_st = msp.stages.back();
@@ -3239,7 +3304,7 @@ ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {
             if (!arg.empty()) { temp_directory_ = arg; ensure_dir(temp_directory_); }
             er.table = make_status_table("temp_directory", temp_directory_);
         } else if (pn == "version") {
-            er.table = make_status_table("version", "1.1.0");
+            er.table = make_status_table("version", "1.2.0");
         } else if (pn == "secrets") {
             // Never return key_id, secret, or session_token values
             ResultTable rt;
@@ -4038,11 +4103,13 @@ std::string Session::generate_cpp_for_sql(
     }
     for (const auto& d : mtd) remove_dir_quiet(d);
     if (fused) {
-        return generate_multistage_cpp(msp, bake_table_paths, bake_table_paths);
+        bool any_udfs = false;
+        for (const auto& st : msp.stages) if (!st.plan.udfs_used.empty()) any_udfs = true;
+        return generate_multistage_cpp(msp, bake_table_paths, bake_table_paths, codegen_options_for(backend_, any_udfs));
     }
     SQLPlanner planner(tables_, udfs_);
     QueryPlan plan = planner.plan_select(*parsed.query->branches[0], params);
-    return generate_query_cpp(plan, bake_table_paths, bake_table_paths);
+    return generate_query_cpp(plan, bake_table_paths, bake_table_paths, codegen_options_for(backend_, !plan.udfs_used.empty()));
 }
 
 int64_t Session::compile_standalone(

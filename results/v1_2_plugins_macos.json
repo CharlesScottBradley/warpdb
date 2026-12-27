@@ -1,0 +1,111 @@
+{
+  "version": "1.2.0",
+  "platform": "macos_arm64",
+  "cpu_count": 18,
+  "rows": 10000000,
+  "queries": {
+    "regexp_matches_filter_10m": {
+      "duckdb_ms": 31.24,
+      "polars_ms": 24.539,
+      "expected": [
+        [
+          3000000
+        ]
+      ],
+      "backends": {
+        "warpcc": {
+          "compile_ms": 23.77,
+          "warm_exec_ms": 7.806,
+          "warm_wall_ms": 7.827,
+          "speedup_vs_duckdb": 4.002,
+          "speedup_vs_polars": 3.144
+        },
+        "ftlc": {
+          "compile_ms": 22.897,
+          "warm_exec_ms": 189.033,
+          "warm_wall_ms": 189.053,
+          "speedup_vs_duckdb": 0.165,
+          "speedup_vs_polars": 0.13
+        },
+        "clang": {
+          "compile_ms": 746.326,
+          "warm_exec_ms": 1158.65,
+          "warm_wall_ms": 1158.67,
+          "speedup_vs_duckdb": 0.027,
+          "speedup_vs_polars": 0.021
+        }
+      },
+      "warpcc_re_vs_ftlc_std_regex": 24.216,
+      "warpcc_compile_vs_ftlc_std_regex": 0.963
+    },
+    "regexp_matches_alt_latency_10m": {
+      "duckdb_ms": 64.15,
+      "polars_ms": 33.148,
+      "expected": [
+        [
+          3000000
+        ]
+      ],
+      "backends": {
+        "warpcc": {
+          "compile_ms": 30.79,
+          "warm_exec_ms": 18.614,
+          "warm_wall_ms": 18.635,
+          "speedup_vs_duckdb": 3.446,
+          "speedup_vs_polars": 1.781
+        },
+        "ftlc": {
+          "compile_ms": 25.588,
+          "warm_exec_ms": 242.479,
+          "warm_wall_ms": 242.5,
+          "speedup_vs_duckdb": 0.265,
+          "speedup_vs_polars": 0.137
+        },
+        "clang": {
+          "compile_ms": 822.492,
+          "warm_exec_ms": 3472.05,
+          "warm_wall_ms": 3472.08,
+          "speedup_vs_duckdb": 0.018,
+          "speedup_vs_polars": 0.01
+        }
+      },
+      "warpcc_re_vs_ftlc_std_regex": 13.027,
+      "warpcc_compile_vs_ftlc_std_regex": 0.831
+    },
+    "regexp_replace_selective_10m": {
+      "duckdb_ms": 37.627,
+      "polars_ms": 107.119,
+      "expected": [
+        [
+          1000000,
+          49000000
+        ]
+      ],
+      "backends": {
+        "warpcc": {
+          "compile_ms": 29.991,
+          "warm_exec_ms": 20.668,
+          "warm_wall_ms": 20.695,
+          "speedup_vs_duckdb": 1.821,
+          "speedup_vs_polars": 5.183
+        },
+        "ftlc": {
+          "compile_ms": 26.765,
+          "warm_exec_ms": 147.078,
+          "warm_wall_ms": 147.098,
+          "speedup_vs_duckdb": 0.256,
+          "speedup_vs_polars": 0.728
+        },
+        "clang": {
+          "compile_ms": 841.575,
+          "warm_exec_ms": 1434.73,
+          "warm_wall_ms": 1434.75,
+          "speedup_vs_duckdb": 0.026,
+          "speedup_vs_polars": 0.075
+        }
+      },
+      "warpcc_re_vs_ftlc_std_regex": 7.116,
+      "warpcc_compile_vs_ftlc_std_regex": 0.892
+    }
+  }
+}

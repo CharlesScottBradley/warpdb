@@ -166,6 +166,11 @@ inline bool plan_uses_german_strings(const QueryPlan& p) {
         for (const auto& pe : ws.partition_by) if (expr_uses_german_or_strfunc(pe)) return true;
         for (const auto& oe : ws.order_by) if (expr_uses_german_or_strfunc(oe.expr)) return true;
     }
+    for (const auto& u : p.udfs_used) {
+        if (!u) continue;
+        if (u->ret_type == WarpType::GERMAN_STRING) return true;
+        for (const auto& a : u->args) if (a.second == WarpType::GERMAN_STRING) return true;
+    }
     for (const auto& oc : p.outputs) if (expr_uses_german_or_strfunc(oc.expr)) return true;
     return false;
 }
@@ -232,6 +237,111 @@ inline bool plan_uses_op_prefix(const QueryPlan& p, std::string_view pfx) {
 inline bool plan_uses_json_funcs(const QueryPlan& p) { return plan_uses_op_prefix(p, "JSON_"); }
 inline bool plan_uses_regex_funcs(const QueryPlan& p) { return plan_uses_op_prefix(p, "REGEXP_"); }
 
+inline bool re_plugin_pattern_compatible(std::string_view pat) {
+    if (pat.empty() || pat.size() > 512) return false;
+    for (size_t i = 0; i < pat.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(pat[i]);
+        if (c == 0 || c == '\r' || c == '\n') return false;
+        if (c == '\\' && i + 1 < pat.size()) {
+            char nxt = pat[i + 1];
+            // FTLC re plugin does not support backreferences (\1..\9) or word boundaries (\b, \B).
+            if ((nxt >= '1' && nxt <= '9') || nxt == 'b' || nxt == 'B') return false;
+            ++i;
+            continue;
+        }
+        if (c == '(' && i + 1 < pat.size() && pat[i + 1] == '?') {
+            // Allow only leading (?i) or non-capturing (?:
+            if (i == 0 && pat.size() >= 4 && pat.substr(0, 4) == "(?i)") { i += 3; continue; }
+            if (i + 2 < pat.size() && pat[i + 2] == ':') { i += 2; continue; }
+            return false;
+        }
+    }
+    return true;
+}
+
+inline std::string re_plugin_literal_expr(std::string_view pat) {
+    size_t max_bt = 1;
+    size_t cur_bt = 0;
+    size_t max_dol = 0;
+    size_t cur_dol = 0;
+    for (size_t i = 0; i < pat.size(); ++i) {
+        if (pat[i] == '`') {
+            ++cur_bt;
+            if (cur_bt > max_bt) max_bt = cur_bt;
+            cur_dol = 0;
+        } else if (pat[i] == '$') {
+            ++cur_dol;
+            cur_bt = 0;
+        } else {
+            if (pat[i] == '{' && cur_dol > max_dol) max_dol = cur_dol;
+            cur_bt = 0;
+            cur_dol = 0;
+        }
+    }
+    // Use fence >= 2 so FTLC raw lexer never unescapes \$ or \{ inside regex patterns,
+    // and strictly larger than any backtick run or $...{ run.
+    size_t fence_len = std::max<size_t>(2, std::max(max_bt + 1, max_dol + 1));
+    std::string fence(fence_len, '`');
+    return "re" + fence + std::string(pat) + fence;
+}
+
+inline bool expr_can_use_re_plugin(const ExprIRPtr& e, bool use_re_plugin) {
+    if (!use_re_plugin || !e || e->kind != ExprIR::Kind::StringFunc) return false;
+    if (e->args.size() < 2) return false;
+    const auto& pat = e->args[1];
+    if (!pat || pat->kind != ExprIR::Kind::Lit || pat->is_null || pat->dtype != WarpType::GERMAN_STRING) return false;
+    if (!re_plugin_pattern_compatible(pat->sval)) return false;
+    if (e->op == "REGEXP_MATCHES" || e->op == "REGEXP_COUNT") return true;
+    if (e->op == "REGEXP_EXTRACT") {
+        if (e->args.size() == 2) return true;
+        const auto& g = e->args[2];
+        if (!g || g->kind != ExprIR::Kind::Lit || g->is_null) return false;
+        return g->ival >= 0 && g->ival <= 16;
+    }
+    if (e->op == "REGEXP_REPLACE") {
+        if (e->args.size() < 3) return false;
+        // Literal replacement without $ / \ capture group backrefs uses re`...`.find_all() directly.
+        const auto& rep = e->args[2];
+        if (!rep || rep->kind != ExprIR::Kind::Lit || rep->is_null || rep->dtype != WarpType::GERMAN_STRING) return false;
+        if (rep->sval.contains('$') || rep->sval.contains('\\')) return false;
+        return true;
+    }
+    return false;
+}
+
+inline bool expr_needs_std_regex(const ExprIRPtr& e, bool use_re_plugin) {
+    if (!e) return false;
+    if (e->kind == ExprIR::Kind::StringFunc && e->op.starts_with("REGEXP_")) {
+        if (!expr_can_use_re_plugin(e, use_re_plugin)) return true;
+    }
+    if (expr_needs_std_regex(e->left, use_re_plugin) || expr_needs_std_regex(e->right, use_re_plugin)) return true;
+    for (const auto& a : e->args) if (expr_needs_std_regex(a, use_re_plugin)) return true;
+    for (const auto& w : e->whens) {
+        if (expr_needs_std_regex(w.first, use_re_plugin) || expr_needs_std_regex(w.second, use_re_plugin)) return true;
+    }
+    return false;
+}
+
+inline bool plan_needs_std_regex(const QueryPlan& p, bool use_re_plugin) {
+    if (expr_needs_std_regex(p.probe_filter, use_re_plugin) || expr_needs_std_regex(p.post_join_filter, use_re_plugin) || expr_needs_std_regex(p.having, use_re_plugin)) return true;
+    for (const auto& js : p.joins) {
+        if (expr_needs_std_regex(js.build_filter, use_re_plugin) || expr_needs_std_regex(js.post_filter, use_re_plugin)) return true;
+        for (const auto& pk : js.probe_keys) if (expr_needs_std_regex(pk, use_re_plugin)) return true;
+        for (const auto& bk : js.build_keys) if (expr_needs_std_regex(bk, use_re_plugin)) return true;
+    }
+    for (const auto& gk : p.group_keys) if (expr_needs_std_regex(std::get<1>(gk), use_re_plugin)) return true;
+    for (const auto& ag : p.aggregates) {
+        if (expr_needs_std_regex(ag.arg, use_re_plugin) || expr_needs_std_regex(ag.arg2, use_re_plugin) || expr_needs_std_regex(ag.filter, use_re_plugin)) return true;
+    }
+    for (const auto& ws : p.windows) {
+        if (expr_needs_std_regex(ws.arg, use_re_plugin) || expr_needs_std_regex(ws.default_expr, use_re_plugin)) return true;
+        for (const auto& pe : ws.partition_by) if (expr_needs_std_regex(pe, use_re_plugin)) return true;
+        for (const auto& oe : ws.order_by) if (expr_needs_std_regex(oe.expr, use_re_plugin)) return true;
+    }
+    for (const auto& oc : p.outputs) if (expr_needs_std_regex(oc.expr, use_re_plugin)) return true;
+    return false;
+}
+
 inline std::string cpp_pow10_i128_lit(int32_t s) {
     if (s <= 0) return "static_cast<__int128>(1)";
     if (s <= 18) return "static_cast<__int128>(" + std::to_string(pow10_i64(s)) + "LL)";
@@ -243,15 +353,16 @@ inline std::string cpp_pow10_i128_lit(int32_t s) {
 
 class Codegen {
 public:
-    Codegen(const QueryPlan& plan, bool bake_paths, bool bake_static_rgs = true)
+    Codegen(const QueryPlan& plan, bool bake_paths, bool bake_static_rgs = true, CodegenOptions cg_opts = {})
         : p_(plan),
+          opts_(cg_opts),
           bake_paths_(bake_paths),
           bake_static_rgs_(bake_static_rgs),
           uses_gs_(plan_uses_german_strings(plan)),
           uses_date_(plan_uses_date_funcs(plan)),
           uses_str_lz4_(plan_uses_str_lz4(plan)),
           uses_json_(plan_uses_json_funcs(plan)),
-          uses_regex_(plan_uses_regex_funcs(plan)),
+          uses_regex_(plan_needs_std_regex(plan, cg_opts.use_re_plugin)),
           uses_spill_(plan.memory_limit_bytes > 0) {
         for (size_t i = 0; i < p_.outputs.size(); ++i) {
             if (!p_.outputs[i].hidden_order_col) visible_out_indices_.push_back(i);
@@ -434,6 +545,7 @@ public:
     bool is_unique_pj(const JoinStep& js) const;
     bool is_identity_pj(const JoinStep& js) const;
     bool is_unfiltered_identity_pj(const JoinStep& js) const;
+    void emit_hoist_join_views(const std::string& ind);
     void emit_witness_structs();
     void emit_late_build_structs();
     void emit_join_structs();
@@ -474,6 +586,7 @@ public:
 
 private:
     const QueryPlan& p_;
+    CodegenOptions opts_{};
     std::ostringstream out_;
     std::vector<size_t> visible_out_indices_;
     std::unordered_map<std::string, int32_t> col_dict_table_id_;
@@ -501,6 +614,7 @@ private:
     bool uses_spill_;
     bool witness_collecting_ = false;
     bool late_collecting_ = false;
+    bool hoisted_jviews_ = false;
 };
 
 }  // namespace warpdb::codegen_detail

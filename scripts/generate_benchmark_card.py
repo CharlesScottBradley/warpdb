@@ -1,4 +1,4 @@
-"""Generate the WarpDB v1.1.0 dark-mode benchmark summary graphic (SVG + 2x retina PNG)
+"""Generate the WarpDB v1.2.0 dark-mode benchmark summary graphic (SVG + 2x retina PNG)
 directly from locked cross-platform results JSON files.
 """
 
@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import html
 import json
-import statistics
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,7 +32,7 @@ COL_TEAL = "#2dd4bf"       # WarpDB (FTLC 0.4.24)
 COL_BLUE = "#3b82f6"       # WarpDB (Clang / GCC -O3)
 COL_RED = "#e5484d"        # Polars 2.2.0
 COL_SLATE = "#747e90"      # DuckDB 2.0.1 (warm in-memory) / baseline
-COL_SLATE_DIM = "#525b6b"  # Secondary DuckDB baseline (Python UDF)
+COL_SLATE_DIM = "#525b6b"  # Secondary baseline (Python UDF / std::regex)
 
 
 @dataclass
@@ -59,8 +58,10 @@ def _load(name: str) -> dict:
 
 
 def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
-    tpch_lin = _load("v1_1_tpch_linux_a64.json")
-    tpch_mac = _load("v1_1_tpch_macos.json")
+    tpch_lin = _load("v1_2_tpch_linux_a64.json")
+    tpch_mac = _load("v1_2_tpch_macos.json")
+    plug_lin = _load("v1_2_plugins_linux_a64.json")
+    plug_mac = _load("v1_2_plugins_macos.json")
     eco_lin = _load("v1_ecosystem_linux_a64.json")
     eco_mac = _load("v1_ecosystem_macos.json")
     m6_lin = _load("m6_usability_linux_a64.json")
@@ -79,18 +80,7 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
     comp_ratio_lin = gcc_c_lin / wc_c_lin
     comp_ratio_mac = clang_c_mac / wc_c_mac
 
-    # 2. TPC-H SF10 (macOS M5 Max 18c, 60M rows)
-    sf10_m_duck = sf10_m["duckdb_total_ms"]
-    sf10_m_pol = sf10_m["polars_total_ms"]
-    sf10_m_pl_sp = sf10_m_duck / sf10_m_pol
-    sf10_m_max = max(
-        sf10_m["warpdb_warpcc_geomean_speedup"],
-        sf10_m["warpdb_ftlc_geomean_speedup"],
-        sf10_m["warpdb_clang_geomean_speedup"],
-        1.0,
-    )
-
-    # 3. TPC-H SF10 (ARM64 Linux 20c, 60M rows)
+    # 2. TPC-H SF10 (ARM64 Linux 20c, 60M rows)
     sf10_l_duck = sf10_l["duckdb_total_ms"]
     sf10_l_pol = sf10_l["polars_total_ms"]
     sf10_l_pl_sp = sf10_l_duck / sf10_l_pol
@@ -101,8 +91,20 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
         1.0,
     )
 
-    # 4. TPC-H Q01 SF10 (macOS M5 Max, 60M rows, Morsel i64)
+    # 3. TPC-H SF10 (macOS M5 Max 18c, 60M rows)
+    sf10_m_duck = sf10_m["duckdb_total_ms"]
+    sf10_m_pol = sf10_m["polars_total_ms"]
+    sf10_m_pl_sp = sf10_m_duck / sf10_m_pol
+    sf10_m_max = max(
+        sf10_m["warpdb_warpcc_geomean_speedup"],
+        sf10_m["warpdb_ftlc_geomean_speedup"],
+        sf10_m["warpdb_clang_geomean_speedup"],
+        1.0,
+    )
+
+    # 4. TPC-H Q01 SF10 (60M rows, Morsel i64)
     q01_m = tpch_mac["results"]["sf10"]["queries"]["Q01"]
+    q01_l = tpch_lin["results"]["sf10"]["queries"]["Q01"]
     q01_wc = q01_m["warpdb_warpcc"]["warm_exec_ms"]
     q01_ft = q01_m["warpdb_ftlc"]["warm_exec_ms"]
     q01_cl = q01_m["warpdb_clang"]["warm_exec_ms"]
@@ -110,7 +112,7 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
     q01_pl = q01_m["polars_ms"]
     q01_best = min(q01_wc, q01_ft, q01_cl)
 
-    # 5. TPC-H Q19 SF10 (macOS M5 Max, 60M rows, Outer SWAR-8)
+    # 5. TPC-H Q19 SF10 (60M rows, Outer SWAR-8)
     q19_m = tpch_mac["results"]["sf10"]["queries"]["Q19"]
     q19_l = tpch_lin["results"]["sf10"]["queries"]["Q19"]
     q19_wc = q19_m["warpdb_warpcc"]["warm_exec_ms"]
@@ -134,23 +136,6 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
             detail=f"{wc_c_lin:.1f} vs {gcc_c_lin:.0f} ms Linux \u00b7 {comp_ratio_mac:.1f}x vs Clang ({wc_c_mac:.1f} ms)",
         ),
         RowSpec(
-            title="TPC-H SF10 macOS",
-            subtitle="60M rows \u00b7 M5 Max 18c",
-            bars=[
-                BarSpec(COL_GOLD, sf10_m["warpdb_warpcc_geomean_speedup"] / sf10_m_max),
-                BarSpec(COL_TEAL, sf10_m["warpdb_ftlc_geomean_speedup"] / sf10_m_max),
-                BarSpec(COL_BLUE, sf10_m["warpdb_clang_geomean_speedup"] / sf10_m_max),
-                BarSpec(COL_SLATE, 1.0 / sf10_m_max),
-                BarSpec(COL_RED, sf10_m_pl_sp / sf10_m_max),
-            ],
-            headline_num=f"{sf10_m['warpdb_warpcc_geomean_speedup']:.2f}x",
-            headline_rest="warpcc vs DuckDB (2.71x Polars)",
-            detail=(
-                f"{sf10_m['warpdb_warpcc_total_warm_ms']:,.0f} vs {sf10_m_duck:,.0f} ms \u00b7 "
-                f"Clang {sf10_m['warpdb_clang_geomean_speedup']:.2f}x \u00b7 FTLC {sf10_m['warpdb_ftlc_geomean_speedup']:.2f}x"
-            ),
-        ),
-        RowSpec(
             title="TPC-H SF10 Linux",
             subtitle="60M rows \u00b7 ARM64 20c",
             bars=[
@@ -163,8 +148,25 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
             headline_num=f"{sf10_l['warpdb_warpcc_geomean_speedup']:.2f}x",
             headline_rest="warpcc geomean (22/22 sweep)",
             detail=(
-                f"{sf10_l['warpdb_warpcc_geomean_vs_polars']:.2f}x vs Polars \u00b7 "
-                f"{sf10_l['warpcc_vs_gcc_geomean_ratio']:.2f}x of GCC \u00b7 SF1 {tpch_lin['results']['sf1']['summary']['warpdb_warpcc_geomean_speedup']:.2f}x"
+                f"{sf10_l['warpdb_warpcc_total_warm_ms']:,.0f} vs {sf10_l_duck:,.0f} ms \u00b7 "
+                f"{sf10_l['warpdb_warpcc_geomean_vs_polars']:.2f}x Polars (22/22) \u00b7 beats GCC"
+            ),
+        ),
+        RowSpec(
+            title="TPC-H SF10 macOS",
+            subtitle="60M rows \u00b7 M5 Max 18c",
+            bars=[
+                BarSpec(COL_GOLD, sf10_m["warpdb_warpcc_geomean_speedup"] / sf10_m_max),
+                BarSpec(COL_TEAL, sf10_m["warpdb_ftlc_geomean_speedup"] / sf10_m_max),
+                BarSpec(COL_BLUE, sf10_m["warpdb_clang_geomean_speedup"] / sf10_m_max),
+                BarSpec(COL_SLATE, 1.0 / sf10_m_max),
+                BarSpec(COL_RED, sf10_m_pl_sp / sf10_m_max),
+            ],
+            headline_num=f"{sf10_m['warpdb_warpcc_geomean_speedup']:.2f}x",
+            headline_rest=f"warpcc vs DuckDB ({sf10_m['warpdb_warpcc_geomean_vs_polars']:.2f}x Polars)",
+            detail=(
+                f"{sf10_m['warpdb_warpcc_total_warm_ms']:,.0f} vs {sf10_m_duck:,.0f} ms \u00b7 "
+                f"Clang {sf10_m['warpdb_clang_geomean_speedup']:.2f}x (22/22) \u00b7 FTLC {sf10_m['warpdb_ftlc_geomean_speedup']:.2f}x"
             ),
         ),
         RowSpec(
@@ -177,9 +179,9 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
                 BarSpec(COL_SLATE, q01_best / q01_du),
                 BarSpec(COL_RED, q01_best / q01_pl, is_dot_min=True),
             ],
-            headline_num=f"{q01_du / q01_ft:.2f}x",
-            headline_rest="vs DuckDB (13.5x vs Polars)",
-            detail=f"{q01_ft:.2f} / {q01_wc:.2f} ms vs {q01_cl:.2f} Clang \u00b7 {q01_du:.1f} ms DuckDB",
+            headline_num=f"{q01_l['speedup_warpcc_vs_duckdb']:.2f}x",
+            headline_rest=f"vs DuckDB Linux ({q01_du / q01_wc:.2f}x macOS)",
+            detail=f"{q01_wc:.2f} vs {q01_cl:.2f} ms Clang \u00b7 {q01_l['warpdb_warpcc']['warm_exec_ms']:.2f} ms Linux \u00b7 {q01_l['polars_ms']/q01_l['warpdb_warpcc']['warm_exec_ms']:.1f}x Polars",
         ),
         RowSpec(
             title="TPC-H Q19 SF10",
@@ -191,20 +193,28 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
                 BarSpec(COL_SLATE, q19_best / q19_du, is_dot_min=True),
                 BarSpec(COL_RED, q19_best / q19_pl, is_dot_min=True),
             ],
-            headline_num=f"{q19_du / q19_ft:.1f}x",
-            headline_rest="vs DuckDB (16.9x vs Polars)",
-            detail=f"{q19_ft:.2f} / {q19_wc:.2f} ms vs {q19_du:.1f} ms DuckDB \u00b7 {q19_l['speedup_warpcc_vs_duckdb']:.1f}x Linux",
+            headline_num=f"{q19_du / q19_wc:.1f}x",
+            headline_rest=f"vs DuckDB ({q19_pl / q19_wc:.1f}x vs Polars)",
+            detail=f"{q19_wc:.2f} / {q19_ft:.2f} ms vs {q19_du:.1f} ms DuckDB \u00b7 {q19_l['speedup_warpcc_vs_duckdb']:.1f}x Linux",
         ),
     ]
 
-    # 6. Inline C++23 UDAF (20M rows, macOS + Linux callout)
+    # 6. Compile-Time DFA Regex (10M rows, warpcc re plugin)
+    rx_m = plug_mac["queries"]["regexp_matches_filter_10m"]
+    rx_l = plug_lin["queries"]["regexp_matches_filter_10m"]
+    rx_m_wc = rx_m["backends"]["warpcc"]["warm_exec_ms"]
+    rx_m_pol = rx_m["polars_ms"]
+    rx_m_du = rx_m["duckdb_ms"]
+    rx_m_ft = rx_m["backends"]["ftlc"]["warm_exec_ms"]
+
+    # 7. Inline C++23 UDAF (20M rows, macOS + Linux callout)
     u_mac = eco_mac["g8_3_udaf_20m"]
     u_lin = eco_lin["g8_3_udaf_20m"]
     u_wall = u_mac["warpdb_wall_ms"]
     u_sql = u_mac["duckdb_native_sql_ms"]
     u_py = u_mac["duckdb_python_udf_ms"]
 
-    # 7. ASOF Join 10M x 10M (macOS locked + Linux callout)
+    # 8. ASOF Join 10M x 10M (macOS locked + Linux callout)
     q8_m = m2_mac["benchmarks"]["Q8_asof_join_10m_x_10m"]
     q8_l = m2_lin["benchmarks"]["Q8_asof_join_10m_x_10m"]
     q8_ftlc = q8_m["warpdb_ftlc"]["warm_exec_ms"]
@@ -214,15 +224,9 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
     q8_best = min(q8_ftlc, q8_clang)
     q8_lin_sp = q8_l["duckdb_ms"] / q8_l["warpdb_ftlc"]["warm_exec_ms"]
 
-    # 8. Zero-Disk SHM Arrow Scan (10M rows, Linux wall-to-wall + macOS callout)
+    # 9. Zero-Disk SHM Arrow Scan (10M rows, Linux wall-to-wall + macOS callout)
     shm_l = m6_lin["zero_disk_shm_10m"]
     shm_m = m6_mac["zero_disk_shm_10m"]
-
-    # 9. Parallel NDJSON + json_extract (100K rows, macOS + Linux callout)
-    nd_m = m6_mac["parquet_hive_ndjson"]["parallel_ndjson"]
-    nd_l = m6_lin["parquet_hive_ndjson"]["parallel_ndjson"]
-    nd_sp_m = nd_m["duckdb_ms"] / nd_m["warpdb_ms"]
-    nd_sp_l = nd_l["duckdb_ms"] / nd_l["warpdb_ms"]
 
     # 10. Remote S3 SigV4 Range Parquet (23.2 MB decimal / 22.1 MiB binary)
     s3_m = eco_mac["g8_1_httpfs_s3"]
@@ -233,6 +237,22 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
     s3_cnt_x = s3_full / s3_cnt
 
     right_rows = [
+        RowSpec(
+            title="Compile-Time Regex",
+            subtitle="10M rows \u00b7 warpcc re DFA",
+            bars=[
+                BarSpec(COL_GOLD, 1.0),
+                BarSpec(COL_RED, rx_m_wc / rx_m_pol),
+                BarSpec(COL_SLATE, rx_m_wc / rx_m_du),
+                BarSpec(COL_TEAL, rx_m_wc / rx_m_ft, is_dot_min=True),
+            ],
+            headline_num=f"{rx_l['backends']['warpcc']['speedup_vs_duckdb']:.2f}x",
+            headline_rest=f"vs DuckDB Linux ({rx_m['backends']['warpcc']['speedup_vs_duckdb']:.2f}x macOS)",
+            detail=(
+                f"{rx_m_wc:.2f} ms macOS \u00b7 {rx_l['backends']['warpcc']['warm_exec_ms']:.1f} ms Linux \u00b7 "
+                f"{rx_m['warpcc_re_vs_ftlc_std_regex']:.1f}x std::regex"
+            ),
+        ),
         RowSpec(
             title="Inline C++23 UDAF",
             subtitle="20M rows \u00b7 wavg(x, w)",
@@ -277,18 +297,6 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
             thick=True,
         ),
         RowSpec(
-            title="Parallel NDJSON",
-            subtitle="100K rows \u00b7 json_extract",
-            bars=[
-                BarSpec(COL_TEAL, 1.0),
-                BarSpec(COL_SLATE, nd_m["warpdb_ms"] / nd_m["duckdb_ms"]),
-            ],
-            headline_num=f"{nd_sp_m:.2f}x",
-            headline_rest="faster than DuckDB",
-            detail=f"{nd_m['warpdb_ms']:.1f} vs {nd_m['duckdb_ms']:.1f} ms ({nd_m['throughput_mb_s']:.0f} MB/s) \u00b7 {nd_sp_l:.2f}x Linux",
-            thick=True,
-        ),
-        RowSpec(
             title="Remote S3 Parquet",
             subtitle="23.2 MB \u00b7 SigV4 Range",
             bars=[
@@ -328,7 +336,7 @@ def render_svg(left_rows: List[RowSpec], right_rows: List[RowSpec], meta: dict) 
         # Header title + subtitle
         f'<text x="44" y="54" fill="{TEXT_PRIMARY}" font-size="30" font-weight="700" letter-spacing="-0.4">warpdb</text>',
         f'<text x="166" y="54" fill="{TEXT_SECONDARY}" font-size="20" font-weight="400">'
-        f'Native C++23 Compiled Analytical SQL Engine  \u00b7  v1.1.0</text>',
+        f'Native C++23 Compiled Analytical SQL Engine  \u00b7  v1.2.0</text>',
         # Bauhaus top-right geometric mark (gold circle, blue square, red triangle)
         f'<circle cx="{W - 108}" cy="44" r="10.5" fill="{COL_GOLD}"/>',
         f'<rect x="{W - 88}" y="33.5" width="21" height="21" rx="2" fill="{COL_BLUE}"/>',
@@ -366,7 +374,7 @@ def render_svg(left_rows: List[RowSpec], right_rows: List[RowSpec], meta: dict) 
     )
     out.append(
         f'<text x="{mid_x + 36}" y="{card_y + 44}" fill="{TEXT_SECTION}" font-size="13.5" '
-        f'font-weight="600" letter-spacing="1.6">ZERO-FFI C++23  \u00b7  ASOF  \u00b7  SHM  \u00b7  S3 I/O</text>'
+        f'font-weight="600" letter-spacing="1.6">PLUGINS  \u00b7  ZERO-FFI C++23  \u00b7  ASOF  \u00b7  SHM  \u00b7  S3 I/O</text>'
     )
 
     # Render each symmetric 5-row column
@@ -458,14 +466,14 @@ def render_svg(left_rows: List[RowSpec], right_rows: List[RowSpec], meta: dict) 
         f'<text x="44" y="{fy}" font-size="13.8">'
         f'<tspan fill="{TEXT_PRIMARY}" font-weight="700">Longer bar = faster / better (relative throughput).</tspan>'
         f'<tspan dx="10" fill="{TEXT_MUTED}" font-weight="400">Apple Silicon M5 Max 18c &amp; ARM64 Linux 20c  \u00b7  '
-        f'pgwire v3: {meta["pgwire_p50_ms"]:.3f} ms p50 ({meta["pgwire_qps"]:,.0f} QPS)  \u00b7  '
-        f'SHM IPC: {meta["shm_ipc_ms"]:.2f} ms</tspan>'
+        f'[[warpdb::udf]] 25/25 blocked  \u00b7  '
+        f'pgwire v3: {meta["pgwire_p50_ms"]:.3f} ms p50</tspan>'
         f'</text>'
     )
     out.append(
         f'<text x="{W - 44}" y="{fy}" text-anchor="end" font-size="13.8">'
         f'<tspan fill="{TEXT_SECONDARY}" font-weight="600">MITNC-1.0</tspan>'
-        f'<tspan dx="8" fill="{TEXT_MUTED}" font-weight="400">\u00b7  2,100/2,100 fuzz  \u00b7  44/44 --diff-opt  \u00b7  ASan/UBSan clean</tspan>'
+        f'<tspan dx="8" fill="{TEXT_MUTED}" font-weight="400">\u00b7  669 tests  \u00b7  2,100/2,100 fuzz  \u00b7  44/44 --diff-opt</tspan>'
         f'</text>'
     )
 
@@ -478,8 +486,8 @@ def main() -> int:
     left_rows, right_rows, meta = _build_rows()
     svg_txt = render_svg(left_rows, right_rows, meta)
 
-    svg_path = DOCS_DIR / "warpdb_v1_1_benchmarks.svg"
-    png_path = DOCS_DIR / "warpdb_v1_1_benchmarks.png"
+    svg_path = DOCS_DIR / "warpdb_v1_2_benchmarks.svg"
+    png_path = DOCS_DIR / "warpdb_v1_2_benchmarks.png"
     svg_path.write_text(svg_txt, encoding="utf-8")
 
     subprocess.run(

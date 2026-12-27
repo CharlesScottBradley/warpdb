@@ -242,6 +242,21 @@ int32_t warpdb_cancel(warpdb_session_t* sess) {
     return 0;
 }
 
+int32_t warpdb_set_udf_policy(warpdb_session_t* sess, const char* policy) {
+    if (!sess || !sess->impl || !policy) {
+        set_error("Invalid session or policy");
+        return -1;
+    }
+    try {
+        clear_error();
+        sess->impl->set_udf_policy(warpdb::parse_udf_policy(policy));
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
 const char* warpdb_default_backend(warpdb_session_t* sess) {
     if (!sess || !sess->impl) return "";
     return sess->backend_buf.c_str();
