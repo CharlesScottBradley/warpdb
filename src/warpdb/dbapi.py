@@ -116,7 +116,7 @@ def Binary(string: Union[bytes, bytearray, str]) -> bytes:
 
 _ROW_RETURNING_KW = frozenset({"SELECT", "WITH", "SHOW", "PRAGMA", "DESCRIBE", "DESC", "EXPLAIN", "SUMMARIZE", "VALUES"})
 _DML_COUNT_KW = frozenset({"INSERT", "UPDATE", "DELETE"})
-_FIRST_KW_RE = re.compile(r"^\s*(?:--[^\n]*\n\s*|/\*.*?\*/\s*)*([A-Za-z_]+)", re.DOTALL)
+_FIRST_KW_RE = re.compile(r"^\s*(?:--[^\n]*\n\s*|/\*.*?\*/\s*|\(\s*)*([A-Za-z_]+)", re.DOTALL)
 
 
 def _first_keyword(sql: str) -> str:
@@ -266,10 +266,13 @@ def _rewrite_param_placeholders(sql: str) -> str:
             i += 1
             continue
         if ch == "%" and i + 1 < n and sql[i + 1] == "s":
-            idx += 1
-            out.append(f"${idx}")
-            i += 2
-            continue
+            prev_ch = sql[i - 1] if i > 0 else " "
+            next_ch = sql[i + 2] if i + 2 < n else " "
+            if not (prev_ch.isalnum() or prev_ch == "_") and not (next_ch.isalnum() or next_ch == "_"):
+                idx += 1
+                out.append(f"${idx}")
+                i += 2
+                continue
         out.append(ch)
         i += 1
     return "".join(out)

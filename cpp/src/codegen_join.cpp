@@ -16,7 +16,7 @@ bool Codegen::is_dense_asof(const JoinStep& js, int64_t& alo, int64_t& ahi) {
 }
 
 bool Codegen::is_inverted_semi() const {
-    if (p_.joins.size() != 1 || p_.has_windows || p_.post_join_filter || !p_.probe_filter) return false;
+    if (p_.joins.size() != 1 || p_.has_windows || p_.post_join_filter || !p_.probe_filter || p_.has_unnest) return false;
     const auto& j0 = p_.joins[0];
     return j0.join_type == "SEMI" && !j0.post_filter && !j0.perfect_join_range.has_value()
         && j0.build_table && p_.probe_table
@@ -69,12 +69,14 @@ int32_t Codegen::prefetch_target_join() const {
 
 bool Codegen::use_grace_spill_join() const {
     if (p_.memory_limit_bytes == 0 || p_.joins.size() != 1 || p_.has_windows || p_.witness.enabled ||
-        has_late_build_inverted() || is_inverted_semi()) {
+        has_late_build_inverted() || is_inverted_semi() || p_.use_sorted_streaming_agg || p_.has_unnest) {
         return false;
     }
     const auto& js = p_.joins[0];
     if (js.join_type != "INNER" && js.join_type != "LEFT") return false;
-    if (js.key_types.size() != 1 || js.key_types[0] == WarpType::GERMAN_STRING) return false;
+    if (js.key_types.size() != 1) return false;
+    WarpType kt = js.key_types[0];
+    if (kt == WarpType::GERMAN_STRING || is_nested(kt) || is_float(kt) || kt == WarpType::DECIMAL128) return false;
     if (!js.build_table || js.build_table->num_rows <= 0) return false;
     // Trigger 64-partition Grace spill whenever estimated hash table exceeds 1/8 of memory_limit
     return static_cast<uint64_t>(js.build_table->num_rows) * 24ULL > (p_.memory_limit_bytes / 8ULL);
@@ -233,6 +235,9 @@ void Codegen::emit_witness_structs() {
         if (!witness_check_is_sorted(w)) all_sorted = false;
     }
     bool all_zero_init = all_sorted;
+    for (size_t ci = 0; ci < nc; ++ci) {
+        if (!witness_ci_is_unique(ci)) all_zero_init = false;
+    }
     out_ << "struct WitnessCandRow {\n"
          << "    int64_t ckey = 0;\n";
     for (size_t w = 0; w < nw; ++w) {
@@ -468,7 +473,7 @@ void Codegen::emit_join_structs() {
                 out_ << "; }\n};\n";
                 out_ << "static inline uint64_t hash_join_key_" << jid << "(const JoinKey_" << jid << "& g) {\n    uint64_t h = 0x9e3779b97f4a7c15ULL;\n";
                 for (size_t ki = 0; ki < js.key_types.size(); ++ki) emit_hash_field(out_, "g.k" + std::to_string(ki), js.key_types[ki], jid + "_" + std::to_string(ki));
-                out_ << "    return h;\n}\n";
+                out_ << "    return h ? h : 1ULL;\n}\n";
             }
             if (dense_asof) {
                 out_ << "static constexpr int64_t kAsofLo_" << jid << " = " << alo << "LL;\n";
@@ -867,19 +872,7 @@ void Codegen::emit_build_semi_checks(const JoinStep& js, int32_t slot, const std
         } else {
             std::string bkv = "_bsk_" + std::to_string(slot) + "_" + std::to_string(bi);
             out_ << ind << "JoinKey_" << tjid << " " << bkv << "{};\n";
-            std::vector<std::string> ks, kgs;
-            for (size_t ki = 0; ki < bsc.keys.size(); ++ki) {
-                auto [kv, kok] = emit_expr(bsc.keys[ki], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
-                if (kok != "true") kgs.push_back("(" + kok + ")");
-                std::string cv = (tjs.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(tjs.key_types[ki])) + ">(" + kv + ")");
-                ks.push_back(bkv + ".k" + std::to_string(ki) + " = " + cv + ";");
-            }
-            for (const auto& s : ks) out_ << ind << s << "\n";
-            if (!kgs.empty()) {
-                out_ << ind << "if (!(";
-                for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
-                out_ << ")) continue;\n";
-            }
+            emit_join_key_pack(bsc.keys, tjs.key_types, bkv, ind, "0", slot, "r_row", "continue;");
             std::string bhv = "_bsh_" + std::to_string(slot) + "_" + std::to_string(bi);
             out_ << ind << "uint64_t " << bhv << " = hash_join_key_" << tjid << "(" << bkv << ");\n";
             if (is_parallel_join_build(tjs)) {
@@ -900,38 +893,31 @@ void Codegen::emit_join_builds() {
              << "        struct SemiTmp { uint64_t h; JoinKey_0 k; int32_t row_id; };\n"
              << "        unsigned bt = static_cast<unsigned>(std::max<int64_t>(1LL, std::min<int64_t>(static_cast<int64_t>(nthreads), (t_rows[0] + 8191LL) / 8192LL)));\n"
              << "        std::vector<std::vector<SemiTmp>> t_parts(static_cast<size_t>(bt) * 64ULL);\n"
+             << "        std::atomic<size_t> is_next_rg{0};\n"
              << "        auto p1 = [&](unsigned tid) {\n"
-             << "            int64_t rlo = (t_rows[0] * tid) / bt;\n"
-             << "            int64_t rhi = (t_rows[0] * (tid + 1)) / bt;\n"
              << "            auto* lp = t_parts.data() + static_cast<size_t>(tid) * 64ULL;\n"
-             << "            size_t est = std::min<size_t>(2048ULL, static_cast<size_t>((rhi - rlo) / 128 + 16));\n"
+             << "            size_t est = std::min<size_t>(2048ULL, static_cast<size_t>((t_rows[0] / bt) / 128 + 16));\n"
              << "            for (size_t p = 0; p < 64ULL; ++p) lp[p].reserve(est);\n"
-             << "            for (int64_t i = rlo; i < rhi; ++i) {\n";
+             << "            for (;;) {\n"
+             << "                size_t pos = is_next_rg.fetch_add(1, std::memory_order_relaxed);\n"
+             << "                if (pos >= active_rgs.size()) break;\n"
+             << "                int64_t rlo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"
+             << "                int64_t rhi = std::min(t_rows[0], rlo + rg_size);\n"
+             << "                for (int64_t i = rlo; i < rhi; ++i) {\n";
+        if (!p_.probe_table->tombstone_file.empty()) {
+            out_ << "                    if ((s0_tomb[i >> 6] >> (i & 63)) & 1ULL) continue;\n";
+        }
         {
             std::vector<std::string> pf;
             auto [pv, pok] = emit_expr(p_.probe_filter, pf, "i", "st", "gk", "wr", nullptr, is_branchless_safe(p_.probe_filter));
-            for (const auto& s : pf) out_ << "                " << s << "\n";
-            out_ << "                if (!((" << pok << ") && ((" << pv << ") != 0))) continue;\n";
+            for (const auto& s : pf) out_ << "                    " << s << "\n";
+            out_ << "                    if (!((" << pok << ") && ((" << pv << ") != 0))) continue;\n";
         }
-        out_ << "                JoinKey_0 jk{};\n";
-        {
-            std::vector<std::string> ks, kgs;
-            for (size_t ki = 0; ki < js.probe_keys.size(); ++ki) {
-                auto [kv, kok] = emit_expr(js.probe_keys[ki], ks, "i");
-                if (kok != "true") kgs.push_back("(" + kok + ")");
-                std::string cv = (js.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(js.key_types[ki])) + ">(" + kv + ")");
-                ks.push_back("jk.k" + std::to_string(ki) + " = " + cv + ";");
-            }
-            for (const auto& s : ks) out_ << "                " << s << "\n";
-            if (!kgs.empty()) {
-                out_ << "                if (!(";
-                for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
-                out_ << ")) continue;\n";
-            }
-        }
-        out_ << "                uint64_t h = hash_join_key_0(jk);\n"
-             << "                lp[h >> 58].push_back({h, jk, static_cast<int32_t>(i)});\n"
-             << "            }\n        };\n"
+        out_ << "                    JoinKey_0 jk{};\n";
+        emit_join_key_pack(js.probe_keys, js.key_types, "jk", "                    ", "i", -1, "r_row", "continue;");
+        out_ << "                    uint64_t h = hash_join_key_0(jk);\n"
+             << "                    lp[h >> 58].push_back({h, jk, static_cast<int32_t>(i)});\n"
+             << "                }\n            }\n        };\n"
              << "        warp_parallel(bt, p1);\n"
              << "        std::atomic<size_t> next_p{0};\n"
              << "        auto p2 = [&](unsigned) {\n"
@@ -969,21 +955,7 @@ void Codegen::emit_join_builds() {
             out_ << "                    if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
         }
         out_ << "                    JoinKey_0 bk{};\n";
-        {
-            std::vector<std::string> ks, kgs;
-            for (size_t ki = 0; ki < js.build_keys.size(); ++ki) {
-                auto [kv, kok] = emit_expr(js.build_keys[ki], ks, "0", "st", "gk", "wr", nullptr, false, 1, "r_row");
-                if (kok != "true") kgs.push_back("(" + kok + ")");
-                std::string cv = (js.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(js.key_types[ki])) + ">(" + kv + ")");
-                ks.push_back("bk.k" + std::to_string(ki) + " = " + cv + ";");
-            }
-            for (const auto& s : ks) out_ << "                    " << s << "\n";
-            if (!kgs.empty()) {
-                out_ << "                    if (!(";
-                for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
-                out_ << ")) continue;\n";
-            }
-        }
+        emit_join_key_pack(js.build_keys, js.key_types, "bk", "                    ", "0", 1, "r_row", "continue;");
         out_ << "                    if (has_pk && bk == prev_k) continue;\n"
              << "                    has_pk = true; prev_k = bk;\n"
              << "                    uint64_t h = hash_join_key_0(bk);\n"
@@ -1034,15 +1006,22 @@ void Codegen::emit_join_builds() {
              << "        int64_t b_counts[64] = {};\n"
              << "        int64_t p_counts[64] = {};\n"
              << "        std::atomic<size_t> next_p{0};\n"
+             << "        ~GraceState() {\n"
+             << "            for (size_t p = 0; p < 64ULL; ++p) {\n"
+             << "                if (!b_paths[p].empty()) ::unlink(b_paths[p].c_str());\n"
+             << "                if (!p_paths[p].empty()) ::unlink(p_paths[p].c_str());\n"
+             << "            }\n"
+             << "        }\n"
              << "    } grace_st{};\n"
              << "    {\n"
              << "        long pid_v = static_cast<long>(::getpid());\n"
+             << "        uint64_t seq_v = g_spill_seq.fetch_add(1, std::memory_order_relaxed);\n"
              << "        int b_fds[64]; int p_fds[64];\n"
              << "        pthread_mutex_t b_mtx[64]; pthread_mutex_t p_mtx[64];\n"
              << "        for (size_t p = 0; p < 64ULL; ++p) {\n"
              << "            char bp[1024], pp[1024];\n"
-             << "            std::snprintf(bp, sizeof(bp), \"%s/warp_ghjb_%ld_%zu.spill\", g_spill_dir, pid_v, p);\n"
-             << "            std::snprintf(pp, sizeof(pp), \"%s/warp_ghjp_%ld_%zu.spill\", g_spill_dir, pid_v, p);\n"
+             << "            std::snprintf(bp, sizeof(bp), \"%s/warp_ghjb_%ld_%llu_%zu.spill\", g_spill_dir, pid_v, static_cast<unsigned long long>(seq_v), p);\n"
+             << "            std::snprintf(pp, sizeof(pp), \"%s/warp_ghjp_%ld_%llu_%zu.spill\", g_spill_dir, pid_v, static_cast<unsigned long long>(seq_v), p);\n"
              << "            grace_st.b_paths[p] = bp; grace_st.p_paths[p] = pp;\n"
              << "            b_fds[p] = ::open(bp, O_CREAT | O_WRONLY | O_TRUNC, 0600);\n"
              << "            p_fds[p] = ::open(pp, O_CREAT | O_WRONLY | O_TRUNC, 0600);\n"
@@ -1255,19 +1234,7 @@ void Codegen::emit_join_builds() {
                 out_ << "        jht_" << jid << ".insert(static_cast<" << cpp_type_name(js.asof_type) << ">(" << tv << "), static_cast<int32_t>(r_row));\n";
             } else {
                 out_ << "        JoinKey_" << jid << " jk{};\n";
-                std::vector<std::string> ks2, kgs;
-                for (size_t ki = 0; ki < js.build_keys.size(); ++ki) {
-                    auto [kv, kok] = emit_expr(js.build_keys[ki], ks2, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
-                    if (kok != "true") kgs.push_back("(" + kok + ")");
-                    std::string cv = (js.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(js.key_types[ki])) + ">(" + kv + ")");
-                    ks2.push_back("jk.k" + std::to_string(ki) + " = " + cv + ";");
-                }
-                for (const auto& s : ks2) out_ << "        " << s << "\n";
-                if (!kgs.empty()) {
-                    out_ << "        if (!(";
-                    for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
-                    out_ << ")) continue;\n";
-                }
+                emit_join_key_pack(js.build_keys, js.key_types, "jk", "        ", "0", slot, "r_row", "continue;");
                 out_ << "        jht_" << jid << ".insert(jk, hash_join_key_" << jid << "(jk), static_cast<" << cpp_type_name(js.asof_type) << ">(" << tv << "), static_cast<int32_t>(r_row));\n";
             }
             out_ << "    }\n";
@@ -1621,6 +1588,12 @@ void Codegen::emit_join_builds() {
             continue;
         }
 
+        bool track_outer = (js.join_type == "FULL" || js.join_type == "RIGHT");
+        bool has_bfilt = (js.build_filter != nullptr || !js.build_semi_checks.empty());
+        if (track_outer) {
+            out_ << "    std::vector<std::atomic<uint8_t>> r_matched_" << jid << "(static_cast<size_t>(" << rc_var << "));\n";
+            out_ << "    for (auto& m : r_matched_" << jid << ") m.store(" << (has_bfilt ? "1" : "0") << ", std::memory_order_relaxed);\n";
+        }
         out_ << "    " << (uses_spill_ ? "" : "static ") << "JoinBuildTable_" << jid << " jht_" << jid << ";\n";
         {
         auto bs_it = build_stream_lz4_cols_.find(slot);
@@ -1681,20 +1654,11 @@ void Codegen::emit_join_builds() {
                 out_ << ind << "if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
             }
             emit_build_semi_checks(js, slot, ind);
+            if (track_outer && has_bfilt) {
+                out_ << ind << "r_matched_" << jid << "[static_cast<size_t>(r_row)].store(0, std::memory_order_relaxed);\n";
+            }
             out_ << ind << "JoinKey_" << jid << " jk{};\n";
-            std::vector<std::string> ks, kgs;
-            for (size_t ki = 0; ki < js.build_keys.size(); ++ki) {
-                auto [kv, kok] = emit_expr(js.build_keys[ki], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
-                if (kok != "true") kgs.push_back("(" + kok + ")");
-                std::string cv = (js.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(js.key_types[ki])) + ">(" + kv + ")");
-                ks.push_back("jk.k" + std::to_string(ki) + " = " + cv + ";");
-            }
-            for (const auto& s : ks) out_ << ind << s << "\n";
-            if (!kgs.empty()) {
-                out_ << ind << "if (!(";
-                for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
-                out_ << ")) continue;\n";
-            }
+            emit_join_key_pack(js.build_keys, js.key_types, "jk", ind, "0", slot, "r_row", "continue;");
             out_ << ind << "uint64_t h = hash_join_key_" << jid << "(jk);\n"
                  << ind << "lp[h >> 58].push_back({h, jk, static_cast<int32_t>(r_row)});\n"
                  << "                }\n            }\n        };\n";
@@ -1750,20 +1714,11 @@ void Codegen::emit_join_builds() {
                 out_ << ind << "if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
             }
             emit_build_semi_checks(js, slot, ind);
+            if (track_outer && has_bfilt) {
+                out_ << ind << "r_matched_" << jid << "[static_cast<size_t>(r_row)].store(0, std::memory_order_relaxed);\n";
+            }
             out_ << ind << "JoinKey_" << jid << " jk{};\n";
-            std::vector<std::string> ks, kgs;
-            for (size_t ki = 0; ki < js.build_keys.size(); ++ki) {
-                auto [kv, kok] = emit_expr(js.build_keys[ki], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
-                if (kok != "true") kgs.push_back("(" + kok + ")");
-                std::string cv = (js.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(js.key_types[ki])) + ">(" + kv + ")");
-                ks.push_back("jk.k" + std::to_string(ki) + " = " + cv + ";");
-            }
-            for (const auto& s : ks) out_ << ind << s << "\n";
-            if (!kgs.empty()) {
-                out_ << ind << "if (!(";
-                for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
-                out_ << ")) continue;\n";
-            }
+            emit_join_key_pack(js.build_keys, js.key_types, "jk", ind, "0", slot, "r_row", "continue;");
             out_ << ind << "bsurv_" << jid << ".push_back({jk, hash_join_key_" << jid << "(jk), static_cast<int32_t>(r_row)});\n";
             if (has_blz4) out_ << "        }\n    }\n";
             else out_ << "    }\n";
@@ -1773,26 +1728,10 @@ void Codegen::emit_join_builds() {
             out_ << "    jht_" << jid << ".init(static_cast<size_t>(" << rc_var << "), " << (js.use_bloom_filter ? "true" : "false") << ");\n";
             out_ << "    for (int64_t r_row = 0; r_row < " << rc_var << "; ++r_row) {\n";
             out_ << "        JoinKey_" << jid << " jk{};\n";
-            std::vector<std::string> ks, kgs;
-            for (size_t ki = 0; ki < js.build_keys.size(); ++ki) {
-                auto [kv, kok] = emit_expr(js.build_keys[ki], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
-                if (kok != "true") kgs.push_back("(" + kok + ")");
-                std::string cv = (js.key_types[ki] == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(js.key_types[ki])) + ">(" + kv + ")");
-                ks.push_back("jk.k" + std::to_string(ki) + " = " + cv + ";");
-            }
-            for (const auto& s : ks) out_ << "        " << s << "\n";
-            if (!kgs.empty()) {
-                out_ << "        if (!(";
-                for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
-                out_ << ")) continue;\n";
-            }
+            emit_join_key_pack(js.build_keys, js.key_types, "jk", "        ", "0", slot, "r_row", "continue;");
             out_ << "        jht_" << jid << ".insert(jk, hash_join_key_" << jid << "(jk), static_cast<int32_t>(r_row));\n";
             out_ << "    }\n";
         }
-        }
-        if (js.join_type == "FULL") {
-            out_ << "    std::vector<std::atomic<uint8_t>> r_matched_" << jid << "(static_cast<size_t>(" << rc_var << "));\n";
-            out_ << "    for (auto& m : r_matched_" << jid << ") m.store(0, std::memory_order_relaxed);\n";
         }
     }
     if (p_.witness.enabled) {
@@ -1884,13 +1823,15 @@ void Codegen::emit_witness_pipeline_build() {
          << "            auto& cv = cand_vecs[tid];\n";
     emit_hoist_worker_ptrs("            ", true);
     emit_hoist_join_views("            ");
+    emit_probe_lz4_decls("            ");
     out_ << "            cv.reserve(4096);\n"
          << "            for (;;) {\n"
          << "                size_t pos = w_next_rg.fetch_add(1, std::memory_order_relaxed);\n"
          << "                if (pos >= active_rgs.size()) break;\n"
          << "                int64_t lo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"
-         << "                int64_t hi = std::min(t_rows[0], lo + rg_size);\n"
-         << "                for (int64_t i = lo; i < hi; ++i) {\n";
+         << "                int64_t hi = std::min(t_rows[0], lo + rg_size);\n";
+    emit_probe_lz4_decode("                ");
+    out_ << "                for (int64_t i = lo; i < hi; ++i) {\n";
     {
         std::vector<std::string> cbody;
         auto [ckv, _1] = emit_expr(p_.witness.cand_key_expr, cbody);
@@ -2590,6 +2531,18 @@ void Codegen::emit_join_level(size_t j, const std::vector<std::string>& leaf_bod
         }
         emit_join_level(j + 1, leaf_body, ind2, false);
         out_ << ind << "}\n";
+    } else if (js.join_type == "RIGHT") {
+        out_ << ind << loop_hdr;
+        out_ << ind2 << "[[maybe_unused]] int64_t " << rvar << " = " << jt_ref << ".row_ids[_c" << jid << "];\n";
+        if (js.post_filter) {
+            std::vector<std::string> pjs;
+            auto [pjv, pjok] = emit_expr(js.post_filter, pjs);
+            for (const auto& s : pjs) out_ << ind2 << s << "\n";
+            out_ << ind2 << "if (!((" << pjok << ") && ((" << pjv << ") != 0))) continue;\n";
+        }
+        out_ << ind2 << "r_matched_" << jid << "[static_cast<size_t>(" << rvar << ")].store(1, std::memory_order_relaxed);\n";
+        emit_join_level(j + 1, leaf_body, ind2, false);
+        out_ << ind << "}\n";
     } else if (js.join_type == "LEFT" || js.join_type == "FULL") {
         out_ << ind << "bool _m" << jid << " = false;\n";
         out_ << ind << loop_hdr;
@@ -2688,21 +2641,7 @@ void Codegen::emit_prefetch_batch_rg_loop(const std::vector<std::string>& body, 
         }
     }
     out_ << ind2 << "JoinKey_" << jid << " _pjk{};\n";
-    std::vector<std::string> ks, kgs;
-    for (size_t ki = 0; ki < jp.probe_keys.size(); ++ki) {
-        auto [kv, kok] = emit_expr(jp.probe_keys[ki], ks);
-        if (kok != "true") kgs.push_back("(" + kok + ")");
-        std::string cv = (jp.key_types[ki] == WarpType::GERMAN_STRING)
-            ? kv
-            : ("static_cast<" + std::string(cpp_type_name(jp.key_types[ki])) + ">(" + kv + ")");
-        ks.push_back("_pjk.k" + std::to_string(ki) + " = " + cv + ";");
-    }
-    for (const auto& s : ks) out_ << ind2 << s << "\n";
-    if (!kgs.empty()) {
-        out_ << ind2 << "if (!(";
-        for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
-        out_ << ")) continue;\n";
-    }
+    emit_join_key_pack(jp.probe_keys, jp.key_types, "_pjk", ind2, "i", -1, "r_row", "continue;");
     out_ << ind2 << "uint64_t _h = hash_join_key_" << jid << "(_pjk);\n"
          << ind2 << "const auto& _pp = _jparts_" << jid << "[_h >> 58];\n"
          << ind2 << "WARP_PREFETCH(&_pp.bloom[(_h >> 16) & _pp.bloom_mask]);\n"
@@ -2817,11 +2756,13 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                         if (is_float(lit->dtype)) { ok_in = false; break; }
                         if (lit->ival >= 0 && lit->ival <= 255) vals.push_back(lit->ival);
                     } else if (cm->phys_encoding == PhysEncoding::FOR_U8) {
-                        if (is_float(lit->dtype) || lit->dtype == WarpType::DECIMAL128) { ok_in = false; break; }
-                        int64_t d = lit->ival - cm->phys_base;
-                        if (d >= 0 && d <= 255) vals.push_back(d);
+                        if (is_float(lit->dtype) || lit->dtype == WarpType::DECIMAL128 || is_decimal(lit->dtype)) { ok_in = false; break; }
+                        __int128 d = static_cast<__int128>(lit->ival) - static_cast<__int128>(cm->phys_base);
+                        if (d >= 0 && d <= 255) vals.push_back(static_cast<int64_t>(d));
                     } else {
-                        double lv = is_float(lit->dtype) ? lit->dval : static_cast<double>(lit->ival);
+                        double lv = is_decimal(lit->dtype)
+                            ? (static_cast<double>(lit->i128val) / static_cast<double>(pow10_i128(lit->decimal_scale)))
+                            : (is_float(lit->dtype) ? lit->dval : static_cast<double>(lit->ival));
                         if (!std::isfinite(lv)) { ok_in = false; break; }
                         static constexpr double kPow10[5] = {1.0, 10.0, 100.0, 1000.0, 10000.0};
                         double p10 = (cm->phys_scale >= 0 && cm->phys_scale <= 4) ? kPow10[cm->phys_scale] : std::pow(10.0, cm->phys_scale);
@@ -2879,10 +2820,11 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                     bool ok_int = false;
                     if (cm->phys_encoding == PhysEncoding::FOR_U8 || cm->phys_encoding == PhysEncoding::FOR_U16) {
                         if (!is_float(le->dtype) && le->dtype != WarpType::DECIMAL128 &&
-                            (!is_decimal(ce->dtype) || (is_decimal(le->dtype) && le->decimal_scale == ce->decimal_scale))) {
+                            (!is_decimal(ce->dtype) ? !is_decimal(le->dtype) : (is_decimal(le->dtype) && le->decimal_scale == ce->decimal_scale))) {
                             bits = (cm->phys_encoding == PhysEncoding::FOR_U8) ? 8 : 16;
                             max_t = (bits == 8) ? 255LL : 65535LL;
-                            int64_t diff = le->ival - cm->phys_base;
+                            __int128 diff128 = static_cast<__int128>(le->ival) - static_cast<__int128>(cm->phys_base);
+                            int64_t diff = (diff128 < -1) ? -2 : (diff128 > max_t + 1 ? max_t + 2 : static_cast<int64_t>(diff128));
                             r_lo = 0; r_hi = max_t;
                             if (op == "=") { r_lo = diff; r_hi = diff; }
                             else if (op == "<") { r_hi = diff - 1; }
@@ -2896,7 +2838,9 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                         r_lo = le->ival; r_hi = le->ival;
                         ok_int = true;
                     } else if (cm->phys_encoding == PhysEncoding::SCALED_U8) {
-                        double lv = is_float(le->dtype) ? le->dval : static_cast<double>(le->ival);
+                        double lv = is_decimal(le->dtype)
+                            ? (static_cast<double>(le->i128val) / static_cast<double>(pow10_i128(le->decimal_scale)))
+                            : (is_float(le->dtype) ? le->dval : static_cast<double>(le->ival));
                         if (std::isfinite(lv)) {
                             bits = 8; max_t = 255LL;
                             static constexpr double kPow10[5] = {1.0, 10.0, 100.0, 1000.0, 10000.0};
@@ -3070,11 +3014,7 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
         for (const auto& s : rs) out_ << ind2 << s << "\n";
         out_ << ind2 << "if (!((" << rok << ") && ((" << rv << ") != 0))) continue;\n";
     }
-    if (has_joins) {
-        emit_join_level(0, body, ind2, false);
-    } else {
-        for (const auto& s : body) out_ << ind2 << s << "\n";
-    }
+    emit_join_level(0, body, ind2, false);
     out_ << ind1 << "}\n"
          << ind << "}\n"
          << ind << "for (int64_t i = _sb; i < hi; ++i) {\n";
@@ -3293,6 +3233,58 @@ void Codegen::emit_morsel_scan(
     hoisted_jviews_ = false;
     for (const auto& s : morsel_flush) out_ << "            " << s << "\n";
     out_ << "        }\n";
+}
+
+void Codegen::emit_join_key_pack(
+    const std::vector<ExprIRPtr>& key_exprs,
+    const std::vector<WarpType>& key_types,
+    const std::string& key_var,
+    const std::string& ind,
+    const std::string& row_var_0,
+    int32_t build_override_slot,
+    const std::string& build_override_idx,
+    const std::string& null_action) {
+    std::vector<std::string> ks, kgs;
+    for (size_t ki = 0; ki < key_exprs.size(); ++ki) {
+        auto [kv, kok] = emit_expr(key_exprs[ki], ks, row_var_0, "st", "gk", "wr", nullptr, false, build_override_slot, build_override_idx);
+        if (kok != "true") kgs.push_back("(" + kok + ")");
+        std::string cv = (key_types[ki] == WarpType::GERMAN_STRING || is_nested(key_types[ki]))
+            ? kv
+            : ("static_cast<" + std::string(cpp_type_name(key_types[ki])) + ">(" + kv + ")");
+        ks.push_back(key_var + ".k" + std::to_string(ki) + " = " + cv + ";");
+    }
+    for (const auto& s : ks) out_ << ind << s << "\n";
+    if (!kgs.empty()) {
+        out_ << ind << "if (!(";
+        for (size_t gi = 0; gi < kgs.size(); ++gi) { if (gi) out_ << " && "; out_ << kgs[gi]; }
+        out_ << ")) " << null_action << "\n";
+    }
+}
+
+void Codegen::emit_unmatched_outer_joins(const std::vector<std::string>& leaf_body, const std::string& ind) {
+    if (!has_full_or_right_join()) return;
+    bool prev_hj = hoisted_jviews_;
+    hoisted_jviews_ = false;
+    std::string ind1 = ind + "    ";
+    std::string ind2 = ind + "        ";
+    for (size_t j = 0; j < p_.joins.size(); ++j) {
+        const auto& js = p_.joins[j];
+        if (js.join_type != "FULL" && js.join_type != "RIGHT") continue;
+        std::string jid = std::to_string(j);
+        std::string rvar = "r_" + std::to_string(js.table_slot);
+        out_ << ind << "{\n";
+        emit_hoist_worker_ptrs(ind1, false);
+        out_ << ind1 << "[[maybe_unused]] int64_t i = -1;\n";
+        for (size_t k = 0; k < j; ++k) {
+            out_ << ind1 << "[[maybe_unused]] int64_t r_" << p_.joins[k].table_slot << " = -1;\n";
+        }
+        out_ << ind1 << "for (int64_t " << rvar << " = 0; " << rvar << " < t_rows[" << js.table_slot << "]; ++" << rvar << ") {\n"
+             << ind2 << "if (r_matched_" << jid << "[static_cast<size_t>(" << rvar << ")].load(std::memory_order_relaxed)) continue;\n";
+        emit_join_level(j + 1, leaf_body, ind2, false);
+        out_ << ind1 << "}\n"
+             << ind << "}\n";
+    }
+    hoisted_jviews_ = prev_hj;
 }
 
 }  // namespace warpdb::codegen_detail

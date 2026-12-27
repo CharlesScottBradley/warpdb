@@ -215,6 +215,7 @@ struct HuffTable {
         while (out.size() - start_sz < expected_out && !br.empty()) {
             uint32_t code = br.peek_bits(max_bits);
             const auto& e = entries[code];
+            if (e.num_bits == 0) throw std::runtime_error("ZSTD corrupt Huffman table entry");
             out.push_back(e.symbol);
             br.consume_bits(e.num_bits);
         }
@@ -272,7 +273,9 @@ inline size_t read_fse_table_header(
             if (sym > max_sym) break;
         }
         int32_t max_v = (2 * threshold - 1) - remaining;
+        if (nb_bits <= 0 || threshold <= 0) throw std::runtime_error("ZSTD corrupt FSE header state");
         if (bits < nb_bits) refill();
+        if (bits < nb_bits - 1) throw std::runtime_error("ZSTD FSE header EOF");
         uint32_t small_mask = (1U << (nb_bits - 1)) - 1U;
         int32_t count_val = 0;
         uint32_t low = static_cast<uint32_t>(bitbuf & small_mask);
@@ -281,6 +284,7 @@ inline size_t read_fse_table_header(
             bitbuf >>= (nb_bits - 1);
             bits -= (nb_bits - 1);
         } else {
+            if (bits < nb_bits) throw std::runtime_error("ZSTD FSE header EOF");
             uint32_t full = static_cast<uint32_t>(bitbuf & ((1U << nb_bits) - 1U));
             bitbuf >>= nb_bits;
             bits -= nb_bits;
@@ -288,10 +292,12 @@ inline size_t read_fse_table_header(
             if (count_val >= threshold) count_val -= max_v;
         }
         count_val -= 1;
-        remaining -= (count_val < 0) ? -count_val : count_val;
+        int32_t mag = (count_val < 0) ? -count_val : count_val;
+        if (mag > remaining) throw std::runtime_error("ZSTD FSE distribution underflow");
+        remaining -= mag;
         norm[sym++] = static_cast<int16_t>(count_val);
         prev_zero = (count_val == 0);
-        while (remaining < threshold) {
+        while (remaining < threshold && threshold > 1) {
             --nb_bits;
             threshold >>= 1;
         }
@@ -383,7 +389,11 @@ inline size_t decode_huff_tree_desc(const uint8_t* src, size_t src_len, HuffTabl
     return consumed;
 }
 
-inline void decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& dst) {
+inline void decompress(
+    const uint8_t* src,
+    size_t src_len,
+    std::vector<uint8_t>& dst,
+    size_t max_output_bytes = 256ULL * 1024ULL * 1024ULL) {
     static constexpr uint32_t kLLBase[36] = {
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
         16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096,
@@ -449,19 +459,24 @@ inline void decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
         if (fcs_flag == 0 && single_seg) {
             if (pos + 1 > src_len) throw std::runtime_error("ZSTD truncated FCS1");
             uint8_t fcs = src[pos++];
+            if (fcs > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD output exceeds safety limit");
             dst.reserve(dst.size() + fcs);
         } else if (fcs_flag == 1) {
             if (pos + 2 > src_len) throw std::runtime_error("ZSTD truncated FCS2");
             uint16_t fcs = 0; std::memcpy(&fcs, src + pos, 2); pos += 2;
-            dst.reserve(dst.size() + fcs + 256U);
+            size_t need = static_cast<size_t>(fcs) + 256U;
+            if (need > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD output exceeds safety limit");
+            dst.reserve(dst.size() + need);
         } else if (fcs_flag == 2) {
             if (pos + 4 > src_len) throw std::runtime_error("ZSTD truncated FCS4");
             uint32_t fcs = 0; std::memcpy(&fcs, src + pos, 4); pos += 4;
+            if (fcs > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD output exceeds safety limit");
             dst.reserve(dst.size() + fcs);
         } else if (fcs_flag == 3) {
             if (pos + 8 > src_len) throw std::runtime_error("ZSTD truncated FCS8");
             uint64_t fcs = 0; std::memcpy(&fcs, src + pos, 8); pos += 8;
-            if (fcs < (1ULL << 30)) dst.reserve(dst.size() + static_cast<size_t>(fcs));
+            if (fcs > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD output exceeds safety limit");
+            dst.reserve(dst.size() + static_cast<size_t>(fcs));
         }
 
         HuffTable huff;
@@ -481,15 +496,17 @@ inline void decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
             uint32_t bsize = bh >> 3;
 
             if (btype == 0) {
-                if (pos + bsize > src_len) throw std::runtime_error("ZSTD raw block EOF");
+                if (bsize > src_len - pos) throw std::runtime_error("ZSTD raw block EOF");
+                if (bsize > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD raw block exceeds output limit");
                 dst.insert(dst.end(), src + pos, src + pos + bsize);
                 pos += bsize;
             } else if (btype == 1) {
                 if (pos >= src_len) throw std::runtime_error("ZSTD RLE block EOF");
+                if (bsize > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD RLE block exceeds output limit");
                 uint8_t v = src[pos++];
                 dst.insert(dst.end(), bsize, v);
             } else if (btype == 2) {
-                if (pos + bsize > src_len) throw std::runtime_error("ZSTD compressed block EOF");
+                if (bsize > src_len - pos) throw std::runtime_error("ZSTD compressed block EOF");
                 const uint8_t* blk = src + pos;
                 const uint8_t* blk_end = blk + bsize;
                 pos += bsize;
@@ -519,11 +536,13 @@ inline void decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
                         p += 3;
                     }
                     if (ltype == 0) {
-                        if (p + rsz > blk_end) throw std::runtime_error("ZSTD raw literals EOF");
+                        if (rsz > static_cast<size_t>(blk_end - p)) throw std::runtime_error("ZSTD raw literals EOF");
+                        if (rsz > max_output_bytes) throw std::runtime_error("ZSTD raw literals exceed output limit");
                         lits.assign(p, p + rsz);
                         p += rsz;
                     } else {
                         if (p >= blk_end) throw std::runtime_error("ZSTD RLE literal EOF");
+                        if (rsz > max_output_bytes) throw std::runtime_error("ZSTD RLE literals exceed output limit");
                         lits.assign(rsz, *p++);
                     }
                 } else {
@@ -564,6 +583,7 @@ inline void decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
                         throw std::runtime_error("ZSTD treeless literals without prior Huffman table");
                     }
 
+                    if (rsz > max_output_bytes) throw std::runtime_error("ZSTD Huffman literals exceed output limit");
                     lits.reserve(rsz);
                     if (!four_streams) {
                         huff.decode_stream(stream_start, stream_rem, lits, rsz);
@@ -577,6 +597,9 @@ inline void decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
                         if (6 + total_s > stream_rem) throw std::runtime_error("ZSTD 4-stream sizes overflow");
                         size_t s4 = stream_rem - 6 - total_s;
                         size_t seg = (rsz + 3) / 4;
+                        if (rsz < 4 || 3 * seg > rsz) {
+                            throw std::runtime_error("ZSTD invalid 4-stream Huffman regenerated size");
+                        }
                         const uint8_t* sp = stream_start + 6;
                         huff.decode_stream(sp, s1, lits, seg); sp += s1;
                         huff.decode_stream(sp, s2, lits, seg); sp += s2;
@@ -603,6 +626,9 @@ inline void decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
                 }
 
                 if (num_seq == 0) {
+                    if (lits.size() > max_output_bytes - dst.size()) {
+                        throw std::runtime_error("ZSTD literal block exceeds output limit");
+                    }
                     dst.insert(dst.end(), lits.begin(), lits.end());
                     continue;
                 }
@@ -638,6 +664,9 @@ inline void decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
 
                 size_t lit_pos = 0;
                 for (uint32_t si = 0; si < num_seq; ++si) {
+                    if (of_st >= of_tab.entries.size() || ml_st >= ml_tab.entries.size() || ll_st >= ll_tab.entries.size()) {
+                        throw std::runtime_error("ZSTD FSE state out of range");
+                    }
                     const auto& of_e = of_tab.entries[of_st];
                     const auto& ml_e = ml_tab.entries[ml_st];
                     const auto& ll_e = ll_tab.entries[ll_st];
@@ -681,13 +710,15 @@ inline void decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
                         }
                     }
 
-                    if (lit_pos + lit_len > lits.size()) throw std::runtime_error("ZSTD literal overrun");
+                    if (lit_len > lits.size() - lit_pos) throw std::runtime_error("ZSTD literal overrun");
+                    if (lit_len > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD literals exceed output limit");
                     if (lit_len > 0) {
                         dst.insert(dst.end(), lits.begin() + static_cast<ptrdiff_t>(lit_pos),
                                    lits.begin() + static_cast<ptrdiff_t>(lit_pos + lit_len));
                         lit_pos += lit_len;
                     }
                     if (offset == 0 || offset > dst.size()) throw std::runtime_error("ZSTD invalid match offset");
+                    if (match_len > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD match exceeds output limit");
                     size_t mbase = dst.size() - offset;
                     dst.reserve(dst.size() + match_len);
                     for (uint32_t k = 0; k < match_len; ++k) {
@@ -701,6 +732,8 @@ inline void decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
                     }
                 }
                 if (lit_pos < lits.size()) {
+                    size_t tail = lits.size() - lit_pos;
+                    if (tail > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD trailing literals exceed output limit");
                     dst.insert(dst.end(), lits.begin() + static_cast<ptrdiff_t>(lit_pos), lits.end());
                 }
             } else {

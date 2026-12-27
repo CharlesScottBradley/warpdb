@@ -5,12 +5,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <unistd.h>
 
 #include "warpdb/json_mini.hpp"
 #include "warpdb/lz4_mini.hpp"
@@ -1067,6 +1069,101 @@ std::string format_nested_cell(const ResultColumn& col, int64_t row_idx, bool js
     return format_scalar_cell_nested(col, row_idx, json_mode);
 }
 
+std::string format_cell_value(
+    const ResultColumn& col,
+    int64_t row_idx,
+    bool json_mode,
+    bool pg_bool,
+    bool* is_null_out) {
+    if (col.nullable && !col.valid.empty() && static_cast<size_t>(row_idx) < col.valid.size() &&
+        col.valid[static_cast<size_t>(row_idx)] == 0) {
+        if (is_null_out) *is_null_out = true;
+        return json_mode ? "null" : "NULL";
+    }
+    if (is_null_out) *is_null_out = false;
+    switch (col.dtype) {
+        case WarpType::INT32: {
+            int32_t v = 0;
+            std::memcpy(&v, col.data.data() + static_cast<size_t>(row_idx) * 4, 4);
+            return std::to_string(v);
+        }
+        case WarpType::INT64: {
+            int64_t v = 0;
+            std::memcpy(&v, col.data.data() + static_cast<size_t>(row_idx) * 8, 8);
+            return std::to_string(v);
+        }
+        case WarpType::FLOAT32: {
+            float v = 0.0f;
+            std::memcpy(&v, col.data.data() + static_cast<size_t>(row_idx) * 4, 4);
+            if (std::isnan(v)) return json_mode ? "null" : "NaN";
+            if (std::isinf(v)) return json_mode ? "null" : (v < 0 ? "-Infinity" : "Infinity");
+            char b[64];
+            std::snprintf(b, sizeof(b), pg_bool ? "%.9g" : "%.7g", static_cast<double>(v));
+            return b;
+        }
+        case WarpType::FLOAT64: {
+            double v = 0.0;
+            std::memcpy(&v, col.data.data() + static_cast<size_t>(row_idx) * 8, 8);
+            if (std::isnan(v)) return json_mode ? "null" : "NaN";
+            if (std::isinf(v)) return json_mode ? "null" : (v < 0 ? "-Infinity" : "Infinity");
+            char b[64];
+            std::snprintf(b, sizeof(b), pg_bool ? "%.17g" : "%.15g", v);
+            return b;
+        }
+        case WarpType::BOOL:
+            if (pg_bool && !json_mode) return col.data[static_cast<size_t>(row_idx)] ? "t" : "f";
+            return col.data[static_cast<size_t>(row_idx)] ? "true" : "false";
+        case WarpType::DATE32: {
+            int32_t v = 0;
+            std::memcpy(&v, col.data.data() + static_cast<size_t>(row_idx) * 4, 4);
+            std::string s = format_date_literal(v);
+            return json_mode ? json_escape(s) : s;
+        }
+        case WarpType::TIMESTAMP:
+        case WarpType::TIMESTAMPTZ: {
+            int64_t v = 0;
+            std::memcpy(&v, col.data.data() + static_cast<size_t>(row_idx) * 8, 8);
+            std::string s = format_timestamp_literal(v, col.dtype == WarpType::TIMESTAMPTZ);
+            return json_mode ? json_escape(s) : s;
+        }
+        case WarpType::TIME: {
+            int64_t v = 0;
+            std::memcpy(&v, col.data.data() + static_cast<size_t>(row_idx) * 8, 8);
+            std::string s = format_time_literal(v);
+            return json_mode ? json_escape(s) : s;
+        }
+        case WarpType::DECIMAL64: {
+            int64_t v = 0;
+            std::memcpy(&v, col.data.data() + static_cast<size_t>(row_idx) * 8, 8);
+            return format_decimal_i128(static_cast<__int128>(v), col.decimal_scale);
+        }
+        case WarpType::DECIMAL128: {
+            __int128 v = 0;
+            std::memcpy(&v, col.data.data() + static_cast<size_t>(row_idx) * 16, 16);
+            return format_decimal_i128(v, col.decimal_scale);
+        }
+        case WarpType::DICT_STRING: {
+            int32_t code = 0;
+            std::memcpy(&code, col.data.data() + static_cast<size_t>(row_idx) * 4, 4);
+            std::string s = (code >= 0 && static_cast<size_t>(code) < col.dict_values.size())
+                                ? col.dict_values[static_cast<size_t>(code)]
+                                : "";
+            return json_mode ? json_escape(s) : s;
+        }
+        case WarpType::GERMAN_STRING: {
+            GermanString g{};
+            std::memcpy(&g, col.data.data() + static_cast<size_t>(row_idx) * sizeof(GermanString), sizeof(GermanString));
+            std::string s = gs_decode(g, col.blob.data());
+            return json_mode ? json_escape(s) : s;
+        }
+        case WarpType::LIST:
+        case WarpType::STRUCT:
+        case WarpType::MAP:
+            return format_nested_cell(col, row_idx, json_mode);
+    }
+    return json_mode ? "null" : "NULL";
+}
+
 namespace {
 
 struct NestedWireReader {
@@ -1349,6 +1446,384 @@ ResultColumn unpack_nested_column(
     }
     finalize_nested_validity(rc);
     return rc;
+}
+
+bool pread_exact(int fd, void* dst, size_t nbytes, int64_t off) {
+    if (off < 0) return false;
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < nbytes) {
+        ssize_t got = ::pread(fd, p + done, nbytes - done, static_cast<off_t>(off) + static_cast<off_t>(done));
+        if (got <= 0) return false;
+        done += static_cast<size_t>(got);
+    }
+    return true;
+}
+
+bool slice_disk_column(
+    const TableMeta& tm,
+    const ColumnMeta& cm,
+    int64_t start_row,
+    int64_t count,
+    const std::string& out_name,
+    ResultColumn& rc) {
+    if (is_nested(cm.dtype) || start_row < 0 || count < 0) return false;
+    rc = ResultColumn{};
+    rc.name = out_name;
+    rc.dtype = cm.dtype;
+    rc.decimal_precision = cm.decimal_precision;
+    rc.decimal_scale = cm.decimal_scale;
+    rc.nullable = cm.has_nulls;
+    rc.dict_values = cm.dict_values;
+
+    if (count == 0) return true;
+
+    if (cm.has_nulls && !cm.valid_file.empty()) {
+        int vfd = ::open((tm.path + "/" + cm.valid_file).c_str(), O_RDONLY);
+        if (vfd < 0) return false;
+        rc.valid.resize(static_cast<size_t>(count));
+        bool ok = pread_exact(vfd, rc.valid.data(), static_cast<size_t>(count), start_row);
+        ::close(vfd);
+        if (!ok) return false;
+    }
+
+    size_t item_sz = warp_type_itemsize(cm.dtype);
+
+    if (cm.phys_encoding == PhysEncoding::CONSTANT) {
+        rc.data.resize(static_cast<size_t>(count) * item_sz);
+        for (int64_t i = 0; i < count; ++i) {
+            uint8_t* dst = rc.data.data() + static_cast<size_t>(i) * item_sz;
+            if (cm.dtype == WarpType::INT32 || cm.dtype == WarpType::DATE32 || cm.dtype == WarpType::DICT_STRING) {
+                int32_t v = static_cast<int32_t>(cm.phys_base);
+                std::memcpy(dst, &v, 4);
+            } else if (cm.dtype == WarpType::INT64 || cm.dtype == WarpType::TIMESTAMP ||
+                       cm.dtype == WarpType::TIMESTAMPTZ || cm.dtype == WarpType::TIME ||
+                       cm.dtype == WarpType::DECIMAL64) {
+                int64_t v = cm.phys_base;
+                std::memcpy(dst, &v, 8);
+            } else if (cm.dtype == WarpType::FLOAT32) {
+                float v = static_cast<float>(cm.phys_base_d);
+                std::memcpy(dst, &v, 4);
+            } else if (cm.dtype == WarpType::FLOAT64) {
+                double v = cm.phys_base_d;
+                std::memcpy(dst, &v, 8);
+            } else if (cm.dtype == WarpType::BOOL) {
+                dst[0] = cm.phys_base ? 1 : 0;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::string dpath = tm.path + "/" + cm.data_file;
+    int dfd = ::open(dpath.c_str(), O_RDONLY);
+    if (dfd < 0) return false;
+
+    if (cm.phys_encoding == PhysEncoding::RAW) {
+        if (cm.dtype == WarpType::GERMAN_STRING) {
+            std::vector<GermanString> raw_gs(static_cast<size_t>(count));
+            bool ok = pread_exact(dfd, raw_gs.data(), static_cast<size_t>(count) * sizeof(GermanString),
+                                  start_row * static_cast<int64_t>(sizeof(GermanString)));
+            ::close(dfd);
+            if (!ok) return false;
+            int bfd = -1;
+            if (!cm.blob_file.empty()) {
+                bfd = ::open((tm.path + "/" + cm.blob_file).c_str(), O_RDONLY);
+            }
+            rc.data.reserve(static_cast<size_t>(count) * sizeof(GermanString));
+            std::string tmp;
+            for (int64_t i = 0; i < count; ++i) {
+                if (rc.nullable && i < static_cast<int64_t>(rc.valid.size()) && rc.valid[static_cast<size_t>(i)] == 0) {
+                    GermanString z{};
+                    rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&z), reinterpret_cast<const uint8_t*>(&z) + sizeof(GermanString));
+                    continue;
+                }
+                const auto& g = raw_gs[static_cast<size_t>(i)];
+                if (g.len <= 12) {
+                    rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&g), reinterpret_cast<const uint8_t*>(&g) + sizeof(GermanString));
+                } else {
+                    if (bfd < 0) return false;
+                    tmp.resize(g.len);
+                    if (!pread_exact(bfd, tmp.data(), g.len, static_cast<int64_t>(g.offset))) {
+                        ::close(bfd);
+                        return false;
+                    }
+                    GermanString ng = gs_encode(tmp, rc.blob);
+                    rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&ng), reinterpret_cast<const uint8_t*>(&ng) + sizeof(GermanString));
+                }
+            }
+            if (bfd >= 0) ::close(bfd);
+            return true;
+        }
+        rc.data.resize(static_cast<size_t>(count) * item_sz);
+        bool ok = pread_exact(dfd, rc.data.data(), rc.data.size(), start_row * static_cast<int64_t>(item_sz));
+        ::close(dfd);
+        return ok;
+    }
+
+    if (cm.phys_encoding == PhysEncoding::DICT_U8 || cm.phys_encoding == PhysEncoding::DICT_U16) {
+        size_t w = (cm.phys_encoding == PhysEncoding::DICT_U8) ? 1 : 2;
+        std::vector<uint8_t> raw(static_cast<size_t>(count) * w);
+        bool ok = pread_exact(dfd, raw.data(), raw.size(), start_row * static_cast<int64_t>(w));
+        ::close(dfd);
+        if (!ok) return false;
+        rc.data.resize(static_cast<size_t>(count) * 4);
+        auto* out32 = reinterpret_cast<int32_t*>(rc.data.data());
+        for (int64_t i = 0; i < count; ++i) {
+            if (w == 1) out32[i] = static_cast<int32_t>(raw[static_cast<size_t>(i)]);
+            else {
+                uint16_t u = 0;
+                std::memcpy(&u, raw.data() + static_cast<size_t>(i) * 2, 2);
+                out32[i] = static_cast<int32_t>(u);
+            }
+        }
+        return true;
+    }
+
+    if (cm.phys_encoding == PhysEncoding::FOR_U8 || cm.phys_encoding == PhysEncoding::FOR_U16 || cm.phys_encoding == PhysEncoding::FOR_U32) {
+        size_t w = (cm.phys_encoding == PhysEncoding::FOR_U8) ? 1 : (cm.phys_encoding == PhysEncoding::FOR_U16 ? 2 : 4);
+        std::vector<uint8_t> raw(static_cast<size_t>(count) * w);
+        bool ok = pread_exact(dfd, raw.data(), raw.size(), start_row * static_cast<int64_t>(w));
+        ::close(dfd);
+        if (!ok) return false;
+        rc.data.resize(static_cast<size_t>(count) * item_sz);
+        for (int64_t i = 0; i < count; ++i) {
+            uint64_t delta = 0;
+            if (w == 1) delta = raw[static_cast<size_t>(i)];
+            else if (w == 2) { uint16_t u = 0; std::memcpy(&u, raw.data() + static_cast<size_t>(i) * 2, 2); delta = u; }
+            else { uint32_t u = 0; std::memcpy(&u, raw.data() + static_cast<size_t>(i) * 4, 4); delta = u; }
+            int64_t val = cm.phys_base + static_cast<int64_t>(delta);
+            uint8_t* dst = rc.data.data() + static_cast<size_t>(i) * item_sz;
+            if (item_sz == 4) { int32_t v32 = static_cast<int32_t>(val); std::memcpy(dst, &v32, 4); }
+            else { std::memcpy(dst, &val, 8); }
+        }
+        return true;
+    }
+
+    if (cm.phys_encoding == PhysEncoding::SCALED_U8 || cm.phys_encoding == PhysEncoding::SCALED_I16 || cm.phys_encoding == PhysEncoding::SCALED_I32) {
+        size_t w = (cm.phys_encoding == PhysEncoding::SCALED_U8) ? 1 : (cm.phys_encoding == PhysEncoding::SCALED_I16 ? 2 : 4);
+        std::vector<uint8_t> raw(static_cast<size_t>(count) * w);
+        bool ok = pread_exact(dfd, raw.data(), raw.size(), start_row * static_cast<int64_t>(w));
+        ::close(dfd);
+        if (!ok) return false;
+        static constexpr double kPow10[5] = {1.0, 10.0, 100.0, 1000.0, 10000.0};
+        double denom = kPow10[std::clamp(cm.phys_scale, 0, 4)];
+        rc.data.resize(static_cast<size_t>(count) * 8);
+        auto* out_d = reinterpret_cast<double*>(rc.data.data());
+        for (int64_t i = 0; i < count; ++i) {
+            int64_t sv = 0;
+            if (w == 1) sv = raw[static_cast<size_t>(i)];
+            else if (w == 2) { int16_t v = 0; std::memcpy(&v, raw.data() + static_cast<size_t>(i) * 2, 2); sv = v; }
+            else { int32_t v = 0; std::memcpy(&v, raw.data() + static_cast<size_t>(i) * 4, 4); sv = v; }
+            out_d[i] = static_cast<double>(sv) / denom;
+        }
+        return true;
+    }
+
+    if (cm.phys_encoding == PhysEncoding::STR_LZ4) {
+        uint64_t n_rg = 0;
+        if (!pread_exact(dfd, &n_rg, 8, 0)) { ::close(dfd); return false; }
+        int64_t rg_sz = tm.row_group_size > 0 ? tm.row_group_size : kDefaultRowGroupSize;
+        int64_t g_first = start_row / rg_sz;
+        int64_t g_last = (start_row + count - 1) / rg_sz;
+        if (g_first < 0 || g_last >= static_cast<int64_t>(n_rg)) { ::close(dfd); return false; }
+
+        size_t rg_span = static_cast<size_t>(g_last - g_first + 2);
+        std::vector<uint64_t> rg_offs(rg_span);
+        if (!pread_exact(dfd, rg_offs.data(), rg_span * 8, 8 + g_first * 8)) {
+            ::close(dfd);
+            return false;
+        }
+
+        rc.data.reserve(static_cast<size_t>(count) * sizeof(GermanString));
+        std::vector<uint8_t> comp_buf;
+        std::vector<uint8_t> raw_buf;
+
+        for (int64_t g = g_first; g <= g_last; ++g) {
+            int64_t rg_lo = g * rg_sz;
+            int64_t rg_hi = std::min(tm.num_rows, rg_lo + rg_sz);
+            if (rg_hi < rg_lo) { ::close(dfd); return false; }
+            size_t rcnt = static_cast<size_t>(rg_hi - rg_lo);
+
+            uint64_t bo = rg_offs[static_cast<size_t>(g - g_first)];
+            uint64_t be = rg_offs[static_cast<size_t>(g - g_first + 1)];
+            if (be < bo + 8) { ::close(dfd); return false; }
+            size_t bsz = static_cast<size_t>(be - bo);
+            comp_buf.resize(bsz);
+            if (!pread_exact(dfd, comp_buf.data(), bsz, static_cast<int64_t>(bo))) { ::close(dfd); return false; }
+
+            uint32_t raw_hdr = 0, comp_bytes = 0;
+            std::memcpy(&raw_hdr, comp_buf.data(), 4);
+            std::memcpy(&comp_bytes, comp_buf.data() + 4, 4);
+            bool is_u8 = (raw_hdr & 0x80000000U) != 0U;
+            uint32_t raw_bytes = raw_hdr & 0x7FFFFFFFU;
+            size_t k_lo = static_cast<size_t>(std::max<int64_t>(start_row, rg_lo) - rg_lo);
+            size_t k_hi = static_cast<size_t>(std::min<int64_t>(start_row + count, rg_hi) - rg_lo);
+            if (k_hi > rcnt) { ::close(dfd); return false; }
+
+            const uint8_t* payload = nullptr;
+            size_t payload_len = 0;
+            if (comp_bytes == 0) {
+                if (raw_bytes > bsz - 8) { ::close(dfd); return false; }
+                payload = comp_buf.data() + 8;
+                payload_len = raw_bytes;
+            } else if (is_u8) {
+                if (comp_bytes > bsz - 8) { ::close(dfd); return false; }
+                size_t stop_bytes = std::min<size_t>(raw_bytes, rcnt + k_hi * 255ULL);
+                raw_buf.resize(stop_bytes);
+                if (!lz4_decompress_prefix(comp_buf.data() + 8, comp_bytes, raw_buf.data(), stop_bytes, stop_bytes)) {
+                    ::close(dfd);
+                    return false;
+                }
+                payload = raw_buf.data();
+                payload_len = stop_bytes;
+            } else {
+                if (comp_bytes > bsz - 8) { ::close(dfd); return false; }
+                raw_buf.resize(raw_bytes);
+                if (!lz4_decompress_block(comp_buf.data() + 8, comp_bytes, raw_buf.data(), raw_bytes)) {
+                    ::close(dfd);
+                    return false;
+                }
+                payload = raw_buf.data();
+                payload_len = raw_bytes;
+            }
+
+            if (is_u8) {
+                if (payload_len < rcnt) { ::close(dfd); return false; }
+                const uint8_t* rlens = payload;
+                const char* rchars = reinterpret_cast<const char*>(payload + rcnt);
+                size_t chars_cap = payload_len - rcnt;
+                size_t cur_ch = 0;
+                for (size_t k = 0; k < k_lo; ++k) cur_ch += rlens[k];
+                if (cur_ch > chars_cap) { ::close(dfd); return false; }
+                for (size_t k = k_lo; k < k_hi; ++k) {
+                    size_t sl = rlens[k];
+                    if (sl > chars_cap - cur_ch) { ::close(dfd); return false; }
+                    int64_t out_i = (rg_lo + static_cast<int64_t>(k)) - start_row;
+                    if (rc.nullable && static_cast<size_t>(out_i) < rc.valid.size() && rc.valid[static_cast<size_t>(out_i)] == 0) {
+                        GermanString z{};
+                        rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&z), reinterpret_cast<const uint8_t*>(&z) + sizeof(GermanString));
+                    } else {
+                        GermanString ng = gs_encode(std::string_view(rchars + cur_ch, sl), rc.blob);
+                        rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&ng), reinterpret_cast<const uint8_t*>(&ng) + sizeof(GermanString));
+                    }
+                    cur_ch += sl;
+                }
+            } else {
+                size_t offs_bytes = (rcnt + 1) * sizeof(uint32_t);
+                if (payload_len < offs_bytes) { ::close(dfd); return false; }
+                const auto* roffs = reinterpret_cast<const uint32_t*>(payload);
+                const char* rchars = reinterpret_cast<const char*>(payload + offs_bytes);
+                size_t chars_cap = payload_len - offs_bytes;
+                for (size_t k = k_lo; k < k_hi; ++k) {
+                    int64_t out_i = (rg_lo + static_cast<int64_t>(k)) - start_row;
+                    if (rc.nullable && static_cast<size_t>(out_i) < rc.valid.size() && rc.valid[static_cast<size_t>(out_i)] == 0) {
+                        GermanString z{};
+                        rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&z), reinterpret_cast<const uint8_t*>(&z) + sizeof(GermanString));
+                    } else {
+                        size_t o0 = roffs[k], o1 = roffs[k + 1];
+                        if (o1 < o0 || o1 > chars_cap) { ::close(dfd); return false; }
+                        GermanString ng = gs_encode(std::string_view(rchars + o0, o1 - o0), rc.blob);
+                        rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&ng), reinterpret_cast<const uint8_t*>(&ng) + sizeof(GermanString));
+                    }
+                }
+            }
+        }
+        ::close(dfd);
+        return true;
+    }
+
+    ::close(dfd);
+    return false;
+}
+
+bool slice_shm_column(
+    const uint8_t* shm_base,
+    size_t shm_len,
+    const ColumnMeta& cm,
+    int64_t start_row,
+    int64_t count,
+    const std::string& out_name,
+    ResultColumn& rc) {
+    constexpr uint64_t kWarpShmMagic = 0x5741525053484D31ULL;
+    if (is_nested(cm.dtype) || start_row < 0 || count < 0) return false;
+    if (!shm_base || shm_len < 16) return false;
+    const auto* hdr = reinterpret_cast<const uint64_t*>(shm_base);
+    if (hdr[0] != kWarpShmMagic) return false;
+    uint64_t nnodes = hdr[1];
+
+    // Resolve pre-order SHM node index from cm.data_file ("<ni>d"), falling back to cm.index.
+    size_t ni = 0;
+    bool parsed_ni = false;
+    if (cm.data_file.size() >= 2 && cm.data_file.back() == 'd') {
+        char* ep = nullptr;
+        unsigned long long v = std::strtoull(cm.data_file.c_str(), &ep, 10);
+        if (ep == cm.data_file.c_str() + cm.data_file.size() - 1) {
+            ni = static_cast<size_t>(v);
+            parsed_ni = true;
+        }
+    }
+    if (!parsed_ni) {
+        if (cm.index < 0) return false;
+        ni = static_cast<size_t>(cm.index);
+    }
+    if (ni >= nnodes) return false;
+    if ((2ULL + static_cast<uint64_t>(ni) * 6ULL + 6ULL) * sizeof(uint64_t) > shm_len) return false;
+
+    uint64_t d_off = hdr[2 + ni * 6 + 0];
+    uint64_t d_len = hdr[2 + ni * 6 + 1];
+    uint64_t v_off = hdr[2 + ni * 6 + 2];
+    uint64_t v_len = hdr[2 + ni * 6 + 3];
+    uint64_t b_off = hdr[2 + ni * 6 + 4];
+    uint64_t b_len = hdr[2 + ni * 6 + 5];
+
+    rc = ResultColumn{};
+    rc.name = out_name;
+    rc.dtype = cm.dtype;
+    rc.decimal_precision = cm.decimal_precision;
+    rc.decimal_scale = cm.decimal_scale;
+    rc.nullable = cm.has_nulls;
+    rc.dict_values = cm.dict_values;
+
+    if (count == 0) return true;
+
+    uint64_t end_row = static_cast<uint64_t>(start_row) + static_cast<uint64_t>(count);
+    if (cm.has_nulls && v_len > 0) {
+        if (end_row > v_len || v_off > shm_len || end_row > shm_len - v_off) return false;
+        const uint8_t* vp = shm_base + v_off + start_row;
+        rc.valid.assign(vp, vp + count);
+    }
+
+    size_t item_sz = warp_type_itemsize(cm.dtype);
+    uint64_t need_end = end_row * static_cast<uint64_t>(item_sz);
+    if (need_end > d_len || d_off > shm_len || need_end > shm_len - d_off) return false;
+
+    if (cm.dtype == WarpType::GERMAN_STRING) {
+        if (b_off > shm_len || b_len > shm_len - b_off) return false;
+        const auto* gs = reinterpret_cast<const GermanString*>(shm_base + d_off);
+        const char* blob = reinterpret_cast<const char*>(shm_base + b_off);
+        rc.data.reserve(static_cast<size_t>(count) * sizeof(GermanString));
+        for (int64_t i = 0; i < count; ++i) {
+            if (rc.nullable && static_cast<size_t>(i) < rc.valid.size() && rc.valid[static_cast<size_t>(i)] == 0) {
+                GermanString z{};
+                rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&z), reinterpret_cast<const uint8_t*>(&z) + sizeof(GermanString));
+                continue;
+            }
+            const auto& g = gs[start_row + i];
+            if (g.len > 12) {
+                if (g.offset > b_len || static_cast<uint64_t>(g.len) > b_len - g.offset) return false;
+            }
+            std::string sv = gs_decode(g, blob);
+            GermanString ng = gs_encode(sv, rc.blob);
+            rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&ng), reinterpret_cast<const uint8_t*>(&ng) + sizeof(GermanString));
+        }
+        return true;
+    }
+
+    const uint8_t* dp = shm_base + d_off + static_cast<size_t>(start_row) * item_sz;
+    rc.data.assign(dp, dp + static_cast<size_t>(count) * item_sz);
+    return true;
 }
 
 }  // namespace warpdb

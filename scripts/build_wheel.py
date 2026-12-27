@@ -24,7 +24,14 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def build_and_verify(out_dir: Path, *, verify: bool, rebuild: bool, keep_wheel: bool) -> dict:
+def build_and_verify(
+    out_dir: Path,
+    *,
+    verify: bool,
+    rebuild: bool,
+    keep_wheel: bool,
+    owns_out_dir: bool = False,
+) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     if rebuild:
@@ -112,7 +119,10 @@ def build_and_verify(out_dir: Path, *, verify: bool, rebuild: bool, keep_wheel: 
             info["verified"] = True
 
     if not keep_wheel:
-        shutil.rmtree(out_dir, ignore_errors=True)
+        if owns_out_dir:
+            shutil.rmtree(out_dir, ignore_errors=True)
+        else:
+            whl.unlink(missing_ok=True)
     return info
 
 
@@ -126,12 +136,20 @@ def main() -> int:
 
     if args.out_dir:
         out_dir = Path(args.out_dir).resolve()
+        owns_out_dir = False
         keep = True if not args.verify else args.keep
     else:
         out_dir = Path(tempfile.mkdtemp(prefix="warpdb_wheel_out_"))
+        owns_out_dir = True
         keep = args.keep
 
-    info = build_and_verify(out_dir, verify=args.verify, rebuild=args.rebuild, keep_wheel=keep)
+    info = build_and_verify(
+        out_dir,
+        verify=args.verify,
+        rebuild=args.rebuild,
+        keep_wheel=keep,
+        owns_out_dir=owns_out_dir,
+    )
     print(json.dumps(info, indent=2))
     return 0
 

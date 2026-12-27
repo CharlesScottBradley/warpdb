@@ -146,7 +146,6 @@ struct WindowSpec {
     std::vector<WindowOrderKey> order_by;
     FrameBoundAst frame_start{FrameBoundAst::Kind::UnboundedPreceding, 0};
     FrameBoundAst frame_end{FrameBoundAst::Kind::CurrentRow, 0};
-    TypeDesc nested_type;
     WarpType dtype = WarpType::INT64;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
@@ -261,7 +260,6 @@ struct QueryPlan {
     bool use_radix_agg = false;
     bool use_sorted_streaming_agg = false;
     bool has_unnest = false;
-    bool unnest_elem_nullable = true;
 };
 
 struct DiskTableRef {
@@ -294,10 +292,6 @@ struct MultiStagePlan {
     ZoneMapStats root_zone_maps;
     uint64_t memory_limit_bytes = 0;
     std::string spill_dir;
-    ExprIRPtr unnest_expr;
-    TypeDesc unnest_elem_type;
-    bool has_unnest = false;
-    bool unnest_elem_nullable = true;
 };
 
 }  // namespace warpdb

@@ -1,6 +1,7 @@
 #include "warpdb/v4_storage.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -125,64 +126,31 @@ double pow10_pos(int s) {
     return r;
 }
 
-std::string serialize_zone_map_json(const ZoneMap& zm) {
-    std::ostringstream os;
-    os << "{\"has_bounds\":" << (zm.has_bounds ? "true" : "false")
-       << ",\"is_float\":" << (zm.is_float ? "true" : "false")
-       << ",\"min_i\":" << zm.min_i
-       << ",\"max_i\":" << zm.max_i
-       << ",\"min_d\":" << (std::isfinite(zm.min_d) ? zm.min_d : 0.0)
-       << ",\"max_d\":" << (std::isfinite(zm.max_d) ? zm.max_d : 0.0)
-       << ",\"min_prefix\":" << zm.min_prefix
-       << ",\"max_prefix\":" << zm.max_prefix
-       << ",\"null_count\":" << zm.null_count << "}";
-    return os.str();
-}
-
-ZoneMap parse_zone_map_json(const JsonValue& j) {
-    ZoneMap zm;
-    if (j.has("has_bounds")) zm.has_bounds = j.at("has_bounds").bval;
-    if (j.has("is_float")) zm.is_float = j.at("is_float").bval;
-    if (j.has("min_i") && !j.at("min_i").is_null()) zm.min_i = j.at("min_i").as_int();
-    if (j.has("max_i") && !j.at("max_i").is_null()) zm.max_i = j.at("max_i").as_int();
-    if (j.has("min_d") && !j.at("min_d").is_null()) zm.min_d = j.at("min_d").as_double();
-    if (j.has("max_d") && !j.at("max_d").is_null()) zm.max_d = j.at("max_d").as_double();
-    if (j.has("min_prefix") && !j.at("min_prefix").is_null()) zm.min_prefix = static_cast<uint32_t>(j.at("min_prefix").as_int());
-    if (j.has("max_prefix") && !j.at("max_prefix").is_null()) zm.max_prefix = static_cast<uint32_t>(j.at("max_prefix").as_int());
-    if (j.has("null_count") && !j.at("null_count").is_null()) zm.null_count = j.at("null_count").as_int();
-    return zm;
-}
-
-std::vector<ZoneMap> summarize_segment_bounds(const TableMeta& seg_tm) {
-    std::vector<ZoneMap> out;
-    out.reserve(seg_tm.columns.size());
-    for (const auto& cm : seg_tm.columns) {
-        ZoneMap agg;
-        agg.is_float = (cm.dtype == WarpType::FLOAT32 || cm.dtype == WarpType::FLOAT64);
-        for (const auto& zm : cm.zone_maps) {
-            agg.null_count += zm.null_count;
-            if (!zm.has_bounds) continue;
-            if (!agg.has_bounds) {
-                agg.has_bounds = true;
-                agg.is_float = zm.is_float;
-                agg.min_i = zm.min_i;
-                agg.max_i = zm.max_i;
-                agg.min_d = zm.min_d;
-                agg.max_d = zm.max_d;
-                agg.min_prefix = zm.min_prefix;
-                agg.max_prefix = zm.max_prefix;
-            } else {
-                if (zm.min_i < agg.min_i) agg.min_i = zm.min_i;
-                if (zm.max_i > agg.max_i) agg.max_i = zm.max_i;
-                if (zm.min_d < agg.min_d) agg.min_d = zm.min_d;
-                if (zm.max_d > agg.max_d) agg.max_d = zm.max_d;
-                if (zm.min_prefix < agg.min_prefix) agg.min_prefix = zm.min_prefix;
-                if (zm.max_prefix > agg.max_prefix) agg.max_prefix = zm.max_prefix;
-            }
+void reject_nested_v4_schema(const std::vector<V4ColSchema>& schema, const char* op) {
+    for (const auto& c : schema) {
+        if (is_nested(c.dtype)) {
+            throw std::runtime_error(std::string("Mutable v4 storage operation '") + op +
+                                     "' does not support nested column '" + c.name + "' (LIST/STRUCT/MAP)");
         }
-        out.push_back(agg);
     }
-    return out;
+}
+
+void reject_nested_v4_result(const ResultTable& rt, const char* op) {
+    for (const auto& c : rt.columns) {
+        if (is_nested(c.dtype) || !c.children.empty()) {
+            throw std::runtime_error(std::string("Mutable v4 storage operation '") + op +
+                                     "' does not support nested column '" + c.name + "' (LIST/STRUCT/MAP)");
+        }
+    }
+}
+
+void reject_nested_v4_meta(const TableMeta& tm, const char* op) {
+    for (const auto& c : tm.columns) {
+        if (is_nested(c.dtype) || !c.children.empty()) {
+            throw std::runtime_error(std::string("Mutable v4 storage operation '") + op +
+                                     "' does not support nested column '" + c.name + "' (LIST/STRUCT/MAP)");
+        }
+    }
 }
 
 std::string serialize_manifest_json(const V4Manifest& m) {
@@ -218,12 +186,7 @@ std::string serialize_manifest_json(const V4Manifest& m) {
            << ", \"tombstone_file\": " << json_escape(s.tombstone_file)
            << ", \"num_rows\": " << s.num_rows
            << ", \"deleted_count\": " << s.deleted_count
-           << ", \"col_bounds\": [";
-        for (size_t b = 0; b < s.col_bounds.size(); ++b) {
-            if (b > 0) os << ", ";
-            os << serialize_zone_map_json(s.col_bounds[b]);
-        }
-        os << "]}";
+           << "}";
         if (i + 1 < m.segments.size()) os << ",";
         os << "\n";
     }
@@ -267,11 +230,6 @@ V4Manifest parse_manifest_file(const std::string& dir_path) {
             }
             s.num_rows = sj.at("num_rows").as_int();
             s.deleted_count = sj.has("deleted_count") ? sj.at("deleted_count").as_int() : 0;
-            if (sj.has("col_bounds") && sj.at("col_bounds").is_array()) {
-                for (const auto& bj : sj.at("col_bounds").arr) {
-                    s.col_bounds.push_back(parse_zone_map_json(bj));
-                }
-            }
             m.segments.push_back(std::move(s));
         }
     }
@@ -696,7 +654,6 @@ void flush_wal_unlocked(const std::string& dir_path, V4Manifest& m) {
         sref.rel_dir = rdir;
         sref.num_rows = seg_tm->num_rows;
         sref.deleted_count = 0;
-        sref.col_bounds = summarize_segment_bounds(*seg_tm);
         m.segments.push_back(std::move(sref));
     }
     ++m.epoch;
@@ -720,21 +677,22 @@ std::string_view gs_sv(const GermanString& g, const std::vector<char>& blob, cha
     return {};
 }
 
+constexpr std::array<uint32_t, 256> make_crc32_table() {
+    std::array<uint32_t, 256> tbl{};
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; ++k) {
+            c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
+        }
+        tbl[i] = c;
+    }
+    return tbl;
+}
+
 }  // namespace
 
 uint32_t warp_crc32(const void* data, size_t len) {
-    static uint32_t tbl[256];
-    static bool init = false;
-    if (!init) {
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) {
-                c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
-            }
-            tbl[i] = c;
-        }
-        init = true;
-    }
+    static constexpr std::array<uint32_t, 256> tbl = make_crc32_table();
     uint32_t c = 0xFFFFFFFFU;
     const auto* p = static_cast<const uint8_t*>(data);
     for (size_t i = 0; i < len; ++i) {
@@ -1171,6 +1129,7 @@ std::shared_ptr<TableMeta> v4_create_table(
     const std::string& table_name,
     const std::vector<V4ColSchema>& schema,
     int64_t row_group_size) {
+    reject_nested_v4_schema(schema, "CREATE TABLE");
     ensure_dir(dir_path);
     {
         DirFileLock lk(dir_path, /*shared=*/false);
@@ -1195,6 +1154,7 @@ std::shared_ptr<TableMeta> v4_create_table_from_result(
     const std::string& table_name,
     const ResultTable& initial_rows,
     int64_t row_group_size) {
+    reject_nested_v4_result(initial_rows, "CREATE TABLE AS");
     ensure_dir(dir_path);
     {
         DirFileLock lk(dir_path, /*shared=*/false);
@@ -1225,7 +1185,6 @@ std::shared_ptr<TableMeta> v4_create_table_from_result(
             sref.rel_dir = rdir;
             sref.num_rows = seg_tm->num_rows;
             sref.deleted_count = 0;
-            sref.col_bounds = summarize_segment_bounds(*seg_tm);
             m.segments.push_back(std::move(sref));
         }
         atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
@@ -1239,6 +1198,7 @@ void v4_ensure_upgraded(const std::string& dir_path) {
     DirFileLock lk(dir_path, /*shared=*/false);
     if (is_v4_table_dir(dir_path)) return;
     auto old_tm = open_table_meta(dir_path);
+    reject_nested_v4_meta(*old_tm, "upgrade to v4");
     auto rt = read_segment_as_result(*old_tm);
     V4Manifest m;
     m.version = 4;
@@ -1266,7 +1226,6 @@ void v4_ensure_upgraded(const std::string& dir_path) {
         sref.rel_dir = rdir;
         sref.num_rows = seg_tm->num_rows;
         sref.deleted_count = 0;
-        sref.col_bounds = summarize_segment_bounds(*seg_tm);
         m.segments.push_back(std::move(sref));
     }
     atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
@@ -1276,6 +1235,7 @@ std::shared_ptr<TableMeta> v4_append_rows(
     const std::string& dir_path,
     const ResultTable& batch,
     bool allow_wal) {
+    reject_nested_v4_result(batch, "INSERT");
     v4_ensure_upgraded(dir_path);
     {
         DirFileLock lk(dir_path, /*shared=*/false);
@@ -1316,7 +1276,6 @@ std::shared_ptr<TableMeta> v4_append_rows(
             sref.rel_dir = rdir;
             sref.num_rows = seg_tm->num_rows;
             sref.deleted_count = 0;
-            sref.col_bounds = summarize_segment_bounds(*seg_tm);
             m.segments.push_back(std::move(sref));
             ++m.epoch;
             atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
@@ -1345,7 +1304,10 @@ int64_t v4_delete_rowids(
     {
         DirFileLock lk(dir_path, /*shared=*/false);
         V4Manifest m = parse_manifest_file(dir_path);
+        reject_nested_v4_schema(m.schema, "DELETE");
         if (!encoded_rowids.empty()) {
+            // Preserve any uncheckpointed WAL frames before advancing m.epoch
+            flush_wal_unlocked(dir_path, m);
             // Group rowids by segment index
             std::unordered_map<int32_t, std::vector<int64_t>> by_seg;
             for (int64_t rid : encoded_rowids) {
@@ -1400,12 +1362,16 @@ int64_t v4_update_rowids(
     const std::vector<int64_t>& encoded_rowids,
     const ResultTable& replacement_rows,
     std::shared_ptr<TableMeta>* out_tm) {
+    reject_nested_v4_result(replacement_rows, "UPDATE");
     v4_ensure_upgraded(dir_path);
     int64_t updated = 0;
     {
         DirFileLock lk(dir_path, /*shared=*/false);
         V4Manifest m = parse_manifest_file(dir_path);
+        reject_nested_v4_schema(m.schema, "UPDATE");
         if (!encoded_rowids.empty()) {
+            // Preserve any uncheckpointed WAL frames before advancing m.epoch
+            flush_wal_unlocked(dir_path, m);
             uint64_t new_epoch = m.epoch + 1;
             std::unordered_map<int32_t, std::vector<int64_t>> by_seg;
             for (int64_t rid : encoded_rowids) {
@@ -1465,7 +1431,6 @@ int64_t v4_update_rowids(
                 sref.rel_dir = rdir;
                 sref.num_rows = seg_tm->num_rows;
                 sref.deleted_count = 0;
-                sref.col_bounds = summarize_segment_bounds(*seg_tm);
                 m.segments.push_back(std::move(sref));
             }
             m.epoch = new_epoch;
@@ -1477,6 +1442,9 @@ int64_t v4_update_rowids(
 }
 
 std::shared_ptr<TableMeta> v4_alter_add_column(const std::string& dir_path, const V4ColSchema& col) {
+    if (is_nested(col.dtype)) {
+        throw std::runtime_error("ALTER TABLE ADD COLUMN does not support nested column '" + col.name + "' (LIST/STRUCT/MAP)");
+    }
     v4_ensure_upgraded(dir_path);
     {
         DirFileLock lk(dir_path, /*shared=*/false);
@@ -1537,19 +1505,22 @@ std::shared_ptr<TableMeta> v4_alter_rename_column(const std::string& dir_path, c
     return open_v4_table_meta(dir_path);
 }
 
-std::shared_ptr<TableMeta> v4_truncate(const std::string& dir_path) {
+std::shared_ptr<TableMeta> v4_truncate(const std::string& dir_path, bool preserve_segments) {
     v4_ensure_upgraded(dir_path);
     {
         DirFileLock lk(dir_path, /*shared=*/false);
         V4Manifest m = parse_manifest_file(dir_path);
+        reject_nested_v4_schema(m.schema, "TRUNCATE");
         auto old_segs = m.segments;
         m.segments.clear();
         ++m.epoch;
         atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
         truncate_wal_durable(dir_path);
-        std::error_code ec;
-        for (const auto& s : old_segs) {
-            std::filesystem::remove_all(dir_path + "/" + s.rel_dir, ec);
+        if (!preserve_segments) {
+            std::error_code ec;
+            for (const auto& s : old_segs) {
+                std::filesystem::remove_all(dir_path + "/" + s.rel_dir, ec);
+            }
         }
     }
     return open_v4_table_meta(dir_path);
@@ -1560,6 +1531,7 @@ std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::str
     {
         DirFileLock lk(dir_path, /*shared=*/false);
         V4Manifest m = parse_manifest_file(dir_path);
+        reject_nested_v4_schema(m.schema, "VACUUM");
         auto old_segs = m.segments;
 
         ResultTable live;
@@ -1632,14 +1604,20 @@ std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::str
                         float va, vb;
                         std::memcpy(&va, kc.data.data() + a * 4, 4);
                         std::memcpy(&vb, kc.data.data() + b * 4, 4);
-                        cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+                        bool anan = std::isnan(va), bnan = std::isnan(vb);
+                        if (anan != bnan) cmp = anan ? 1 : -1;
+                        else if (anan) cmp = 0;
+                        else cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
                         break;
                     }
                     case WarpType::FLOAT64: {
                         double va, vb;
                         std::memcpy(&va, kc.data.data() + a * 8, 8);
                         std::memcpy(&vb, kc.data.data() + b * 8, 8);
-                        cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+                        bool anan = std::isnan(va), bnan = std::isnan(vb);
+                        if (anan != bnan) cmp = anan ? 1 : -1;
+                        else if (anan) cmp = 0;
+                        else cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
                         break;
                     }
                     case WarpType::BOOL: {
@@ -1712,7 +1690,6 @@ std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::str
             sref.rel_dir = rdir;
             sref.num_rows = seg_tm->num_rows;
             sref.deleted_count = 0;
-            sref.col_bounds = summarize_segment_bounds(*seg_tm);
             m.segments.push_back(std::move(sref));
         }
         ++m.epoch;

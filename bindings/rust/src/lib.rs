@@ -5,11 +5,27 @@ pub mod ffi;
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ffi::{ArrowArray, ArrowSchema};
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
 
 #[derive(Debug, Clone)]
 pub struct WarpError(pub String);
@@ -64,9 +80,31 @@ impl OpenOptions {
     }
 }
 
+/// Thread-safe handle that can cancel an in-flight query on its `Connection`.
+#[derive(Clone)]
+pub struct CancelHandle {
+    sess: Arc<Mutex<*mut ffi::warpdb_session_t>>,
+}
+
+unsafe impl Send for CancelHandle {}
+unsafe impl Sync for CancelHandle {}
+
+impl CancelHandle {
+    pub fn cancel(&self) {
+        if let Ok(guard) = self.sess.lock() {
+            let p = *guard;
+            if !p.is_null() {
+                unsafe {
+                    let _ = ffi::warpdb_cancel(p);
+                }
+            }
+        }
+    }
+}
+
 pub struct Connection {
     sess: *mut ffi::warpdb_session_t,
-    owned_tmp_dir: Option<PathBuf>,
+    cancel_slot: Arc<Mutex<*mut ffi::warpdb_session_t>>,
 }
 
 unsafe impl Send for Connection {}
@@ -83,28 +121,25 @@ impl Connection {
     }
 
     pub fn open_with_options(opts: OpenOptions) -> Result<Self, WarpError> {
-        let (db_dir, owned_tmp) = match opts.db_dir {
-            Some(d) => {
-                std::fs::create_dir_all(&d).map_err(|e| WarpError(e.to_string()))?;
-                (d, None)
+        let db_str = match opts.db_dir {
+            Some(ref d) => {
+                std::fs::create_dir_all(d).map_err(|e| WarpError(e.to_string()))?;
+                d.to_string_lossy().into_owned()
             }
-            None => {
-                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let d = std::env::temp_dir()
-                    .join(format!("warpdb_rs_{}_{}", std::process::id(), seq));
-                std::fs::create_dir_all(&d).map_err(|e| WarpError(e.to_string()))?;
-                (d.clone(), Some(d))
-            }
+            None => String::new(),
         };
-        let cache_dir = opts.cache_dir.unwrap_or_else(|| db_dir.join("_cache"));
-        std::fs::create_dir_all(&cache_dir).map_err(|e| WarpError(e.to_string()))?;
+        let cache_str = match opts.cache_dir {
+            Some(ref c) => {
+                std::fs::create_dir_all(c).map_err(|e| WarpError(e.to_string()))?;
+                c.to_string_lossy().into_owned()
+            }
+            None => String::new(),
+        };
 
-        let c_db = CString::new(db_dir.to_string_lossy().as_ref())
-            .map_err(|e| WarpError(e.to_string()))?;
+        let c_db = CString::new(db_str).map_err(|e| WarpError(e.to_string()))?;
         let c_backend = CString::new(opts.backend.as_deref().unwrap_or(""))
             .map_err(|e| WarpError(e.to_string()))?;
-        let c_cache = CString::new(cache_dir.to_string_lossy().as_ref())
-            .map_err(|e| WarpError(e.to_string()))?;
+        let c_cache = CString::new(cache_str).map_err(|e| WarpError(e.to_string()))?;
 
         let sess = unsafe {
             ffi::warpdb_open(
@@ -116,9 +151,6 @@ impl Connection {
             )
         };
         if sess.is_null() {
-            if let Some(ref td) = owned_tmp {
-                let _ = std::fs::remove_dir_all(td);
-            }
             return Err(WarpError(last_error_str()));
         }
         if let Some(pol) = opts.udf_policy {
@@ -126,16 +158,19 @@ impl Connection {
             let rc = unsafe { ffi::warpdb_set_udf_policy(sess, c_pol.as_ptr()) };
             if rc != 0 {
                 unsafe { ffi::warpdb_close(sess) };
-                if let Some(ref td) = owned_tmp {
-                    let _ = std::fs::remove_dir_all(td);
-                }
                 return Err(WarpError(last_error_str()));
             }
         }
         Ok(Self {
             sess,
-            owned_tmp_dir: owned_tmp,
+            cancel_slot: Arc::new(Mutex::new(sess)),
         })
+    }
+
+    pub fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle {
+            sess: Arc::clone(&self.cancel_slot),
+        }
     }
 
     pub fn default_backend(&self) -> String {
@@ -191,7 +226,11 @@ impl Connection {
             if i > 0 {
                 args_json.push(',');
             }
-            args_json.push_str(&format!("[\"{}\",\"{}\"]", an, at));
+            args_json.push('[');
+            args_json.push_str(&json_escape_str(an));
+            args_json.push(',');
+            args_json.push_str(&json_escape_str(at));
+            args_json.push(']');
         }
         args_json.push(']');
         let c_name = CString::new(name).map_err(|e| WarpError(e.to_string()))?;
@@ -263,12 +302,12 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        if let Ok(mut guard) = self.cancel_slot.lock() {
+            *guard = std::ptr::null_mut();
+        }
         if !self.sess.is_null() {
             unsafe { ffi::warpdb_close(self.sess) };
             self.sess = std::ptr::null_mut();
-        }
-        if let Some(ref td) = self.owned_tmp_dir {
-            let _ = std::fs::remove_dir_all(td);
         }
     }
 }
@@ -385,16 +424,26 @@ unsafe fn decode_arrow_cell(schema: *const ArrowSchema, arr: *const ArrowArray, 
             let chars = *(*arr).buffers.add(2) as *const u8;
             let a = *offs.add(idx as usize) as usize;
             let b = *offs.add((idx + 1) as usize) as usize;
-            let slice = std::slice::from_raw_parts(chars.add(a), b.saturating_sub(a));
-            Value::String(String::from_utf8_lossy(slice).into_owned())
+            let n = b.saturating_sub(a);
+            if n == 0 || chars.is_null() {
+                Value::String(String::new())
+            } else {
+                let slice = std::slice::from_raw_parts(chars.add(a), n);
+                Value::String(String::from_utf8_lossy(slice).into_owned())
+            }
         }
         "U" => {
             let offs = *(*arr).buffers.add(1) as *const i64;
             let chars = *(*arr).buffers.add(2) as *const u8;
             let a = *offs.add(idx as usize) as usize;
             let b = *offs.add((idx + 1) as usize) as usize;
-            let slice = std::slice::from_raw_parts(chars.add(a), b.saturating_sub(a));
-            Value::String(String::from_utf8_lossy(slice).into_owned())
+            let n = b.saturating_sub(a);
+            if n == 0 || chars.is_null() {
+                Value::String(String::new())
+            } else {
+                let slice = std::slice::from_raw_parts(chars.add(a), n);
+                Value::String(String::from_utf8_lossy(slice).into_owned())
+            }
         }
         "+l" => {
             let offs = *(*arr).buffers.add(1) as *const i32;

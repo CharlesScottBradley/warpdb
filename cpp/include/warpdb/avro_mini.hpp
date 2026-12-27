@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -12,6 +13,7 @@
 
 #include "warpdb/deflate_mini.hpp"
 #include "warpdb/json_mini.hpp"
+#include "warpdb/snappy_mini.hpp"
 #include "warpdb/zstd_mini.hpp"
 
 namespace warpdb::avro_mini {
@@ -111,7 +113,7 @@ struct BinReader {
     }
 
     void read_bytes(void* dst, size_t n) {
-        if (pos + n > len) throw std::runtime_error("Avro unexpected EOF reading bytes");
+        if (n > len - pos) throw std::runtime_error("Avro unexpected EOF reading bytes");
         if (n > 0) std::memcpy(dst, data + pos, n);
         pos += n;
     }
@@ -136,7 +138,7 @@ struct BinReader {
 
     std::string read_string() {
         int64_t n = read_long();
-        if (n < 0 || pos + static_cast<size_t>(n) > len) throw std::runtime_error("Avro invalid string length");
+        if (n < 0 || static_cast<size_t>(n) > len - pos) throw std::runtime_error("Avro invalid string length");
         std::string s(reinterpret_cast<const char*>(data + pos), static_cast<size_t>(n));
         pos += static_cast<size_t>(n);
         return s;
@@ -144,72 +146,32 @@ struct BinReader {
 
     std::vector<uint8_t> read_bytes_vec() {
         int64_t n = read_long();
-        if (n < 0 || pos + static_cast<size_t>(n) > len) throw std::runtime_error("Avro invalid bytes length");
+        if (n < 0 || static_cast<size_t>(n) > len - pos) throw std::runtime_error("Avro invalid bytes length");
         std::vector<uint8_t> out(data + pos, data + pos + static_cast<size_t>(n));
         pos += static_cast<size_t>(n);
         return out;
     }
 };
 
-inline void snappy_decompress_block(const uint8_t* src, size_t src_len, std::vector<uint8_t>& dst) {
-    size_t pos = 0;
-    uint64_t uncomp_len = 0;
-    int shift = 0;
-    while (pos < src_len) {
-        uint8_t b = src[pos++];
-        uncomp_len |= static_cast<uint64_t>(b & 0x7FU) << shift;
-        if ((b & 0x80U) == 0) break;
-        shift += 7;
+constexpr int kMaxAvroDepth = 64;
+
+inline int64_t checked_avro_block_count(int64_t cnt) {
+    if (cnt == std::numeric_limits<int64_t>::min()) {
+        throw std::runtime_error("Avro invalid negative block count (INT64_MIN)");
     }
-    dst.clear();
-    dst.reserve(static_cast<size_t>(uncomp_len));
-    while (pos < src_len) {
-        uint8_t tag = src[pos++];
-        uint8_t typ = tag & 0x03U;
-        if (typ == 0) {
-            uint32_t len = (tag >> 2) & 0x3FU;
-            if (len < 60) {
-                len += 1;
-            } else {
-                uint32_t extra = len - 59;
-                if (pos + extra > src_len) throw std::runtime_error("Avro snappy literal EOF");
-                len = 0;
-                for (uint32_t k = 0; k < extra; ++k) len |= static_cast<uint32_t>(src[pos++]) << (8 * k);
-                len += 1;
-            }
-            if (pos + len > src_len) throw std::runtime_error("Avro snappy literal copy EOF");
-            dst.insert(dst.end(), src + pos, src + pos + len);
-            pos += len;
-        } else {
-            uint32_t len = 0;
-            uint32_t off = 0;
-            if (typ == 1) {
-                if (pos >= src_len) throw std::runtime_error("Avro snappy copy1 EOF");
-                len = ((tag >> 2) & 0x07U) + 4;
-                off = (static_cast<uint32_t>(tag & 0xE0U) << 3) | src[pos++];
-            } else if (typ == 2) {
-                if (pos + 2 > src_len) throw std::runtime_error("Avro snappy copy2 EOF");
-                len = ((tag >> 2) & 0x3FU) + 1;
-                off = static_cast<uint32_t>(src[pos]) | (static_cast<uint32_t>(src[pos + 1]) << 8);
-                pos += 2;
-            } else {
-                if (pos + 4 > src_len) throw std::runtime_error("Avro snappy copy4 EOF");
-                len = ((tag >> 2) & 0x3FU) + 1;
-                off = static_cast<uint32_t>(src[pos]) | (static_cast<uint32_t>(src[pos + 1]) << 8) |
-                      (static_cast<uint32_t>(src[pos + 2]) << 16) | (static_cast<uint32_t>(src[pos + 3]) << 24);
-                pos += 4;
-            }
-            if (off == 0 || off > dst.size()) throw std::runtime_error("Avro snappy invalid back-reference");
-            size_t base = dst.size() - off;
-            for (uint32_t k = 0; k < len; ++k) dst.push_back(dst[base + k]);
-        }
+    int64_t mag = (cnt < 0) ? -cnt : cnt;
+    if (mag > 100000000LL) {
+        throw std::runtime_error("Avro block count exceeds safety limit");
     }
+    return mag;
 }
 
 inline AvroSchemaPtr parse_schema_json(
     const JsonValue& j,
     const std::string& ns,
-    std::unordered_map<std::string, AvroSchemaPtr>& named) {
+    std::unordered_map<std::string, AvroSchemaPtr>& named,
+    int depth = 0) {
+    if (depth > kMaxAvroDepth) throw std::runtime_error("Avro schema nesting depth exceeded");
     auto prim = [&](const std::string& t) -> AvroSchemaPtr {
         auto s = std::make_shared<AvroSchema>();
         if (t == "null") { s->kind = AvroSchema::Kind::Null; return s; }
@@ -234,12 +196,12 @@ inline AvroSchemaPtr parse_schema_json(
         auto s = std::make_shared<AvroSchema>();
         s->kind = AvroSchema::Kind::Union;
         s->branches.reserve(j.arr.size());
-        for (const auto& br : j.arr) s->branches.push_back(parse_schema_json(br, ns, named));
+        for (const auto& br : j.arr) s->branches.push_back(parse_schema_json(br, ns, named, depth + 1));
         return s;
     }
     if (!j.is_object() || !j.has("type")) throw std::runtime_error("Invalid Avro schema object");
     const auto& tj = j.at("type");
-    if (!tj.is_string()) return parse_schema_json(tj, ns, named);
+    if (!tj.is_string()) return parse_schema_json(tj, ns, named, depth + 1);
 
     std::string t = tj.sval;
     if (t == "record" || t == "error") {
@@ -256,7 +218,7 @@ inline AvroSchemaPtr parse_schema_json(
             for (const auto& fj : j.at("fields").arr) {
                 AvroField f;
                 f.name = fj.at("name").sval;
-                f.schema = parse_schema_json(fj.at("type"), rns, named);
+                f.schema = parse_schema_json(fj.at("type"), rns, named, depth + 1);
                 s->fields.push_back(std::move(f));
             }
         }
@@ -291,19 +253,20 @@ inline AvroSchemaPtr parse_schema_json(
     if (t == "array") {
         auto s = std::make_shared<AvroSchema>();
         s->kind = AvroSchema::Kind::Array;
-        s->items = parse_schema_json(j.at("items"), ns, named);
+        s->items = parse_schema_json(j.at("items"), ns, named, depth + 1);
         return s;
     }
     if (t == "map") {
         auto s = std::make_shared<AvroSchema>();
         s->kind = AvroSchema::Kind::Map;
-        s->items = parse_schema_json(j.at("values"), ns, named);
+        s->items = parse_schema_json(j.at("values"), ns, named, depth + 1);
         return s;
     }
     return prim(t);
 }
 
-inline AvroVal decode_datum(BinReader& r, const AvroSchema& sc) {
+inline AvroVal decode_datum(BinReader& r, const AvroSchema& sc, int depth = 0) {
+    if (depth > kMaxAvroDepth) throw std::runtime_error("Avro value nesting depth exceeded");
     AvroVal v;
     switch (sc.kind) {
         case AvroSchema::Kind::Null:
@@ -353,38 +316,36 @@ inline AvroVal decode_datum(BinReader& r, const AvroSchema& sc) {
         }
         case AvroSchema::Kind::Union: {
             int64_t bi = r.read_long();
-            if (bi < 0 || static_cast<size_t>(bi) >= sc.branches.size()) {
+            if (bi < 0 || static_cast<size_t>(bi) >= sc.branches.size() || !sc.branches[static_cast<size_t>(bi)]) {
                 throw std::runtime_error("Avro union branch out of range");
             }
-            return decode_datum(r, *sc.branches[static_cast<size_t>(bi)]);
+            return decode_datum(r, *sc.branches[static_cast<size_t>(bi)], depth + 1);
         }
         case AvroSchema::Kind::Array: {
+            if (!sc.items) throw std::runtime_error("Avro array missing items schema");
             v.kind = AvroVal::Kind::Array;
             for (;;) {
-                int64_t cnt = r.read_long();
-                if (cnt == 0) break;
-                if (cnt < 0) {
-                    cnt = -cnt;
-                    (void)r.read_long(); // block byte size
-                }
+                int64_t raw_cnt = r.read_long();
+                if (raw_cnt == 0) break;
+                int64_t cnt = checked_avro_block_count(raw_cnt);
+                if (raw_cnt < 0) (void)r.read_long(); // block byte size
                 for (int64_t i = 0; i < cnt; ++i) {
-                    v.arr.push_back(decode_datum(r, *sc.items));
+                    v.arr.push_back(decode_datum(r, *sc.items, depth + 1));
                 }
             }
             return v;
         }
         case AvroSchema::Kind::Map: {
+            if (!sc.items) throw std::runtime_error("Avro map missing values schema");
             v.kind = AvroVal::Kind::Map;
             for (;;) {
-                int64_t cnt = r.read_long();
-                if (cnt == 0) break;
-                if (cnt < 0) {
-                    cnt = -cnt;
-                    (void)r.read_long();
-                }
+                int64_t raw_cnt = r.read_long();
+                if (raw_cnt == 0) break;
+                int64_t cnt = checked_avro_block_count(raw_cnt);
+                if (raw_cnt < 0) (void)r.read_long();
                 for (int64_t i = 0; i < cnt; ++i) {
                     std::string k = r.read_string();
-                    v.obj[std::move(k)] = decode_datum(r, *sc.items);
+                    v.obj[std::move(k)] = decode_datum(r, *sc.items, depth + 1);
                 }
             }
             return v;
@@ -392,7 +353,8 @@ inline AvroVal decode_datum(BinReader& r, const AvroSchema& sc) {
         case AvroSchema::Kind::Record: {
             v.kind = AvroVal::Kind::Record;
             for (const auto& f : sc.fields) {
-                v.obj[f.name] = decode_datum(r, *f.schema);
+                if (!f.schema) throw std::runtime_error("Avro record field missing schema");
+                v.obj[f.name] = decode_datum(r, *f.schema, depth + 1);
             }
             return v;
         }
@@ -418,12 +380,10 @@ inline AvroOcfFile read_avro_ocf(const uint8_t* data, size_t len) {
 
     // Header metadata map<bytes>
     for (;;) {
-        int64_t cnt = r.read_long();
-        if (cnt == 0) break;
-        if (cnt < 0) {
-            cnt = -cnt;
-            (void)r.read_long();
-        }
+        int64_t raw_cnt = r.read_long();
+        if (raw_cnt == 0) break;
+        int64_t cnt = detail::checked_avro_block_count(raw_cnt);
+        if (raw_cnt < 0) (void)r.read_long();
         for (int64_t i = 0; i < cnt; ++i) {
             std::string k = r.read_string();
             auto bv = r.read_bytes_vec();
@@ -448,7 +408,9 @@ inline AvroOcfFile read_avro_ocf(const uint8_t* data, size_t len) {
     while (r.pos < r.len) {
         int64_t obj_cnt = r.read_long();
         int64_t blk_len = r.read_long();
-        if (obj_cnt < 0 || blk_len < 0 || r.pos + static_cast<size_t>(blk_len) + 16 > r.len) {
+        if (obj_cnt < 0 || blk_len < 0 || obj_cnt > 100000000LL ||
+            static_cast<size_t>(blk_len) > r.len - r.pos ||
+            r.len - r.pos - static_cast<size_t>(blk_len) < 16) {
             throw std::runtime_error("Corrupt Avro OCF block header");
         }
         const uint8_t* blk_ptr = r.data + r.pos;
@@ -472,7 +434,7 @@ inline AvroOcfFile read_avro_ocf(const uint8_t* data, size_t len) {
         } else if (out.codec == "snappy") {
             if (blk_sz < 4) throw std::runtime_error("Avro snappy block too small");
             // Avro snappy codec appends 4-byte CRC32 at end of snappy stream
-            detail::snappy_decompress_block(blk_ptr, blk_sz - 4, decomp);
+            snappy_mini::decompress(blk_ptr, blk_sz - 4, decomp);
             pay_ptr = decomp.data();
             pay_sz = decomp.size();
         } else if (out.codec == "zstandard" || out.codec == "zstd") {

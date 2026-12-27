@@ -21,12 +21,35 @@ def _quote_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+def _strip_trailing_semicolon(sql: str) -> str:
+    """Strip trailing SQL semicolons and outer whitespace without breaking trailing comments."""
+    s = sql.strip()
+    while s.endswith(";"):
+        s = s[:-1].rstrip()
+    # If SQL ends with a line comment containing no trailing newline, append a newline so wrapping in (...) is valid
+    lines = s.splitlines()
+    if lines and "--" in lines[-1]:
+        # Check if -- appears outside single/double quotes on the last line
+        ln = lines[-1]
+        in_sq = False
+        in_dq = False
+        for i, ch in enumerate(ln):
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif not in_sq and not in_dq and ch == "-" and i + 1 < len(ln) and ln[i + 1] == "-":
+                s = s + "\n"
+                break
+    return s
+
+
 class WarpRelation:
     """Lazy composable SQL relation that compiles and executes only on materialization."""
 
     def __init__(self, con: "Connection", sql: str, alias_name: Optional[str] = None) -> None:
         self._con = con
-        self._sql = sql.strip().rstrip(";")
+        self._sql = _strip_trailing_semicolon(sql)
         self._alias = alias_name
 
     def sql_query(self) -> str:
@@ -85,6 +108,8 @@ class WarpRelation:
 
     def union(self, other: "WarpRelation", *, all: bool = True) -> "WarpRelation":  # noqa: A002
         """Combine two relations with UNION [ALL] lazily."""
+        if other._con is not self._con:
+            raise ValueError("Cannot union WarpRelations bound to different Connection instances")
         op = "UNION ALL" if all else "UNION"
         return WarpRelation(self._con, f"SELECT * FROM ({self._sql}) AS _u1 {op} SELECT * FROM ({other._sql}) AS _u2")
 
@@ -104,7 +129,8 @@ class WarpRelation:
         if not cond:
             raise ValueError(f"{jtype} JOIN requires a join condition")
         if _SIMPLE_IDENT_RE.match(cond):
-            cond = f"{l_al}.{cond} = {r_al}.{cond}"
+            q_col = _quote_ident(cond)
+            cond = f"{l_al}.{q_col} = {r_al}.{q_col}"
         return WarpRelation(self._con, f"SELECT * FROM {l_sub} {jtype} JOIN {r_sub} ON {cond}")
 
     def explain(self, *, analyze: bool = False) -> str:

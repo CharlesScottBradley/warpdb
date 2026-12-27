@@ -80,27 +80,60 @@ std::string validate_contained_local_path(const std::string& root, const std::st
     return local_res;
 }
 
+std::pair<std::string, std::string> extract_remote_origin(std::string_view uri) {
+    size_t sc = uri.find("://");
+    if (sc == std::string_view::npos) return {"", ""};
+    std::string scheme = to_lower(uri.substr(0, sc));
+    size_t pos = sc + 3;
+    size_t end = uri.find_first_of("/?#", pos);
+    std::string auth = to_lower((end == std::string_view::npos) ? uri.substr(pos) : uri.substr(pos, end - pos));
+    return {std::move(scheme), std::move(auth)};
+}
+
+void reject_remote_dotdot(std::string_view path_part, std::string_view full_label) {
+    size_t pos = 0;
+    while (pos < path_part.size()) {
+        size_t sl = path_part.find('/', pos);
+        std::string_view seg = (sl == std::string_view::npos) ? path_part.substr(pos) : path_part.substr(pos, sl - pos);
+        if (seg == "..") {
+            throw std::runtime_error("Remote lakehouse path traversal blocked: " + std::string(full_label));
+        }
+        if (sl == std::string_view::npos) break;
+        pos = sl + 1;
+    }
+}
+
+std::string validate_contained_remote_url(const std::string& root, const std::string& target) {
+    auto ro = extract_remote_origin(root);
+    auto to = extract_remote_origin(target);
+    if (ro.first.empty() || ro.second.empty() || ro.first != to.first || ro.second != to.second) {
+        throw std::runtime_error(
+            "Remote lakehouse manifest cross-origin redirect blocked (expected " +
+            ro.first + "://" + ro.second + ", got " + to.first + "://" + to.second + ")");
+    }
+    size_t sc = target.find("://");
+    size_t path_start = target.find('/', sc + 3);
+    if (path_start != std::string::npos) {
+        size_t qm = target.find_first_of("?#", path_start);
+        std::string_view pp = (qm == std::string::npos)
+                                  ? std::string_view(target).substr(path_start)
+                                  : std::string_view(target).substr(path_start, qm - path_start);
+        reject_remote_dotdot(pp, target);
+    }
+    return target;
+}
+
 std::string join_uri(const std::string& root, const std::string& rel) {
     if (rel.empty()) return root;
     if (rel.contains('\0')) {
         throw std::runtime_error("Lakehouse manifest path contains NUL byte");
     }
     if (is_remote_url(root)) {
-        if (is_remote_url(rel)) return rel;
+        if (is_remote_url(rel)) return validate_contained_remote_url(root, rel);
         if (rel.rfind("file://", 0) == 0 || rel[0] == '/') {
             throw std::runtime_error("Remote lakehouse manifest cannot reference local path: " + rel);
         }
-        // Reject '..' segments in remote relative paths
-        size_t pos = 0;
-        while (pos < rel.size()) {
-            size_t sl = rel.find('/', pos);
-            std::string_view seg = (sl == std::string::npos) ? std::string_view(rel).substr(pos) : std::string_view(rel).substr(pos, sl - pos);
-            if (seg == "..") {
-                throw std::runtime_error("Remote lakehouse path traversal blocked: " + rel);
-            }
-            if (sl == std::string::npos) break;
-            pos = sl + 1;
-        }
+        reject_remote_dotdot(rel, rel);
         return trim_slash(root) + "/" + rel;
     }
     std::string cand;
@@ -116,7 +149,7 @@ std::string resolve_iceberg_uri(const std::string& root, const std::string& p) {
         throw std::runtime_error("Iceberg manifest path contains NUL byte");
     }
     if (is_remote_url(root)) {
-        if (is_remote_url(p)) return p;
+        if (is_remote_url(p)) return validate_contained_remote_url(root, p);
         if (p.rfind("file://", 0) == 0 || p[0] == '/') {
             std::string local_p = strip_file_scheme(p);
             size_t pos_m = local_p.find("/metadata/");
@@ -371,15 +404,92 @@ const ResultColumn* find_struct_child(const ResultColumn& st, const std::string&
     return nullptr;
 }
 
+void check_delta_protocol_and_metadata(const JsonValue& j) {
+    if (j.has("protocol") && j.at("protocol").is_object()) {
+        const auto& pj = j.at("protocol");
+        if (pj.has("minReaderVersion") && pj.at("minReaderVersion").is_number()) {
+            int64_t mrv = pj.at("minReaderVersion").as_int();
+            if (mrv > 3) {
+                throw std::runtime_error(
+                    "Unsupported Delta Lake protocol minReaderVersion=" + std::to_string(mrv) +
+                    " (WarpDB supports reader versions 1..3 without columnMapping/deletionVectors)");
+            }
+        }
+        if (pj.has("readerFeatures") && pj.at("readerFeatures").is_array()) {
+            for (const auto& rf : pj.at("readerFeatures").arr) {
+                if (!rf.is_string()) continue;
+                std::string f = to_lower(rf.sval);
+                // Delta protocol v3 readerFeatures is an allowlist: reject any unsupported reader feature.
+                if (f != "deletionvectors" && f != "timestampntz" && f != "invariants" && f != "checkconstraints") {
+                    throw std::runtime_error(
+                        "Unsupported Delta Lake readerFeature '" + rf.sval +
+                        "'. WarpDB supports Delta reader versions 1..3 without columnMapping/v2Checkpoint/typeWidening/rowTracking.");
+                }
+            }
+        }
+    }
+    if (j.has("metaData") && j.at("metaData").is_object()) {
+        const auto& mj = j.at("metaData");
+        if (mj.has("configuration") && mj.at("configuration").is_object()) {
+            const auto& cfg = mj.at("configuration");
+            if (cfg.has("delta.columnMapping.mode") && cfg.at("delta.columnMapping.mode").is_string()) {
+                std::string mode = to_lower(cfg.at("delta.columnMapping.mode").sval);
+                if (!mode.empty() && mode != "none") {
+                    throw std::runtime_error(
+                        "Unsupported Delta Lake delta.columnMapping.mode='" + mode +
+                        "'. Rewrite the table with columnMapping disabled.");
+                }
+            }
+        }
+    }
+}
+
 void apply_delta_checkpoint_parquet(
     const std::string& ckpt_uri,
     const std::string& root_uri,
     const HttpSessionContext* http_ctx,
     std::map<std::string, DeltaAddEntry>& active) {
-    ResultTable rt = read_parquet_files_to_result({ckpt_uri}, {}, {"add"}, {}, nullptr, http_ctx);
+    ResultTable rt = read_parquet_files_to_result({ckpt_uri}, {}, {"add", "protocol", "metadata"}, {}, nullptr, http_ctx);
     const ResultColumn* add_col = nullptr;
+    const ResultColumn* proto_col = nullptr;
+    const ResultColumn* meta_col = nullptr;
     for (const auto& c : rt.columns) {
-        if (to_lower(c.name) == "add" && c.dtype == WarpType::STRUCT) { add_col = &c; break; }
+        std::string lo = to_lower(c.name);
+        if (lo == "add" && c.dtype == WarpType::STRUCT) add_col = &c;
+        else if (lo == "protocol" && c.dtype == WarpType::STRUCT) proto_col = &c;
+        else if (lo == "metadata" && c.dtype == WarpType::STRUCT) meta_col = &c;
+    }
+    if (proto_col) {
+        const ResultColumn* mrv_c = find_struct_child(*proto_col, "minreaderversion");
+        for (int64_t r = 0; r < rt.num_rows; ++r) {
+            if (!col_row_is_valid(*proto_col, r) || !mrv_c || !col_row_is_valid(*mrv_c, r)) continue;
+            int64_t mrv = 0;
+            if (mrv_c->dtype == WarpType::INT32) mrv = reinterpret_cast<const int32_t*>(mrv_c->data.data())[r];
+            else if (mrv_c->dtype == WarpType::INT64) mrv = reinterpret_cast<const int64_t*>(mrv_c->data.data())[r];
+            if (mrv > 3) {
+                throw std::runtime_error(
+                    "Unsupported Delta Lake checkpoint protocol minReaderVersion=" + std::to_string(mrv));
+            }
+        }
+    }
+    if (meta_col) {
+        const ResultColumn* cfg_c = find_struct_child(*meta_col, "configuration");
+        if (cfg_c && cfg_c->dtype == WarpType::MAP && !cfg_c->children.empty() && cfg_c->children[0].children.size() >= 2) {
+            const auto* offs = reinterpret_cast<const int32_t*>(cfg_c->data.data());
+            const auto& kc = cfg_c->children[0].children[0];
+            const auto& vc = cfg_c->children[0].children[1];
+            for (int64_t r = 0; r < rt.num_rows; ++r) {
+                if (!col_row_is_valid(*meta_col, r) || !col_row_is_valid(*cfg_c, r)) continue;
+                for (int32_t k = offs[r]; k < offs[r + 1]; ++k) {
+                    if (to_lower(col_row_str(kc, k)) == "delta.columnmapping.mode" && col_row_is_valid(vc, k)) {
+                        std::string mode = to_lower(col_row_str(vc, k));
+                        if (!mode.empty() && mode != "none") {
+                            throw std::runtime_error("Unsupported Delta Lake delta.columnMapping.mode='" + mode + "' in checkpoint");
+                        }
+                    }
+                }
+            }
+        }
     }
     if (!add_col) return;
     const ResultColumn* path_c = find_struct_child(*add_col, "path");
@@ -398,9 +508,10 @@ void apply_delta_checkpoint_parquet(
                 "WarpDB Delta Lake reader does not yet support active deletionVectors (found in checkpoint for " +
                 raw_p + "). Rewrite or compact the table without deletion vectors.");
         }
+        std::string dec_p = url_decode(raw_p);
         DeltaAddEntry e;
         e.raw_path = raw_p;
-        e.full_uri = join_uri(root_uri, url_decode(raw_p));
+        e.full_uri = join_uri(root_uri, dec_p);
         if (stats_c && col_row_is_valid(*stats_c, r)) e.stats_json = col_row_str(*stats_c, r);
         if (pv_c && pv_c->dtype == WarpType::MAP && col_row_is_valid(*pv_c, r) && !pv_c->children.empty() && pv_c->children[0].children.size() >= 2) {
             const auto* offs = reinterpret_cast<const int32_t*>(pv_c->data.data());
@@ -414,7 +525,7 @@ void apply_delta_checkpoint_parquet(
                 }
             }
         }
-        active[raw_p] = std::move(e);
+        active[dec_p] = std::move(e);
     }
 }
 
@@ -435,6 +546,7 @@ void apply_delta_commit_json(
 
         JsonValue j = parse_json(line);
         if (!j.is_object()) continue;
+        check_delta_protocol_and_metadata(j);
         if (j.has("add") && j.at("add").is_object()) {
             const auto& aj = j.at("add");
             if (!aj.has("path") || !aj.at("path").is_string()) continue;
@@ -444,9 +556,10 @@ void apply_delta_commit_json(
                     "WarpDB Delta Lake reader does not yet support active deletionVectors (found in " +
                     raw_p + "). Rewrite or compact the table without deletion vectors.");
             }
+            std::string dec_p = url_decode(raw_p);
             DeltaAddEntry e;
             e.raw_path = raw_p;
-            e.full_uri = join_uri(root_uri, url_decode(raw_p));
+            e.full_uri = join_uri(root_uri, dec_p);
             if (aj.has("stats") && aj.at("stats").is_string()) e.stats_json = aj.at("stats").sval;
             if (aj.has("partitionValues") && aj.at("partitionValues").is_object()) {
                 for (const auto& kv : aj.at("partitionValues").obj) {
@@ -456,11 +569,13 @@ void apply_delta_commit_json(
                     else if (kv.second.is_bool()) e.part_vals[to_lower(kv.first)] = kv.second.bval ? "true" : "false";
                 }
             }
-            active[raw_p] = std::move(e);
+            active[dec_p] = std::move(e);
         } else if (j.has("remove") && j.at("remove").is_object()) {
             const auto& rj = j.at("remove");
             if (rj.has("path") && rj.at("path").is_string()) {
-                active.erase(rj.at("path").sval);
+                std::string rp = rj.at("path").sval;
+                active.erase(url_decode(rp));
+                active.erase(rp);
             }
         }
     }
@@ -742,30 +857,9 @@ std::shared_ptr<TableMeta> import_delta_to_warpdb(
         lstats.row_groups_total = pstats.row_groups_total;
         lstats.row_groups_pruned = pstats.row_groups_pruned;
     } else if (!fallback_schema_file.empty()) {
-        // All files pruned by stats/partitions: read schema from first file and return 0-row typed TableMeta
-        ResultTable schema_rt = read_parquet_files_to_result(
-            {fallback_schema_file}, {fallback_parts}, projected_cols_lower, {}, nullptr, http_ctx);
-        ResultTable empty_rt;
-        empty_rt.num_rows = 0;
-        for (const auto& col : schema_rt.columns) {
-            ResultColumn ec;
-            ec.name = col.name;
-            ec.dtype = col.dtype;
-            ec.decimal_precision = col.decimal_precision;
-            ec.decimal_scale = col.decimal_scale;
-            ec.nullable = col.nullable;
-            ec.num_values = 0;
-            if (col.dtype == WarpType::LIST || col.dtype == WarpType::MAP) {
-                int32_t z = 0;
-                ec.data.assign(reinterpret_cast<const uint8_t*>(&z), reinterpret_cast<const uint8_t*>(&z) + 4);
-                ec.children = col.children;
-                for (auto& ch : ec.children) { ch.data.clear(); ch.valid.clear(); ch.blob.clear(); ch.num_values = 0; }
-            } else if (col.dtype == WarpType::STRUCT) {
-                ec.children = col.children;
-                for (auto& ch : ec.children) { ch.data.clear(); ch.valid.clear(); ch.blob.clear(); ch.num_values = 0; }
-            }
-            empty_rt.columns.push_back(std::move(ec));
-        }
+        // All files pruned by stats/partitions: read footer metadata only (0 data pages)
+        ResultTable empty_rt = read_parquet_schema_empty(
+            fallback_schema_file, fallback_parts, projected_cols_lower, http_ctx);
         tm = write_result_as_table(empty_rt, dest_dir, table_name);
     } else {
         ResultTable empty_rt;
@@ -822,6 +916,35 @@ std::shared_ptr<TableMeta> import_iceberg_to_warpdb(
         if (!matched && !mj.at("schemas").arr.empty()) parse_schema_fields(mj.at("schemas").arr.back());
     } else if (mj.has("schema")) {
         parse_schema_fields(mj.at("schema"));
+    }
+
+    // Parse partition-specs so partition pruning ONLY applies to identity-transformed fields
+    // Maps partition_field_name_lower -> source column name_lower (only for transform == "identity")
+    std::unordered_map<std::string, std::string> identity_part_fields;
+    bool has_partition_specs = false;
+    auto parse_pspec = [&](const JsonValue& ps) {
+        if (!ps.is_object() || !ps.has("fields") || !ps.at("fields").is_array()) return;
+        has_partition_specs = true;
+        for (const auto& pf : ps.at("fields").arr) {
+            if (!pf.is_object() || !pf.has("name") || !pf.has("transform")) continue;
+            std::string tr = pf.at("transform").is_string() ? to_lower(pf.at("transform").sval) : "";
+            if (tr != "identity") continue;
+            std::string pname = to_lower(pf.at("name").sval);
+            std::string src_col = pname;
+            if (pf.has("source-id") && pf.at("source-id").is_number()) {
+                auto fit = field_info.find(static_cast<int32_t>(pf.at("source-id").as_int()));
+                if (fit != field_info.end()) src_col = fit->second.name_lower;
+            }
+            identity_part_fields[pname] = src_col;
+        }
+    };
+    if (mj.has("partition-specs") && mj.at("partition-specs").is_array()) {
+        for (const auto& ps : mj.at("partition-specs").arr) parse_pspec(ps);
+    } else if (mj.has("partition-spec") && mj.at("partition-spec").is_array()) {
+        JsonValue wrap;
+        wrap.kind = JsonValue::Kind::Object;
+        wrap.obj["fields"] = mj.at("partition-spec");
+        parse_pspec(wrap);
     }
 
     int64_t snap_id = target_snapshot_id;
@@ -903,6 +1026,16 @@ std::shared_ptr<TableMeta> import_iceberg_to_warpdb(
                     std::to_string(content) + "). Compact the table to a copy-on-write snapshot.");
             }
 
+            const auto* fmt_f = df->field("file_format");
+            if (fmt_f && !fmt_f->is_null()) {
+                std::string fmt_u = to_upper(fmt_f->as_str());
+                if (!fmt_u.empty() && fmt_u != "PARQUET") {
+                    throw std::runtime_error(
+                        "WarpDB Apache Iceberg reader currently supports PARQUET data files only (found file_format='" +
+                        fmt_u + "').");
+                }
+            }
+
             const auto* fp_f = df->field("file_path");
             if (!fp_f || fp_f->is_null()) continue;
             std::string furi = resolve_iceberg_uri(root, fp_f->as_str());
@@ -913,10 +1046,16 @@ std::shared_ptr<TableMeta> import_iceberg_to_warpdb(
                 for (const auto& kv : part_f->obj) {
                     if (kv.second.is_null()) continue;
                     std::string pk = to_lower(kv.first);
-                    if (kv.second.kind == avro_mini::AvroVal::Kind::String) pvals[pk] = kv.second.sval;
-                    else if (kv.second.kind == avro_mini::AvroVal::Kind::Int64) pvals[pk] = std::to_string(kv.second.ival);
-                    else if (kv.second.kind == avro_mini::AvroVal::Kind::Double) pvals[pk] = std::to_string(kv.second.dval);
-                    else if (kv.second.kind == avro_mini::AvroVal::Kind::Bool) pvals[pk] = kv.second.bval ? "true" : "false";
+                    std::string target_col = pk;
+                    if (has_partition_specs) {
+                        auto pit = identity_part_fields.find(pk);
+                        if (pit == identity_part_fields.end()) continue; // skip non-identity transform (bucket/truncate/year/etc.)
+                        target_col = pit->second;
+                    }
+                    if (kv.second.kind == avro_mini::AvroVal::Kind::String) pvals[target_col] = kv.second.sval;
+                    else if (kv.second.kind == avro_mini::AvroVal::Kind::Int64) pvals[target_col] = std::to_string(kv.second.ival);
+                    else if (kv.second.kind == avro_mini::AvroVal::Kind::Double) pvals[target_col] = std::to_string(kv.second.dval);
+                    else if (kv.second.kind == avro_mini::AvroVal::Kind::Bool) pvals[target_col] = kv.second.bval ? "true" : "false";
                 }
             }
 
@@ -949,29 +1088,8 @@ std::shared_ptr<TableMeta> import_iceberg_to_warpdb(
         lstats.row_groups_total = pstats.row_groups_total;
         lstats.row_groups_pruned = pstats.row_groups_pruned;
     } else if (!fallback_schema_file.empty()) {
-        ResultTable schema_rt = read_parquet_files_to_result(
-            {fallback_schema_file}, {fallback_parts}, projected_cols_lower, {}, nullptr, http_ctx);
-        ResultTable empty_rt;
-        empty_rt.num_rows = 0;
-        for (const auto& col : schema_rt.columns) {
-            ResultColumn ec;
-            ec.name = col.name;
-            ec.dtype = col.dtype;
-            ec.decimal_precision = col.decimal_precision;
-            ec.decimal_scale = col.decimal_scale;
-            ec.nullable = col.nullable;
-            ec.num_values = 0;
-            if (col.dtype == WarpType::LIST || col.dtype == WarpType::MAP) {
-                int32_t z = 0;
-                ec.data.assign(reinterpret_cast<const uint8_t*>(&z), reinterpret_cast<const uint8_t*>(&z) + 4);
-                ec.children = col.children;
-                for (auto& ch : ec.children) { ch.data.clear(); ch.valid.clear(); ch.blob.clear(); ch.num_values = 0; }
-            } else if (col.dtype == WarpType::STRUCT) {
-                ec.children = col.children;
-                for (auto& ch : ec.children) { ch.data.clear(); ch.valid.clear(); ch.blob.clear(); ch.num_values = 0; }
-            }
-            empty_rt.columns.push_back(std::move(ec));
-        }
+        ResultTable empty_rt = read_parquet_schema_empty(
+            fallback_schema_file, fallback_parts, projected_cols_lower, http_ctx);
         tm = write_result_as_table(empty_rt, dest_dir, table_name);
     } else {
         ResultTable empty_rt;

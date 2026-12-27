@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import threading
 import uuid
@@ -45,6 +46,8 @@ class WarpFlightServer(pa_flight.FlightServerBase):
         self._advertised_host = parsed_loc.hostname or "127.0.0.1"
         self._allow_shutdown = bool(allow_shutdown)
         self._lock = threading.RLock()
+        self._ticket_cache: "OrderedDict[str, pa.Table]" = OrderedDict()
+        self._ticket_cache_max = 64
         self._owns_con = connection is None
         self._con: Connection = (
             connection
@@ -82,7 +85,11 @@ class WarpFlightServer(pa_flight.FlightServerBase):
         with self._lock:
             res = self._con.sql(sql)
             tbl = res.arrow()
-        ticket = pa_flight.Ticket(json.dumps({"sql": sql}).encode("utf-8"))
+            tid = uuid.uuid4().hex
+            self._ticket_cache[tid] = tbl
+            while len(self._ticket_cache) > self._ticket_cache_max:
+                self._ticket_cache.popitem(last=False)
+        ticket = pa_flight.Ticket(json.dumps({"tid": tid, "sql": sql}).encode("utf-8"))
         ep_host = "127.0.0.1" if self._advertised_host in ("0.0.0.0", "::") else self._advertised_host
         endpoints = [pa_flight.FlightEndpoint(ticket, [f"{self._advertised_scheme}://{ep_host}:{self.port}"])]
         return pa_flight.FlightInfo(
@@ -100,14 +107,21 @@ class WarpFlightServer(pa_flight.FlightServerBase):
     ) -> pa_flight.FlightDataStream:
         raw = ticket.ticket.decode("utf-8").strip()
         sql = raw
+        tid: Optional[str] = None
         if raw.startswith("{"):
             try:
                 obj = json.loads(raw)
-                if isinstance(obj, dict) and "sql" in obj:
-                    sql = str(obj["sql"])
+                if isinstance(obj, dict):
+                    if "tid" in obj:
+                        tid = str(obj["tid"])
+                    if "sql" in obj:
+                        sql = str(obj["sql"])
             except Exception:
                 pass
         with self._lock:
+            if tid is not None and tid in self._ticket_cache:
+                tbl = self._ticket_cache.pop(tid)
+                return pa_flight.RecordBatchStream(tbl)
             tbl = self._con.sql(sql).arrow()
         return pa_flight.RecordBatchStream(tbl)
 
@@ -132,6 +146,8 @@ class WarpFlightServer(pa_flight.FlightServerBase):
                 table_name = raw
         if not table_name:
             raise pa_flight.FlightServerError("do_put requires target table name in descriptor path or command")
+        if mode not in ("replace", "append", "create"):
+            raise pa_flight.FlightServerError(f"Unsupported do_put mode: {mode!r} (expected 'replace', 'append', or 'create')")
         _validate_flight_table_name(table_name)
         tbl = reader.read_all()
         q_ident = '"' + table_name.replace('"', '""') + '"'
@@ -141,6 +157,8 @@ class WarpFlightServer(pa_flight.FlightServerBase):
             try:
                 if mode == "append":
                     self._con.sql(f"INSERT INTO {q_ident} SELECT * FROM {tmp_name}")
+                elif mode == "create":
+                    self._con.sql(f"CREATE TABLE {q_ident} AS SELECT * FROM {tmp_name}")
                 else:
                     self._con.sql(f"CREATE OR REPLACE TABLE {q_ident} AS SELECT * FROM {tmp_name}")
             finally:
@@ -155,12 +173,29 @@ class WarpFlightServer(pa_flight.FlightServerBase):
         context: pa_flight.ServerCallContext,
         criteria: bytes,
     ) -> Iterator[pa_flight.FlightInfo]:
+        ep_host = "127.0.0.1" if self._advertised_host in ("0.0.0.0", "::") else self._advertised_host
+        ep_loc = f"{self._advertised_scheme}://{ep_host}:{self.port}"
         with self._lock:
             rows = self._con.sql("SHOW TABLES").fetchall()
-        for row in rows:
-            tname = str(row[0])
-            desc = pa_flight.FlightDescriptor.for_path(tname)
-            yield self.get_flight_info(context, desc)
+            infos = []
+            for row in rows:
+                tname = str(row[0])
+                row_cnt = int(row[2]) if len(row) > 2 and row[2] is not None else -1
+                q_ident = '"' + tname.replace('"', '""') + '"'
+                schema_tbl = self._con.sql(f"SELECT * FROM {q_ident} LIMIT 0").arrow()
+                desc = pa_flight.FlightDescriptor.for_path(tname)
+                ticket = pa_flight.Ticket(json.dumps({"sql": f"SELECT * FROM {q_ident}"}).encode("utf-8"))
+                infos.append(
+                    pa_flight.FlightInfo(
+                        schema_tbl.schema,
+                        desc,
+                        [pa_flight.FlightEndpoint(ticket, [ep_loc])],
+                        row_cnt,
+                        -1,
+                    )
+                )
+        for info in infos:
+            yield info
 
     def do_action(
         self,

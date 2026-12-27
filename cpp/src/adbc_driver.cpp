@@ -16,6 +16,8 @@
 #include <vector>
 
 #include "warpdb/json_mini.hpp"
+#include "warpdb/parser.hpp"
+#include "warpdb/version.hpp"
 
 namespace {
 
@@ -185,21 +187,82 @@ warpdb_result_t* exec_sql_checked(
     return res;
 }
 
-// Convert `?` positional placeholders (outside quotes) to `$1, $2, ...`
+// Convert `?` positional placeholders (outside quotes, dollar-quotes, and SQL comments) to `$1, $2, ...`
 std::string rewrite_qmark_params(const std::string& sql) {
     std::string out;
     out.reserve(sql.size() + 16);
-    bool in_sq = false, in_dq = false;
+    bool in_sq = false, in_dq = false, in_dollar = false;
     int pnum = 0;
-    for (size_t i = 0; i < sql.size(); ++i) {
+    const size_t n = sql.size();
+    for (size_t i = 0; i < n; ++i) {
         char c = sql[i];
-        if (c == '\'' && !in_dq) {
-            in_sq = !in_sq;
+        if (in_dollar) {
+            if (c == '$' && i + 1 < n && sql[i + 1] == '$') {
+                out += "$$";
+                in_dollar = false;
+                ++i;
+            } else {
+                out.push_back(c);
+            }
+            continue;
+        }
+        if (in_sq) {
             out.push_back(c);
-        } else if (c == '"' && !in_sq) {
-            in_dq = !in_dq;
+            if (c == '\'') {
+                if (i + 1 < n && sql[i + 1] == '\'') {
+                    out.push_back('\'');
+                    ++i;
+                } else {
+                    in_sq = false;
+                }
+            }
+            continue;
+        }
+        if (in_dq) {
             out.push_back(c);
-        } else if (c == '?' && !in_sq && !in_dq) {
+            if (c == '"') {
+                if (i + 1 < n && sql[i + 1] == '"') {
+                    out.push_back('"');
+                    ++i;
+                } else {
+                    in_dq = false;
+                }
+            }
+            continue;
+        }
+        if (c == '-' && i + 1 < n && sql[i + 1] == '-') {
+            size_t nl = sql.find('\n', i);
+            if (nl == std::string::npos) {
+                out.append(sql, i, n - i);
+                break;
+            }
+            out.append(sql, i, nl - i + 1);
+            i = nl;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && sql[i + 1] == '*') {
+            size_t end = sql.find("*/", i + 2);
+            if (end == std::string::npos) {
+                out.append(sql, i, n - i);
+                break;
+            }
+            out.append(sql, i, end - i + 2);
+            i = end + 1;
+            continue;
+        }
+        if (c == '$' && i + 1 < n && sql[i + 1] == '$') {
+            out += "$$";
+            in_dollar = true;
+            ++i;
+            continue;
+        }
+        if (c == '\'') {
+            in_sq = true;
+            out.push_back(c);
+        } else if (c == '"') {
+            in_dq = true;
+            out.push_back(c);
+        } else if (c == '?') {
             out.push_back('$');
             out += std::to_string(++pnum);
         } else {
@@ -207,6 +270,27 @@ std::string rewrite_qmark_params(const std::string& sql) {
         }
     }
     return out;
+}
+
+bool match_sql_like(std::string_view text, const char* pat) {
+    if (!pat) return true;
+    std::string_view p(pat);
+    size_t ti = 0, pi = 0, star_p = std::string_view::npos, star_t = 0;
+    while (ti < text.size()) {
+        if (pi < p.size() && (p[pi] == '_' || std::tolower(static_cast<unsigned char>(p[pi])) == std::tolower(static_cast<unsigned char>(text[ti])))) {
+            ++ti; ++pi;
+        } else if (pi < p.size() && p[pi] == '%') {
+            star_p = pi++;
+            star_t = ti;
+        } else if (star_p != std::string_view::npos) {
+            pi = star_p + 1;
+            ti = ++star_t;
+        } else {
+            return false;
+        }
+    }
+    while (pi < p.size() && p[pi] == '%') ++pi;
+    return pi == p.size();
 }
 
 std::string quote_sql_ident(const std::string& name) {
@@ -270,12 +354,14 @@ std::string arrow_row_to_params_json(const ArrowSchema& schema, const ArrowArray
         } else if (fmt == "u") {
             const auto* offs = static_cast<const int32_t*>(ca->buffers[1]);
             const auto* chars = static_cast<const char*>(ca->buffers[2]);
-            std::string sv(chars + offs[idx], static_cast<size_t>(offs[idx + 1] - offs[idx]));
+            int32_t o0 = offs[idx], o1 = offs[idx + 1];
+            std::string sv = (o1 > o0 && chars) ? std::string(chars + o0, static_cast<size_t>(o1 - o0)) : std::string();
             oss << warpdb::json_escape(sv);
         } else if (fmt == "U") {
             const auto* offs = static_cast<const int64_t*>(ca->buffers[1]);
             const auto* chars = static_cast<const char*>(ca->buffers[2]);
-            std::string sv(chars + offs[idx], static_cast<size_t>(offs[idx + 1] - offs[idx]));
+            int64_t o0 = offs[idx], o1 = offs[idx + 1];
+            std::string sv = (o1 > o0 && chars) ? std::string(chars + o0, static_cast<size_t>(o1 - o0)) : std::string();
             oss << warpdb::json_escape(sv);
         } else {
             oss << "null";
@@ -295,8 +381,6 @@ struct WarpAdbcDatabase {
     std::string cache_dir;
     std::string udf_policy;
     std::unordered_map<std::string, std::string> options;
-    std::mutex mu;
-    warpdb_session_t* sess = nullptr;
     int32_t threads = 0;
     bool owns_tmp_dir = false;
     bool initialized = false;
@@ -304,6 +388,8 @@ struct WarpAdbcDatabase {
 
 struct WarpAdbcConnection {
     WarpAdbcDatabase* db = nullptr;
+    warpdb_session_t* sess = nullptr;
+    std::mutex mu;
     std::unordered_map<std::string, std::string> options;
     bool autocommit = true;
     bool in_tx = false;
@@ -357,7 +443,6 @@ AdbcStatusCode warp_db_set_option(
     auto* db = static_cast<WarpAdbcDatabase*>(database->private_data);
     std::string k(key);
     std::string v = value ? std::string(value) : "";
-    db->options[k] = v;
     if (k == "path" || k == "uri") {
         if (v == ":memory:") db->db_dir.clear();
         else db->db_dir = v;
@@ -369,7 +454,11 @@ AdbcStatusCode warp_db_set_option(
         db->udf_policy = v;
     } else if (k == "threads") {
         db->threads = static_cast<int32_t>(std::strtol(v.c_str(), nullptr, 10));
+    } else {
+        set_adbc_error(error, "Unsupported database option: " + k);
+        return ADBC_STATUS_NOT_IMPLEMENTED;
     }
+    db->options[k] = v;
     return ADBC_STATUS_OK;
 }
 
@@ -394,18 +483,22 @@ AdbcStatusCode warp_db_init(struct AdbcDatabase* database, struct AdbcError* err
     if (db->cache_dir.empty()) db->cache_dir = db->db_dir + "/_cache";
     std::filesystem::create_directories(db->cache_dir, ec);
 
-    db->sess = warpdb_open(db->db_dir.c_str(), db->backend.c_str(), db->cache_dir.c_str(), db->threads, 1);
-    if (!db->sess) {
+    // Validate database config & udf_policy upfront using a short probe session
+    warpdb_session_t* probe = warpdb_open(db->db_dir.c_str(), db->backend.c_str(), db->cache_dir.c_str(), db->threads, 0);
+    if (!probe) {
         const char* em = warpdb_last_error();
         set_adbc_error(error, em && *em ? em : "Failed to open WarpDB session");
         return ADBC_STATUS_INTERNAL;
     }
     if (!db->udf_policy.empty()) {
-        if (warpdb_set_udf_policy(db->sess, db->udf_policy.c_str()) != 0) {
-            set_adbc_error(error, warpdb_last_error());
+        if (warpdb_set_udf_policy(probe, db->udf_policy.c_str()) != 0) {
+            std::string em = warpdb_last_error() ? warpdb_last_error() : "Invalid udf_policy";
+            warpdb_close(probe);
+            set_adbc_error(error, em);
             return ADBC_STATUS_INVALID_ARGUMENT;
         }
     }
+    warpdb_close(probe);
     db->initialized = true;
     return ADBC_STATUS_OK;
 }
@@ -414,10 +507,6 @@ AdbcStatusCode warp_db_release(struct AdbcDatabase* database, struct AdbcError* 
     (void)error;
     if (!database || !database->private_data) return ADBC_STATUS_OK;
     auto* db = static_cast<WarpAdbcDatabase*>(database->private_data);
-    if (db->sess) {
-        warpdb_close(db->sess);
-        db->sess = nullptr;
-    }
     if (db->owns_tmp_dir && !db->db_dir.empty()) {
         std::error_code ec;
         std::filesystem::remove_all(db->db_dir, ec);
@@ -448,27 +537,28 @@ AdbcStatusCode warp_conn_set_option(
     auto* c = static_cast<WarpAdbcConnection*>(connection->private_data);
     std::string k(key);
     std::string v = value ? std::string(value) : "";
-    c->options[k] = v;
     if (k == ADBC_CONNECTION_OPTION_AUTOCOMMIT) {
         bool enable = (v == ADBC_OPTION_VALUE_ENABLED || v == "1" || v == "TRUE");
-        if (c->db && c->db->sess) {
-            std::lock_guard<std::mutex> lk(c->db->mu);
+        if (c->sess) {
+            std::lock_guard<std::mutex> lk(c->mu);
             if (!enable && !c->in_tx) {
-                warpdb_result_t* r = exec_sql_checked(c->db->sess, "BEGIN", "{}", error);
+                warpdb_result_t* r = exec_sql_checked(c->sess, "BEGIN", "{}", error);
                 if (!r) return ADBC_STATUS_INTERNAL;
                 warpdb_result_free(r);
                 c->in_tx = true;
             } else if (enable && c->in_tx) {
-                warpdb_result_t* r = exec_sql_checked(c->db->sess, "COMMIT", "{}", error);
+                warpdb_result_t* r = exec_sql_checked(c->sess, "COMMIT", "{}", error);
                 if (!r) return ADBC_STATUS_INTERNAL;
                 warpdb_result_free(r);
                 c->in_tx = false;
             }
         }
         c->autocommit = enable;
+        c->options[k] = v;
         return ADBC_STATUS_OK;
     }
-    return ADBC_STATUS_OK;
+    set_adbc_error(error, "Unsupported connection option: " + k);
+    return ADBC_STATUS_NOT_IMPLEMENTED;
 }
 
 AdbcStatusCode warp_conn_init(
@@ -481,14 +571,29 @@ AdbcStatusCode warp_conn_init(
     }
     auto* c = static_cast<WarpAdbcConnection*>(connection->private_data);
     auto* db = static_cast<WarpAdbcDatabase*>(database->private_data);
-    if (!db->initialized || !db->sess) {
+    if (!db->initialized) {
         set_adbc_error(error, "Database must be initialized before ConnectionInit");
         return ADBC_STATUS_INVALID_STATE;
     }
+    warpdb_session_t* s = warpdb_open(db->db_dir.c_str(), db->backend.c_str(), db->cache_dir.c_str(), db->threads, 1);
+    if (!s) {
+        const char* em = warpdb_last_error();
+        set_adbc_error(error, em && *em ? em : "Failed to open WarpDB connection session");
+        return ADBC_STATUS_INTERNAL;
+    }
+    if (!db->udf_policy.empty()) {
+        if (warpdb_set_udf_policy(s, db->udf_policy.c_str()) != 0) {
+            std::string em = warpdb_last_error() ? warpdb_last_error() : "Invalid udf_policy";
+            warpdb_close(s);
+            set_adbc_error(error, em);
+            return ADBC_STATUS_INVALID_ARGUMENT;
+        }
+    }
     c->db = db;
+    c->sess = s;
     if (!c->autocommit && !c->in_tx) {
-        std::lock_guard<std::mutex> lk(db->mu);
-        warpdb_result_t* r = exec_sql_checked(db->sess, "BEGIN", "{}", error);
+        std::lock_guard<std::mutex> lk(c->mu);
+        warpdb_result_t* r = exec_sql_checked(c->sess, "BEGIN", "{}", error);
         if (!r) return ADBC_STATUS_INTERNAL;
         warpdb_result_free(r);
         c->in_tx = true;
@@ -500,11 +605,15 @@ AdbcStatusCode warp_conn_release(struct AdbcConnection* connection, struct AdbcE
     (void)error;
     if (!connection || !connection->private_data) return ADBC_STATUS_OK;
     auto* c = static_cast<WarpAdbcConnection*>(connection->private_data);
-    if (c->db && c->db->sess && c->in_tx) {
-        std::lock_guard<std::mutex> lk(c->db->mu);
-        warpdb_result_t* r = warpdb_execute(c->db->sess, "ROLLBACK", "{}");
-        if (r) warpdb_result_free(r);
-        c->in_tx = false;
+    if (c->sess) {
+        std::lock_guard<std::mutex> lk(c->mu);
+        if (c->in_tx) {
+            warpdb_result_t* r = warpdb_execute(c->sess, "ROLLBACK", "{}");
+            if (r) warpdb_result_free(r);
+            c->in_tx = false;
+        }
+        warpdb_close(c->sess);
+        c->sess = nullptr;
     }
     delete c;
     connection->private_data = nullptr;
@@ -514,15 +623,16 @@ AdbcStatusCode warp_conn_release(struct AdbcConnection* connection, struct AdbcE
 AdbcStatusCode warp_conn_commit(struct AdbcConnection* connection, struct AdbcError* error) {
     if (!connection || !connection->private_data) return ADBC_STATUS_INVALID_STATE;
     auto* c = static_cast<WarpAdbcConnection*>(connection->private_data);
+    if (!c->sess) { set_adbc_error(error, "Connection is not initialized"); return ADBC_STATUS_INVALID_STATE; }
     if (c->autocommit) {
         set_adbc_error(error, "Cannot commit when autocommit is enabled");
         return ADBC_STATUS_INVALID_STATE;
     }
-    std::lock_guard<std::mutex> lk(c->db->mu);
-    warpdb_result_t* r = exec_sql_checked(c->db->sess, "COMMIT", "{}", error);
+    std::lock_guard<std::mutex> lk(c->mu);
+    warpdb_result_t* r = exec_sql_checked(c->sess, "COMMIT", "{}", error);
     if (!r) return ADBC_STATUS_INTERNAL;
     warpdb_result_free(r);
-    warpdb_result_t* b = exec_sql_checked(c->db->sess, "BEGIN", "{}", error);
+    warpdb_result_t* b = exec_sql_checked(c->sess, "BEGIN", "{}", error);
     if (!b) { c->in_tx = false; return ADBC_STATUS_INTERNAL; }
     warpdb_result_free(b);
     c->in_tx = true;
@@ -532,15 +642,16 @@ AdbcStatusCode warp_conn_commit(struct AdbcConnection* connection, struct AdbcEr
 AdbcStatusCode warp_conn_rollback(struct AdbcConnection* connection, struct AdbcError* error) {
     if (!connection || !connection->private_data) return ADBC_STATUS_INVALID_STATE;
     auto* c = static_cast<WarpAdbcConnection*>(connection->private_data);
+    if (!c->sess) { set_adbc_error(error, "Connection is not initialized"); return ADBC_STATUS_INVALID_STATE; }
     if (c->autocommit) {
         set_adbc_error(error, "Cannot rollback when autocommit is enabled");
         return ADBC_STATUS_INVALID_STATE;
     }
-    std::lock_guard<std::mutex> lk(c->db->mu);
-    warpdb_result_t* r = exec_sql_checked(c->db->sess, "ROLLBACK", "{}", error);
+    std::lock_guard<std::mutex> lk(c->mu);
+    warpdb_result_t* r = exec_sql_checked(c->sess, "ROLLBACK", "{}", error);
     if (!r) return ADBC_STATUS_INTERNAL;
     warpdb_result_free(r);
-    warpdb_result_t* b = exec_sql_checked(c->db->sess, "BEGIN", "{}", error);
+    warpdb_result_t* b = exec_sql_checked(c->sess, "BEGIN", "{}", error);
     if (!b) { c->in_tx = false; return ADBC_STATUS_INTERNAL; }
     warpdb_result_free(b);
     c->in_tx = true;
@@ -551,7 +662,7 @@ AdbcStatusCode warp_conn_cancel(struct AdbcConnection* connection, struct AdbcEr
     (void)error;
     if (!connection || !connection->private_data) return ADBC_STATUS_INVALID_STATE;
     auto* c = static_cast<WarpAdbcConnection*>(connection->private_data);
-    if (c->db && c->db->sess) warpdb_cancel(c->db->sess);
+    if (c->sess) warpdb_cancel(c->sess);
     return ADBC_STATUS_OK;
 }
 
@@ -564,8 +675,9 @@ AdbcStatusCode warp_conn_get_table_types(
         return ADBC_STATUS_INVALID_ARGUMENT;
     }
     auto* c = static_cast<WarpAdbcConnection*>(connection->private_data);
-    std::lock_guard<std::mutex> lk(c->db->mu);
-    warpdb_result_t* r = exec_sql_checked(c->db->sess, "SELECT 'TABLE' AS table_type UNION ALL SELECT 'VIEW' AS table_type", "{}", error);
+    if (!c->sess) { set_adbc_error(error, "Connection is not initialized"); return ADBC_STATUS_INVALID_STATE; }
+    std::lock_guard<std::mutex> lk(c->mu);
+    warpdb_result_t* r = exec_sql_checked(c->sess, "SELECT 'TABLE' AS table_type UNION ALL SELECT 'VIEW' AS table_type", "{}", error);
     if (!r) return ADBC_STATUS_INTERNAL;
     ArrowSchema sc{}; ArrowArray ar{};
     int rc = warpdb_result_export_arrow(r, &sc, &ar);
@@ -592,9 +704,10 @@ AdbcStatusCode warp_conn_get_table_schema(
         return ADBC_STATUS_INVALID_ARGUMENT;
     }
     auto* c = static_cast<WarpAdbcConnection*>(connection->private_data);
-    std::lock_guard<std::mutex> lk(c->db->mu);
+    if (!c->sess) { set_adbc_error(error, "Connection is not initialized"); return ADBC_STATUS_INVALID_STATE; }
+    std::lock_guard<std::mutex> lk(c->mu);
     std::string q = "SELECT * FROM " + quote_sql_ident(table_name) + " LIMIT 0";
-    warpdb_result_t* r = exec_sql_checked(c->db->sess, q, "{}", error);
+    warpdb_result_t* r = exec_sql_checked(c->sess, q, "{}", error);
     if (!r) return ADBC_STATUS_NOT_FOUND;
     ArrowSchema sc{}; ArrowArray ar{};
     int rc = warpdb_result_export_arrow(r, &sc, &ar);
@@ -620,12 +733,13 @@ AdbcStatusCode warp_conn_get_info(
         return ADBC_STATUS_INVALID_ARGUMENT;
     }
     auto* c = static_cast<WarpAdbcConnection*>(connection->private_data);
+    if (!c->sess) { set_adbc_error(error, "Connection is not initialized"); return ADBC_STATUS_INVALID_STATE; }
     // Return vendor metadata cleanly as Arrow table
     std::vector<std::pair<uint32_t, std::string>> all_info = {
         {ADBC_INFO_VENDOR_NAME, "WarpDB"},
-        {ADBC_INFO_VENDOR_VERSION, "1.4.1"},
+        {ADBC_INFO_VENDOR_VERSION, WARPDB_VERSION},
         {ADBC_INFO_DRIVER_NAME, "WarpDB ADBC Driver"},
-        {ADBC_INFO_DRIVER_VERSION, "1.4.1"},
+        {ADBC_INFO_DRIVER_VERSION, WARPDB_VERSION},
         {ADBC_INFO_DRIVER_ARROW_VERSION, "1.1.0"},
     };
     std::ostringstream sql;
@@ -645,8 +759,8 @@ AdbcStatusCode warp_conn_get_info(
     if (first) {
         sql << "SELECT CAST(0 AS BIGINT) AS info_name, '' AS info_value WHERE 1 = 0";
     }
-    std::lock_guard<std::mutex> lk(c->db->mu);
-    warpdb_result_t* r = exec_sql_checked(c->db->sess, sql.str(), "{}", error);
+    std::lock_guard<std::mutex> lk(c->mu);
+    warpdb_result_t* r = exec_sql_checked(c->sess, sql.str(), "{}", error);
     if (!r) return ADBC_STATUS_INTERNAL;
     ArrowSchema sc{}; ArrowArray ar{};
     int rc = warpdb_result_export_arrow(r, &sc, &ar);
@@ -666,67 +780,101 @@ AdbcStatusCode warp_conn_get_objects(
     const char* column_name,
     struct ArrowArrayStream* out,
     struct AdbcError* error) {
-    (void)depth; (void)catalog; (void)db_schema; (void)table_type; (void)column_name;
+    (void)column_name;
     if (!connection || !connection->private_data || !out) {
         set_adbc_error(error, "Invalid GetObjects arguments");
         return ADBC_STATUS_INVALID_ARGUMENT;
     }
     auto* c = static_cast<WarpAdbcConnection*>(connection->private_data);
-    std::lock_guard<std::mutex> lk(c->db->mu);
-    warpdb_result_t* tr = exec_sql_checked(c->db->sess, "SHOW TABLES", "{}", error);
-    if (!tr) return ADBC_STATUS_INTERNAL;
-    ArrowSchema tsc{}; ArrowArray tar{};
-    int rc = warpdb_result_export_arrow(tr, &tsc, &tar);
-    warpdb_result_free(tr);
-    if (rc != 0) { set_adbc_error(error, warpdb_last_error()); return ADBC_STATUS_INTERNAL; }
+    if (!c->sess) { set_adbc_error(error, "Connection is not initialized"); return ADBC_STATUS_INVALID_STATE; }
+    std::lock_guard<std::mutex> lk(c->mu);
 
-    // Collect table names from SHOW TABLES result
-    std::vector<std::string> tnames;
-    if (tar.length > 0 && tar.n_children > 0 && tar.children[0]) {
-        const ArrowArray* ca = tar.children[0];
-        const ArrowSchema* cs = tsc.children[0];
-        std::string fmt = (cs && cs->format) ? cs->format : "";
-        for (int64_t i = 0; i < tar.length; ++i) {
-            std::string nm;
-            if (fmt == "u") {
-                const auto* offs = static_cast<const int32_t*>(ca->buffers[1]);
-                const auto* ch = static_cast<const char*>(ca->buffers[2]);
-                nm.assign(ch + offs[i], static_cast<size_t>(offs[i + 1] - offs[i]));
-            } else if (fmt == "U") {
-                const auto* offs = static_cast<const int64_t*>(ca->buffers[1]);
-                const auto* ch = static_cast<const char*>(ca->buffers[2]);
-                nm.assign(ch + offs[i], static_cast<size_t>(offs[i + 1] - offs[i]));
-            }
-            if (!nm.empty() && (!table_name || std::strcmp(table_name, "%") == 0 || nm == table_name)) {
-                tnames.push_back(std::move(nm));
+    bool cat_match = match_sql_like("warpdb", catalog);
+    bool sch_match = match_sql_like("main", db_schema);
+    if (!cat_match) {
+        warpdb_result_t* r = exec_sql_checked(
+            c->sess,
+            "SELECT 'warpdb' AS catalog_name, [{'db_schema_name': 'main', 'db_schema_tables': []}] AS catalog_db_schemas WHERE 1 = 0",
+            "{}", error);
+        if (!r) return ADBC_STATUS_INTERNAL;
+        ArrowSchema sc{}; ArrowArray ar{};
+        int rc = warpdb_result_export_arrow(r, &sc, &ar);
+        warpdb_result_free(r);
+        if (rc != 0) { set_adbc_error(error, warpdb_last_error()); return ADBC_STATUS_INTERNAL; }
+        init_single_batch_stream(out, std::move(sc), std::move(ar));
+        return ADBC_STATUS_OK;
+    }
+
+    auto read_str_cell = [](const ArrowSchema* cs, const ArrowArray* ca, int64_t i) -> std::string {
+        if (!cs || !cs->format || !ca || !ca->buffers || ca->n_buffers < 3) return "";
+        std::string fmt(cs->format);
+        const auto* ch = static_cast<const char*>(ca->buffers[2]);
+        if (fmt == "u") {
+            const auto* offs = static_cast<const int32_t*>(ca->buffers[1]);
+            int32_t o0 = offs[i], o1 = offs[i + 1];
+            return (o1 > o0 && ch) ? std::string(ch + o0, static_cast<size_t>(o1 - o0)) : std::string();
+        }
+        if (fmt == "U") {
+            const auto* offs = static_cast<const int64_t*>(ca->buffers[1]);
+            int64_t o0 = offs[i], o1 = offs[i + 1];
+            return (o1 > o0 && ch) ? std::string(ch + o0, static_cast<size_t>(o1 - o0)) : std::string();
+        }
+        return "";
+    };
+
+    std::vector<std::pair<std::string, std::string>> objs; // (name, type)
+    if (sch_match && depth != ADBC_OBJECT_DEPTH_CATALOGS && depth != ADBC_OBJECT_DEPTH_DB_SCHEMAS) {
+        warpdb_result_t* tr = exec_sql_checked(c->sess, "SHOW TABLES", "{}", error);
+        if (!tr) return ADBC_STATUS_INTERNAL;
+        ArrowSchema tsc{}; ArrowArray tar{};
+        int rc = warpdb_result_export_arrow(tr, &tsc, &tar);
+        warpdb_result_free(tr);
+        if (rc != 0) { set_adbc_error(error, warpdb_last_error()); return ADBC_STATUS_INTERNAL; }
+
+        if (tar.length > 0 && tar.n_children > 0 && tar.children[0]) {
+            for (int64_t i = 0; i < tar.length; ++i) {
+                std::string nm = read_str_cell(tsc.children[0], tar.children[0], i);
+                std::string tp = (tar.n_children > 1 && tar.children[1])
+                                     ? read_str_cell(tsc.children[1], tar.children[1], i)
+                                     : "TABLE";
+                if (nm.empty()) continue;
+                if (!match_sql_like(nm, table_name)) continue;
+                if (table_type && table_type[0]) {
+                    bool ok_tp = false;
+                    for (size_t k = 0; table_type[k]; ++k) {
+                        if (match_sql_like(tp, table_type[k])) { ok_tp = true; break; }
+                    }
+                    if (!ok_tp) continue;
+                }
+                objs.emplace_back(std::move(nm), std::move(tp));
             }
         }
+        if (tar.release) tar.release(&tar);
+        if (tsc.release) tsc.release(&tsc);
     }
-    if (tar.release) tar.release(&tar);
-    if (tsc.release) tsc.release(&tsc);
 
-    // Build nested ADBC GetObjects Arrow structure using WarpDB's native nested LIST/STRUCT compiler!
-    std::ostringstream q;
-    q << "SELECT 'warpdb' AS catalog_name, [{'db_schema_name': 'main', 'db_schema_tables': [";
-    for (size_t i = 0; i < tnames.size(); ++i) {
-        if (i > 0) q << ", ";
-        std::string esc;
-        for (char ch : tnames[i]) { if (ch == '\'') esc += "''"; else esc.push_back(ch); }
-        q << "{'table_name': '" << esc << "', 'table_type': 'TABLE'}";
+    std::string final_q;
+    if (depth == ADBC_OBJECT_DEPTH_CATALOGS || !sch_match) {
+        final_q = "SELECT 'warpdb' AS catalog_name, [] AS catalog_db_schemas";
+    } else if (objs.empty()) {
+        final_q = "SELECT 'warpdb' AS catalog_name, [{'db_schema_name': 'main', 'db_schema_tables': []}] AS catalog_db_schemas";
+    } else {
+        std::ostringstream q;
+        q << "SELECT 'warpdb' AS catalog_name, [{'db_schema_name': 'main', 'db_schema_tables': [";
+        for (size_t i = 0; i < objs.size(); ++i) {
+            if (i > 0) q << ", ";
+            std::string esc_nm, esc_tp;
+            for (char ch : objs[i].first) { if (ch == '\'') esc_nm += "''"; else esc_nm.push_back(ch); }
+            for (char ch : objs[i].second) { if (ch == '\'') esc_tp += "''"; else esc_tp.push_back(ch); }
+            q << "{'table_name': '" << esc_nm << "', 'table_type': '" << esc_tp << "'}";
+        }
+        q << "]}] AS catalog_db_schemas";
+        final_q = q.str();
     }
-    if (tnames.empty()) {
-        q << "{'table_name': '', 'table_type': 'TABLE'}";
-    }
-    q << "]}] AS catalog_db_schemas";
-
-    // Handle empty catalog cleanly by emitting empty table list via LIST_DISTINCT / empty struct array
-    std::string final_q = tnames.empty()
-        ? "SELECT 'warpdb' AS catalog_name, [{'db_schema_name': 'main', 'db_schema_tables': []}] AS catalog_db_schemas"
-        : q.str();
-    warpdb_result_t* r = exec_sql_checked(c->db->sess, final_q, "{}", error);
+    warpdb_result_t* r = exec_sql_checked(c->sess, final_q, "{}", error);
     if (!r) return ADBC_STATUS_INTERNAL;
     ArrowSchema sc{}; ArrowArray ar{};
-    rc = warpdb_result_export_arrow(r, &sc, &ar);
+    int rc = warpdb_result_export_arrow(r, &sc, &ar);
     warpdb_result_free(r);
     if (rc != 0) { set_adbc_error(error, warpdb_last_error()); return ADBC_STATUS_INTERNAL; }
     init_single_batch_stream(out, std::move(sc), std::move(ar));
@@ -796,9 +944,9 @@ AdbcStatusCode warp_stmt_set_option(
     auto* st = static_cast<WarpAdbcStatement*>(statement->private_data);
     std::string k(key);
     std::string v = value ? std::string(value) : "";
-    st->options[k] = v;
     if (k == ADBC_INGEST_OPTION_TARGET_TABLE) {
         st->ingest_target = v;
+        st->options[k] = v;
         return ADBC_STATUS_OK;
     }
     if (k == ADBC_INGEST_OPTION_MODE) {
@@ -808,9 +956,15 @@ AdbcStatusCode warp_stmt_set_option(
             return ADBC_STATUS_INVALID_ARGUMENT;
         }
         st->ingest_mode = v;
+        st->options[k] = v;
         return ADBC_STATUS_OK;
     }
-    return ADBC_STATUS_OK;
+    if (k == ADBC_INGEST_OPTION_TARGET_CATALOG || k == ADBC_INGEST_OPTION_TARGET_DB_SCHEMA) {
+        st->options[k] = v;
+        return ADBC_STATUS_OK;
+    }
+    set_adbc_error(error, "Unsupported statement option: " + k);
+    return ADBC_STATUS_NOT_IMPLEMENTED;
 }
 
 AdbcStatusCode warp_stmt_prepare(struct AdbcStatement* statement, struct AdbcError* error) {
@@ -822,6 +976,19 @@ AdbcStatusCode warp_stmt_prepare(struct AdbcStatement* statement, struct AdbcErr
     if (st->sql.empty()) {
         set_adbc_error(error, "Cannot prepare empty SQL statement");
         return ADBC_STATUS_INVALID_STATE;
+    }
+    try {
+        auto parts = warpdb::split_sql_statements(rewrite_qmark_params(st->sql));
+        if (parts.empty()) {
+            set_adbc_error(error, "Cannot prepare empty SQL statement");
+            return ADBC_STATUS_INVALID_ARGUMENT;
+        }
+        for (const auto& s : parts) {
+            (void)warpdb::parse_sql(s);
+        }
+    } catch (const std::exception& ex) {
+        set_adbc_error(error, ex.what());
+        return ADBC_STATUS_INVALID_ARGUMENT;
     }
     st->prepared = true;
     return ADBC_STATUS_OK;
@@ -901,8 +1068,12 @@ AdbcStatusCode warp_stmt_execute_query(
         return ADBC_STATUS_INVALID_STATE;
     }
     auto* st = static_cast<WarpAdbcStatement*>(statement->private_data);
-    auto* db = st->conn->db;
-    std::lock_guard<std::mutex> lk(db->mu);
+    if (!st->conn || !st->conn->sess) {
+        set_adbc_error(error, "Connection is not initialized");
+        return ADBC_STATUS_INVALID_STATE;
+    }
+    auto* conn = st->conn;
+    std::lock_guard<std::mutex> lk(conn->mu);
 
     // Path 1: Bulk Arrow Ingestion (ADBC_INGEST_OPTION_TARGET_TABLE)
     if (!st->ingest_target.empty()) {
@@ -910,7 +1081,7 @@ AdbcStatusCode warp_stmt_execute_query(
             set_adbc_error(error, "Bulk ingest requires bound Arrow data via Bind or BindStream");
             return ADBC_STATUS_INVALID_STATE;
         }
-        bool exists = table_exists_in_session(db->sess, st->ingest_target);
+        bool exists = table_exists_in_session(conn->sess, st->ingest_target);
         if (st->ingest_mode == ADBC_INGEST_OPTION_MODE_CREATE && exists) {
             set_adbc_error(error, "Target table already exists: " + st->ingest_target);
             return ADBC_STATUS_ALREADY_EXISTS;
@@ -922,11 +1093,23 @@ AdbcStatusCode warp_stmt_execute_query(
 
         int64_t total_rows = 0;
         std::string target_q = quote_sql_ident(st->ingest_target);
+        std::string tmp_name = "__adbc_ing_tmp";
+        struct DropTmpGuard {
+            warpdb_session_t* s;
+            std::string nm;
+            ~DropTmpGuard() {
+                if (s) {
+                    std::string dq = "DROP TABLE IF EXISTS " + nm;
+                    warpdb_result_t* dr = warpdb_execute(s, dq.c_str(), "{}");
+                    if (dr) warpdb_result_free(dr);
+                }
+            }
+        } drop_guard{conn->sess, tmp_name};
+
         for (size_t bi = 0; bi < st->bound_batches.size(); ++bi) {
             auto& bb = st->bound_batches[bi];
             int64_t blen = bb.array.length;
-            std::string tmp_name = "__adbc_ing_tmp";
-            if (warpdb_register_arrow(db->sess, tmp_name.c_str(), &bb.schema, &bb.array) != 0) {
+            if (warpdb_register_arrow(conn->sess, tmp_name.c_str(), &bb.schema, &bb.array) != 0) {
                 set_adbc_error(error, warpdb_last_error());
                 return ADBC_STATUS_INTERNAL;
             }
@@ -938,7 +1121,7 @@ AdbcStatusCode warp_stmt_execute_query(
             } else {
                 sql = "INSERT INTO " + target_q + " SELECT * FROM " + tmp_name;
             }
-            warpdb_result_t* r = exec_sql_checked(db->sess, sql, "{}", error);
+            warpdb_result_t* r = exec_sql_checked(conn->sess, sql, "{}", error);
             if (!r) return ADBC_STATUS_INTERNAL;
             warpdb_result_free(r);
             total_rows += blen;
@@ -963,7 +1146,7 @@ AdbcStatusCode warp_stmt_execute_query(
             int64_t total = 0;
             for (int64_t r = 0; r < bb.array.length; ++r) {
                 std::string opts_j = arrow_row_to_params_json(bb.schema, bb.array, r);
-                warpdb_result_t* res = exec_sql_checked(db->sess, exec_sql, opts_j, error);
+                warpdb_result_t* res = exec_sql_checked(conn->sess, exec_sql, opts_j, error);
                 if (!res) return ADBC_STATUS_INTERNAL;
                 total += warpdb_result_num_rows(res);
                 warpdb_result_free(res);
@@ -973,7 +1156,7 @@ AdbcStatusCode warp_stmt_execute_query(
             return ADBC_STATUS_OK;
         }
         std::string opts_j = (bb.array.length > 0) ? arrow_row_to_params_json(bb.schema, bb.array, 0) : "{}";
-        warpdb_result_t* res = exec_sql_checked(db->sess, exec_sql, opts_j, error);
+        warpdb_result_t* res = exec_sql_checked(conn->sess, exec_sql, opts_j, error);
         st->bound_batches.clear();
         if (!res) return ADBC_STATUS_INTERNAL;
         int64_t nrows = warpdb_result_num_rows(res);
@@ -991,7 +1174,7 @@ AdbcStatusCode warp_stmt_execute_query(
     }
 
     // Path 3: Direct SQL execution
-    warpdb_result_t* res = exec_sql_checked(db->sess, exec_sql, "{}", error);
+    warpdb_result_t* res = exec_sql_checked(conn->sess, exec_sql, "{}", error);
     if (!res) return ADBC_STATUS_INTERNAL;
     int64_t nrows = warpdb_result_num_rows(res);
     if (rows_affected) *rows_affected = nrows;
@@ -1016,9 +1199,13 @@ AdbcStatusCode warp_stmt_execute_schema(
         return ADBC_STATUS_INVALID_ARGUMENT;
     }
     auto* st = static_cast<WarpAdbcStatement*>(statement->private_data);
-    std::lock_guard<std::mutex> lk(st->conn->db->mu);
+    if (!st->conn || !st->conn->sess) {
+        set_adbc_error(error, "Connection is not initialized");
+        return ADBC_STATUS_INVALID_STATE;
+    }
+    std::lock_guard<std::mutex> lk(st->conn->mu);
     std::string q = "SELECT * FROM (" + rewrite_qmark_params(st->sql) + ") AS _adbc_sc LIMIT 0";
-    warpdb_result_t* res = exec_sql_checked(st->conn->db->sess, q, "{}", error);
+    warpdb_result_t* res = exec_sql_checked(st->conn->sess, q, "{}", error);
     if (!res) return ADBC_STATUS_INTERNAL;
     ArrowSchema sc{}; ArrowArray ar{};
     int rc = warpdb_result_export_arrow(res, &sc, &ar);
@@ -1033,7 +1220,7 @@ AdbcStatusCode warp_stmt_cancel(struct AdbcStatement* statement, struct AdbcErro
     (void)error;
     if (!statement || !statement->private_data) return ADBC_STATUS_INVALID_STATE;
     auto* st = static_cast<WarpAdbcStatement*>(statement->private_data);
-    if (st->conn && st->conn->db && st->conn->db->sess) warpdb_cancel(st->conn->db->sess);
+    if (st->conn && st->conn->sess) warpdb_cancel(st->conn->sess);
     return ADBC_STATUS_OK;
 }
 
@@ -1122,6 +1309,67 @@ AdbcStatusCode warp_stmt_get_opt(struct AdbcStatement* s, const char* k, char* v
     return copy_str_opt(static_cast<WarpAdbcStatement*>(s->private_data)->options, k, v, l, e);
 }
 
+AdbcStatusCode warp_db_get_opt_bytes(struct AdbcDatabase*, const char*, uint8_t*, size_t*, struct AdbcError* e) {
+    set_not_impl(e, "DatabaseGetOptionBytes"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_db_get_opt_double(struct AdbcDatabase*, const char*, double*, struct AdbcError* e) {
+    set_not_impl(e, "DatabaseGetOptionDouble"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_db_get_opt_int(struct AdbcDatabase*, const char*, int64_t*, struct AdbcError* e) {
+    set_not_impl(e, "DatabaseGetOptionInt"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_db_set_opt_bytes(struct AdbcDatabase*, const char*, const uint8_t*, size_t, struct AdbcError* e) {
+    set_not_impl(e, "DatabaseSetOptionBytes"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_db_set_opt_double(struct AdbcDatabase*, const char*, double, struct AdbcError* e) {
+    set_not_impl(e, "DatabaseSetOptionDouble"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_db_set_opt_int(struct AdbcDatabase*, const char*, int64_t, struct AdbcError* e) {
+    set_not_impl(e, "DatabaseSetOptionInt"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_conn_get_opt_bytes(struct AdbcConnection*, const char*, uint8_t*, size_t*, struct AdbcError* e) {
+    set_not_impl(e, "ConnectionGetOptionBytes"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_conn_get_opt_double(struct AdbcConnection*, const char*, double*, struct AdbcError* e) {
+    set_not_impl(e, "ConnectionGetOptionDouble"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_conn_get_opt_int(struct AdbcConnection*, const char*, int64_t*, struct AdbcError* e) {
+    set_not_impl(e, "ConnectionGetOptionInt"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_conn_get_stats(struct AdbcConnection*, const char*, const char*, const char*, char, struct ArrowArrayStream*, struct AdbcError* e) {
+    set_not_impl(e, "ConnectionGetStatistics"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_conn_get_stat_names(struct AdbcConnection*, struct ArrowArrayStream*, struct AdbcError* e) {
+    set_not_impl(e, "ConnectionGetStatisticNames"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_conn_set_opt_bytes(struct AdbcConnection*, const char*, const uint8_t*, size_t, struct AdbcError* e) {
+    set_not_impl(e, "ConnectionSetOptionBytes"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_conn_set_opt_double(struct AdbcConnection*, const char*, double, struct AdbcError* e) {
+    set_not_impl(e, "ConnectionSetOptionDouble"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_conn_set_opt_int(struct AdbcConnection*, const char*, int64_t, struct AdbcError* e) {
+    set_not_impl(e, "ConnectionSetOptionInt"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_stmt_get_opt_bytes(struct AdbcStatement*, const char*, uint8_t*, size_t*, struct AdbcError* e) {
+    set_not_impl(e, "StatementGetOptionBytes"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_stmt_get_opt_double(struct AdbcStatement*, const char*, double*, struct AdbcError* e) {
+    set_not_impl(e, "StatementGetOptionDouble"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_stmt_get_opt_int(struct AdbcStatement*, const char*, int64_t*, struct AdbcError* e) {
+    set_not_impl(e, "StatementGetOptionInt"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_stmt_set_opt_bytes(struct AdbcStatement*, const char*, const uint8_t*, size_t, struct AdbcError* e) {
+    set_not_impl(e, "StatementSetOptionBytes"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_stmt_set_opt_double(struct AdbcStatement*, const char*, double, struct AdbcError* e) {
+    set_not_impl(e, "StatementSetOptionDouble"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+AdbcStatusCode warp_stmt_set_opt_int(struct AdbcStatement*, const char*, int64_t, struct AdbcError* e) {
+    set_not_impl(e, "StatementSetOptionInt"); return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+
 AdbcStatusCode warp_driver_release(struct AdbcDriver* driver, struct AdbcError* error) {
     (void)error;
     if (driver) driver->private_data = nullptr;
@@ -1187,11 +1435,31 @@ ADBC_EXPORT AdbcStatusCode WarpdbAdbcDriverInit(
         drv->ErrorGetDetail = warp_error_get_detail;
         drv->ErrorFromArrayStream = warp_error_from_stream;
         drv->DatabaseGetOption = warp_db_get_opt;
+        drv->DatabaseGetOptionBytes = warp_db_get_opt_bytes;
+        drv->DatabaseGetOptionDouble = warp_db_get_opt_double;
+        drv->DatabaseGetOptionInt = warp_db_get_opt_int;
+        drv->DatabaseSetOptionBytes = warp_db_set_opt_bytes;
+        drv->DatabaseSetOptionDouble = warp_db_set_opt_double;
+        drv->DatabaseSetOptionInt = warp_db_set_opt_int;
         drv->ConnectionCancel = warp_conn_cancel;
         drv->ConnectionGetOption = warp_conn_get_opt;
+        drv->ConnectionGetOptionBytes = warp_conn_get_opt_bytes;
+        drv->ConnectionGetOptionDouble = warp_conn_get_opt_double;
+        drv->ConnectionGetOptionInt = warp_conn_get_opt_int;
+        drv->ConnectionGetStatistics = warp_conn_get_stats;
+        drv->ConnectionGetStatisticNames = warp_conn_get_stat_names;
+        drv->ConnectionSetOptionBytes = warp_conn_set_opt_bytes;
+        drv->ConnectionSetOptionDouble = warp_conn_set_opt_double;
+        drv->ConnectionSetOptionInt = warp_conn_set_opt_int;
         drv->StatementCancel = warp_stmt_cancel;
         drv->StatementExecuteSchema = warp_stmt_execute_schema;
         drv->StatementGetOption = warp_stmt_get_opt;
+        drv->StatementGetOptionBytes = warp_stmt_get_opt_bytes;
+        drv->StatementGetOptionDouble = warp_stmt_get_opt_double;
+        drv->StatementGetOptionInt = warp_stmt_get_opt_int;
+        drv->StatementSetOptionBytes = warp_stmt_set_opt_bytes;
+        drv->StatementSetOptionDouble = warp_stmt_set_opt_double;
+        drv->StatementSetOptionInt = warp_stmt_set_opt_int;
     }
     return ADBC_STATUS_OK;
 }

@@ -355,8 +355,22 @@ void Session::materialize_file_source(
                 if (f) { if (!bytes.empty()) std::fwrite(bytes.data(), 1, bytes.size(), f); std::fclose(f); }
                 tm = import_csv_to_warpdb(tmp_f, tdir, tname);
                 std::remove(tmp_f.c_str());
-            } else {
+            } else if (matched.size() == 1) {
                 tm = import_csv_to_warpdb(matched[0], tdir, tname);
+            } else {
+                // Multi-file CSV glob: import each matched file cleanly and concatenate into one table.
+                std::vector<ResultTable> parts;
+                parts.reserve(matched.size());
+                std::vector<std::string> part_dirs;
+                runtime_detail::TempDirGuard guard{part_dirs};
+                for (size_t mi = 0; mi < matched.size(); ++mi) {
+                    std::string pdir = db_dir_ + "/_csvpart_" + std::to_string(++tmp_seq_) + "_" + std::to_string(mi);
+                    part_dirs.push_back(pdir);
+                    auto ptm = import_csv_to_warpdb(matched[mi], pdir, tname);
+                    parts.push_back(read_segment_as_result(*ptm));
+                }
+                ResultTable combined = runtime_detail::concat_results(parts);
+                tm = write_result_as_table(combined, tdir, tname);
             }
         }
         if (allow_file_cache) {
@@ -441,13 +455,20 @@ void Session::begin_transaction() {
     tx_views_modified_ = false;
 }
 
+std::string Session::tx_resolve_orig_name(const std::string& lower_name) const {
+    std::string cur = lower_name;
+    for (auto rit = tx_renames_.rbegin(); rit != tx_renames_.rend(); ++rit) {
+        if (rit->new_lower == cur) {
+            cur = rit->old_lower;
+        }
+    }
+    return cur;
+}
+
 void Session::tx_snapshot_table_before_write(const std::string& lower_name) {
     if (!in_tx_) return;
-    if (tx_undo_.contains(lower_name)) return;
-    // Check if this name was introduced by a rename inside the current tx (original table already tracked)
-    for (const auto& r : tx_renames_) {
-        if (r.new_lower == lower_name) return;
-    }
+    std::string orig = tx_resolve_orig_name(lower_name);
+    if (tx_undo_.contains(orig)) return;
     auto it = tables_.find(lower_name);
     if (it == tables_.end() || !it->second || it->second->is_inmem_shm) return;
     std::string root_dir = it->second->v4_root_dir.empty() ? it->second->path : it->second->v4_root_dir;
@@ -476,9 +497,10 @@ void Session::tx_record_new_table(const std::string& lower_name, const std::stri
 void Session::tx_stash_dropped_table(const std::string& lower_name, const std::string& dir_path) {
     if (!in_tx_) return;
     tx_snapshot_table_before_write(lower_name);
-    auto it = tx_undo_.find(lower_name);
+    std::string orig = tx_resolve_orig_name(lower_name);
+    auto it = tx_undo_.find(orig);
     if (it != tx_undo_.end() && it->second.existed && it->second.trash_dir.empty()) {
-        std::string trash = db_dir_ + "/_tx_trash_" + std::to_string(++tmp_seq_) + "_" + hash_hex_128(lower_name);
+        std::string trash = db_dir_ + "/_tx_trash_" + std::to_string(++tmp_seq_) + "_" + hash_hex_128(orig);
         remove_dir_quiet(trash);
         if (::rename(dir_path.c_str(), trash.c_str()) == 0) {
             it->second.trash_dir = trash;
@@ -1060,6 +1082,21 @@ void validate_checked_udf_source(std::string_view src, bool is_aggregate, const 
     for (unsigned char c : src) {
         if (c == '\0') reject("embedded NUL byte is forbidden");
     }
+    // Reject C++ phase-1/2 trigraph line splices (??/) and backslash-newline splices
+    // so preprocessor directives and forbidden keywords cannot be smuggled across lines.
+    for (size_t k = 0; k < src.size(); ++k) {
+        if (src[k] == '?' && k + 2 < src.size() && src[k + 1] == '?' &&
+            (src[k + 2] == '/' || src[k + 2] == '=' || src[k + 2] == '<' || src[k + 2] == '>' ||
+             src[k + 2] == '(' || src[k + 2] == ')' || src[k + 2] == '!')) {
+            reject("C++ trigraphs are forbidden");
+        }
+        if (src[k] == '\\') {
+            if (k + 1 < src.size() && (src[k + 1] == '\n' ||
+                (src[k + 1] == '\r' && k + 2 < src.size() && src[k + 2] == '\n'))) {
+                reject("backslash-newline line splice is forbidden");
+            }
+        }
+    }
 
     int brace_depth = 0;
     bool at_line_start = true;
@@ -1116,9 +1153,15 @@ void validate_checked_udf_source(std::string_view src, bool is_aggregate, const 
         }
         at_line_start = false;
 
-        // Raw string literal R"delim(...)delim"
-        if (c == 'R' && i + 1 < n && src[i + 1] == '"') {
-            size_t dstart = i + 2;
+        // Raw string literal R"delim(...)delim" and prefixed forms (u8R", uR", UR", LR")
+        auto match_raw_prefix = [&]() -> size_t {
+            if (c == 'R' && i + 1 < n && src[i + 1] == '"') return 2;
+            if ((c == 'u' || c == 'U' || c == 'L') && i + 2 < n && src[i + 1] == 'R' && src[i + 2] == '"') return 3;
+            if (c == 'u' && i + 3 < n && src[i + 1] == '8' && src[i + 2] == 'R' && src[i + 3] == '"') return 4;
+            return 0;
+        };
+        if (size_t rpfx = match_raw_prefix(); rpfx > 0) {
+            size_t dstart = i + rpfx;
             size_t lp = src.find('(', dstart);
             if (lp == std::string_view::npos || lp - dstart > 16) {
                 reject("malformed raw string literal");

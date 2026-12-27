@@ -18,13 +18,30 @@ namespace {
 
 struct NodeConnWrap {
     warpdb_session_t* sess = nullptr;
-    std::string owned_tmp_dir;
 };
 
 void throw_warp_err(napi_env env, const std::string& fallback) {
     const char* em = warpdb_last_error();
     std::string msg = (em && *em) ? std::string(em) : fallback;
     napi_throw_error(env, nullptr, msg.c_str());
+}
+
+NodeConnWrap* unwrap_conn(napi_env env, size_t argc, napi_value* argv, size_t min_args) {
+    if (argc < min_args) {
+        napi_throw_type_error(env, nullptr, "Too few arguments");
+        return nullptr;
+    }
+    void* ptr = nullptr;
+    if (napi_get_value_external(env, argv[0], &ptr) != napi_ok || !ptr) {
+        napi_throw_type_error(env, nullptr, "Invalid WarpDB connection handle");
+        return nullptr;
+    }
+    auto* wrap = static_cast<NodeConnWrap*>(ptr);
+    if (!wrap->sess) {
+        napi_throw_error(env, nullptr, "Connection closed");
+        return nullptr;
+    }
+    return wrap;
 }
 
 std::string get_utf8(napi_env env, napi_value v) {
@@ -82,13 +99,19 @@ napi_value arrow_cell_to_js(napi_env env, const ArrowSchema* sc, const ArrowArra
     if (fmt == "u") {
         const auto* offs = static_cast<const int32_t*>(ar->buffers[1]);
         const auto* ch = static_cast<const char*>(ar->buffers[2]);
-        napi_create_string_utf8(env, ch + offs[idx], static_cast<size_t>(offs[idx + 1] - offs[idx]), &out);
+        int32_t a = offs[idx], b = offs[idx + 1];
+        size_t n = (b > a) ? static_cast<size_t>(b - a) : 0U;
+        if (n == 0 || !ch) napi_create_string_utf8(env, "", 0, &out);
+        else napi_create_string_utf8(env, ch + a, n, &out);
         return out;
     }
     if (fmt == "U") {
         const auto* offs = static_cast<const int64_t*>(ar->buffers[1]);
         const auto* ch = static_cast<const char*>(ar->buffers[2]);
-        napi_create_string_utf8(env, ch + offs[idx], static_cast<size_t>(offs[idx + 1] - offs[idx]), &out);
+        int64_t a = offs[idx], b = offs[idx + 1];
+        size_t n = (b > a) ? static_cast<size_t>(b - a) : 0U;
+        if (n == 0 || !ch) napi_create_string_utf8(env, "", 0, &out);
+        else napi_create_string_utf8(env, ch + a, n, &out);
         return out;
     }
     if (fmt.rfind("d:", 0) == 0) {
@@ -143,10 +166,6 @@ void finalize_conn(napi_env env, void* data, void* hint) {
         warpdb_close(wrap->sess);
         wrap->sess = nullptr;
     }
-    if (!wrap->owned_tmp_dir.empty()) {
-        std::error_code ec;
-        std::filesystem::remove_all(wrap->owned_tmp_dir, ec);
-    }
     delete wrap;
 }
 
@@ -163,31 +182,23 @@ napi_value js_open(napi_env env, napi_callback_info info) {
     int32_t persistent = 1;
     if (argc >= 5) napi_get_value_int32(env, argv[4], &persistent);
 
-    std::string owned_tmp;
-    if (db_dir.empty() || db_dir == ":memory:") {
-        char tmpl[] = "/tmp/warpdb_node_XXXXXX";
-        char* d = ::mkdtemp(tmpl);
-        if (!d) {
-            throw_warp_err(env, "mkdtemp failed for WarpDB Node session");
-            return nullptr;
-        }
-        db_dir = d;
-        owned_tmp = db_dir;
-    }
+    if (db_dir == ":memory:") db_dir.clear();
     std::error_code ec;
-    std::filesystem::create_directories(db_dir, ec);
-    if (cache_dir.empty()) cache_dir = db_dir + "/_cache";
-    std::filesystem::create_directories(cache_dir, ec);
+    if (!db_dir.empty()) std::filesystem::create_directories(db_dir, ec);
+    if (!cache_dir.empty()) std::filesystem::create_directories(cache_dir, ec);
 
     warpdb_session_t* sess = warpdb_open(db_dir.c_str(), backend.c_str(), cache_dir.c_str(), threads, persistent);
     if (!sess) {
-        if (!owned_tmp.empty()) std::filesystem::remove_all(owned_tmp, ec);
         throw_warp_err(env, "warpdb_open failed");
         return nullptr;
     }
-    auto* wrap = new NodeConnWrap{sess, std::move(owned_tmp)};
+    auto* wrap = new NodeConnWrap{sess};
     napi_value ext = nullptr;
-    napi_create_external(env, wrap, finalize_conn, nullptr, &ext);
+    if (napi_create_external(env, wrap, finalize_conn, nullptr, &ext) != napi_ok) {
+        warpdb_close(wrap->sess);
+        delete wrap;
+        return nullptr;
+    }
     return ext;
 }
 
@@ -202,11 +213,6 @@ napi_value js_close(napi_env env, napi_callback_info info) {
             warpdb_close(wrap->sess);
             wrap->sess = nullptr;
         }
-        if (!wrap->owned_tmp_dir.empty()) {
-            std::error_code ec;
-            std::filesystem::remove_all(wrap->owned_tmp_dir, ec);
-            wrap->owned_tmp_dir.clear();
-        }
     }
     napi_value undef = nullptr;
     napi_get_undefined(env, &undef);
@@ -217,10 +223,9 @@ napi_value js_default_backend(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
-    void* ptr = nullptr;
-    napi_get_value_external(env, argv[0], &ptr);
-    auto* wrap = static_cast<NodeConnWrap*>(ptr);
-    const char* b = (wrap && wrap->sess) ? warpdb_default_backend(wrap->sess) : "ftlc";
+    auto* wrap = unwrap_conn(env, argc, argv, 1);
+    if (!wrap) return nullptr;
+    const char* b = warpdb_default_backend(wrap->sess);
     napi_value out = nullptr;
     napi_create_string_utf8(env, b ? b : "ftlc", NAPI_AUTO_LENGTH, &out);
     return out;
@@ -230,10 +235,8 @@ napi_value js_register_table(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value argv[3];
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
-    void* ptr = nullptr;
-    napi_get_value_external(env, argv[0], &ptr);
-    auto* wrap = static_cast<NodeConnWrap*>(ptr);
-    if (!wrap || !wrap->sess) { napi_throw_error(env, nullptr, "Connection closed"); return nullptr; }
+    auto* wrap = unwrap_conn(env, argc, argv, 3);
+    if (!wrap) return nullptr;
     std::string name = get_utf8(env, argv[1]);
     std::string dir = get_utf8(env, argv[2]);
     if (warpdb_register_table(wrap->sess, name.c_str(), dir.c_str()) != 0) {
@@ -249,10 +252,8 @@ napi_value js_register_udf(napi_env env, napi_callback_info info) {
     size_t argc = 6;
     napi_value argv[6];
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
-    void* ptr = nullptr;
-    napi_get_value_external(env, argv[0], &ptr);
-    auto* wrap = static_cast<NodeConnWrap*>(ptr);
-    if (!wrap || !wrap->sess) { napi_throw_error(env, nullptr, "Connection closed"); return nullptr; }
+    auto* wrap = unwrap_conn(env, argc, argv, 5);
+    if (!wrap) return nullptr;
     std::string name = get_utf8(env, argv[1]);
     std::string args_j = get_utf8(env, argv[2]);
     std::string ret_t = get_utf8(env, argv[3]);
@@ -271,10 +272,8 @@ napi_value js_execute(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value argv[3];
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
-    void* ptr = nullptr;
-    napi_get_value_external(env, argv[0], &ptr);
-    auto* wrap = static_cast<NodeConnWrap*>(ptr);
-    if (!wrap || !wrap->sess) { napi_throw_error(env, nullptr, "Connection closed"); return nullptr; }
+    auto* wrap = unwrap_conn(env, argc, argv, 2);
+    if (!wrap) return nullptr;
     std::string sql = get_utf8(env, argv[1]);
     std::string opts = (argc >= 3) ? get_utf8(env, argv[2]) : "{}";
 
@@ -311,6 +310,8 @@ napi_value js_execute(napi_env env, napi_callback_info info) {
     napi_value rows_arr = nullptr;
     napi_create_array_with_length(env, static_cast<size_t>(nrows > 0 ? nrows : 0), &rows_arr);
     for (int64_t r = 0; r < nrows; ++r) {
+        napi_handle_scope scope = nullptr;
+        napi_open_handle_scope(env, &scope);
         napi_value row_v = nullptr;
         napi_create_array_with_length(env, static_cast<size_t>(sc.n_children), &row_v);
         for (int64_t c = 0; c < sc.n_children; ++c) {
@@ -318,6 +319,7 @@ napi_value js_execute(napi_env env, napi_callback_info info) {
             napi_set_element(env, row_v, static_cast<uint32_t>(c), cv);
         }
         napi_set_element(env, rows_arr, static_cast<uint32_t>(r), row_v);
+        napi_close_handle_scope(env, scope);
     }
 
     if (ar.release) ar.release(&ar);

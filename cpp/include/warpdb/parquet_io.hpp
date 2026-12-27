@@ -38,6 +38,12 @@ int64_t parquet_count_rows_fast(
     const std::vector<PqFilterPred>& preds = {},
     const HttpSessionContext* http_ctx = nullptr);
 
+ResultTable read_parquet_schema_empty(
+    const std::string& file,
+    const std::map<std::string, std::string>& extra_partitions = {},
+    const std::set<std::string>& projected_cols_lower = {},
+    const HttpSessionContext* http_ctx = nullptr);
+
 ResultTable read_parquet_files_to_result(
     const std::vector<std::string>& files,
     const std::vector<std::map<std::string, std::string>>& extra_partitions = {},

@@ -97,7 +97,7 @@ int64_t v4_update_rowids(
 std::shared_ptr<TableMeta> v4_alter_add_column(const std::string& dir_path, const V4ColSchema& col);
 std::shared_ptr<TableMeta> v4_alter_drop_column(const std::string& dir_path, const std::string& col_name);
 std::shared_ptr<TableMeta> v4_alter_rename_column(const std::string& dir_path, const std::string& old_name, const std::string& new_name);
-std::shared_ptr<TableMeta> v4_truncate(const std::string& dir_path);
+std::shared_ptr<TableMeta> v4_truncate(const std::string& dir_path, bool preserve_segments = false);
 std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::string& order_by_col = "", bool desc = false);
 
 // Helper: compute IEEE-802.3 CRC32 for WAL frame integrity

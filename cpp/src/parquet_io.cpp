@@ -12,6 +12,7 @@
 #include <fnmatch.h>
 #include <glob.h>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
@@ -21,6 +22,7 @@
 
 #include "warpdb/deflate_mini.hpp"
 #include "warpdb/german_string.hpp"
+#include "warpdb/snappy_mini.hpp"
 #include "warpdb/types.hpp"
 #include "warpdb/zstd_mini.hpp"
 
@@ -431,79 +433,15 @@ struct ThriftWriter {
 // =========================================================================
 // Compression Codecs (UNCOMPRESSED, SNAPPY, pure-C++23 GZIP & ZSTD)
 // =========================================================================
-void snappy_decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& dst) {
-    constexpr uint64_t kMaxSnappyPageBytes = 256ULL * 1024ULL * 1024ULL;
-    size_t pos = 0;
-    uint64_t uncomp_len = 0;
-    int shift = 0;
-    while (pos < src_len) {
-        uint8_t b = src[pos++];
-        uncomp_len |= static_cast<uint64_t>(b & 0x7FU) << shift;
-        if ((b & 0x80U) == 0) break;
-        shift += 7;
-        if (shift > 63) throw std::runtime_error("Snappy varint overflow");
-    }
-    if (uncomp_len > kMaxSnappyPageBytes) {
-        throw std::runtime_error("Snappy uncompressed length exceeds 256 MiB page limit");
-    }
-    dst.clear();
-    dst.reserve(static_cast<size_t>(uncomp_len));
-    while (pos < src_len) {
-        uint8_t tag = src[pos++];
-        uint8_t typ = tag & 0x03U;
-        if (typ == 0) {
-            uint64_t len = (tag >> 2) & 0x3FU;
-            if (len < 60) {
-                len += 1;
-            } else {
-                uint32_t extra = static_cast<uint32_t>(len - 59);
-                if (extra > src_len - pos) throw std::runtime_error("Snappy literal EOF");
-                len = 0;
-                for (uint32_t k = 0; k < extra; ++k) len |= static_cast<uint64_t>(src[pos++]) << (8 * k);
-                len += 1;
-            }
-            if (len > src_len - pos || len > kMaxSnappyPageBytes - dst.size()) {
-                throw std::runtime_error("Snappy literal copy EOF or size limit exceeded");
-            }
-            dst.insert(dst.end(), src + pos, src + pos + static_cast<size_t>(len));
-            pos += static_cast<size_t>(len);
-        } else {
-            uint32_t len = 0;
-            uint32_t off = 0;
-            if (typ == 1) {
-                if (pos >= src_len) throw std::runtime_error("Snappy copy1 EOF");
-                len = ((tag >> 2) & 0x07U) + 4;
-                off = (static_cast<uint32_t>(tag & 0xE0U) << 3) | src[pos++];
-            } else if (typ == 2) {
-                if (src_len - pos < 2) throw std::runtime_error("Snappy copy2 EOF");
-                len = ((tag >> 2) & 0x3FU) + 1;
-                off = static_cast<uint32_t>(src[pos]) | (static_cast<uint32_t>(src[pos + 1]) << 8);
-                pos += 2;
-            } else {
-                if (src_len - pos < 4) throw std::runtime_error("Snappy copy4 EOF");
-                len = ((tag >> 2) & 0x3FU) + 1;
-                off = static_cast<uint32_t>(src[pos]) | (static_cast<uint32_t>(src[pos + 1]) << 8) |
-                      (static_cast<uint32_t>(src[pos + 2]) << 16) | (static_cast<uint32_t>(src[pos + 3]) << 24);
-                pos += 4;
-            }
-            if (off == 0 || off > dst.size()) throw std::runtime_error("Snappy invalid back-reference");
-            if (len > kMaxSnappyPageBytes - dst.size()) throw std::runtime_error("Snappy output exceeds 256 MiB page limit");
-            size_t base = dst.size() - off;
-            for (uint32_t k = 0; k < len; ++k) dst.push_back(dst[base + k]);
-        }
-    }
-}
-
 void zstd_decompress_any(const uint8_t* src, size_t src_len, size_t uncomp_len, std::vector<uint8_t>& dst) {
     bool force_pure = (std::getenv("WARPDB_PURE_ZSTD") != nullptr);
     if (!force_pure) {
         using ZstdFn = size_t (*)(void*, size_t, const void*, size_t);
         using ZstdIsErr = unsigned (*)(size_t);
+        static std::once_flag zstd_once;
         static ZstdFn fn_dec = nullptr;
         static ZstdIsErr fn_err = nullptr;
-        static bool tried = false;
-        if (!tried) {
-            tried = true;
+        std::call_once(zstd_once, []() {
             const char* cands[] = {
                 "libzstd.so.1", "libzstd.so",
                 "/opt/homebrew/lib/libzstd.dylib", "/usr/local/lib/libzstd.dylib", "libzstd.dylib"
@@ -515,8 +453,10 @@ void zstd_decompress_any(const uint8_t* src, size_t src_len, size_t uncomp_len, 
                 fn_err = reinterpret_cast<ZstdIsErr>(::dlsym(h, "ZSTD_isError"));
                 if (fn_dec) break;
             }
-        }
+        });
         if (fn_dec) {
+            constexpr size_t kMaxPageBytes = 256ULL * 1024ULL * 1024ULL;
+            if (uncomp_len > kMaxPageBytes) throw std::runtime_error("Parquet ZSTD page exceeds 256 MiB limit");
             dst.resize(uncomp_len);
             size_t rc = fn_dec(dst.data(), dst.size(), src, src_len);
             if (fn_err && fn_err(rc)) throw std::runtime_error("ZSTD_decompress failed");
@@ -529,10 +469,14 @@ void zstd_decompress_any(const uint8_t* src, size_t src_len, size_t uncomp_len, 
 }
 
 void decompress_page(int32_t codec, const uint8_t* src, size_t src_len, size_t uncomp_len, std::vector<uint8_t>& dst) {
+    constexpr size_t kMaxPageBytes = 256ULL * 1024ULL * 1024ULL;
+    if (uncomp_len > kMaxPageBytes) {
+        throw std::runtime_error("Parquet uncompressed page size exceeds 256 MiB limit");
+    }
     if (codec == 0) {
         dst.assign(src, src + src_len);
     } else if (codec == 1) {
-        snappy_decompress(src, src_len, dst);
+        snappy_mini::decompress(src, src_len, dst);
     } else if (codec == 2) {
         deflate_mini::gzip_decompress(src, src_len, dst);
     } else if (codec == 6) {
@@ -796,6 +740,7 @@ PqPageHeader parse_page_header(ThriftReader& tr) {
 // RLE / Bit-Packed Hybrid & Delta Decoders
 // =========================================================================
 void decode_rle_hybrid(const uint8_t* src, size_t src_len, uint8_t bit_width, size_t count, std::vector<uint32_t>& out) {
+    if (bit_width > 32) throw std::runtime_error("Parquet RLE bit_width exceeds 32");
     out.clear();
     out.reserve(count);
     if (bit_width == 0) {
@@ -813,15 +758,19 @@ void decode_rle_hybrid(const uint8_t* src, size_t src_len, uint8_t bit_width, si
             hdr |= static_cast<uint64_t>(b & 0x7FU) << sh;
             if ((b & 0x80U) == 0) break;
             sh += 7;
+            if (sh > 63) throw std::runtime_error("Parquet RLE header varint overflow");
         }
         if ((hdr & 1ULL) == 0) {
             size_t run_len = static_cast<size_t>(hdr >> 1);
+            if (byte_width > src_len - pos) throw std::runtime_error("Parquet RLE run value EOF");
             uint32_t val = 0;
-            for (size_t k = 0; k < byte_width && pos < src_len; ++k) val |= static_cast<uint32_t>(src[pos++]) << (8 * k);
+            for (size_t k = 0; k < byte_width; ++k) val |= static_cast<uint32_t>(src[pos++]) << (8U * k);
             size_t take = std::min(run_len, count - out.size());
             out.insert(out.end(), take, val);
         } else {
-            size_t num_vals = static_cast<size_t>(hdr >> 1) * 8;
+            uint64_t ngroups = hdr >> 1;
+            if (ngroups > (1ULL << 28)) throw std::runtime_error("Parquet RLE bit-packed group count overflow");
+            size_t num_vals = static_cast<size_t>(ngroups) * 8;
             size_t total_bits = num_vals * bit_width;
             size_t total_bytes = (total_bits + 7) / 8;
             const uint8_t* bp = src + pos;
@@ -849,10 +798,11 @@ uint64_t read_uleb(const uint8_t* p, size_t len, size_t& pos) {
     while (pos < len) {
         uint8_t b = p[pos++];
         res |= static_cast<uint64_t>(b & 0x7FU) << sh;
-        if ((b & 0x80U) == 0) break;
+        if ((b & 0x80U) == 0) return res;
         sh += 7;
+        if (sh > 63) throw std::runtime_error("Parquet delta ULEB128 overflow");
     }
-    return res;
+    throw std::runtime_error("Parquet delta ULEB128 EOF");
 }
 
 int64_t read_zigzag_raw(const uint8_t* p, size_t len, size_t& pos) {
@@ -865,19 +815,25 @@ void decode_delta_binary_packed(const uint8_t* src, size_t src_len, size_t& pos,
     uint64_t num_miniblocks = read_uleb(src, src_len, pos);
     uint64_t total_count = read_uleb(src, src_len, pos);
     int64_t first_val = read_zigzag_raw(src, src_len, pos);
+    if (total_count > (1ULL << 28) || num_miniblocks == 0 || num_miniblocks > 4096 || block_size == 0) {
+        throw std::runtime_error("Parquet DELTA_BINARY_PACKED invalid header");
+    }
     out.clear();
     out.reserve(static_cast<size_t>(total_count));
     if (total_count == 0) return;
     out.push_back(first_val);
     int64_t cur = first_val;
-    uint64_t vals_per_mb = block_size / std::max<uint64_t>(1, num_miniblocks);
+    uint64_t vals_per_mb = block_size / num_miniblocks;
+    if (vals_per_mb == 0) throw std::runtime_error("Parquet DELTA_BINARY_PACKED zero miniblock size");
 
     while (out.size() < total_count && pos < src_len) {
         int64_t min_delta = read_zigzag_raw(src, src_len, pos);
+        if (num_miniblocks > src_len - pos) throw std::runtime_error("Parquet DELTA_BINARY_PACKED bitwidth EOF");
         std::vector<uint8_t> bws(static_cast<size_t>(num_miniblocks));
-        for (uint64_t m = 0; m < num_miniblocks && pos < src_len; ++m) bws[static_cast<size_t>(m)] = src[pos++];
+        for (uint64_t m = 0; m < num_miniblocks; ++m) bws[static_cast<size_t>(m)] = src[pos++];
         for (uint64_t m = 0; m < num_miniblocks && out.size() < total_count; ++m) {
             uint8_t bw = bws[static_cast<size_t>(m)];
+            if (bw > 64) throw std::runtime_error("Parquet DELTA_BINARY_PACKED bitwidth > 64");
             size_t mb_bytes = static_cast<size_t>((vals_per_mb * bw + 7) / 8);
             const uint8_t* bp = src + pos;
             size_t avail = std::min(mb_bytes, src_len - pos);
@@ -899,7 +855,9 @@ void decode_delta_binary_packed(const uint8_t* src, size_t src_len, size_t& pos,
                     } else {
                         for (int b = 0; b < bw; ++b) {
                             size_t bit_idx = static_cast<size_t>(k) * bw + static_cast<size_t>(b);
-                            if ((bp[bit_idx >> 3] >> (bit_idx & 7)) & 1U) u |= (1ULL << b);
+                            if ((bit_idx >> 3) < avail && ((bp[bit_idx >> 3] >> (bit_idx & 7)) & 1U)) {
+                                u |= (1ULL << b);
+                            }
                         }
                     }
                 }
@@ -961,6 +919,7 @@ bool rg_matches_preds(
     if (preds.empty()) return true;
     for (const auto& pr : preds) {
         for (size_t ci = 0; ci < leaves.size() && ci < rg.cols.size(); ++ci) {
+            if (rg.cols[ci].path.size() != 1) continue;
             if (to_lower(leaves[ci].name) != pr.col_lower) continue;
             const auto& st = rg.cols[ci].stats;
             if (!st.has_min || !st.has_max) continue;
@@ -1009,71 +968,95 @@ struct DictValues {
 };
 
 void decode_dict_page(const PqSchemaElem& se, WarpType wt, const uint8_t* p, size_t len, int32_t nvals, DictValues& dict) {
+    if (nvals < 0) throw std::runtime_error("Parquet negative dictionary value count");
+    size_t n = static_cast<size_t>(nvals);
     size_t pos = 0;
     if (se.phys_type == 1) {
-        if (wt == WarpType::DECIMAL64 || wt == WarpType::TIME) {
-            dict.i64.resize(static_cast<size_t>(nvals));
-            for (int32_t i = 0; i < nvals; ++i) {
+        if (n > len / 4) throw std::runtime_error("Parquet dict INT32 EOF");
+        if (wt == WarpType::DECIMAL64 || wt == WarpType::TIME || wt == WarpType::INT64) {
+            dict.i64.resize(n);
+            for (size_t i = 0; i < n; ++i) {
                 int32_t v = 0; std::memcpy(&v, p + pos, 4); pos += 4;
-                dict.i64[static_cast<size_t>(i)] = (wt == WarpType::TIME) ? scale_parquet_temporal_to_us(v, se) : static_cast<int64_t>(v);
+                dict.i64[i] = (wt == WarpType::TIME) ? scale_parquet_temporal_to_us(v, se) : static_cast<int64_t>(v);
             }
         } else if (wt == WarpType::DECIMAL128) {
-            dict.i128.resize(static_cast<size_t>(nvals));
-            for (int32_t i = 0; i < nvals; ++i) {
+            dict.i128.resize(n);
+            for (size_t i = 0; i < n; ++i) {
                 int32_t v = 0; std::memcpy(&v, p + pos, 4); pos += 4;
-                dict.i128[static_cast<size_t>(i)] = static_cast<__int128>(v);
+                dict.i128[i] = static_cast<__int128>(v);
             }
         } else {
-            dict.i32.resize(static_cast<size_t>(nvals));
-            std::memcpy(dict.i32.data(), p, static_cast<size_t>(nvals) * 4);
+            dict.i32.resize(n);
+            if (n > 0) std::memcpy(dict.i32.data(), p, n * 4);
         }
     } else if (se.phys_type == 2) {
+        if (n > len / 8) throw std::runtime_error("Parquet dict INT64 EOF");
         if (wt == WarpType::DECIMAL128) {
-            dict.i128.resize(static_cast<size_t>(nvals));
-            for (int32_t i = 0; i < nvals; ++i) {
+            dict.i128.resize(n);
+            for (size_t i = 0; i < n; ++i) {
                 int64_t v = 0; std::memcpy(&v, p + pos, 8); pos += 8;
-                dict.i128[static_cast<size_t>(i)] = static_cast<__int128>(v);
+                dict.i128[i] = static_cast<__int128>(v);
             }
         } else {
-            dict.i64.resize(static_cast<size_t>(nvals));
-            std::memcpy(dict.i64.data(), p, static_cast<size_t>(nvals) * 8);
+            dict.i64.resize(n);
+            if (n > 0) std::memcpy(dict.i64.data(), p, n * 8);
             if (wt == WarpType::TIMESTAMP || wt == WarpType::TIMESTAMPTZ || wt == WarpType::TIME) {
-                for (int32_t i = 0; i < nvals; ++i) dict.i64[static_cast<size_t>(i)] = scale_parquet_temporal_to_us(dict.i64[static_cast<size_t>(i)], se);
+                for (size_t i = 0; i < n; ++i) dict.i64[i] = scale_parquet_temporal_to_us(dict.i64[i], se);
             }
         }
     } else if (se.phys_type == 4) {
-        dict.f32.resize(static_cast<size_t>(nvals));
-        std::memcpy(dict.f32.data(), p, static_cast<size_t>(nvals) * 4);
+        if (n > len / 4) throw std::runtime_error("Parquet dict FLOAT32 EOF");
+        if (wt == WarpType::FLOAT64) {
+            dict.f64.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                float v = 0.0f; std::memcpy(&v, p + pos, 4); pos += 4;
+                dict.f64[i] = static_cast<double>(v);
+            }
+        } else {
+            dict.f32.resize(n);
+            if (n > 0) std::memcpy(dict.f32.data(), p, n * 4);
+        }
     } else if (se.phys_type == 5) {
-        dict.f64.resize(static_cast<size_t>(nvals));
-        std::memcpy(dict.f64.data(), p, static_cast<size_t>(nvals) * 8);
+        if (n > len / 8) throw std::runtime_error("Parquet dict FLOAT64 EOF");
+        dict.f64.resize(n);
+        if (n > 0) std::memcpy(dict.f64.data(), p, n * 8);
     } else if (se.phys_type == 6) {
-        dict.str.resize(static_cast<size_t>(nvals));
-        for (int32_t i = 0; i < nvals; ++i) {
-            if (pos + 4 > len) throw std::runtime_error("Parquet dict BYTE_ARRAY EOF");
+        if (wt == WarpType::DECIMAL64) dict.i64.resize(n);
+        else if (wt == WarpType::DECIMAL128) dict.i128.resize(n);
+        else dict.str.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (len - pos < 4) throw std::runtime_error("Parquet dict BYTE_ARRAY EOF");
             uint32_t slen = 0; std::memcpy(&slen, p + pos, 4); pos += 4;
-            if (pos + slen > len) throw std::runtime_error("Parquet dict BYTE_ARRAY body EOF");
-            dict.str[static_cast<size_t>(i)].assign(reinterpret_cast<const char*>(p + pos), slen);
+            if (slen > len - pos) throw std::runtime_error("Parquet dict BYTE_ARRAY body EOF");
+            if (wt == WarpType::DECIMAL64) {
+                dict.i64[i] = static_cast<int64_t>(decode_be_decimal_i128(p + pos, slen));
+            } else if (wt == WarpType::DECIMAL128) {
+                dict.i128[i] = decode_be_decimal_i128(p + pos, slen);
+            } else {
+                dict.str[i].assign(reinterpret_cast<const char*>(p + pos), slen);
+            }
             pos += slen;
         }
     } else if (se.phys_type == 7) {
+        if (se.type_length < 0) throw std::runtime_error("Parquet negative FIXED_LEN_BYTE_ARRAY length");
         size_t flen = static_cast<size_t>(se.type_length);
+        if (flen > 0 && n > len / flen) throw std::runtime_error("Parquet dict FIXED_LEN_BYTE_ARRAY EOF");
         if (wt == WarpType::DECIMAL64) {
-            dict.i64.resize(static_cast<size_t>(nvals));
-            for (int32_t i = 0; i < nvals; ++i) {
-                dict.i64[static_cast<size_t>(i)] = static_cast<int64_t>(decode_be_decimal_i128(p + pos, flen));
+            dict.i64.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                dict.i64[i] = static_cast<int64_t>(decode_be_decimal_i128(p + pos, flen));
                 pos += flen;
             }
         } else if (wt == WarpType::DECIMAL128) {
-            dict.i128.resize(static_cast<size_t>(nvals));
-            for (int32_t i = 0; i < nvals; ++i) {
-                dict.i128[static_cast<size_t>(i)] = decode_be_decimal_i128(p + pos, flen);
+            dict.i128.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                dict.i128[i] = decode_be_decimal_i128(p + pos, flen);
                 pos += flen;
             }
         } else {
-            dict.str.resize(static_cast<size_t>(nvals));
-            for (int32_t i = 0; i < nvals; ++i) {
-                dict.str[static_cast<size_t>(i)].assign(reinterpret_cast<const char*>(p + pos), flen);
+            dict.str.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                dict.str[i].assign(reinterpret_cast<const char*>(p + pos), flen);
                 pos += flen;
             }
         }
@@ -1246,16 +1229,16 @@ struct MappedParquet {
             }
             uint32_t footer_len = 0;
             std::memcpy(&footer_len, tail.data() + tail.size() - 8, 4);
-            if (footer_len + 12 > fbytes) {
+            if (static_cast<uint64_t>(footer_len) + 12ULL > static_cast<uint64_t>(fbytes)) {
                 close();
                 throw std::runtime_error("Corrupt remote Parquet footer length: " + path);
             }
-            if (footer_len + 8 <= tail.size()) {
+            if (static_cast<uint64_t>(footer_len) + 8ULL <= static_cast<uint64_t>(tail.size())) {
                 size_t fstart = tail.size() - 8 - footer_len;
                 fm = parse_file_meta(tail.data() + fstart, footer_len);
             } else {
                 // Footer exceeded 16 KB tail: fetch exact missing prefix
-                uint64_t f_off = static_cast<uint64_t>(fbytes - 8 - footer_len);
+                uint64_t f_off = static_cast<uint64_t>(fbytes) - 8ULL - static_cast<uint64_t>(footer_len);
                 size_t miss_len = static_cast<size_t>(tail_off - f_off);
                 std::vector<uint8_t> fbuf;
                 remote.read_range(f_off, miss_len, fbuf);
@@ -1282,7 +1265,7 @@ struct MappedParquet {
         }
         uint32_t footer_len = 0;
         std::memcpy(&footer_len, base + fbytes - 8, 4);
-        if (footer_len + 12 > fbytes) {
+        if (static_cast<uint64_t>(footer_len) + 12ULL > static_cast<uint64_t>(fbytes)) {
             close();
             throw std::runtime_error("Corrupt Parquet footer length: " + path);
         }
@@ -1305,6 +1288,235 @@ struct MappedParquet {
     ~MappedParquet() { close(); }
 };
 
+void append_zero_placeholder(ResultColumn& rc, WarpType wt) {
+    if (wt == WarpType::GERMAN_STRING) append_pod(rc.data, GermanString{});
+    else if (wt == WarpType::BOOL) rc.data.push_back(0);
+    else if (wt == WarpType::DECIMAL128) append_pod(rc.data, __int128(0));
+    else if (warp_type_itemsize(wt) == 4) append_pod(rc.data, int32_t(0));
+    else append_pod(rc.data, int64_t(0));
+}
+
+// Unified hardened Parquet data-page payload decoder shared by flat and Dremel readers.
+// When def_lvls_interleave != nullptr, emits nvals entries (zero placeholders where def == 0);
+// when nullptr (Dremel leaf mode), emits only the non_null_cnt present values into rc.
+void decode_parquet_page_payload(
+    const PqPageHeader& ph,
+    const PqSchemaElem& se,
+    WarpType wt,
+    const DictValues& dict,
+    const uint8_t* val_ptr,
+    size_t val_len,
+    size_t nvals,
+    size_t non_null_cnt,
+    const std::vector<uint32_t>* def_lvls_interleave,
+    ResultColumn& rc,
+    std::vector<uint32_t>& dict_idxs) {
+    const size_t loop_cnt = def_lvls_interleave ? nvals : non_null_cnt;
+    auto is_present = [&](size_t k) -> bool {
+        return !def_lvls_interleave || def_lvls_interleave->empty() || (*def_lvls_interleave)[k] != 0;
+    };
+
+    if (ph.encoding == 8 || ph.encoding == 2) {
+        dict_idxs.clear();
+        if (non_null_cnt > 0) {
+            if (val_len == 0) throw std::runtime_error("Parquet RLE_DICTIONARY payload EOF");
+            uint8_t bw = val_ptr[0];
+            decode_rle_hybrid(val_ptr + 1, val_len - 1, bw, non_null_cnt, dict_idxs);
+            if (dict_idxs.size() < non_null_cnt) throw std::runtime_error("Parquet RLE_DICTIONARY truncated indices");
+        }
+        size_t di = 0;
+        for (size_t k = 0; k < loop_cnt; ++k) {
+            if (!is_present(k)) { append_zero_placeholder(rc, wt); continue; }
+            uint32_t idx = dict_idxs[di++];
+            if (wt == WarpType::INT32 || wt == WarpType::DATE32) {
+                if (idx >= dict.i32.size()) throw std::runtime_error("Parquet dict index out of range (i32)");
+                append_pod(rc.data, dict.i32[idx]);
+            } else if (wt == WarpType::INT64 || wt == WarpType::TIMESTAMP || wt == WarpType::TIMESTAMPTZ ||
+                       wt == WarpType::TIME || wt == WarpType::DECIMAL64) {
+                if (idx >= dict.i64.size()) throw std::runtime_error("Parquet dict index out of range (i64)");
+                append_pod(rc.data, dict.i64[idx]);
+            } else if (wt == WarpType::DECIMAL128) {
+                if (idx >= dict.i128.size()) throw std::runtime_error("Parquet dict index out of range (i128)");
+                append_pod(rc.data, dict.i128[idx]);
+            } else if (wt == WarpType::FLOAT32) {
+                if (idx >= dict.f32.size()) throw std::runtime_error("Parquet dict index out of range (f32)");
+                append_pod(rc.data, dict.f32[idx]);
+            } else if (wt == WarpType::FLOAT64) {
+                if (idx >= dict.f64.size()) throw std::runtime_error("Parquet dict index out of range (f64)");
+                append_pod(rc.data, dict.f64[idx]);
+            } else if (wt == WarpType::GERMAN_STRING) {
+                if (idx >= dict.str.size()) throw std::runtime_error("Parquet dict index out of range (str)");
+                append_pod(rc.data, gs_encode(dict.str[idx], rc.blob));
+            }
+        }
+    } else if (ph.encoding == 0) {
+        size_t vp = 0;
+        size_t bool_bit = 0;
+        for (size_t k = 0; k < loop_cnt; ++k) {
+            if (!is_present(k)) { append_zero_placeholder(rc, wt); continue; }
+            if (se.phys_type == 0) {
+                if ((bool_bit >> 3) >= val_len) throw std::runtime_error("Parquet PLAIN BOOL EOF");
+                uint8_t b = (val_ptr[bool_bit >> 3] >> (bool_bit & 7)) & 1U;
+                ++bool_bit;
+                rc.data.push_back(b);
+            } else if (se.phys_type == 1) {
+                if (val_len - vp < 4) throw std::runtime_error("Parquet PLAIN INT32 EOF");
+                int32_t v = 0; std::memcpy(&v, val_ptr + vp, 4); vp += 4;
+                if (wt == WarpType::INT64 || wt == WarpType::DECIMAL64) append_pod(rc.data, static_cast<int64_t>(v));
+                else if (wt == WarpType::DECIMAL128) append_pod(rc.data, static_cast<__int128>(v));
+                else if (wt == WarpType::TIME) append_pod(rc.data, scale_parquet_temporal_to_us(v, se));
+                else append_pod(rc.data, v);
+            } else if (se.phys_type == 2) {
+                if (val_len - vp < 8) throw std::runtime_error("Parquet PLAIN INT64 EOF");
+                int64_t v = 0; std::memcpy(&v, val_ptr + vp, 8); vp += 8;
+                if (wt == WarpType::DECIMAL128) append_pod(rc.data, static_cast<__int128>(v));
+                else if (wt == WarpType::TIMESTAMP || wt == WarpType::TIMESTAMPTZ || wt == WarpType::TIME) append_pod(rc.data, scale_parquet_temporal_to_us(v, se));
+                else append_pod(rc.data, v);
+            } else if (se.phys_type == 4) {
+                if (val_len - vp < 4) throw std::runtime_error("Parquet PLAIN FLOAT32 EOF");
+                float v = 0; std::memcpy(&v, val_ptr + vp, 4); vp += 4;
+                if (wt == WarpType::FLOAT64) append_pod(rc.data, static_cast<double>(v));
+                else append_pod(rc.data, v);
+            } else if (se.phys_type == 5) {
+                if (val_len - vp < 8) throw std::runtime_error("Parquet PLAIN FLOAT64 EOF");
+                double v = 0; std::memcpy(&v, val_ptr + vp, 8); vp += 8;
+                append_pod(rc.data, v);
+            } else if (se.phys_type == 6) {
+                if (val_len - vp < 4) throw std::runtime_error("Parquet PLAIN BYTE_ARRAY length EOF");
+                uint32_t sl = 0; std::memcpy(&sl, val_ptr + vp, 4); vp += 4;
+                if (sl > val_len - vp) throw std::runtime_error("Parquet PLAIN BYTE_ARRAY body EOF");
+                if (wt == WarpType::DECIMAL64) {
+                    append_pod(rc.data, static_cast<int64_t>(decode_be_decimal_i128(val_ptr + vp, sl)));
+                } else if (wt == WarpType::DECIMAL128) {
+                    append_pod(rc.data, decode_be_decimal_i128(val_ptr + vp, sl));
+                } else {
+                    std::string_view sv(reinterpret_cast<const char*>(val_ptr + vp), sl);
+                    append_pod(rc.data, gs_encode(sv, rc.blob));
+                }
+                vp += sl;
+            } else if (se.phys_type == 7) {
+                if (se.type_length < 0) throw std::runtime_error("Parquet negative FIXED_LEN_BYTE_ARRAY length");
+                size_t fl = static_cast<size_t>(se.type_length);
+                if (fl > val_len - vp) throw std::runtime_error("Parquet PLAIN FIXED_LEN_BYTE_ARRAY EOF");
+                if (wt == WarpType::DECIMAL64) append_pod(rc.data, static_cast<int64_t>(decode_be_decimal_i128(val_ptr + vp, fl)));
+                else if (wt == WarpType::DECIMAL128) append_pod(rc.data, decode_be_decimal_i128(val_ptr + vp, fl));
+                else append_pod(rc.data, gs_encode(std::string_view(reinterpret_cast<const char*>(val_ptr + vp), fl), rc.blob));
+                vp += fl;
+            }
+        }
+    } else if (ph.encoding == 3 && se.phys_type == 0) {
+        // DataPage V1 (type == 0) prefixes RLE booleans with a 4-byte length; PyArrow DataPage V2
+        // (type == 3) also writes the 4-byte length prefix (raw_l == val_len - 4), while strict
+        // unprefixed V2 streams omit it.
+        if (non_null_cnt == 0) {
+            for (size_t k = 0; k < loop_cnt; ++k) rc.data.push_back(0);
+        } else {
+            size_t vp = 0;
+            size_t rlen = val_len;
+            if (ph.type == 0) {
+                if (val_len < 4) throw std::runtime_error("Parquet V1 RLE BOOL length EOF");
+                uint32_t raw_l = 0;
+                std::memcpy(&raw_l, val_ptr, 4);
+                vp = 4;
+                rlen = std::min<size_t>(raw_l, val_len - vp);
+            } else if (val_len >= 4) {
+                uint32_t raw_l = 0;
+                std::memcpy(&raw_l, val_ptr, 4);
+                if (raw_l > 0 && raw_l == val_len - 4) {
+                    vp = 4;
+                    rlen = raw_l;
+                }
+            }
+            std::vector<uint32_t> bvals;
+            decode_rle_hybrid(val_ptr + vp, rlen, 1, non_null_cnt, bvals);
+            if (bvals.size() < non_null_cnt) throw std::runtime_error("Parquet RLE BOOL truncated");
+            size_t bi = 0;
+            for (size_t k = 0; k < loop_cnt; ++k) {
+                rc.data.push_back(is_present(k) ? static_cast<uint8_t>(bvals[bi++]) : 0);
+            }
+        }
+    } else if (ph.encoding == 5) {
+        size_t vp = 0;
+        std::vector<int64_t> dvals;
+        decode_delta_binary_packed(val_ptr, val_len, vp, dvals);
+        if (dvals.size() < non_null_cnt) throw std::runtime_error("Parquet DELTA_BINARY_PACKED truncated");
+        size_t di = 0;
+        for (size_t k = 0; k < loop_cnt; ++k) {
+            if (!is_present(k)) { append_zero_placeholder(rc, wt); continue; }
+            int64_t v = dvals[di++];
+            if (wt == WarpType::DECIMAL128) append_pod(rc.data, static_cast<__int128>(v));
+            else if (wt == WarpType::TIMESTAMP || wt == WarpType::TIMESTAMPTZ || wt == WarpType::TIME) append_pod(rc.data, scale_parquet_temporal_to_us(v, se));
+            else if (wt == WarpType::INT32 || wt == WarpType::DATE32) append_pod(rc.data, static_cast<int32_t>(v));
+            else append_pod(rc.data, v);
+        }
+    } else if (ph.encoding == 6) {
+        size_t vp = 0;
+        std::vector<int64_t> lens;
+        decode_delta_binary_packed(val_ptr, val_len, vp, lens);
+        if (lens.size() < non_null_cnt) throw std::runtime_error("Parquet DELTA_LENGTH_BYTE_ARRAY truncated");
+        size_t di = 0;
+        for (size_t k = 0; k < loop_cnt; ++k) {
+            if (!is_present(k)) { append_zero_placeholder(rc, wt); continue; }
+            int64_t raw_sl = lens[di++];
+            if (raw_sl < 0 || static_cast<size_t>(raw_sl) > val_len - vp) {
+                throw std::runtime_error("Parquet DELTA_LENGTH_BYTE_ARRAY length out of bounds");
+            }
+            size_t sl = static_cast<size_t>(raw_sl);
+            if (wt == WarpType::DECIMAL64) append_pod(rc.data, static_cast<int64_t>(decode_be_decimal_i128(val_ptr + vp, sl)));
+            else if (wt == WarpType::DECIMAL128) append_pod(rc.data, decode_be_decimal_i128(val_ptr + vp, sl));
+            else append_pod(rc.data, gs_encode(std::string_view(reinterpret_cast<const char*>(val_ptr + vp), sl), rc.blob));
+            vp += sl;
+        }
+    } else if (ph.encoding == 7) {
+        size_t vp = 0;
+        std::vector<int64_t> pfx_lens, suf_lens;
+        decode_delta_binary_packed(val_ptr, val_len, vp, pfx_lens);
+        decode_delta_binary_packed(val_ptr, val_len, vp, suf_lens);
+        if (pfx_lens.size() < non_null_cnt || suf_lens.size() < non_null_cnt) {
+            throw std::runtime_error("Parquet DELTA_BYTE_ARRAY truncated");
+        }
+        std::string prev;
+        size_t di = 0;
+        for (size_t k = 0; k < loop_cnt; ++k) {
+            if (!is_present(k)) { append_zero_placeholder(rc, wt); continue; }
+            int64_t raw_pl = pfx_lens[di];
+            int64_t raw_sl = suf_lens[di];
+            ++di;
+            if (raw_pl < 0 || raw_sl < 0 || static_cast<size_t>(raw_pl) > prev.size() ||
+                static_cast<size_t>(raw_sl) > val_len - vp) {
+                throw std::runtime_error("Parquet DELTA_BYTE_ARRAY slice out of bounds");
+            }
+            size_t pl = static_cast<size_t>(raw_pl);
+            size_t sl = static_cast<size_t>(raw_sl);
+            std::string cur = prev.substr(0, pl);
+            cur.append(reinterpret_cast<const char*>(val_ptr + vp), sl);
+            vp += sl;
+            if (wt == WarpType::DECIMAL64) append_pod(rc.data, static_cast<int64_t>(decode_be_decimal_i128(reinterpret_cast<const uint8_t*>(cur.data()), cur.size())));
+            else if (wt == WarpType::DECIMAL128) append_pod(rc.data, decode_be_decimal_i128(reinterpret_cast<const uint8_t*>(cur.data()), cur.size()));
+            else append_pod(rc.data, gs_encode(cur, rc.blob));
+            prev = std::move(cur);
+        }
+    } else {
+        throw std::runtime_error("Unsupported Parquet page encoding: " + std::to_string(ph.encoding));
+    }
+}
+
+void validate_page_header_bounds(const PqPageHeader& ph, size_t body_off, size_t limit_off) {
+    if (ph.comp_size < 0 || ph.uncomp_size < 0 || ph.num_values < 0 ||
+        ph.rep_levels_byte_len < 0 || ph.def_levels_byte_len < 0) {
+        throw std::runtime_error("Parquet negative page header size");
+    }
+    if (static_cast<size_t>(ph.comp_size) > limit_off - body_off) {
+        throw std::runtime_error("Parquet page compressed size exceeds column chunk");
+    }
+    if (ph.type == 3) {
+        size_t lvls = static_cast<size_t>(ph.rep_levels_byte_len) + static_cast<size_t>(ph.def_levels_byte_len);
+        if (lvls > static_cast<size_t>(ph.comp_size) || lvls > static_cast<size_t>(ph.uncomp_size)) {
+            throw std::runtime_error("Parquet V2 level bytes exceed page size");
+        }
+    }
+}
+
 void decode_parquet_col_rg(
     MappedParquet& mp,
     const PqRowGroup& rg,
@@ -1322,6 +1534,9 @@ void decode_parquet_col_rg(
     int64_t start_off = (cm.dict_page_offset >= 0 && cm.dict_page_offset < cm.data_page_offset)
                             ? cm.dict_page_offset
                             : cm.data_page_offset;
+    if (start_off < 0 || cm.total_compressed_size < 0 || static_cast<uint64_t>(start_off) > static_cast<uint64_t>(mp.fbytes)) {
+        throw std::runtime_error("Parquet column chunk offset out of bounds");
+    }
     int64_t end_off = start_off + cm.total_compressed_size;
     if (end_off > static_cast<int64_t>(mp.fbytes)) end_off = static_cast<int64_t>(mp.fbytes);
     if (end_off <= start_off) return;
@@ -1347,6 +1562,7 @@ void decode_parquet_col_rg(
         ThriftReader htr{chunk_ptr, chunk_len, cur_off};
         PqPageHeader ph = parse_page_header(htr);
         size_t body_off = htr.pos;
+        validate_page_header_bounds(ph, body_off, limit_off);
         cur_off = body_off + static_cast<size_t>(ph.comp_size);
 
         if (ph.type == 2) {
@@ -1367,10 +1583,11 @@ void decode_parquet_col_rg(
                             static_cast<size_t>(ph.uncomp_size), page_buf);
             size_t ppos = 0;
             if (se.repetition == 1) {
-                if (ppos + 4 > page_buf.size()) throw std::runtime_error("Parquet v1 def_levels EOF");
+                if (page_buf.size() - ppos < 4) throw std::runtime_error("Parquet v1 def_levels EOF");
                 uint32_t dl_len = 0;
                 std::memcpy(&dl_len, page_buf.data() + ppos, 4);
                 ppos += 4;
+                if (dl_len > page_buf.size() - ppos) throw std::runtime_error("Parquet v1 def_levels overrun");
                 decode_rle_hybrid(page_buf.data() + ppos, dl_len, 1, nvals, def_lvls);
                 ppos += dl_len;
             }
@@ -1400,6 +1617,7 @@ void decode_parquet_col_rg(
 
         size_t non_null_cnt = nvals;
         if (!def_lvls.empty()) {
+            if (def_lvls.size() < nvals) def_lvls.resize(nvals, 0);
             non_null_cnt = 0;
             for (size_t k = 0; k < nvals; ++k) {
                 uint8_t v = def_lvls[k] ? 1 : 0;
@@ -1411,142 +1629,7 @@ void decode_parquet_col_rg(
             valid_tmp.insert(valid_tmp.end(), nvals, 1);
         }
 
-        auto is_present = [&](size_t k) -> bool {
-            return def_lvls.empty() || def_lvls[k] != 0;
-        };
-
-        if (ph.encoding == 8 || ph.encoding == 2) {
-            dict_idxs.clear();
-            if (non_null_cnt > 0 && val_len > 0) {
-                uint8_t bw = val_ptr[0];
-                decode_rle_hybrid(val_ptr + 1, val_len - 1, bw, non_null_cnt, dict_idxs);
-            }
-            size_t di = 0;
-            for (size_t k = 0; k < nvals; ++k) {
-                if (!is_present(k)) {
-                    if (wt == WarpType::GERMAN_STRING) append_pod(rc.data, GermanString{});
-                    else if (wt == WarpType::BOOL) rc.data.push_back(0);
-                    else if (wt == WarpType::DECIMAL128) append_pod(rc.data, __int128(0));
-                    else if (warp_type_itemsize(wt) == 4) append_pod(rc.data, int32_t(0));
-                    else append_pod(rc.data, int64_t(0));
-                    continue;
-                }
-                uint32_t idx = dict_idxs[di++];
-                if (wt == WarpType::INT32 || wt == WarpType::DATE32) append_pod(rc.data, dict.i32[idx]);
-                else if (wt == WarpType::INT64 || wt == WarpType::TIMESTAMP || wt == WarpType::TIMESTAMPTZ || wt == WarpType::TIME || wt == WarpType::DECIMAL64) append_pod(rc.data, dict.i64[idx]);
-                else if (wt == WarpType::DECIMAL128) append_pod(rc.data, dict.i128[idx]);
-                else if (wt == WarpType::FLOAT32) append_pod(rc.data, dict.f32[idx]);
-                else if (wt == WarpType::FLOAT64) append_pod(rc.data, dict.f64[idx]);
-                else if (wt == WarpType::GERMAN_STRING) append_pod(rc.data, gs_encode(dict.str[idx], rc.blob));
-            }
-        } else if (ph.encoding == 0) {
-            size_t vp = 0;
-            size_t bool_bit = 0;
-            for (size_t k = 0; k < nvals; ++k) {
-                if (!is_present(k)) {
-                    if (wt == WarpType::GERMAN_STRING) append_pod(rc.data, GermanString{});
-                    else if (wt == WarpType::BOOL) rc.data.push_back(0);
-                    else if (wt == WarpType::DECIMAL128) append_pod(rc.data, __int128(0));
-                    else if (warp_type_itemsize(wt) == 4) append_pod(rc.data, int32_t(0));
-                    else append_pod(rc.data, int64_t(0));
-                    continue;
-                }
-                if (se.phys_type == 0) {
-                    uint8_t b = (val_ptr[bool_bit >> 3] >> (bool_bit & 7)) & 1U;
-                    ++bool_bit;
-                    rc.data.push_back(b);
-                } else if (se.phys_type == 1) {
-                    int32_t v = 0; std::memcpy(&v, val_ptr + vp, 4); vp += 4;
-                    if (wt == WarpType::DECIMAL64) append_pod(rc.data, static_cast<int64_t>(v));
-                    else if (wt == WarpType::DECIMAL128) append_pod(rc.data, static_cast<__int128>(v));
-                    else if (wt == WarpType::TIME) append_pod(rc.data, scale_parquet_temporal_to_us(v, se));
-                    else append_pod(rc.data, v);
-                } else if (se.phys_type == 2) {
-                    int64_t v = 0; std::memcpy(&v, val_ptr + vp, 8); vp += 8;
-                    if (wt == WarpType::DECIMAL128) append_pod(rc.data, static_cast<__int128>(v));
-                    else if (wt == WarpType::TIMESTAMP || wt == WarpType::TIMESTAMPTZ || wt == WarpType::TIME) append_pod(rc.data, scale_parquet_temporal_to_us(v, se));
-                    else append_pod(rc.data, v);
-                } else if (se.phys_type == 4) {
-                    float v = 0; std::memcpy(&v, val_ptr + vp, 4); vp += 4;
-                    append_pod(rc.data, v);
-                } else if (se.phys_type == 5) {
-                    double v = 0; std::memcpy(&v, val_ptr + vp, 8); vp += 8;
-                    append_pod(rc.data, v);
-                } else if (se.phys_type == 6) {
-                    uint32_t sl = 0; std::memcpy(&sl, val_ptr + vp, 4); vp += 4;
-                    std::string_view sv(reinterpret_cast<const char*>(val_ptr + vp), sl);
-                    vp += sl;
-                    append_pod(rc.data, gs_encode(sv, rc.blob));
-                } else if (se.phys_type == 7) {
-                    size_t fl = static_cast<size_t>(se.type_length);
-                    if (wt == WarpType::DECIMAL64) append_pod(rc.data, static_cast<int64_t>(decode_be_decimal_i128(val_ptr + vp, fl)));
-                    else if (wt == WarpType::DECIMAL128) append_pod(rc.data, decode_be_decimal_i128(val_ptr + vp, fl));
-                    else append_pod(rc.data, gs_encode(std::string_view(reinterpret_cast<const char*>(val_ptr + vp), fl), rc.blob));
-                    vp += fl;
-                }
-            }
-        } else if (ph.encoding == 3 && se.phys_type == 0) {
-            size_t vp = 0;
-            uint32_t rlen = static_cast<uint32_t>(val_len);
-            if (val_len >= 4) { std::memcpy(&rlen, val_ptr, 4); vp = 4; }
-            std::vector<uint32_t> bvals;
-            decode_rle_hybrid(val_ptr + vp, std::min<size_t>(rlen, val_len - vp), 1, non_null_cnt, bvals);
-            size_t bi = 0;
-            for (size_t k = 0; k < nvals; ++k) {
-                rc.data.push_back(is_present(k) ? static_cast<uint8_t>(bvals[bi++]) : 0);
-            }
-        } else if (ph.encoding == 5) {
-            size_t vp = 0;
-            std::vector<int64_t> dvals;
-            decode_delta_binary_packed(val_ptr, val_len, vp, dvals);
-            size_t di = 0;
-            for (size_t k = 0; k < nvals; ++k) {
-                if (!is_present(k)) {
-                    if (wt == WarpType::DECIMAL128) append_pod(rc.data, __int128(0));
-                    else if (warp_type_itemsize(wt) == 4) append_pod(rc.data, int32_t(0));
-                    else append_pod(rc.data, int64_t(0));
-                    continue;
-                }
-                int64_t v = dvals[di++];
-                if (wt == WarpType::DECIMAL128) append_pod(rc.data, static_cast<__int128>(v));
-                else if (wt == WarpType::TIMESTAMP || wt == WarpType::TIMESTAMPTZ || wt == WarpType::TIME) append_pod(rc.data, scale_parquet_temporal_to_us(v, se));
-                else if (wt == WarpType::INT32 || wt == WarpType::DATE32) append_pod(rc.data, static_cast<int32_t>(v));
-                else append_pod(rc.data, v);
-            }
-        } else if (ph.encoding == 6) {
-            size_t vp = 0;
-            std::vector<int64_t> lens;
-            decode_delta_binary_packed(val_ptr, val_len, vp, lens);
-            size_t di = 0;
-            for (size_t k = 0; k < nvals; ++k) {
-                if (!is_present(k)) { append_pod(rc.data, GermanString{}); continue; }
-                size_t sl = static_cast<size_t>(lens[di++]);
-                std::string_view sv(reinterpret_cast<const char*>(val_ptr + vp), sl);
-                vp += sl;
-                append_pod(rc.data, gs_encode(sv, rc.blob));
-            }
-        } else if (ph.encoding == 7) {
-            size_t vp = 0;
-            std::vector<int64_t> pfx_lens, suf_lens;
-            decode_delta_binary_packed(val_ptr, val_len, vp, pfx_lens);
-            decode_delta_binary_packed(val_ptr, val_len, vp, suf_lens);
-            std::string prev;
-            size_t di = 0;
-            for (size_t k = 0; k < nvals; ++k) {
-                if (!is_present(k)) { append_pod(rc.data, GermanString{}); continue; }
-                size_t pl = static_cast<size_t>(pfx_lens[di]);
-                size_t sl = static_cast<size_t>(suf_lens[di]);
-                ++di;
-                std::string cur = prev.substr(0, pl);
-                cur.append(reinterpret_cast<const char*>(val_ptr + vp), sl);
-                vp += sl;
-                append_pod(rc.data, gs_encode(cur, rc.blob));
-                prev = std::move(cur);
-            }
-        } else {
-            throw std::runtime_error("Unsupported Parquet page encoding: " + std::to_string(ph.encoding));
-        }
-
+        decode_parquet_page_payload(ph, se, wt, dict, val_ptr, val_len, nvals, non_null_cnt, &def_lvls, rc, dict_idxs);
         vals_read += ph.num_values;
     }
 }
@@ -1580,6 +1663,9 @@ void decode_parquet_leaf_dremel(
     int64_t start_off = (cm.dict_page_offset >= 0 && cm.dict_page_offset < cm.data_page_offset)
                             ? cm.dict_page_offset
                             : cm.data_page_offset;
+    if (start_off < 0 || cm.total_compressed_size < 0 || static_cast<uint64_t>(start_off) > static_cast<uint64_t>(mp.fbytes)) {
+        throw std::runtime_error("Parquet column chunk offset out of bounds");
+    }
     int64_t end_off = start_off + cm.total_compressed_size;
     if (end_off > static_cast<int64_t>(mp.fbytes)) end_off = static_cast<int64_t>(mp.fbytes);
     if (end_off <= start_off) return;
@@ -1609,6 +1695,7 @@ void decode_parquet_leaf_dremel(
         ThriftReader htr{chunk_ptr, chunk_len, cur_off};
         PqPageHeader ph = parse_page_header(htr);
         size_t body_off = htr.pos;
+        validate_page_header_bounds(ph, body_off, limit_off);
         cur_off = body_off + static_cast<size_t>(ph.comp_size);
 
         if (ph.type == 2) {
@@ -1631,17 +1718,19 @@ void decode_parquet_leaf_dremel(
             size_t ppos = 0;
             if (max_rep > 0) {
                 uint32_t rl_len = 0;
-                if (ppos + 4 > page_buf.size()) throw std::runtime_error("Parquet v1 rep_levels EOF");
+                if (page_buf.size() - ppos < 4) throw std::runtime_error("Parquet v1 rep_levels EOF");
                 std::memcpy(&rl_len, page_buf.data() + ppos, 4);
                 ppos += 4;
+                if (rl_len > page_buf.size() - ppos) throw std::runtime_error("Parquet v1 rep_levels overrun");
                 decode_rle_hybrid(page_buf.data() + ppos, rl_len, rep_bw, nvals, p_reps);
                 ppos += rl_len;
             }
             if (max_def > 0) {
                 uint32_t dl_len = 0;
-                if (ppos + 4 > page_buf.size()) throw std::runtime_error("Parquet v1 def_levels EOF");
+                if (page_buf.size() - ppos < 4) throw std::runtime_error("Parquet v1 def_levels EOF");
                 std::memcpy(&dl_len, page_buf.data() + ppos, 4);
                 ppos += 4;
+                if (dl_len > page_buf.size() - ppos) throw std::runtime_error("Parquet v1 def_levels overrun");
                 decode_rle_hybrid(page_buf.data() + ppos, dl_len, def_bw, nvals, p_defs);
                 ppos += dl_len;
             }
@@ -1686,111 +1775,9 @@ void decode_parquet_leaf_dremel(
             }
         }
 
-        if (non_null_cnt == 0) {
-            vals_read += ph.num_values;
-            continue;
+        if (non_null_cnt > 0) {
+            decode_parquet_page_payload(ph, se, wt, dict, val_ptr, val_len, nvals, non_null_cnt, nullptr, out.vals, dict_idxs);
         }
-
-        if (ph.encoding == 8 || ph.encoding == 2) {
-            dict_idxs.clear();
-            if (val_len > 0) {
-                uint8_t bw = val_ptr[0];
-                decode_rle_hybrid(val_ptr + 1, val_len - 1, bw, non_null_cnt, dict_idxs);
-            }
-            for (size_t di = 0; di < non_null_cnt; ++di) {
-                uint32_t idx = dict_idxs[di];
-                if (wt == WarpType::INT32 || wt == WarpType::DATE32) append_pod(out.vals.data, dict.i32[idx]);
-                else if (wt == WarpType::INT64 || wt == WarpType::TIMESTAMP || wt == WarpType::TIMESTAMPTZ || wt == WarpType::TIME || wt == WarpType::DECIMAL64) append_pod(out.vals.data, dict.i64[idx]);
-                else if (wt == WarpType::DECIMAL128) append_pod(out.vals.data, dict.i128[idx]);
-                else if (wt == WarpType::FLOAT32) append_pod(out.vals.data, dict.f32[idx]);
-                else if (wt == WarpType::FLOAT64) append_pod(out.vals.data, dict.f64[idx]);
-                else if (wt == WarpType::GERMAN_STRING) append_pod(out.vals.data, gs_encode(dict.str[idx], out.vals.blob));
-            }
-        } else if (ph.encoding == 0) {
-            size_t vp = 0;
-            size_t bool_bit = 0;
-            for (size_t di = 0; di < non_null_cnt; ++di) {
-                if (se.phys_type == 0) {
-                    uint8_t b = (val_ptr[bool_bit >> 3] >> (bool_bit & 7)) & 1U;
-                    ++bool_bit;
-                    out.vals.data.push_back(b);
-                } else if (se.phys_type == 1) {
-                    int32_t v = 0; std::memcpy(&v, val_ptr + vp, 4); vp += 4;
-                    if (wt == WarpType::DECIMAL64) append_pod(out.vals.data, static_cast<int64_t>(v));
-                    else if (wt == WarpType::DECIMAL128) append_pod(out.vals.data, static_cast<__int128>(v));
-                    else if (wt == WarpType::TIME) append_pod(out.vals.data, scale_parquet_temporal_to_us(v, se));
-                    else append_pod(out.vals.data, v);
-                } else if (se.phys_type == 2) {
-                    int64_t v = 0; std::memcpy(&v, val_ptr + vp, 8); vp += 8;
-                    if (wt == WarpType::DECIMAL128) append_pod(out.vals.data, static_cast<__int128>(v));
-                    else if (wt == WarpType::TIMESTAMP || wt == WarpType::TIMESTAMPTZ || wt == WarpType::TIME) append_pod(out.vals.data, scale_parquet_temporal_to_us(v, se));
-                    else append_pod(out.vals.data, v);
-                } else if (se.phys_type == 4) {
-                    float v = 0; std::memcpy(&v, val_ptr + vp, 4); vp += 4;
-                    append_pod(out.vals.data, v);
-                } else if (se.phys_type == 5) {
-                    double v = 0; std::memcpy(&v, val_ptr + vp, 8); vp += 8;
-                    append_pod(out.vals.data, v);
-                } else if (se.phys_type == 6) {
-                    uint32_t sl = 0; std::memcpy(&sl, val_ptr + vp, 4); vp += 4;
-                    std::string_view sv(reinterpret_cast<const char*>(val_ptr + vp), sl);
-                    vp += sl;
-                    append_pod(out.vals.data, gs_encode(sv, out.vals.blob));
-                } else if (se.phys_type == 7) {
-                    size_t fl = static_cast<size_t>(se.type_length);
-                    if (wt == WarpType::DECIMAL64) append_pod(out.vals.data, static_cast<int64_t>(decode_be_decimal_i128(val_ptr + vp, fl)));
-                    else if (wt == WarpType::DECIMAL128) append_pod(out.vals.data, decode_be_decimal_i128(val_ptr + vp, fl));
-                    else append_pod(out.vals.data, gs_encode(std::string_view(reinterpret_cast<const char*>(val_ptr + vp), fl), out.vals.blob));
-                    vp += fl;
-                }
-            }
-        } else if (ph.encoding == 3 && se.phys_type == 0) {
-            size_t vp = 0;
-            uint32_t rlen = static_cast<uint32_t>(val_len);
-            if (val_len >= 4) { std::memcpy(&rlen, val_ptr, 4); vp = 4; }
-            std::vector<uint32_t> bvals;
-            decode_rle_hybrid(val_ptr + vp, std::min<size_t>(rlen, val_len - vp), 1, non_null_cnt, bvals);
-            for (size_t bi = 0; bi < non_null_cnt; ++bi) out.vals.data.push_back(static_cast<uint8_t>(bvals[bi]));
-        } else if (ph.encoding == 5) {
-            size_t vp = 0;
-            std::vector<int64_t> dvals;
-            decode_delta_binary_packed(val_ptr, val_len, vp, dvals);
-            for (size_t di = 0; di < non_null_cnt; ++di) {
-                int64_t v = dvals[di];
-                if (wt == WarpType::DECIMAL128) append_pod(out.vals.data, static_cast<__int128>(v));
-                else if (wt == WarpType::TIMESTAMP || wt == WarpType::TIMESTAMPTZ || wt == WarpType::TIME) append_pod(out.vals.data, scale_parquet_temporal_to_us(v, se));
-                else if (wt == WarpType::INT32 || wt == WarpType::DATE32) append_pod(out.vals.data, static_cast<int32_t>(v));
-                else append_pod(out.vals.data, v);
-            }
-        } else if (ph.encoding == 6) {
-            size_t vp = 0;
-            std::vector<int64_t> lens;
-            decode_delta_binary_packed(val_ptr, val_len, vp, lens);
-            for (size_t di = 0; di < non_null_cnt; ++di) {
-                size_t sl = static_cast<size_t>(lens[di]);
-                std::string_view sv(reinterpret_cast<const char*>(val_ptr + vp), sl);
-                vp += sl;
-                append_pod(out.vals.data, gs_encode(sv, out.vals.blob));
-            }
-        } else if (ph.encoding == 7) {
-            size_t vp = 0;
-            std::vector<int64_t> pfx_lens, suf_lens;
-            decode_delta_binary_packed(val_ptr, val_len, vp, pfx_lens);
-            decode_delta_binary_packed(val_ptr, val_len, vp, suf_lens);
-            std::string prev;
-            for (size_t di = 0; di < non_null_cnt; ++di) {
-                size_t pl = static_cast<size_t>(pfx_lens[di]);
-                size_t sl = static_cast<size_t>(suf_lens[di]);
-                std::string cur = prev.substr(0, pl);
-                cur.append(reinterpret_cast<const char*>(val_ptr + vp), sl);
-                vp += sl;
-                append_pod(out.vals.data, gs_encode(cur, out.vals.blob));
-                prev = std::move(cur);
-            }
-        } else {
-            throw std::runtime_error("Unsupported Parquet page encoding: " + std::to_string(ph.encoding));
-        }
-
         vals_read += ph.num_values;
     }
 }
@@ -1871,7 +1858,7 @@ void assemble_pq_node(
         int32_t list_def = bare_rep ? (node.max_def - 1) : node.max_def;
         int32_t rep_group_def = is_list ? rg_node->max_def : kv_node->max_def;
         int32_t rep_r = is_list ? rg_node->max_rep : kv_node->max_rep;
-        bool outer_opt = (!bare_rep && node.elem.repetition == 1);
+        bool outer_opt = (list_def > 0);
 
         std::vector<const PqNode*> dleaves;
         if (is_list) collect_pq_leaves(*el_node, dleaves);
@@ -1969,7 +1956,7 @@ void assemble_pq_node(
                 ++dst.num_values;
                 continue;
             }
-            bool is_null = (node.elem.repetition == 1 && static_cast<int32_t>(st0.defs[act0[pos]]) < node.max_def);
+            bool is_null = (node.max_def > 0 && static_cast<int32_t>(st0.defs[act0[pos]]) < node.max_def);
             dst.valid.push_back(is_null ? 0 : 1);
             ++dst.num_values;
             ++pos;
@@ -2262,7 +2249,13 @@ void write_nested_result_to_parquet(const ResultTable& rt, const std::string& pa
 
     FILE* f = std::fopen(parquet_path.c_str(), "wb");
     if (!f) throw std::runtime_error("Failed to open Parquet output: " + parquet_path);
-    std::fwrite("PAR1", 1, 4, f);
+    auto write_checked = [&](const void* buf, size_t n) {
+        if (n > 0 && std::fwrite(buf, 1, n, f) != n) {
+            std::fclose(f);
+            throw std::runtime_error("Failed writing Parquet output: " + parquet_path);
+        }
+    };
+    write_checked("PAR1", 4);
     int64_t file_pos = 4;
 
     for (auto& acc : leaves) {
@@ -2304,8 +2297,8 @@ void write_nested_result_to_parquet(const ResultTable& rt, const std::string& pa
 
         acc.data_page_offset = file_pos;
         acc.total_size = static_cast<int64_t>(ph.buf.size() + body.size());
-        std::fwrite(ph.buf.data(), 1, ph.buf.size(), f);
-        if (!body.empty()) std::fwrite(body.data(), 1, body.size(), f);
+        write_checked(ph.buf.data(), ph.buf.size());
+        write_checked(body.data(), body.size());
         file_pos += acc.total_size;
     }
 
@@ -2384,11 +2377,13 @@ void write_nested_result_to_parquet(const ResultTable& rt, const std::string& pa
     }
     fm.write_stop();
 
-    std::fwrite(fm.buf.data(), 1, fm.buf.size(), f);
+    write_checked(fm.buf.data(), fm.buf.size());
     uint32_t flen = static_cast<uint32_t>(fm.buf.size());
-    std::fwrite(&flen, 4, 1, f);
-    std::fwrite("PAR1", 1, 4, f);
-    std::fclose(f);
+    write_checked(&flen, 4);
+    write_checked("PAR1", 4);
+    if (std::fclose(f) != 0) {
+        throw std::runtime_error("Failed closing Parquet output: " + parquet_path);
+    }
 }
 
 std::vector<HiveColSpec> infer_hive_specs(
@@ -2422,7 +2417,76 @@ std::vector<HiveColSpec> infer_hive_specs(
     return specs;
 }
 
+void append_hive_col_rows(
+    ResultColumn& rc,
+    const std::string& hive_name,
+    const std::map<std::string, std::string>& file_hive,
+    int64_t rows,
+    std::vector<uint8_t>& valid_out,
+    bool* any_null_out) {
+    auto hit = file_hive.find(hive_name);
+    if (hit == file_hive.end()) {
+        if (any_null_out) *any_null_out = true;
+        valid_out.insert(valid_out.end(), static_cast<size_t>(rows), 0);
+        rc.data.insert(rc.data.end(), static_cast<size_t>(rows) * warp_type_itemsize(rc.dtype), 0);
+    } else {
+        valid_out.insert(valid_out.end(), static_cast<size_t>(rows), 1);
+        if (rc.dtype == WarpType::INT64) {
+            int64_t v = 0; str_is_int64(hit->second, v);
+            for (int64_t r = 0; r < rows; ++r) append_pod(rc.data, v);
+        } else if (rc.dtype == WarpType::DATE32) {
+            int32_t d = 0; str_is_date32(hit->second, d);
+            for (int64_t r = 0; r < rows; ++r) append_pod(rc.data, d);
+        } else {
+            GermanString gs = gs_encode(hit->second, rc.blob);
+            for (int64_t r = 0; r < rows; ++r) append_pod(rc.data, gs);
+        }
+    }
+}
+
 }  // namespace
+
+ResultTable read_parquet_schema_empty(
+    const std::string& file,
+    const std::map<std::string, std::string>& extra_partitions,
+    const std::set<std::string>& projected_cols_lower,
+    const HttpSessionContext* http_ctx) {
+    MappedParquet mp;
+    mp.open_file(file, http_ctx);
+    auto h = parse_hive_partitions(file);
+    for (const auto& kv : extra_partitions) h[to_lower(kv.first)] = kv.second;
+
+    std::set<std::string> base_cols_lower;
+    for (const auto& tc : mp.root.children) base_cols_lower.insert(to_lower(tc.elem.name));
+    std::vector<HiveColSpec> hive_specs = infer_hive_specs({h}, base_cols_lower);
+
+    std::vector<size_t> top_indices;
+    for (size_t ci = 0; ci < mp.root.children.size(); ++ci) {
+        if (projected_cols_lower.empty() || projected_cols_lower.contains(to_lower(mp.root.children[ci].elem.name))) {
+            top_indices.push_back(ci);
+        }
+    }
+    std::vector<HiveColSpec> active_hives;
+    for (const auto& hs : hive_specs) {
+        if (projected_cols_lower.empty() || projected_cols_lower.contains(hs.name)) active_hives.push_back(hs);
+    }
+    if (top_indices.empty() && active_hives.empty() && !mp.root.children.empty()) top_indices.push_back(0);
+
+    ResultTable rt;
+    rt.num_rows = 0;
+    rt.columns.resize(top_indices.size() + active_hives.size());
+    for (size_t out_ci = 0; out_ci < top_indices.size(); ++out_ci) {
+        const auto& tn = mp.root.children[top_indices[out_ci]];
+        TypeDesc td = pq_node_to_typedesc(tn, false);
+        init_pq_result_col(rt.columns[out_ci], tn.elem.name, td);
+        rt.columns[out_ci].nullable = false;
+    }
+    for (size_t hi = 0; hi < active_hives.size(); ++hi) {
+        init_pq_result_col(rt.columns[top_indices.size() + hi], active_hives[hi].name, TypeDesc::scalar(active_hives[hi].dtype));
+        rt.columns[top_indices.size() + hi].nullable = false;
+    }
+    return rt;
+}
 
 int64_t parquet_count_rows_fast(
     const std::string& parquet_path_or_glob,
@@ -2552,23 +2616,7 @@ ResultTable read_parquet_files_to_result(
                 rt.num_rows += file_kept_rows;
                 for (size_t hi = 0; hi < active_hives.size(); ++hi) {
                     auto& rc = rt.columns[n_base + hi];
-                    auto hit = file_hives[fi].find(active_hives[hi].name);
-                    if (hit == file_hives[fi].end()) {
-                        rc.valid.insert(rc.valid.end(), static_cast<size_t>(file_kept_rows), 0);
-                        rc.data.insert(rc.data.end(), static_cast<size_t>(file_kept_rows) * warp_type_itemsize(rc.dtype), 0);
-                    } else {
-                        rc.valid.insert(rc.valid.end(), static_cast<size_t>(file_kept_rows), 1);
-                        if (rc.dtype == WarpType::INT64) {
-                            int64_t v = 0; str_is_int64(hit->second, v);
-                            for (int64_t r = 0; r < file_kept_rows; ++r) append_pod(rc.data, v);
-                        } else if (rc.dtype == WarpType::DATE32) {
-                            int32_t d = 0; str_is_date32(hit->second, d);
-                            for (int64_t r = 0; r < file_kept_rows; ++r) append_pod(rc.data, d);
-                        } else {
-                            GermanString gs = gs_encode(hit->second, rc.blob);
-                            for (int64_t r = 0; r < file_kept_rows; ++r) append_pod(rc.data, gs);
-                        }
-                    }
+                    append_hive_col_rows(rc, active_hives[hi].name, file_hives[fi], file_kept_rows, rc.valid, nullptr);
                     rc.num_values += file_kept_rows;
                 }
             }
@@ -2684,27 +2732,10 @@ ResultTable read_parquet_files_to_result(
         if (file_kept_rows > 0) {
             rt.num_rows += file_kept_rows;
             for (size_t hi = 0; hi < active_hives.size(); ++hi) {
-                auto& rc = rt.columns[n_base + hi];
-                auto hit = file_hives[fi].find(active_hives[hi].name);
-                if (hit == file_hives[fi].end()) {
-                    hive_any_null[hi] = true;
-                    hive_valids[hi].insert(hive_valids[hi].end(), static_cast<size_t>(file_kept_rows), 0);
-                    rc.data.insert(rc.data.end(), static_cast<size_t>(file_kept_rows) * warp_type_itemsize(rc.dtype), 0);
-                } else {
-                    hive_valids[hi].insert(hive_valids[hi].end(), static_cast<size_t>(file_kept_rows), 1);
-                    if (rc.dtype == WarpType::INT64) {
-                        int64_t v = 0;
-                        str_is_int64(hit->second, v);
-                        for (int64_t r = 0; r < file_kept_rows; ++r) append_pod(rc.data, v);
-                    } else if (rc.dtype == WarpType::DATE32) {
-                        int32_t d = 0;
-                        str_is_date32(hit->second, d);
-                        for (int64_t r = 0; r < file_kept_rows; ++r) append_pod(rc.data, d);
-                    } else {
-                        GermanString gs = gs_encode(hit->second, rc.blob);
-                        for (int64_t r = 0; r < file_kept_rows; ++r) append_pod(rc.data, gs);
-                    }
-                }
+                bool any_n = hive_any_null[hi];
+                append_hive_col_rows(rt.columns[n_base + hi], active_hives[hi].name, file_hives[fi],
+                                     file_kept_rows, hive_valids[hi], &any_n);
+                hive_any_null[hi] = any_n;
             }
         }
     }
@@ -2752,238 +2783,7 @@ std::shared_ptr<TableMeta> import_parquet_to_warpdb(
 }
 
 void write_result_to_parquet(const ResultTable& rt, const std::string& parquet_path) {
-    if (result_has_nested_cols(rt)) {
-        write_nested_result_to_parquet(rt, parquet_path);
-        return;
-    }
-    FILE* f = std::fopen(parquet_path.c_str(), "wb");
-    if (!f) throw std::runtime_error("Failed to open Parquet output: " + parquet_path);
-    std::fwrite("PAR1", 1, 4, f);
-    int64_t file_pos = 4;
-
-    struct WrittenCol {
-        std::string name;
-        int64_t data_page_offset = 0;
-        int64_t total_size = 0;
-        int32_t phys_type = 0;
-        int32_t type_length = 0;
-        int32_t converted_type = -1;
-        int32_t decimal_precision = 0;
-        int32_t decimal_scale = 0;
-        WarpType wtype = WarpType::INT64;
-        bool optional = false;
-    };
-    std::vector<WrittenCol> wcols;
-    wcols.reserve(rt.columns.size());
-
-    for (const auto& col : rt.columns) {
-        WrittenCol wc;
-        wc.name = col.name;
-        wc.optional = col.nullable;
-        wc.wtype = col.dtype;
-        wc.decimal_precision = col.decimal_precision;
-        wc.decimal_scale = col.decimal_scale;
-        switch (col.dtype) {
-            case WarpType::BOOL: wc.phys_type = 0; break;
-            case WarpType::INT32: wc.phys_type = 1; break;
-            case WarpType::DATE32: wc.phys_type = 1; wc.converted_type = 6; break;
-            case WarpType::INT64: wc.phys_type = 2; break;
-            case WarpType::TIMESTAMP: wc.phys_type = 2; wc.converted_type = 10; break;
-            case WarpType::TIMESTAMPTZ: wc.phys_type = 2; wc.converted_type = 10; break;
-            case WarpType::TIME: wc.phys_type = 2; wc.converted_type = 8; break;
-            case WarpType::DECIMAL64: wc.phys_type = 2; wc.converted_type = 5; break;
-            case WarpType::DECIMAL128: wc.phys_type = 7; wc.type_length = 16; wc.converted_type = 5; break;
-            case WarpType::FLOAT32: wc.phys_type = 4; break;
-            case WarpType::FLOAT64: wc.phys_type = 5; break;
-            case WarpType::DICT_STRING:
-            case WarpType::GERMAN_STRING:
-                wc.phys_type = 6; wc.converted_type = 0; break;
-            case WarpType::LIST:
-            case WarpType::STRUCT:
-            case WarpType::MAP:
-                break;
-        }
-
-        std::vector<uint8_t> body;
-        if (wc.optional && rt.num_rows > 0) {
-            size_t ngroups = static_cast<size_t>((rt.num_rows + 7) / 8);
-            std::vector<uint8_t> dl;
-            uint64_t hdr = (ngroups << 1) | 1ULL;
-            while (hdr >= 0x80ULL) { dl.push_back(static_cast<uint8_t>((hdr & 0x7FU) | 0x80U)); hdr >>= 7; }
-            dl.push_back(static_cast<uint8_t>(hdr));
-            for (size_t g = 0; g < ngroups; ++g) {
-                uint8_t byte = 0;
-                for (size_t b = 0; b < 8; ++b) {
-                    int64_t r = static_cast<int64_t>(g * 8 + b);
-                    if (r < rt.num_rows && (static_cast<size_t>(r) >= col.valid.size() || col.valid[static_cast<size_t>(r)] != 0)) {
-                        byte |= static_cast<uint8_t>(1U << b);
-                    }
-                }
-                dl.push_back(byte);
-            }
-            uint32_t dlen = static_cast<uint32_t>(dl.size());
-            append_pod(body, dlen);
-            body.insert(body.end(), dl.begin(), dl.end());
-        }
-
-        auto is_val = [&](int64_t r) -> bool {
-            return !wc.optional || static_cast<size_t>(r) >= col.valid.size() || col.valid[static_cast<size_t>(r)] != 0;
-        };
-
-        if (col.dtype == WarpType::BOOL) {
-            uint8_t cur = 0;
-            int bit = 0;
-            for (int64_t r = 0; r < rt.num_rows; ++r) {
-                if (!is_val(r)) continue;
-                if (col.data[static_cast<size_t>(r)]) cur |= static_cast<uint8_t>(1U << bit);
-                if (++bit == 8) { body.push_back(cur); cur = 0; bit = 0; }
-            }
-            if (bit > 0) body.push_back(cur);
-        } else if (col.dtype == WarpType::INT32 || col.dtype == WarpType::DATE32 || col.dtype == WarpType::FLOAT32) {
-            for (int64_t r = 0; r < rt.num_rows; ++r) {
-                if (!is_val(r)) continue;
-                body.insert(body.end(), col.data.begin() + r * 4, col.data.begin() + (r + 1) * 4);
-            }
-        } else if (col.dtype == WarpType::INT64 || col.dtype == WarpType::FLOAT64 ||
-                   col.dtype == WarpType::TIMESTAMP || col.dtype == WarpType::TIMESTAMPTZ ||
-                   col.dtype == WarpType::TIME || col.dtype == WarpType::DECIMAL64) {
-            for (int64_t r = 0; r < rt.num_rows; ++r) {
-                if (!is_val(r)) continue;
-                body.insert(body.end(), col.data.begin() + r * 8, col.data.begin() + (r + 1) * 8);
-            }
-        } else if (col.dtype == WarpType::DECIMAL128) {
-            const auto* d128 = reinterpret_cast<const __int128*>(col.data.data());
-            for (int64_t r = 0; r < rt.num_rows; ++r) {
-                if (!is_val(r)) continue;
-                unsigned __int128 u = static_cast<unsigned __int128>(d128[r]);
-                for (int b = 15; b >= 0; --b) body.push_back(static_cast<uint8_t>((u >> (b * 8)) & 0xFFU));
-            }
-        } else if (col.dtype == WarpType::DICT_STRING) {
-            for (int64_t r = 0; r < rt.num_rows; ++r) {
-                if (!is_val(r)) continue;
-                int32_t code = reinterpret_cast<const int32_t*>(col.data.data())[r];
-                std::string_view sv = (code >= 0 && static_cast<size_t>(code) < col.dict_values.size())
-                                          ? std::string_view(col.dict_values[static_cast<size_t>(code)])
-                                          : std::string_view();
-                uint32_t sl = static_cast<uint32_t>(sv.size());
-                append_pod(body, sl);
-                body.insert(body.end(), reinterpret_cast<const uint8_t*>(sv.data()), reinterpret_cast<const uint8_t*>(sv.data()) + sl);
-            }
-        } else if (col.dtype == WarpType::GERMAN_STRING) {
-            const auto* gs = reinterpret_cast<const GermanString*>(col.data.data());
-            for (int64_t r = 0; r < rt.num_rows; ++r) {
-                if (!is_val(r)) continue;
-                std::string sv = gs_decode(gs[r], col.blob.data());
-                uint32_t sl = static_cast<uint32_t>(sv.size());
-                append_pod(body, sl);
-                body.insert(body.end(), reinterpret_cast<const uint8_t*>(sv.data()), reinterpret_cast<const uint8_t*>(sv.data()) + sl);
-            }
-        }
-
-        ThriftWriter ph;
-        int16_t last = 0;
-        ph.write_i32_field(last, 1, 0); // DATA_PAGE
-        ph.write_i32_field(last, 2, static_cast<int32_t>(body.size()));
-        ph.write_i32_field(last, 3, static_cast<int32_t>(body.size()));
-        ph.write_field_header(last, 5, T_STRUCT);
-        {
-            int16_t dlast = 0;
-            ph.write_i32_field(dlast, 1, static_cast<int32_t>(rt.num_rows));
-            ph.write_i32_field(dlast, 2, 0); // PLAIN
-            ph.write_i32_field(dlast, 3, 3); // RLE def level encoding
-            ph.write_i32_field(dlast, 4, 3); // RLE rep level encoding
-            ph.write_stop();
-        }
-        ph.write_stop();
-
-        wc.data_page_offset = file_pos;
-        wc.total_size = static_cast<int64_t>(ph.buf.size() + body.size());
-        std::fwrite(ph.buf.data(), 1, ph.buf.size(), f);
-        if (!body.empty()) std::fwrite(body.data(), 1, body.size(), f);
-        file_pos += wc.total_size;
-        wcols.push_back(std::move(wc));
-    }
-
-    ThriftWriter fm;
-    int16_t flast = 0;
-    fm.write_i32_field(flast, 1, 1); // version = 1
-    fm.write_field_header(flast, 2, T_LIST);
-    fm.write_list_header(T_STRUCT, static_cast<uint32_t>(1 + wcols.size()));
-    {
-        int16_t rlast = 0;
-        fm.write_string_field(rlast, 4, "schema");
-        fm.write_i32_field(rlast, 5, static_cast<int32_t>(wcols.size()));
-        fm.write_stop();
-    }
-    for (const auto& wc : wcols) {
-        int16_t clast = 0;
-        fm.write_i32_field(clast, 1, wc.phys_type);
-        if (wc.type_length > 0) fm.write_i32_field(clast, 2, wc.type_length);
-        fm.write_i32_field(clast, 3, wc.optional ? 1 : 0);
-        fm.write_string_field(clast, 4, wc.name);
-        if (wc.converted_type >= 0) fm.write_i32_field(clast, 6, wc.converted_type);
-        if (wc.converted_type == 5) {
-            fm.write_i32_field(clast, 7, wc.decimal_scale);
-            fm.write_i32_field(clast, 8, wc.decimal_precision > 0 ? wc.decimal_precision : 18);
-        }
-        if (wc.wtype == WarpType::TIMESTAMP || wc.wtype == WarpType::TIMESTAMPTZ || wc.wtype == WarpType::TIME) {
-            fm.write_field_header(clast, 10, T_STRUCT);
-            int16_t llast = 0;
-            fm.write_field_header(llast, wc.wtype == WarpType::TIME ? 7 : 8, T_STRUCT);
-            int16_t tlast = 0;
-            fm.write_field_header(tlast, 1, wc.wtype == WarpType::TIMESTAMPTZ ? T_BOOL_TRUE : T_BOOL_FALSE);
-            fm.write_field_header(tlast, 2, T_STRUCT);
-            int16_t ulast = 0;
-            fm.write_field_header(ulast, 2, T_STRUCT); // MICROS
-            fm.write_stop(); // close MicroSeconds
-            fm.write_stop(); // close TimeUnit
-            fm.write_stop(); // close TimestampType / TimeType
-            fm.write_stop(); // close LogicalType
-        }
-        fm.write_stop();
-    }
-    fm.write_i64_field(flast, 3, rt.num_rows);
-    fm.write_field_header(flast, 4, T_LIST);
-    fm.write_list_header(T_STRUCT, 1);
-    {
-        int16_t rglast = 0;
-        fm.write_field_header(rglast, 1, T_LIST);
-        fm.write_list_header(T_STRUCT, static_cast<uint32_t>(wcols.size()));
-        int64_t total_rg_bytes = 0;
-        for (const auto& wc : wcols) {
-            total_rg_bytes += wc.total_size;
-            int16_t cclast = 0;
-            fm.write_i64_field(cclast, 2, wc.data_page_offset);
-            fm.write_field_header(cclast, 3, T_STRUCT);
-            {
-                int16_t mlast = 0;
-                fm.write_i32_field(mlast, 1, wc.phys_type);
-                fm.write_field_header(mlast, 2, T_LIST);
-                fm.write_list_header(T_I32, 1);
-                fm.write_zigzag(0); // PLAIN
-                fm.write_field_header(mlast, 3, T_LIST);
-                fm.write_list_header(T_BINARY, 1);
-                fm.write_binary(wc.name);
-                fm.write_i32_field(mlast, 4, 0); // UNCOMPRESSED
-                fm.write_i64_field(mlast, 5, rt.num_rows);
-                fm.write_i64_field(mlast, 6, wc.total_size);
-                fm.write_i64_field(mlast, 7, wc.total_size);
-                fm.write_i64_field(mlast, 9, wc.data_page_offset);
-                fm.write_stop();
-            }
-            fm.write_stop();
-        }
-        fm.write_i64_field(rglast, 2, total_rg_bytes);
-        fm.write_i64_field(rglast, 3, rt.num_rows);
-        fm.write_stop();
-    }
-    fm.write_stop();
-
-    std::fwrite(fm.buf.data(), 1, fm.buf.size(), f);
-    uint32_t flen = static_cast<uint32_t>(fm.buf.size());
-    std::fwrite(&flen, 4, 1, f);
-    std::fwrite("PAR1", 1, 4, f);
-    std::fclose(f);
+    write_nested_result_to_parquet(rt, parquet_path);
 }
 
 }  // namespace warpdb

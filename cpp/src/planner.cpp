@@ -34,54 +34,67 @@ bool like_match_cpp(std::string_view s, std::string_view p, bool ci) {
     return pi == p.size();
 }
 
-void collect_slots(const ExprIRPtr& e, std::set<int32_t>& out) {
+template <typename Fn>
+void visit_ir(const ExprIRPtr& e, const Fn& fn) {
     if (!e) return;
-    if (e->kind == ExprIR::Kind::ColRef) {
-        out.insert(e->table_slot);
-        return;
-    }
-    collect_slots(e->left, out);
-    collect_slots(e->right, out);
-    for (const auto& a : e->args) collect_slots(a, out);
+    fn(e);
+    visit_ir(e->left, fn);
+    visit_ir(e->right, fn);
+    for (const auto& a : e->args) visit_ir(a, fn);
     for (const auto& wt : e->whens) {
-        collect_slots(wt.first, out);
-        collect_slots(wt.second, out);
+        visit_ir(wt.first, fn);
+        visit_ir(wt.second, fn);
     }
 }
 
-void split_conjuncts(const ExprIRPtr& e, std::vector<ExprIRPtr>& out) {
+void collect_slots(const ExprIRPtr& e, std::set<int32_t>& out) {
+    visit_ir(e, [&](const ExprIRPtr& n) {
+        if (n->kind == ExprIR::Kind::ColRef) out.insert(n->table_slot);
+    });
+}
+
+void split_ir_bin(const ExprIRPtr& e, const char* op, std::vector<ExprIRPtr>& out) {
     if (!e) return;
-    if (e->kind == ExprIR::Kind::Binary && e->op == "AND") {
-        split_conjuncts(e->left, out);
-        split_conjuncts(e->right, out);
+    if (e->kind == ExprIR::Kind::Binary && e->op == op) {
+        split_ir_bin(e->left, op, out);
+        split_ir_bin(e->right, op, out);
         return;
     }
     out.push_back(e);
 }
 
-ExprIRPtr combine_conjuncts(const std::vector<ExprIRPtr>& conjs) {
-    if (conjs.empty()) return nullptr;
-    ExprIRPtr cur = conjs[0];
-    for (size_t i = 1; i < conjs.size(); ++i) {
+ExprIRPtr combine_ir_bin(const std::vector<ExprIRPtr>& items, const char* op) {
+    if (items.empty()) return nullptr;
+    ExprIRPtr cur = items[0];
+    for (size_t i = 1; i < items.size(); ++i) {
         auto n = std::make_shared<ExprIR>();
         n->kind = ExprIR::Kind::Binary;
-        n->op = "AND";
+        n->op = op;
         n->dtype = WarpType::BOOL;
-        n->nullable = cur->nullable || conjs[i]->nullable;
+        n->nullable = cur->nullable || items[i]->nullable;
         n->left = cur;
-        n->right = conjs[i];
+        n->right = items[i];
         cur = n;
     }
     return cur;
 }
 
+void split_conjuncts(const ExprIRPtr& e, std::vector<ExprIRPtr>& out) { split_ir_bin(e, "AND", out); }
+ExprIRPtr combine_conjuncts(const std::vector<ExprIRPtr>& conjs) { return combine_ir_bin(conjs, "AND"); }
+void split_ir_or(const ExprIRPtr& e, std::vector<ExprIRPtr>& out) { split_ir_bin(e, "OR", out); }
+ExprIRPtr combine_ir_or(const std::vector<ExprIRPtr>& items) { return combine_ir_bin(items, "OR"); }
+
 std::string expr_key_str(const ExprIRPtr& e) {
     if (!e) return "";
     std::ostringstream oss;
-    oss << static_cast<int>(e->kind) << ":" << static_cast<int>(e->dtype) << ":" << e->op << ":";
+    oss << static_cast<int>(e->kind) << ":" << static_cast<int>(e->dtype) << ":" << e->op
+        << ":" << e->negated << ":" << e->case_insensitive
+        << ":" << e->decimal_precision << ":" << e->decimal_scale << ":";
     switch (e->kind) {
         case ExprIR::Kind::Lit:
-            oss << e->is_null << ":" << e->ival << ":" << e->dval << ":" << e->sval;
+            oss << e->is_null << ":" << e->bval << ":" << e->ival << ":"
+                << static_cast<int64_t>(e->i128val >> 64) << ":" << static_cast<uint64_t>(e->i128val)
+                << ":" << e->dval << ":" << e->sval.size() << ":" << e->sval;
             break;
         case ExprIR::Kind::Param:
             oss << e->param_index;
@@ -96,6 +109,12 @@ std::string expr_key_str(const ExprIRPtr& e) {
             oss << e->ref_index;
             break;
         default:
+            if (e->udf) oss << "U:" << e->udf->name << ":";
+            if (!e->sval.empty() || e->kind == ExprIR::Kind::Like) {
+                oss << "S:" << e->sval.size() << ":" << e->sval << ":";
+            }
+            if (e->ival != 0) oss << "I:" << e->ival << ":";
+            for (const auto& fn : e->field_names) oss << "F:" << fn.size() << ":" << fn << ":";
             oss << "(" << expr_key_str(e->left) << "," << expr_key_str(e->right);
             for (const auto& a : e->args) oss << "," << expr_key_str(a);
             for (const auto& w : e->whens) oss << ",W(" << expr_key_str(w.first) << "," << expr_key_str(w.second) << ")";
@@ -130,7 +149,12 @@ bool ast_contains_agg(
     const std::unordered_map<std::string, std::shared_ptr<UdfSpec>>* udfs = nullptr) {
     if (!e) return false;
     if (e->kind == ExprAst::Kind::FuncCall) {
-        if (e->window.has_value()) return false; // window fn is NOT a group aggregate
+        if (e->window.has_value()) {
+            for (const auto& a : e->args) if (ast_contains_agg(a, udfs)) return true;
+            for (const auto& pe : e->window->partition_by) if (ast_contains_agg(pe, udfs)) return true;
+            for (const auto& oe : e->window->order_by) if (ast_contains_agg(oe.expr, udfs)) return true;
+            return false;
+        }
         if (is_agg_name_planner(e->sval, udfs)) return true;
     }
     if (ast_contains_agg(e->left, udfs) || ast_contains_agg(e->right, udfs) || ast_contains_agg(e->third, udfs)) return true;
@@ -138,6 +162,61 @@ bool ast_contains_agg(
     for (const auto& w : e->whens) if (ast_contains_agg(w.first, udfs) || ast_contains_agg(w.second, udfs)) return true;
     return false;
 }
+
+struct TypeAccumulator {
+    std::vector<std::string> dict_values;
+    TypeDesc nested_type;
+    int32_t max_int_dig = 0;
+    int32_t max_scale = 0;
+    WarpType rt = WarpType::INT64;
+    bool has_type = false;
+    bool has_dec = false;
+
+    void add(const ExprIRPtr& x) {
+        if (!x || (x->kind == ExprIR::Kind::Lit && x->is_null)) return;
+        if (!has_type) {
+            rt = x->dtype;
+            has_type = true;
+            if (x->dtype == WarpType::DICT_STRING) dict_values = x->dict_values;
+            if (is_nested(x->dtype)) nested_type = x->nested_type;
+        } else {
+            if (rt == WarpType::DICT_STRING && x->dtype == WarpType::DICT_STRING) {
+                if (dict_values != x->dict_values) {
+                    rt = WarpType::GERMAN_STRING;
+                    dict_values.clear();
+                }
+            } else {
+                rt = promote_numeric(rt, x->dtype);
+                if (rt != WarpType::DICT_STRING) dict_values.clear();
+            }
+            if (is_nested(rt) && nested_type.children.empty() && !x->nested_type.children.empty()) {
+                nested_type = x->nested_type;
+            }
+        }
+        if (is_decimal(x->dtype)) {
+            has_dec = true;
+            int32_t xp = x->decimal_precision > 0 ? x->decimal_precision : (x->dtype == WarpType::DECIMAL128 ? 38 : 18);
+            if (x->decimal_scale > max_scale) max_scale = x->decimal_scale;
+            if (xp - x->decimal_scale > max_int_dig) max_int_dig = xp - x->decimal_scale;
+        } else if (x->dtype == WarpType::INT32 || x->dtype == WarpType::INT64) {
+            int32_t id = (x->dtype == WarpType::INT32) ? 10 : 18;
+            if (id > max_int_dig) max_int_dig = id;
+        }
+    }
+
+    void apply(ExprIR& out) const {
+        if (has_dec && is_decimal(rt)) {
+            int32_t rp = std::min(38, std::max(1, max_int_dig + max_scale));
+            out.dtype = (rp <= 18) ? WarpType::DECIMAL64 : WarpType::DECIMAL128;
+            out.decimal_precision = rp;
+            out.decimal_scale = max_scale;
+        } else {
+            out.dtype = rt;
+            if (rt == WarpType::DICT_STRING) out.dict_values = dict_values;
+            if (is_nested(rt)) out.nested_type = nested_type;
+        }
+    }
+};
 
 bool ast_contains_window(const ExprAstPtr& e) {
     if (!e) return false;
@@ -405,25 +484,26 @@ struct Binder {
                     } else {
                         auto ce = std::make_shared<ExprIR>();
                         ce->kind = ExprIR::Kind::Coalesce;
-                        WarpType rt = slots[static_cast<size_t>(matches[0].first)].table->columns[static_cast<size_t>(matches[0].second)].dtype;
+                        TypeAccumulator ta;
                         for (const auto& m : matches) {
                             const auto& s = slots[static_cast<size_t>(m.first)];
                             const auto& cm = s.table->columns[static_cast<size_t>(m.second)];
                             auto cr = std::make_shared<ExprIR>();
                             cr->kind = ExprIR::Kind::ColRef;
                             cr->table_slot = m.first;
-                            cr->col_index = m.second;
+                            cr->col_index = cm.index;
                             cr->col_name = cm.name;
                             cr->dtype = cm.dtype;
+                            cr->nested_type = cm.to_type_desc();
                             cr->decimal_precision = cm.decimal_precision;
                             cr->decimal_scale = cm.decimal_scale;
                             cr->nullable = cm.has_nulls || s.nullable_from_outer;
                             cr->col_has_nulls = cm.has_nulls;
                             cr->dict_values = cm.dict_values;
-                            rt = promote_numeric(rt, cm.dtype);
+                            ta.add(cr);
                             ce->args.push_back(cr);
                         }
-                        ce->dtype = rt;
+                        ta.apply(*ce);
                         ce->nullable = true;
                         return ce;
                     }
@@ -835,63 +915,31 @@ struct Binder {
                 auto e = std::make_shared<ExprIR>();
                 e->kind = ExprIR::Kind::Case;
                 bool any_null = false;
-                bool has_type = false;
-                WarpType rt = WarpType::INT64;
-                int32_t max_int_dig = 0, max_scale = 0;
-                bool has_dec = false;
-                auto track_dec = [&](const ExprIRPtr& x) {
-                    if (is_decimal(x->dtype)) {
-                        has_dec = true;
-                        int32_t xp = x->decimal_precision > 0 ? x->decimal_precision : (x->dtype == WarpType::DECIMAL128 ? 38 : 18);
-                        if (x->decimal_scale > max_scale) max_scale = x->decimal_scale;
-                        if (xp - x->decimal_scale > max_int_dig) max_int_dig = xp - x->decimal_scale;
-                    } else if (x->dtype == WarpType::INT32 || x->dtype == WarpType::INT64) {
-                        int32_t id = (x->dtype == WarpType::INT32) ? 10 : 18;
-                        if (id > max_int_dig) max_int_dig = id;
-                    }
-                };
+                TypeAccumulator ta;
                 for (const auto& wt : a->whens) {
                     auto w_ir = bind(wt.first, allow_agg, allow_win);
                     auto t_ir = bind(wt.second, allow_agg, allow_win);
-                    if (!(t_ir->kind == ExprIR::Kind::Lit && t_ir->is_null)) {
-                        rt = has_type ? promote_numeric(rt, t_ir->dtype) : t_ir->dtype;
-                        has_type = true;
-                        track_dec(t_ir);
-                        if (t_ir->dtype == WarpType::DICT_STRING && e->dict_values.empty()) e->dict_values = t_ir->dict_values;
-                    } else {
-                        any_null = true;
-                    }
+                    if (t_ir->kind == ExprIR::Kind::Lit && t_ir->is_null) any_null = true;
+                    else ta.add(t_ir);
                     any_null = any_null || t_ir->nullable;
                     e->whens.emplace_back(w_ir, t_ir);
                 }
                 ExprIRPtr else_ir;
                 if (a->left) {
                     else_ir = bind(a->left, allow_agg, allow_win);
-                    if (!(else_ir->kind == ExprIR::Kind::Lit && else_ir->is_null)) {
-                        rt = has_type ? promote_numeric(rt, else_ir->dtype) : else_ir->dtype;
-                        has_type = true;
-                        track_dec(else_ir);
-                    } else {
-                        any_null = true;
-                    }
+                    if (else_ir->kind == ExprIR::Kind::Lit && else_ir->is_null) any_null = true;
+                    else ta.add(else_ir);
                     any_null = any_null || else_ir->nullable;
                 } else {
                     else_ir = std::make_shared<ExprIR>();
                     else_ir->kind = ExprIR::Kind::Lit;
                     else_ir->is_null = true;
                     else_ir->nullable = true;
-                    else_ir->dtype = rt;
+                    else_ir->dtype = ta.rt;
                     any_null = true;
                 }
                 e->left = else_ir;
-                if (has_dec && is_decimal(rt)) {
-                    int32_t rp = std::min(38, std::max(1, max_int_dig + max_scale));
-                    e->dtype = (rp <= 18) ? WarpType::DECIMAL64 : WarpType::DECIMAL128;
-                    e->decimal_precision = rp;
-                    e->decimal_scale = max_scale;
-                } else {
-                    e->dtype = rt;
-                }
+                ta.apply(*e);
                 e->nullable = any_null;
                 return e;
             }
@@ -1192,6 +1240,7 @@ struct Binder {
                         ws.decimal_scale = ws.arg->decimal_scale;
                         ws.nullable = ws.default_expr ? (ws.arg->nullable || ws.default_expr->nullable) : true;
                     } else if (fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX" || fn == "COUNT") {
+                        if (a->args.empty()) throw std::runtime_error(fn + "() OVER (...) requires 1 argument");
                         ws.func = fn;
                         ws.arg = bind(a->args[0], allow_agg, false);
                         if (fn == "COUNT") { ws.dtype = WarpType::INT64; ws.nullable = false; }
@@ -1281,11 +1330,16 @@ struct Binder {
                         spec.dtype = WarpType::INT64;
                         spec.nullable = false;
                     } else if (fn == "COUNT" && a->distinct) {
+                        if (a->args.empty()) throw std::runtime_error("COUNT(DISTINCT ...) requires 1 argument");
                         spec.func = "COUNT_DISTINCT";
                         spec.arg = bind(a->args[0], false, false);
                         spec.dtype = WarpType::INT64;
                         spec.nullable = false;
                     } else if (fn == "COUNT" || fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX") {
+                        if (a->distinct && fn != "MIN" && fn != "MAX") {
+                            throw std::runtime_error("Unsupported DISTINCT modifier on aggregate " + fn + "() (supported on COUNT/MIN/MAX)");
+                        }
+                        if (a->args.empty()) throw std::runtime_error(fn + " requires 1 argument");
                         spec.func = fn;
                         spec.arg = bind(a->args[0], false, false);
                         if (fn == "COUNT") { spec.dtype = WarpType::INT64; spec.nullable = false; }
@@ -1415,62 +1469,22 @@ struct Binder {
                     cs->left = a->args[2];
                     return bind(cs, allow_agg, allow_win);
                 }
-                if ((fn == "GREATEST" || fn == "LEAST") && !a->args.empty()) {
+                if (fn == "GREATEST" || fn == "LEAST" || fn == "COALESCE") {
+                    if (a->args.empty()) throw std::runtime_error(fn + " requires at least 1 argument");
                     auto e = std::make_shared<ExprIR>();
                     e->kind = ExprIR::Kind::Coalesce;
-                    e->op = fn;
-                    bool has_t = false;
-                    WarpType rt = WarpType::INT64;
+                    if (fn != "COALESCE") e->op = fn;
+                    TypeAccumulator ta;
                     bool all_null = true;
                     for (const auto& arg_a : a->args) {
                         auto ai = bind(arg_a, allow_agg, allow_win);
                         if (!(ai->kind == ExprIR::Kind::Lit && ai->is_null)) {
-                            rt = has_t ? promote_numeric(rt, ai->dtype) : ai->dtype;
-                            has_t = true;
+                            ta.add(ai);
                             if (!ai->nullable) all_null = false;
                         }
                         e->args.push_back(ai);
                     }
-                    e->dtype = rt;
-                    e->nullable = all_null;
-                    return e;
-                }
-
-                if (fn == "COALESCE") {
-                    auto e = std::make_shared<ExprIR>();
-                    e->kind = ExprIR::Kind::Coalesce;
-                    bool has_t = false;
-                    WarpType rt = WarpType::INT64;
-                    bool all_null = true;
-                    bool has_dec = false;
-                    int32_t max_int_dig = 0, max_scale = 0;
-                    for (const auto& arg_a : a->args) {
-                        auto arg_ir = bind(arg_a, allow_agg, allow_win);
-                        if (!(arg_ir->kind == ExprIR::Kind::Lit && arg_ir->is_null)) {
-                            rt = has_t ? promote_numeric(rt, arg_ir->dtype) : arg_ir->dtype;
-                            has_t = true;
-                            if (is_decimal(arg_ir->dtype)) {
-                                has_dec = true;
-                                int32_t xp = arg_ir->decimal_precision > 0 ? arg_ir->decimal_precision : (arg_ir->dtype == WarpType::DECIMAL128 ? 38 : 18);
-                                if (arg_ir->decimal_scale > max_scale) max_scale = arg_ir->decimal_scale;
-                                if (xp - arg_ir->decimal_scale > max_int_dig) max_int_dig = xp - arg_ir->decimal_scale;
-                            } else if (arg_ir->dtype == WarpType::INT32 || arg_ir->dtype == WarpType::INT64) {
-                                int32_t id = (arg_ir->dtype == WarpType::INT32) ? 10 : 18;
-                                if (id > max_int_dig) max_int_dig = id;
-                            }
-                            if (!arg_ir->nullable) all_null = false;
-                            if (arg_ir->dtype == WarpType::DICT_STRING && e->dict_values.empty()) e->dict_values = arg_ir->dict_values;
-                        }
-                        e->args.push_back(arg_ir);
-                    }
-                    if (has_dec && is_decimal(rt)) {
-                        int32_t rp = std::min(38, std::max(1, max_int_dig + max_scale));
-                        e->dtype = (rp <= 18) ? WarpType::DECIMAL64 : WarpType::DECIMAL128;
-                        e->decimal_precision = rp;
-                        e->decimal_scale = max_scale;
-                    } else {
-                        e->dtype = rt;
-                    }
+                    ta.apply(*e);
                     e->nullable = all_null;
                     return e;
                 }
@@ -1489,6 +1503,7 @@ struct Binder {
                     return e;
                 }
                 if (fn == "ABS" || fn == "SQRT" || fn == "EXP" || fn == "LN" || fn == "LOG" || fn == "ROUND" || fn == "FLOOR" || fn == "CEIL" || fn == "CEILING" || fn == "ERF") {
+                    if (a->args.size() != 1) throw std::runtime_error(fn + " requires 1 argument");
                     auto arg = bind(a->args[0], allow_agg, allow_win);
                     auto e = std::make_shared<ExprIR>();
                     e->kind = ExprIR::Kind::Unary;
@@ -1503,6 +1518,7 @@ struct Binder {
                     return e;
                 }
                 if (fn == "POW" || fn == "POWER") {
+                    if (a->args.size() != 2) throw std::runtime_error(fn + " requires 2 arguments");
                     auto lhs = bind(a->args[0], allow_agg, allow_win);
                     auto rhs = bind(a->args[1], allow_agg, allow_win);
                     auto e = std::make_shared<ExprIR>();
@@ -1684,24 +1700,9 @@ struct Binder {
                     return e;
                 }
                 if (fn == "LIST_VALUE") {
-                    auto e = std::make_shared<ExprIR>();
-                    e->kind = ExprIR::Kind::NestedFunc;
-                    e->op = "LIST_LIT";
-                    e->dtype = WarpType::LIST;
-                    TypeDesc elem_td = TypeDesc::scalar(WarpType::INT64);
-                    bool have_elem = false;
-                    for (const auto& arg_a : a->args) {
-                        auto ai = bind(arg_a, allow_agg, allow_win);
-                        if (!(ai->kind == ExprIR::Kind::Lit && ai->is_null)) {
-                            TypeDesc atd = infer_expr_type_desc(ai);
-                            elem_td = have_elem ? merge_elem_type_desc(elem_td, atd) : atd;
-                            have_elem = true;
-                        }
-                        e->args.push_back(ai);
-                    }
-                    e->nested_type = TypeDesc::list_of(elem_td);
-                    e->nullable = false;
-                    return e;
+                    auto fake = std::make_shared<ExprAst>(*a);
+                    fake->kind = ExprAst::Kind::ListLit;
+                    return bind(fake, allow_agg, allow_win);
                 }
                 if (fn == "MAP") {
                     if (a->args.size() != 2) throw std::runtime_error("MAP(keys, values) requires 2 LIST arguments");
@@ -1919,6 +1920,7 @@ struct Binder {
                     return e;
                 }
                 if (fn == "LENGTH" || fn == "CHAR_LENGTH" || fn == "STRLEN") {
+                    if (a->args.size() != 1) throw std::runtime_error(fn + " requires 1 argument");
                     auto arg = bind(a->args[0], allow_agg, allow_win);
                     auto e = std::make_shared<ExprIR>();
                     e->kind = ExprIR::Kind::StringFunc;
@@ -1930,6 +1932,7 @@ struct Binder {
                 }
                 if (fn == "SUBSTRING" || fn == "SUBSTR" || fn == "LOWER" || fn == "UPPER" ||
                     fn == "TRIM" || fn == "BTRIM" || fn == "LTRIM" || fn == "RTRIM" || fn == "CONCAT") {
+                    if (a->args.empty()) throw std::runtime_error(fn + " requires at least 1 argument");
                     auto e = std::make_shared<ExprIR>();
                     e->kind = ExprIR::Kind::StringFunc;
                     if (fn == "SUBSTR") e->op = "SUBSTRING";
@@ -2069,7 +2072,8 @@ struct Binder {
                     throw std::runtime_error("Field access '." + a->sval + "' requires a STRUCT expression");
                 }
                 if (base->kind == ExprIR::Kind::ColRef) {
-                    return maybe_match_group_key(descend_struct_col(base, a->sval));
+                    auto col = descend_struct_col(base, a->sval);
+                    return allow_agg ? maybe_match_group_key(col) : col;
                 }
                 std::string fl = to_lower(a->sval);
                 int32_t fidx = -1;
@@ -2103,23 +2107,15 @@ void collect_cols_and_udfs(
     const ExprIRPtr& e,
     std::vector<std::set<int32_t>>& cols_per_slot,
     std::map<std::string, std::shared_ptr<UdfSpec>>& udfs_used) {
-    if (!e) return;
-    if (e->kind == ExprIR::Kind::ColRef) {
-        if (e->table_slot >= 0 && static_cast<size_t>(e->table_slot) < cols_per_slot.size()) {
-            cols_per_slot[static_cast<size_t>(e->table_slot)].insert(e->col_index);
+    visit_ir(e, [&](const ExprIRPtr& n) {
+        if (n->kind == ExprIR::Kind::ColRef) {
+            if (n->table_slot >= 0 && static_cast<size_t>(n->table_slot) < cols_per_slot.size()) {
+                cols_per_slot[static_cast<size_t>(n->table_slot)].insert(n->col_index);
+            }
+        } else if (n->kind == ExprIR::Kind::UdfCall && n->udf) {
+            udfs_used[n->udf->name] = n->udf;
         }
-        return;
-    }
-    if (e->kind == ExprIR::Kind::UdfCall && e->udf) {
-        udfs_used[e->udf->name] = e->udf;
-    }
-    collect_cols_and_udfs(e->left, cols_per_slot, udfs_used);
-    collect_cols_and_udfs(e->right, cols_per_slot, udfs_used);
-    for (const auto& a : e->args) collect_cols_and_udfs(a, cols_per_slot, udfs_used);
-    for (const auto& w : e->whens) {
-        collect_cols_and_udfs(w.first, cols_per_slot, udfs_used);
-        collect_cols_and_udfs(w.second, cols_per_slot, udfs_used);
-    }
+    });
 }
 
 ZoneMapStats prune_probe_zone_maps(
@@ -2150,39 +2146,137 @@ ZoneMapStats prune_probe_zone_maps(
     split_conjuncts(probe_filter, conjs);
     std::vector<Check> checks;
 
-    auto extract_val = [&](const ExprIRPtr& v, WarpType col_dt, int64_t& iv, double& dv, std::string& sv) -> bool {
-        if (v->kind == ExprIR::Kind::Lit && !v->is_null) {
-            iv = v->ival;
-            dv = is_float(v->dtype) ? v->dval : static_cast<double>(v->ival);
-            sv = v->sval;
+    auto extract_val = [&](const ExprIRPtr& v, const ExprIRPtr& col_e, std::string& op, int64_t& iv, double& dv, std::string& sv, bool& impossible) -> bool {
+        impossible = false;
+        WarpType col_dt = col_e->dtype;
+        auto coerce_float_to_int = [&](double d) -> bool {
+            if (!std::isfinite(d) || std::fabs(d) >= 9.0e18) return false;
+            if (op == "=") {
+                if (std::trunc(d) != d) { impossible = true; return true; }
+                iv = static_cast<int64_t>(d);
+            } else if (op == "<" || op == ">=") {
+                iv = static_cast<int64_t>(std::ceil(d));
+            } else if (op == "<=" || op == ">") {
+                iv = static_cast<int64_t>(std::floor(d));
+            }
+            dv = d;
             return true;
+        };
+        if (v->kind == ExprIR::Kind::Lit && !v->is_null) {
+            if (col_dt == WarpType::GERMAN_STRING) {
+                if (v->dtype != WarpType::GERMAN_STRING) return false;
+                sv = v->sval;
+                return true;
+            }
+            if (col_dt == WarpType::DICT_STRING) {
+                if (op != "=") return false;
+                if (v->dtype == WarpType::DICT_STRING) {
+                    iv = v->ival;
+                    return true;
+                }
+                if (v->dtype == WarpType::GERMAN_STRING) {
+                    for (size_t di = 0; di < col_e->dict_values.size(); ++di) {
+                        if (col_e->dict_values[di] == v->sval) {
+                            iv = static_cast<int64_t>(di);
+                            return true;
+                        }
+                    }
+                    impossible = true;
+                    return true;
+                }
+                return false;
+            }
+            if (col_dt == WarpType::DATE32 || col_dt == WarpType::TIME || is_timestamp(col_dt)) {
+                bool same_dom = (col_dt == v->dtype) || (is_timestamp(col_dt) && is_timestamp(v->dtype));
+                if (!same_dom) return false;
+                iv = v->ival;
+                dv = static_cast<double>(v->ival);
+                return true;
+            }
+            if (col_dt == WarpType::DECIMAL64) {
+                if (is_decimal(v->dtype) && v->decimal_scale == col_e->decimal_scale &&
+                    v->i128val >= INT64_MIN && v->i128val <= INT64_MAX) {
+                    iv = static_cast<int64_t>(v->i128val);
+                    dv = static_cast<double>(iv);
+                    return true;
+                }
+                return false;
+            }
+            if (col_dt == WarpType::BOOL) {
+                if (v->dtype != WarpType::BOOL) return false;
+                iv = v->bval ? 1 : 0;
+                return true;
+            }
+            if (is_float(col_dt)) {
+                if (is_float(v->dtype)) {
+                    if (!std::isfinite(v->dval)) return false;
+                    dv = v->dval;
+                    return true;
+                }
+                if (v->dtype == WarpType::INT32 || v->dtype == WarpType::INT64) {
+                    dv = static_cast<double>(v->ival);
+                    return true;
+                }
+                if (is_decimal(v->dtype)) {
+                    dv = static_cast<double>(v->i128val) / static_cast<double>(pow10_i128(v->decimal_scale));
+                    return std::isfinite(dv);
+                }
+                return false;
+            }
+            if (col_dt == WarpType::INT32 || col_dt == WarpType::INT64) {
+                if (v->dtype == WarpType::INT32 || v->dtype == WarpType::INT64) {
+                    iv = v->ival;
+                    dv = static_cast<double>(v->ival);
+                    return true;
+                }
+                if (is_float(v->dtype)) return coerce_float_to_int(v->dval);
+                return false;
+            }
+            return false;
         }
         if (v->kind == ExprIR::Kind::Param) {
             auto it = param_bindings.find(v->param_index);
             if (it == param_bindings.end() || it->second.is_null) return false;
             const auto& pv = it->second;
-            if (col_dt == WarpType::DATE32 && !pv.sval.empty()) {
-                iv = parse_date_literal(pv.sval);
-                dv = static_cast<double>(iv);
-                return true;
+            if (col_dt == WarpType::DATE32) {
+                if (pv.dtype == WarpType::DATE32) { iv = pv.ival; dv = static_cast<double>(iv); return true; }
+                if (!pv.sval.empty()) { iv = parse_date_literal(pv.sval); dv = static_cast<double>(iv); return true; }
+                return false;
             }
-            if (is_timestamp(col_dt) && !pv.sval.empty()) {
-                iv = parse_timestamp_literal(pv.sval);
-                dv = static_cast<double>(iv);
-                return true;
+            if (is_timestamp(col_dt)) {
+                if (is_timestamp(pv.dtype)) { iv = pv.ival; dv = static_cast<double>(iv); return true; }
+                if (!pv.sval.empty()) { iv = parse_timestamp_literal(pv.sval); dv = static_cast<double>(iv); return true; }
+                return false;
             }
-            if (col_dt == WarpType::TIME && !pv.sval.empty()) {
-                iv = parse_time_literal(pv.sval);
-                dv = static_cast<double>(iv);
-                return true;
+            if (col_dt == WarpType::TIME) {
+                if (pv.dtype == WarpType::TIME) { iv = pv.ival; dv = static_cast<double>(iv); return true; }
+                if (!pv.sval.empty()) { iv = parse_time_literal(pv.sval); dv = static_cast<double>(iv); return true; }
+                return false;
             }
             if (col_dt == WarpType::GERMAN_STRING) {
+                if (pv.dtype != WarpType::GERMAN_STRING && pv.sval.empty()) return false;
                 sv = pv.sval;
                 return true;
             }
-            iv = pv.ival;
-            dv = is_float(pv.dtype) ? pv.dval : static_cast<double>(pv.ival);
-            return true;
+            if (col_dt == WarpType::DICT_STRING) {
+                if (op != "=" || pv.sval.empty()) return false;
+                for (size_t di = 0; di < col_e->dict_values.size(); ++di) {
+                    if (col_e->dict_values[di] == pv.sval) { iv = static_cast<int64_t>(di); return true; }
+                }
+                impossible = true;
+                return true;
+            }
+            if (is_float(col_dt)) {
+                if (is_float(pv.dtype)) { if (!std::isfinite(pv.dval)) return false; dv = pv.dval; return true; }
+                if (pv.dtype == WarpType::INT32 || pv.dtype == WarpType::INT64) { dv = static_cast<double>(pv.ival); return true; }
+                return false;
+            }
+            if (col_dt == WarpType::INT32 || col_dt == WarpType::INT64) {
+                if (pv.dtype == WarpType::INT32 || pv.dtype == WarpType::INT64) { iv = pv.ival; dv = static_cast<double>(pv.ival); return true; }
+                if (is_float(pv.dtype)) return coerce_float_to_int(pv.dval);
+                return false;
+            }
+            return false;
         }
         return false;
     };
@@ -2213,18 +2307,19 @@ ZoneMapStats prune_probe_zone_maps(
                 else if (op == ">=") op = "<=";
             }
             if (col_e && val_e) {
-                int64_t iv = 0; double dv = 0.0; std::string sv;
-                if (extract_val(val_e, col_e->dtype, iv, dv, sv)) {
+                int64_t iv = 0; double dv = 0.0; std::string sv; bool impossible = false;
+                if (extract_val(val_e, col_e, op, iv, dv, sv, impossible)) {
+                    if (impossible) {
+                        out.active_row_groups = 0;
+                        out.pruned_row_groups = n_rg;
+                        return out;
+                    }
                     if (col_e->dtype == WarpType::GERMAN_STRING) {
                         uint32_t p = gs_pack_prefix(sv.data(), sv.size());
                         if (op == "=") checks.push_back({col_e->col_index, WarpType::GERMAN_STRING, "PREFIX_RANGE", 0, 0.0, p, p});
                         else if (op == ">" || op == ">=") checks.push_back({col_e->col_index, WarpType::GERMAN_STRING, "PREFIX_RANGE", 0, 0.0, p, 0xFFFFFFFFU});
                         else if (op == "<" || op == "<=") checks.push_back({col_e->col_index, WarpType::GERMAN_STRING, "PREFIX_RANGE", 0, 0.0, 0U, p});
-                    } else if (col_e->dtype == WarpType::DECIMAL64) {
-                        if (is_decimal(val_e->dtype) && val_e->decimal_scale == col_e->decimal_scale) {
-                            checks.push_back({col_e->col_index, col_e->dtype, op, iv, dv});
-                        }
-                    } else if (col_e->dtype != WarpType::DECIMAL128 && (col_e->dtype != WarpType::DICT_STRING || op == "=")) {
+                    } else if (col_e->dtype != WarpType::DECIMAL128 && !is_nested(col_e->dtype)) {
                         checks.push_back({col_e->col_index, col_e->dtype, op, iv, dv});
                     }
                 }
@@ -2287,32 +2382,31 @@ std::string ast_fingerprint(const ExprAstPtr& e) {
     if (!e) return "";
     std::ostringstream oss;
     oss << static_cast<int>(e->kind) << ":" << e->negated << ":" << e->case_insensitive << ":"
-        << e->ival << ":" << e->dval << ":" << to_lower(e->table_name) << "." << to_lower(e->sval) << "(";
+        << e->distinct << ":" << e->bval << ":" << e->ival << ":" << e->dval << ":"
+        << to_lower(e->table_name) << "."
+        << (e->kind == ExprAst::Kind::LitString ? e->sval : to_lower(e->sval)) << "(";
     oss << ast_fingerprint(e->left) << "," << ast_fingerprint(e->right) << "," << ast_fingerprint(e->third);
     for (const auto& a : e->args) oss << "," << ast_fingerprint(a);
+    for (const auto& wt : e->whens) oss << ",W(" << ast_fingerprint(wt.first) << "," << ast_fingerprint(wt.second) << ")";
+    if (e->filter_expr) oss << ",F(" << ast_fingerprint(e->filter_expr) << ")";
+    for (const auto& fn : e->field_names) oss << ",N:" << fn;
+    if (e->subquery) oss << ",SQ@" << static_cast<const void*>(e->subquery.get());
     oss << ")";
     return oss.str();
 }
 
-void split_ast_and(const ExprAstPtr& e, std::vector<ExprAstPtr>& out) {
+void split_ast_bin(const ExprAstPtr& e, const char* op, std::vector<ExprAstPtr>& out) {
     if (!e) return;
-    if (e->kind == ExprAst::Kind::Binary && e->sval == "AND") {
-        split_ast_and(e->left, out);
-        split_ast_and(e->right, out);
+    if (e->kind == ExprAst::Kind::Binary && e->sval == op) {
+        split_ast_bin(e->left, op, out);
+        split_ast_bin(e->right, op, out);
         return;
     }
     out.push_back(e);
 }
 
-void split_ast_or(const ExprAstPtr& e, std::vector<ExprAstPtr>& out) {
-    if (!e) return;
-    if (e->kind == ExprAst::Kind::Binary && e->sval == "OR") {
-        split_ast_or(e->left, out);
-        split_ast_or(e->right, out);
-        return;
-    }
-    out.push_back(e);
-}
+void split_ast_and(const ExprAstPtr& e, std::vector<ExprAstPtr>& out) { split_ast_bin(e, "AND", out); }
+void split_ast_or(const ExprAstPtr& e, std::vector<ExprAstPtr>& out) { split_ast_bin(e, "OR", out); }
 
 ExprAstPtr combine_ast_and(const std::vector<ExprAstPtr>& items) {
     if (items.empty()) return nullptr;
@@ -2385,32 +2479,6 @@ ExprAstPtr factor_or_common_conjuncts(const ExprAstPtr& where_ast) {
         result.push_back(c);
     }
     return combine_ast_and(result);
-}
-
-void split_ir_or(const ExprIRPtr& e, std::vector<ExprIRPtr>& out) {
-    if (!e) return;
-    if (e->kind == ExprIR::Kind::Binary && e->op == "OR") {
-        split_ir_or(e->left, out);
-        split_ir_or(e->right, out);
-        return;
-    }
-    out.push_back(e);
-}
-
-ExprIRPtr combine_ir_or(const std::vector<ExprIRPtr>& items) {
-    if (items.empty()) return nullptr;
-    ExprIRPtr cur = items[0];
-    for (size_t i = 1; i < items.size(); ++i) {
-        auto n = std::make_shared<ExprIR>();
-        n->kind = ExprIR::Kind::Binary;
-        n->op = "OR";
-        n->dtype = WarpType::BOOL;
-        n->nullable = cur->nullable || items[i]->nullable;
-        n->left = cur;
-        n->right = items[i];
-        cur = n;
-    }
-    return cur;
 }
 
 // General OR-disjunction single-table projection pushdown:
@@ -2789,13 +2857,15 @@ ExprIRPtr coalesce_or_intervals(const ExprIRPtr& e) {
             if (is_int) {
                 if (ce->dtype == WarpType::DICT_STRING && op != "=") return false;
                 int64_t v = le->ival;
+                const int64_t type_min = (ce->dtype == WarpType::INT32 || ce->dtype == WarpType::DATE32) ? INT32_MIN : INT64_MIN;
+                const int64_t type_max = (ce->dtype == WarpType::INT32 || ce->dtype == WarpType::DATE32) ? INT32_MAX : INT64_MAX;
                 if (op == "=") {
                     if (!iv.has_lo || v > iv.lo_i || (v == iv.lo_i && !iv.lo_inc)) { iv.has_lo = true; iv.lo_i = v; iv.lo_inc = true; }
                     if (!iv.has_hi || v < iv.hi_i || (v == iv.hi_i && !iv.hi_inc)) { iv.has_hi = true; iv.hi_i = v; iv.hi_inc = true; }
                 } else if (op == ">=") {
                     if (!iv.has_lo || v > iv.lo_i) { iv.has_lo = true; iv.lo_i = v; iv.lo_inc = true; }
                 } else if (op == ">") {
-                    if (v == INT64_MAX) { iv.has_lo = true; iv.lo_i = INT64_MAX; iv.lo_inc = false; }
+                    if (v >= type_max) { iv.has_lo = true; iv.lo_i = v; iv.lo_inc = false; }
                     else {
                         int64_t v1 = v + 1;
                         if (!iv.has_lo || v1 > iv.lo_i) { iv.has_lo = true; iv.lo_i = v1; iv.lo_inc = true; }
@@ -2803,7 +2873,7 @@ ExprIRPtr coalesce_or_intervals(const ExprIRPtr& e) {
                 } else if (op == "<=") {
                     if (!iv.has_hi || v < iv.hi_i) { iv.has_hi = true; iv.hi_i = v; iv.hi_inc = true; }
                 } else if (op == "<") {
-                    if (v == INT64_MIN) { iv.has_hi = true; iv.hi_i = INT64_MIN; iv.hi_inc = false; }
+                    if (v <= type_min) { iv.has_hi = true; iv.hi_i = v; iv.hi_inc = false; }
                     else {
                         int64_t v1 = v - 1;
                         if (!iv.has_hi || v1 < iv.hi_i) { iv.has_hi = true; iv.hi_i = v1; iv.hi_inc = true; }
@@ -2832,6 +2902,7 @@ ExprIRPtr coalesce_or_intervals(const ExprIRPtr& e) {
     std::map<SlotColKey, std::vector<SingleColInterval>> grouped;
     std::vector<ExprIRPtr> other_branches;
     std::vector<SlotColKey> group_order;
+    bool any_simplified = false;
     for (const auto& br : raw_branches) {
         SingleColInterval iv;
         if (parse_branch(br, iv)) {
@@ -2839,11 +2910,12 @@ ExprIRPtr coalesce_or_intervals(const ExprIRPtr& e) {
             if (!grouped.contains(k)) group_order.push_back(k);
             grouped[k].push_back(std::move(iv));
         } else {
-            other_branches.push_back(coalesce_or_intervals(br));
+            auto nb = coalesce_or_intervals(br);
+            if (nb != br) any_simplified = true;
+            other_branches.push_back(std::move(nb));
         }
     }
 
-    bool any_simplified = false;
     std::vector<ExprIRPtr> out_branches;
 
     auto make_lit_for = [](const ExprIRPtr& col, bool is_int, int64_t iv, double dv) -> ExprIRPtr {
@@ -3094,10 +3166,12 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         std::string alias;
         ExprAstPtr on_ast;
         bool swapped = false;
+        size_t orig_idx = 0;
     };
 
     std::shared_ptr<TableMeta> probe_tbl = resolve_tbl(stmt.from.table_name);
     std::string probe_alias = stmt.from.alias.empty() ? probe_tbl->name : stmt.from.alias;
+    size_t probe_orig_idx = 0;
     std::vector<RawJoin> raw_joins;
     std::set<std::string> using_cols_lower;
     std::vector<std::pair<std::string, std::shared_ptr<TableMeta>>> seen_tables = {{probe_alias, probe_tbl}};
@@ -3132,18 +3206,15 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
             }
             on_e = combine_ast_and(eqs);
         }
-        raw_joins.push_back({j.join_type, rt, ra, on_e, false});
+        raw_joins.push_back({j.join_type, rt, ra, on_e, false, raw_joins.size() + 1});
         seen_tables.emplace_back(ra, rt);
     }
 
-    // Normalize single RIGHT JOIN -> LEFT JOIN by swapping
-    if (raw_joins.size() == 1 && raw_joins[0].join_type == "RIGHT") {
-        auto orig_l = probe_tbl;
-        auto orig_la = probe_alias;
-        probe_tbl = raw_joins[0].table;
-        probe_alias = raw_joins[0].alias;
-        raw_joins[0].table = orig_l;
-        raw_joins[0].alias = orig_la;
+    // Normalize leading RIGHT JOIN -> LEFT JOIN by swapping (valid for 1 or more joins since SQL joins associate left-to-right)
+    if (!raw_joins.empty() && raw_joins[0].join_type == "RIGHT") {
+        std::swap(probe_tbl, raw_joins[0].table);
+        std::swap(probe_alias, raw_joins[0].alias);
+        std::swap(probe_orig_idx, raw_joins[0].orig_idx);
         raw_joins[0].join_type = "LEFT";
         raw_joins[0].swapped = true;
     }
@@ -3165,11 +3236,12 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
             int64_t raw_rows = 0;
             double est_rows = 0.0;
             bool has_filter = false;
+            size_t orig_idx = 0;
         };
         std::vector<NodeInfo> nodes(M);
-        nodes[0] = {probe_tbl, probe_alias, probe_tbl->num_rows, static_cast<double>(probe_tbl->num_rows), false};
+        nodes[0] = {probe_tbl, probe_alias, probe_tbl->num_rows, static_cast<double>(probe_tbl->num_rows), false, probe_orig_idx};
         for (size_t k = 0; k < clique_joins; ++k) {
-            nodes[1 + k] = {raw_joins[k].table, raw_joins[k].alias, raw_joins[k].table->num_rows, static_cast<double>(raw_joins[k].table->num_rows), false};
+            nodes[1 + k] = {raw_joins[k].table, raw_joins[k].alias, raw_joins[k].table->num_rows, static_cast<double>(raw_joins[k].table->num_rows), false, raw_joins[k].orig_idx};
         }
 
         // Probe-bind all ON clauses inside the clique + WHERE to discover single-table filters & equi-join edges
@@ -3281,14 +3353,26 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         for (size_t m = 0; m < M; ++m) if (order[m] != m) changed = true;
         probe_tbl = nodes[order[0]].table;
         probe_alias = nodes[order[0]].alias;
+        probe_orig_idx = nodes[order[0]].orig_idx;
         for (size_t k = 0; k < clique_joins; ++k) {
             raw_joins[k].table = nodes[order[1 + k]].table;
             raw_joins[k].alias = nodes[order[1 + k]].alias;
+            raw_joins[k].orig_idx = nodes[order[1 + k]].orig_idx;
             raw_joins[k].join_type = "INNER";
             raw_joins[k].on_ast = nullptr; // extracted from unified predicate pool below
             raw_joins[k].swapped = changed;
         }
     }
+
+    // Preserve original SQL FROM-clause slot order for SELECT * expansion after swapping / join reordering
+    std::vector<size_t> orig_slot_order(1 + raw_joins.size());
+    std::vector<size_t> slot_orig_idx(1 + raw_joins.size());
+    slot_orig_idx[0] = probe_orig_idx;
+    for (size_t j = 0; j < raw_joins.size(); ++j) slot_orig_idx[1 + j] = raw_joins[j].orig_idx;
+    for (size_t s = 0; s < orig_slot_order.size(); ++s) orig_slot_order[s] = s;
+    std::sort(orig_slot_order.begin(), orig_slot_order.end(), [&](size_t a, size_t b) {
+        return slot_orig_idx[a] < slot_orig_idx[b];
+    });
 
     // Merge factored_where with any clique ON predicates into one unified WHERE AST
     if (!extra_where_ast.empty()) {
@@ -3305,13 +3389,18 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     binder.unnest_expr_out = &plan.unnest_expr;
     binder.unnest_elem_type_out = &plan.unnest_elem_type;
     binder.has_unnest_out = &plan.has_unnest;
-    bool probe_nullable_outer = false;
-    for (const auto& rj : raw_joins) {
-        if (rj.join_type == "FULL" || rj.join_type == "RIGHT") probe_nullable_outer = true;
+    int32_t last_left_nullifying_join = -1;
+    for (size_t j = 0; j < raw_joins.size(); ++j) {
+        if (raw_joins[j].join_type == "FULL" || raw_joins[j].join_type == "RIGHT") {
+            last_left_nullifying_join = static_cast<int32_t>(j);
+        }
     }
+    bool probe_nullable_outer = (last_left_nullifying_join >= 0);
     binder.slots.push_back({probe_alias, probe_tbl, 0, probe_nullable_outer, false});
     for (size_t j = 0; j < raw_joins.size(); ++j) {
-        bool null_r = (raw_joins[j].join_type == "LEFT" || raw_joins[j].join_type == "FULL" || raw_joins[j].join_type == "LEFT_ASOF");
+        bool null_r = (raw_joins[j].join_type == "LEFT" || raw_joins[j].join_type == "FULL" ||
+                       raw_joins[j].join_type == "LEFT_ASOF" ||
+                       static_cast<int32_t>(j) < last_left_nullifying_join);
         bool is_sa = (raw_joins[j].join_type == "SEMI" || raw_joins[j].join_type == "ANTI");
         binder.slots.push_back({raw_joins[j].alias, raw_joins[j].table, static_cast<int32_t>(j + 1), null_r, is_sa});
     }
@@ -3362,9 +3451,9 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
                 int32_t s = *refs.begin();
                 int32_t ji = s - 1;
                 if (ji >= 0 && static_cast<size_t>(ji) < raw_joins.size() &&
+                    ji > last_left_nullifying_join &&
                     (raw_joins[static_cast<size_t>(ji)].join_type == "INNER" ||
-                     raw_joins[static_cast<size_t>(ji)].join_type == "SEMI" ||
-                     raw_joins[static_cast<size_t>(ji)].join_type == "ASOF")) {
+                     raw_joins[static_cast<size_t>(ji)].join_type == "SEMI")) {
                     build_conjs[static_cast<size_t>(ji)].push_back(c);
                 } else {
                     post_conjs.push_back(c);
@@ -3380,9 +3469,9 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
                         } else {
                             int32_t ji = s - 1;
                             if (ji >= 0 && static_cast<size_t>(ji) < raw_joins.size() &&
+                                ji > last_left_nullifying_join &&
                                 (raw_joins[static_cast<size_t>(ji)].join_type == "INNER" ||
-                                 raw_joins[static_cast<size_t>(ji)].join_type == "SEMI" ||
-                                 raw_joins[static_cast<size_t>(ji)].join_type == "ASOF")) {
+                                 raw_joins[static_cast<size_t>(ji)].join_type == "SEMI")) {
                                 split_conjuncts(proj_e, build_conjs[static_cast<size_t>(ji)]);
                             }
                         }
@@ -3488,7 +3577,8 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
             }
             std::set<int32_t> refs;
             collect_slots(c, refs);
-            if (refs.size() == 1 && *refs.begin() == b_slot) {
+            if (refs.size() == 1 && *refs.begin() == b_slot &&
+                rj.join_type != "FULL" && rj.join_type != "RIGHT") {
                 build_conjs[j].push_back(c);
             } else {
                 step_post.push_back(c);
@@ -3546,8 +3636,9 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
             }
         }
 
-        // Perfect Hash Join eligibility (bounded single integer build key <= 2M span, non-ASOF)
-        if (js.join_type != "CROSS" && js.join_type != "ASOF" && js.join_type != "LEFT_ASOF" && js.join_type != "FULL" &&
+        // Perfect Hash Join eligibility (bounded single integer build key <= 2M span, non-ASOF/FULL/RIGHT)
+        if (js.join_type != "CROSS" && js.join_type != "ASOF" && js.join_type != "LEFT_ASOF" &&
+            js.join_type != "FULL" && js.join_type != "RIGHT" &&
             js.build_keys.size() == 1 &&
             is_integer(js.key_types[0]) &&
             js.build_keys[0]->kind == ExprIR::Kind::ColRef &&
@@ -3590,8 +3681,6 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         std::stable_sort(plan.join_build_order.begin(), plan.join_build_order.end(), [&](int32_t a, int32_t b) {
             return est_b[static_cast<size_t>(a)] < est_b[static_cast<size_t>(b)];
         });
-        std::vector<size_t> build_pos(nj, 0);
-        for (size_t p = 0; p < nj; ++p) build_pos[static_cast<size_t>(plan.join_build_order[p])] = p;
 
         // Union-find over (slot, col_index) equality equivalence classes across INNER / SEMI joins
         using SlotCol = std::pair<int32_t, int32_t>;
@@ -3608,13 +3697,24 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
             SlotCol rb = uf_find(uf_find, b);
             if (ra != rb) uf_parent[ra] = rb;
         };
+        auto eq_cols_compatible = [](const ExprIRPtr& a, const ExprIRPtr& b) -> bool {
+            if (!a || !b) return false;
+            if (a->dtype == b->dtype) {
+                if (a->dtype == WarpType::DICT_STRING) return a->dict_values == b->dict_values;
+                if (is_decimal(a->dtype)) return a->decimal_scale == b->decimal_scale;
+                return !is_nested(a->dtype);
+            }
+            return (a->dtype == WarpType::INT32 || a->dtype == WarpType::INT64) &&
+                   (b->dtype == WarpType::INT32 || b->dtype == WarpType::INT64);
+        };
         auto record_eq_expr = [&](const ExprIRPtr& e) {
             if (!e) return;
             std::vector<ExprIRPtr> cs;
             split_conjuncts(e, cs);
             for (const auto& c : cs) {
                 if (c->kind == ExprIR::Kind::Binary && c->op == "=" &&
-                    c->left && c->right && c->left->kind == ExprIR::Kind::ColRef && c->right->kind == ExprIR::Kind::ColRef) {
+                    c->left && c->right && c->left->kind == ExprIR::Kind::ColRef && c->right->kind == ExprIR::Kind::ColRef &&
+                    eq_cols_compatible(c->left, c->right)) {
                     uf_union({c->left->table_slot, c->left->col_index}, {c->right->table_slot, c->right->col_index});
                 }
             }
@@ -3623,7 +3723,8 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
             const auto& js = plan.joins[j];
             if (js.join_type != "INNER" && js.join_type != "SEMI") continue;
             for (size_t ki = 0; ki < js.probe_keys.size() && ki < js.build_keys.size(); ++ki) {
-                if (js.probe_keys[ki]->kind == ExprIR::Kind::ColRef && js.build_keys[ki]->kind == ExprIR::Kind::ColRef) {
+                if (js.probe_keys[ki]->kind == ExprIR::Kind::ColRef && js.build_keys[ki]->kind == ExprIR::Kind::ColRef &&
+                    eq_cols_compatible(js.probe_keys[ki], js.build_keys[ki])) {
                     uf_union({js.probe_keys[ki]->table_slot, js.probe_keys[ki]->col_index},
                              {js.build_keys[ki]->table_slot, js.build_keys[ki]->col_index});
                 }
@@ -3668,19 +3769,29 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
                         for (const auto& kv : uf_parent) {
                             if (kv.first.first == b_slot && uf_find(uf_find, kv.first) == s_root) {
                                 int32_t b_ci = kv.first.second;
-                                if (b_ci >= 0 && static_cast<size_t>(b_ci) < js_b.build_table->columns.size() &&
-                                    added_targets.insert(j_small).second) {
+                                if (b_ci >= 0 && static_cast<size_t>(b_ci) < js_b.build_table->columns.size()) {
                                     const auto& bcm = js_b.build_table->columns[static_cast<size_t>(b_ci)];
-                                    auto cr = std::make_shared<ExprIR>();
-                                    cr->kind = ExprIR::Kind::ColRef;
-                                    cr->table_slot = b_slot;
-                                    cr->col_index = b_ci;
-                                    cr->col_name = bcm.name;
-                                    cr->dtype = bcm.dtype;
-                                    cr->nullable = bcm.has_nulls;
-                                    cr->col_has_nulls = bcm.has_nulls;
-                                    cr->dict_values = bcm.dict_values;
-                                    js_b.build_semi_checks.push_back({j_small, {cr}});
+                                    WarpType kt = js_s.key_types[0];
+                                    bool key_ok = (bcm.dtype == kt) ||
+                                                  ((bcm.dtype == WarpType::INT32 || bcm.dtype == WarpType::INT64) &&
+                                                   (kt == WarpType::INT32 || kt == WarpType::INT64));
+                                    if (bcm.dtype == WarpType::DICT_STRING && bcm.dict_values != js_s.build_keys[0]->dict_values) key_ok = false;
+                                    if (is_decimal(bcm.dtype) && bcm.decimal_scale != js_s.build_keys[0]->decimal_scale) key_ok = false;
+                                    if (!key_ok) continue;
+                                    if (added_targets.insert(j_small).second) {
+                                        auto cr = std::make_shared<ExprIR>();
+                                        cr->kind = ExprIR::Kind::ColRef;
+                                        cr->table_slot = b_slot;
+                                        cr->col_index = b_ci;
+                                        cr->col_name = bcm.name;
+                                        cr->dtype = bcm.dtype;
+                                        cr->decimal_precision = bcm.decimal_precision;
+                                        cr->decimal_scale = bcm.decimal_scale;
+                                        cr->nullable = bcm.has_nulls;
+                                        cr->col_has_nulls = bcm.has_nulls;
+                                        cr->dict_values = bcm.dict_values;
+                                        js_b.build_semi_checks.push_back({j_small, {cr}});
+                                    }
                                 }
                                 break;
                             }
@@ -3703,7 +3814,8 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
             std::unordered_map<std::string, ExprAstPtr> repl_lower;
             for (const auto& rp : it.expr->star_replace) repl_lower[to_lower(rp.second)] = rp.first;
             std::set<std::string> emitted_using;
-            for (const auto& s : binder.slots) {
+            for (size_t sidx : orig_slot_order) {
+                const auto& s = binder.slots[sidx];
                 if (!it.expr->table_name.empty() && to_lower(it.expr->table_name) != to_lower(s.alias) && to_lower(it.expr->table_name) != to_lower(s.table->name)) {
                     continue;
                 }
@@ -3842,7 +3954,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
             if (it != out_alias_idx.end()) col_idx = it->second;
         }
         if (col_idx < 0) {
-            auto oir = binder.bind(oa.expr, has_agg, has_win);
+            auto oir = fold_ir_constants(binder.bind(oa.expr, has_agg, has_win));
             std::string ok = expr_key_str(oir);
             for (size_t oi = 0; oi < plan.outputs.size(); ++oi) {
                 if (expr_key_str(plan.outputs[oi].expr) == ok) {
@@ -3855,6 +3967,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
                 OutputCol oc;
                 oc.name = "__ord_" + std::to_string(col_idx);
                 oc.expr = oir;
+                oc.nested_type = oir->nested_type;
                 oc.dict_values = oir->dict_values;
                 oc.decimal_precision = oir->decimal_precision;
                 oc.decimal_scale = oir->decimal_scale;
@@ -3876,7 +3989,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     // into compact 4-byte fd_tracked_slots row indices in AggState (e.g. TPC-H Q03, Q10, Q18).
     {
         bool any_full = false;
-        for (const auto& js : plan.joins) if (js.join_type == "FULL") any_full = true;
+        for (const auto& js : plan.joins) if (js.join_type == "FULL" || js.join_type == "RIGHT") any_full = true;
         if (plan.is_aggregate && plan.group_keys.size() > 1 && !plan.has_windows && !probe_nullable_outer && !any_full) {
             auto is_col_unique = [&](int32_t slot, int32_t ci) -> bool {
                 if (slot < 0 || static_cast<size_t>(slot) >= binder.slots.size()) return false;
@@ -4126,7 +4239,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         bool small_dense = plan.dense_agg_range.has_value() &&
             (plan.dense_agg_range->second - plan.dense_agg_range->first + 1) <= 4096;
         bool has_full_join = false;
-        for (const auto& js : plan.joins) if (js.join_type == "FULL") has_full_join = true;
+        for (const auto& js : plan.joins) if (js.join_type == "FULL" || js.join_type == "RIGHT") has_full_join = true;
         bool inv_semi_cand = (plan.joins.size() == 1 && plan.joins[0].join_type == "SEMI" &&
                               !plan.joins[0].post_filter && !plan.joins[0].perfect_join_range.has_value() &&
                               plan.probe_filter != nullptr && plan.probe_table && plan.probe_table->num_rows >= 65536 &&
@@ -4246,10 +4359,17 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
                 // and share the exact same equi-key -> evaluate as CandMap count-pass instead of full hash build!
                 std::set<int32_t> payload_slots;
                 collect_slots(plan.post_join_filter, payload_slots);
+                collect_slots(plan.having, payload_slots);
+                if (plan.has_unnest) collect_slots(plan.unnest_expr, payload_slots);
                 collect_slots(shared_key, payload_slots);
                 for (const auto& ws : wspecs) collect_slots(ws.probe_val, payload_slots);
                 for (const auto& gk : plan.group_keys) collect_slots(std::get<1>(gk), payload_slots);
-                for (const auto& ag : plan.aggregates) collect_slots(ag.arg, payload_slots);
+                for (const auto& ag : plan.aggregates) {
+                    collect_slots(ag.arg, payload_slots);
+                    collect_slots(ag.arg2, payload_slots);
+                    collect_slots(ag.filter, payload_slots);
+                    for (const auto& ua : ag.udaf_args) collect_slots(ua, payload_slots);
+                }
                 for (const auto& oc : plan.outputs) collect_slots(oc.expr, payload_slots);
                 for (int32_t fds : plan.fd_tracked_slots) payload_slots.insert(fds);
                 for (size_t j = 0; j < static_cast<size_t>(first_w); ++j) {

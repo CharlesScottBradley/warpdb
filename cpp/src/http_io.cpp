@@ -9,6 +9,7 @@
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
+#include <mutex>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -22,6 +23,7 @@
 #include <unistd.h>
 
 #include "warpdb/types.hpp"
+#include "warpdb/version.hpp"
 
 extern char** environ;
 
@@ -111,6 +113,30 @@ std::string to_hex_lower(const uint8_t* data, size_t len) {
     return out;
 }
 
+std::string uri_decode_percent_once(std::string_view s) {
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size()) {
+            int h1 = hex(s[i + 1]);
+            int h2 = hex(s[i + 2]);
+            if (h1 >= 0 && h2 >= 0) {
+                out.push_back(static_cast<char>((h1 << 4) | h2));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
 std::string uri_encode_aws(std::string_view s, bool encode_slash) {
     static constexpr char kHex[] = "0123456789ABCDEF";
     std::string out;
@@ -124,6 +150,34 @@ std::string uri_encode_aws(std::string_view s, bool encode_slash) {
             out.push_back(kHex[(c >> 4) & 0xFU]);
             out.push_back(kHex[c & 0xFU]);
         }
+    }
+    return out;
+}
+
+std::string canonicalize_sigv4_query(std::string_view raw_query) {
+    if (raw_query.empty()) return "";
+    std::vector<std::pair<std::string, std::string>> pairs;
+    size_t pos = 0;
+    while (pos <= raw_query.size()) {
+        size_t amp = raw_query.find('&', pos);
+        std::string_view part = (amp == std::string_view::npos) ? raw_query.substr(pos) : raw_query.substr(pos, amp - pos);
+        if (!part.empty()) {
+            size_t eq = part.find('=');
+            std::string_view k = (eq == std::string_view::npos) ? part : part.substr(0, eq);
+            std::string_view v = (eq == std::string_view::npos) ? std::string_view() : part.substr(eq + 1);
+            pairs.emplace_back(uri_encode_aws(uri_decode_percent_once(k), true),
+                               uri_encode_aws(uri_decode_percent_once(v), true));
+        }
+        if (amp == std::string_view::npos) break;
+        pos = amp + 1;
+    }
+    std::sort(pairs.begin(), pairs.end());
+    std::string out;
+    for (size_t i = 0; i < pairs.size(); ++i) {
+        if (i > 0) out.push_back('&');
+        out += pairs[i].first;
+        out.push_back('=');
+        out += pairs[i].second;
     }
     return out;
 }
@@ -292,6 +346,7 @@ struct CurlApi {
     bool attempted = false;
     bool ok = false;
 
+    using global_init_fn = int (*)(long);
     using easy_init_fn = void* (*)();
     using easy_cleanup_fn = void (*)(void*);
     using easy_setopt_fn = int (*)(void*, int, ...);
@@ -300,6 +355,7 @@ struct CurlApi {
     using slist_append_fn = void* (*)(void*, const char*);
     using slist_free_all_fn = void (*)(void*);
 
+    global_init_fn global_init = nullptr;
     easy_init_fn easy_init = nullptr;
     easy_cleanup_fn easy_cleanup = nullptr;
     easy_setopt_fn easy_setopt = nullptr;
@@ -321,6 +377,7 @@ struct CurlApi {
             if (handle) break;
         }
         if (!handle) return;
+        global_init = reinterpret_cast<global_init_fn>(::dlsym(handle, "curl_global_init"));
         easy_init = reinterpret_cast<easy_init_fn>(::dlsym(handle, "curl_easy_init"));
         easy_cleanup = reinterpret_cast<easy_cleanup_fn>(::dlsym(handle, "curl_easy_cleanup"));
         easy_setopt = reinterpret_cast<easy_setopt_fn>(::dlsym(handle, "curl_easy_setopt"));
@@ -328,15 +385,18 @@ struct CurlApi {
         easy_getinfo = reinterpret_cast<easy_getinfo_fn>(::dlsym(handle, "curl_easy_getinfo"));
         slist_append = reinterpret_cast<slist_append_fn>(::dlsym(handle, "curl_slist_append"));
         slist_free_all = reinterpret_cast<slist_free_all_fn>(::dlsym(handle, "curl_slist_free_all"));
+        if (global_init) {
+            constexpr long kCurlGlobalDefault = 3L; // CURL_GLOBAL_ALL
+            global_init(kCurlGlobalDefault);
+        }
         ok = (easy_init && easy_cleanup && easy_setopt && easy_perform && easy_getinfo && slist_append && slist_free_all);
     }
 };
 
 CurlApi& get_curl_api() {
-    static std::mutex mu;
+    static std::once_flag once;
     static CurlApi api;
-    std::lock_guard<std::mutex> lk(mu);
-    api.init_once();
+    std::call_once(once, []() { api.init_once(); });
     return api;
 }
 
@@ -418,8 +478,13 @@ void parse_headers_block(
 bool send_all(int fd, const void* buf, size_t len) {
     const auto* p = static_cast<const uint8_t*>(buf);
     size_t sent = 0;
+#ifdef MSG_NOSIGNAL
+    constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+    constexpr int kSendFlags = 0;
+#endif
     while (sent < len) {
-        ssize_t n = ::send(fd, p + sent, len - sent, 0);
+        ssize_t n = ::send(fd, p + sent, len - sent, kSendFlags);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -557,11 +622,13 @@ std::vector<std::pair<std::string, std::string>> aws_sigv4_sign_headers(
         signed_headers += signed_kv[i].first;
     }
 
-    std::string enc_uri = uri_encode_aws(canonical_uri.empty() ? "/" : canonical_uri, false);
+    std::string raw_uri = canonical_uri.empty() ? "/" : uri_decode_percent_once(canonical_uri);
+    std::string enc_uri = uri_encode_aws(raw_uri, false);
+    std::string norm_query = canonicalize_sigv4_query(canonical_query);
     std::string canon_req;
     canon_req += std::string(method) + "\n";
     canon_req += enc_uri + "\n";
-    canon_req += std::string(canonical_query) + "\n";
+    canon_req += norm_query + "\n";
     canon_req += canon_headers + "\n";
     canon_req += signed_headers + "\n";
     canon_req += kEmptyPayloadHash;
@@ -628,7 +695,7 @@ ResolvedRemoteTarget resolve_remote_target(
     if (low.rfind("http://", 0) == 0 || low.rfind("https://", 0) == 0) {
         tgt.url = raw_url;
         if (!parse_http_url_parts(tgt.url, tgt.scheme, tgt.host, tgt.port, tgt.host_header, tgt.path, tgt.query)) {
-            throw std::runtime_error("Invalid HTTP URL: " + raw_url);
+            throw std::runtime_error("Invalid HTTP URL: " + redact_url_for_error(raw_url));
         }
         if (const HttpSecret* sec = find_secret("http")) {
             if (!sec->secret.empty()) tgt.bearer_token = sec->secret;
@@ -662,7 +729,7 @@ ResolvedRemoteTarget resolve_remote_target(
             }
         }
         if (!parse_http_url_parts(tgt.url, tgt.scheme, tgt.host, tgt.port, tgt.host_header, tgt.path, tgt.query)) {
-            throw std::runtime_error("Invalid HF URL: " + raw_url);
+            throw std::runtime_error("Invalid HF URL: " + redact_url_for_error(raw_url));
         }
         const HttpSecret* sec = find_secret("hf");
         if (sec && !sec->secret.empty()) tgt.bearer_token = sec->secret;
@@ -678,7 +745,7 @@ ResolvedRemoteTarget resolve_remote_target(
         std::string rest = raw_url.substr(5);
         size_t sl = rest.find('/');
         if (sl == std::string::npos || sl == 0 || sl + 1 >= rest.size()) {
-            throw std::runtime_error("Invalid S3/R2 URL (expected s3://bucket/key): " + raw_url);
+            throw std::runtime_error("Invalid S3/R2 URL (expected s3://bucket/key): " + redact_url_for_error(raw_url));
         }
         std::string bucket = rest.substr(0, sl);
         std::string key = rest.substr(sl + 1);
@@ -716,7 +783,7 @@ ResolvedRemoteTarget resolve_remote_target(
             tgt.url = ep_scheme + "://" + ep_host + "/" + bucket + "/" + key;
         }
         if (!parse_http_url_parts(tgt.url, tgt.scheme, tgt.host, tgt.port, tgt.host_header, tgt.path, tgt.query)) {
-            throw std::runtime_error("Invalid resolved S3 URL: " + tgt.url);
+            throw std::runtime_error("Invalid resolved S3 URL: " + redact_url_for_error(tgt.url));
         }
         if (!key_id.empty() && !secret.empty()) {
             tgt.use_sigv4 = true;
@@ -729,7 +796,7 @@ ResolvedRemoteTarget resolve_remote_target(
         return tgt;
     }
 
-    throw std::runtime_error("Unsupported remote URL scheme: " + raw_url);
+    throw std::runtime_error("Unsupported remote URL scheme: " + redact_url_for_error(raw_url));
 }
 
 RemoteRangeReader::~RemoteRangeReader() {
@@ -773,6 +840,9 @@ bool RemoteRangeReader::ensure_http_socket(const std::string& host, uint16_t por
         ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         int one = 1;
         ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
         if (::connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
         ::close(fd);
         fd = -1;
@@ -803,7 +873,7 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_http_raw(
         if (!tgt.query.empty()) req_target += "?" + tgt.query;
         req << method << " " << req_target << " HTTP/1.1\r\n"
             << "Host: " << tgt.host_header << "\r\n"
-            << "User-Agent: WarpDB/1.4.1\r\n"
+            << "User-Agent: WarpDB/" << WARPDB_VERSION << "\r\n"
             << "Connection: keep-alive\r\n";
         if (!range_hdr.empty()) req << "Range: " << range_hdr << "\r\n";
         if (!tgt.bearer_token.empty()) req << "Authorization: Bearer " << tgt.bearer_token << "\r\n";
@@ -822,35 +892,45 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_http_raw(
             throw std::runtime_error("HTTP send failed: " + redact_url_for_error(tgt.url));
         }
 
-        // Read header block up to \r\n\r\n
+        // Read header block(s) up to \r\n\r\n (skipping interim 1xx responses such as 100 Continue)
         std::string raw;
-        size_t hdr_end = std::string::npos;
-        char buf[8192];
-        while (hdr_end == std::string::npos) {
-            ssize_t n = ::recv(sock_fd_, buf, sizeof(buf), 0);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
-            if (n == 0) break;
-            raw.append(buf, static_cast<size_t>(n));
-            hdr_end = raw.find("\r\n\r\n");
-            if (raw.size() > 262144) break;
-        }
-        if (hdr_end == std::string::npos) {
-            close_http_socket();
-            if (attempt == 0) continue;
-            throw std::runtime_error("HTTP truncated response headers: " + redact_url_for_error(tgt.url));
-        }
-
         HttpReply rep;
         bool chunked = false;
-        parse_headers_block(std::string_view(raw.data(), hdr_end),
-                            rep.status, rep.content_length, rep.total_size,
-                            rep.location, chunked, rep.connection_close);
+        char buf[8192];
+        for (;;) {
+            size_t hdr_end = raw.find("\r\n\r\n");
+            while (hdr_end == std::string::npos) {
+                ssize_t n = ::recv(sock_fd_, buf, sizeof(buf), 0);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (n == 0) break;
+                raw.append(buf, static_cast<size_t>(n));
+                hdr_end = raw.find("\r\n\r\n");
+                if (raw.size() > 262144) break;
+            }
+            if (hdr_end == std::string::npos) {
+                close_http_socket();
+                if (attempt == 0) {
+                    rep.status = -1;
+                    break;
+                }
+                throw std::runtime_error("HTTP truncated response headers: " + redact_url_for_error(tgt.url));
+            }
+            parse_headers_block(std::string_view(raw.data(), hdr_end),
+                                rep.status, rep.content_length, rep.total_size,
+                                rep.location, chunked, rep.connection_close);
+            raw.erase(0, hdr_end + 4);
+            if (rep.status >= 100 && rep.status < 200 && rep.status != 101) {
+                continue;
+            }
+            break;
+        }
+        if (rep.status < 0) continue;
 
         constexpr size_t kMaxHttpBody = 512ULL * 1024ULL * 1024ULL;
-        std::string carry = raw.substr(hdr_end + 4);
+        std::string carry = std::move(raw);
         if (method != "HEAD") {
             if (chunked) {
                 for (;;) {
@@ -863,8 +943,9 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_http_raw(
                     if (semi != std::string::npos) sz_line.resize(semi);
                     size_t csz = static_cast<size_t>(std::strtoull(sz_line.c_str(), nullptr, 16));
                     if (csz == 0) {
+                        // Consume optional trailing headers up to terminating CRLF
                         std::string trailer;
-                        recv_line_crlf(sock_fd_, carry, trailer);
+                        while (recv_line_crlf(sock_fd_, carry, trailer) && !trailer.empty()) {}
                         break;
                     }
                     if (csz > kMaxHttpBody || rep.body.size() > kMaxHttpBody - csz) {
@@ -1222,7 +1303,7 @@ void RemoteRangeReader::open(const std::string& url, const HttpSessionContext& c
         } else if (r2.status == 200 && r2.content_length >= 0) {
             file_size_ = static_cast<uint64_t>(r2.content_length);
         } else {
-            throw std::runtime_error("Remote file unavailable (HTTP " + std::to_string(r2.status) + "): " + url);
+            throw std::runtime_error("Remote file unavailable (HTTP " + std::to_string(r2.status) + "): " + redact_url_for_error(url));
         }
     }
     if (ctx_.enable_cache) global_http_cache().store_size(target_.url, file_size_);
@@ -1232,7 +1313,7 @@ void RemoteRangeReader::read_range(uint64_t offset, size_t length, std::vector<u
     out.clear();
     if (length == 0) return;
     if (offset >= file_size_) {
-        throw std::runtime_error("Remote read_range out of bounds: " + target_.url);
+        throw std::runtime_error("Remote read_range out of bounds: " + redact_url_for_error(target_.url));
     }
     size_t clamped = static_cast<size_t>(std::min<uint64_t>(length, file_size_ - offset));
 
@@ -1246,17 +1327,17 @@ void RemoteRangeReader::read_range(uint64_t offset, size_t length, std::vector<u
     HttpReply rep = execute_request("GET", rh);
     if (rep.status == 206) {
         if (rep.body.size() < clamped) {
-            throw std::runtime_error("Remote Range response shorter than requested: " + target_.url);
+            throw std::runtime_error("Remote Range response shorter than requested: " + redact_url_for_error(target_.url));
         }
         out.assign(rep.body.begin(), rep.body.begin() + static_cast<ptrdiff_t>(clamped));
     } else if (rep.status == 200) {
         if (rep.body.size() < offset + clamped) {
-            throw std::runtime_error("Remote 200 response shorter than requested range: " + target_.url);
+            throw std::runtime_error("Remote 200 response shorter than requested range: " + redact_url_for_error(target_.url));
         }
         out.assign(rep.body.begin() + static_cast<ptrdiff_t>(offset),
                    rep.body.begin() + static_cast<ptrdiff_t>(offset + clamped));
     } else {
-        throw std::runtime_error("Remote Range GET failed (HTTP " + std::to_string(rep.status) + "): " + target_.url);
+        throw std::runtime_error("Remote Range GET failed (HTTP " + std::to_string(rep.status) + "): " + redact_url_for_error(target_.url));
     }
 
     if (ctx_.enable_cache) global_http_cache().store_range(target_.url, offset, out);

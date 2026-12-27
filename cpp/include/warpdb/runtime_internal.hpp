@@ -30,6 +30,7 @@
 #include "warpdb/planner.hpp"
 #include "warpdb/runtime.hpp"
 #include "warpdb/v4_storage.hpp"
+#include "warpdb/version.hpp"
 
 extern char** environ;
 
@@ -41,6 +42,8 @@ public:
         int p_in[2], p_out[2];
         if (::pipe(p_in) != 0) throw std::runtime_error("pipe(in) failed");
         if (::pipe(p_out) != 0) { ::close(p_in[0]); ::close(p_in[1]); throw std::runtime_error("pipe(out) failed"); }
+        ::fcntl(p_in[1], F_SETFD, FD_CLOEXEC);
+        ::fcntl(p_out[0], F_SETFD, FD_CLOEXEC);
 
         posix_spawn_file_actions_t actions;
         posix_spawn_file_actions_init(&actions);
@@ -119,43 +122,51 @@ private:
 
 namespace runtime_detail {
 
-struct ConstVal {
-    __int128 i128val = 0;
-    int64_t ival = 0;
-    double dval = 0.0;
-    std::string sval;
+struct EvalVal {
+    __int128 i128 = 0;
+    int64_t i64 = 0;
+    double f64 = 0.0;
+    std::string str;
     WarpType dtype = WarpType::INT64;
     int32_t dec_prec = 0;
     int32_t dec_scale = 0;
-    bool bval = false;
     bool is_null = false;
 };
 
-double cv_as_double(const ConstVal& v);
-int64_t cv_as_int64(const ConstVal& v);
-std::string cv_as_string(const ConstVal& v);
-bool eval_const_expr(const ExprAstPtr& e, const std::map<int32_t, ParamValue>& params, ConstVal& out);
-ResultColumn const_val_to_column(const std::string& name, const ConstVal& cv);
-bool slice_disk_column(
-    const TableMeta& tm,
-    const ColumnMeta& cm,
-    int64_t start_row,
-    int64_t count,
-    const std::string& out_name,
-    ResultColumn& rc);
-bool slice_shm_column(
-    const uint8_t* shm_base,
-    size_t shm_len,
-    const ColumnMeta& cm,
-    int64_t start_row,
-    int64_t count,
-    const std::string& out_name,
-    ResultColumn& rc);
+double ev_as_double(const EvalVal& v);
+int64_t ev_as_int64(const EvalVal& v);
+std::string ev_as_str(const EvalVal& v, const std::vector<std::string>* dict_vals = nullptr);
+EvalVal coerce_eval_val(const EvalVal& v, WarpType target, int32_t prec, int32_t scale, const std::vector<std::string>* src_dict = nullptr);
+void append_eval_cell(ResultColumn& rc, const EvalVal& v);
+bool eval_scalar_ast(const ExprAstPtr& e, const std::map<int32_t, ParamValue>& params, EvalVal& out);
+ResultColumn eval_val_to_column(const std::string& name, const EvalVal& ev);
 
 std::string find_in_path(const std::string& exe);
 std::string hash_hex_128(std::string_view s);
 std::string make_temp_dir(const char* prefix);
 void remove_dir_quiet(const std::string& p);
+
+struct TempDirGuard {
+    std::vector<std::string>& dirs;
+    ~TempDirGuard() {
+        for (const auto& d : dirs) remove_dir_quiet(d);
+    }
+};
+
+struct SingleTempDirGuard {
+    std::string path;
+    ~SingleTempDirGuard() {
+        if (!path.empty()) remove_dir_quiet(path);
+    }
+};
+
+ResultTable make_status_table(const std::string& col_name, const std::string& val);
+uint64_t parse_memory_limit_str(const std::string& raw);
+void apply_mem_limit_to_plan(QueryPlan& qp, uint64_t mem_limit_bytes, const std::string& spill_dir);
+V4ColSchema col_def_to_v4(const ColumnDefAst& cd, const std::map<int32_t, ParamValue>& params = {});
+void push_eval_val_to_dml_col(ResultColumn& rc, const EvalVal& v, size_t row_idx);
+ResultTable concat_results(const std::vector<ResultTable>& parts);
+std::string encode_worker_param(std::string_view s);
 void validate_safe_table_name(std::string_view name);
 std::string safe_table_dir_path(const std::string& db_dir, std::string_view lower_name);
 bool safe_dir_inside_db(const std::string& db_dir, const std::string& dir_path);

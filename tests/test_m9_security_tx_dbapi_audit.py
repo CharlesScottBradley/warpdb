@@ -622,7 +622,7 @@ def test_concurrent_mvcc_writer_and_readers_stress(tmp_path: Path) -> None:
 
 def test_version_1_0_0_consistency(tmp_path: Path) -> None:
     ver = warpdb.__version__
-    assert ver == "1.4.1"
+    assert ver == "1.5.0"
     con = warpdb.connect(db_dir=tmp_path / "ver_db")
     try:
         assert con.sql("PRAGMA version").fetchall() == [(ver,)]

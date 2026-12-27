@@ -53,6 +53,7 @@ inline std::vector<std::string> split_sql_statements(std::string_view sql) {
             i += 2;
             while (i + 1 < sql.size() && !(sql[i] == '*' && sql[i + 1] == '/')) ++i;
             if (i + 1 < sql.size()) i += 2;
+            else i = sql.size();
             continue;
         }
         if (c == '\'') { in_sq = true; ++i; continue; }

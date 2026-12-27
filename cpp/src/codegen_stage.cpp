@@ -2,8 +2,9 @@
 
 namespace warpdb::codegen_detail {
 
-std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiStagePlan& msp, bool is_final, bool global_gs) {
+std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiStagePlan& msp, bool is_final, bool global_gs, bool global_spill) {
     uses_gs_ = global_gs;
+    uses_spill_ = uses_spill_ || global_spill;
     std::string sid = std::to_string(st.stage_id);
     out_ << "namespace stg_" << sid << " {\n";
     emit_udfs_and_dicts(false);
@@ -27,7 +28,15 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
                 out_ << "    dst.ok = 1;\n";
             }
             if (st.scalar_type == WarpType::GERMAN_STRING) {
-                out_ << "    { char tb[12]; const char* p = gs_bytes(rows[0].c" << oi0 << ", tb); dst.val_str.assign(p, rows[0].c" << oi0 << ".len); }\n";
+                auto lzit = lazy_out_col_.find(oi0);
+                if (lzit != lazy_out_col_.end()) {
+                    int32_t ls = lzit->second.first, lci = lzit->second.second;
+                    int64_t lrgs = (ls == 0 ? p_.probe_table : p_.joins[static_cast<size_t>(ls - 1)].build_table)->row_group_size;
+                    std::string lf = "s" + std::to_string(ls) + "_c" + std::to_string(lci);
+                    out_ << "    { StrLz4Rg dec; GSView g = dec.decode_single(lzc." << lf << "_raw, rows[0].c" << oi0 << ", " << lrgs << "LL, lzc.rows_" << ls << "); char tb[12]; const char* p = gs_bytes(g, tb); dst.val_str.assign(p, g.len); }\n";
+                } else {
+                    out_ << "    { char tb[12]; const char* p = gs_bytes(rows[0].c" << oi0 << ", tb); dst.val_str.assign(p, rows[0].c" << oi0 << ".len); }\n";
+                }
             } else {
                 out_ << "    dst.val = static_cast<" << cpp_type_name(st.scalar_type) << ">(rows[0].c" << oi0 << ");\n";
             }
@@ -91,26 +100,7 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
 
     // Bind referenced stage scalars
     std::set<int32_t> sc_ids;
-    collect_stage_scalar_ids(p_.probe_filter, sc_ids);
-    collect_stage_scalar_ids(p_.post_join_filter, sc_ids);
-    collect_stage_scalar_ids(p_.having, sc_ids);
-    for (const auto& js : p_.joins) {
-        for (const auto& k : js.probe_keys) collect_stage_scalar_ids(k, sc_ids);
-        for (const auto& k : js.build_keys) collect_stage_scalar_ids(k, sc_ids);
-        collect_stage_scalar_ids(js.build_filter, sc_ids);
-        collect_stage_scalar_ids(js.post_filter, sc_ids);
-        collect_stage_scalar_ids(js.asof_probe_expr, sc_ids);
-        collect_stage_scalar_ids(js.asof_build_expr, sc_ids);
-    }
-    for (const auto& ws : p_.windows) {
-        collect_stage_scalar_ids(ws.arg, sc_ids);
-        collect_stage_scalar_ids(ws.default_expr, sc_ids);
-        for (const auto& pe : ws.partition_by) collect_stage_scalar_ids(pe, sc_ids);
-        for (const auto& oe : ws.order_by) collect_stage_scalar_ids(oe.expr, sc_ids);
-    }
-    for (const auto& gk : p_.group_keys) collect_stage_scalar_ids(std::get<1>(gk), sc_ids);
-    for (const auto& ag : p_.aggregates) collect_stage_scalar_ids(ag.arg, sc_ids);
-    for (const auto& oc : p_.outputs) collect_stage_scalar_ids(oc.expr, sc_ids);
+    collect_stage_scalar_ids(p_, sc_ids);
     for (int32_t k : sc_ids) {
         const auto& prod = msp.stages[static_cast<size_t>(k)];
         if (prod.is_exists) {
@@ -129,6 +119,13 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
 
     // Bind pruned column pointers from DiskInputs or StageStore
     std::vector<std::tuple<size_t, int32_t, int64_t>> full_lz4_cols;
+    bool need_stage_fpath = false;
+    for (size_t s = 0; s < n_slots; ++s) {
+        if (!st.slot_inputs[s].is_stage) {
+            for (const auto& cm : p_.cols_used_per_slot[s]) if (is_nested(cm.dtype)) need_stage_fpath = true;
+        }
+    }
+    if (need_stage_fpath) out_ << "    char fpath[1024];\n";
     for (size_t s = 0; s < n_slots; ++s) {
         const auto& inp = st.slot_inputs[s];
         const auto& stbl = (s == 0) ? p_.probe_table : p_.joins[s - 1].build_table;
@@ -137,7 +134,10 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
             if (cm.phys_encoding == PhysEncoding::CONSTANT) continue;
             if (inp.is_stage) {
                 std::string src = "sst.st_" + std::to_string(inp.index);
-                if (cm.dtype == WarpType::GERMAN_STRING) {
+                if (is_nested(cm.dtype)) {
+                    out_ << "    const WarpNested* __restrict " << pfx << " = " << src << ".c" << cm.index << ".data();\n"
+                         << "    auto _load_s" << s << "_c" << cm.index << " = [&](int64_t _r) -> WarpNested { return " << pfx << "[_r]; };\n";
+                } else if (cm.dtype == WarpType::GERMAN_STRING) {
                     out_ << "    const DiskGS* __restrict " << pfx << " = " << src << ".c" << cm.index << ".data();\n"
                          << "    const char* __restrict " << pfx << "_b = " << src << ".c" << cm.index << "_b.data();\n";
                 } else {
@@ -147,6 +147,11 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
                     out_ << "    const uint8_t* __restrict " << pfx << "_v = " << src << ".v" << cm.index << ".data();\n";
                 }
             } else {
+                if (is_nested(cm.dtype)) {
+                    emit_nested_col_mmap(cm, s, pfx, "din.d_dirs[" + std::to_string(inp.index) + "]");
+                    emit_nested_col_loader(cm, pfx, "_load_s" + std::to_string(s) + "_c" + std::to_string(cm.index));
+                    continue;
+                }
                 std::string dsrc = "din.d" + std::to_string(inp.index) + "_c" + std::to_string(cm.index);
                 if (cm.dtype == WarpType::GERMAN_STRING) {
                     if (cm.phys_encoding == PhysEncoding::STR_LZ4) {
@@ -167,24 +172,28 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
                 if (cm.has_nulls && !cm.valid_file.empty()) {
                     out_ << "    const uint8_t* __restrict " << pfx << "_v = " << dsrc << "_v;\n";
                 }
+                for (size_t pvi = 0; pvi < cm.parent_valid_files.size(); ++pvi) {
+                    out_ << "    const uint8_t* __restrict " << pfx << "_pv" << pvi << " = " << dsrc << "_pv" << pvi << ";\n";
+                }
             }
         }
         if (s == 0 && !inp.is_stage && stbl && !stbl->tombstone_file.empty()) {
-            out_ << "    const uint64_t* __restrict _g_s0_tomb = nullptr;\n";
+            out_ << "    const uint64_t* __restrict _g_s0_tomb = din.d" << inp.index << "_tomb;\n";
         }
     }
 
-    // Compute active_rgs (statically baked when non-parameterized disk probe has pruned RGs -> zero temp file I/O!)
+    // Compute active_rgs (statically baked when non-parameterized disk probe has pruned RGs, honoring --rg-file!)
     if (bake_static_rgs_ && !st.slot_inputs[0].is_stage && p_.zone_maps.pruned_row_groups > 0 && msp.params.empty()) {
         if (p_.zone_maps.active_rg_indices.empty()) {
-            out_ << "    std::vector<int32_t> active_rgs;\n";
+            out_ << "    std::vector<int32_t> active_rgs = " << (is_final ? "(rg_file ? load_active_rgs(rg_file, t_rows[0], rg_size) : std::vector<int32_t>{})" : "std::vector<int32_t>{}") << ";\n";
         } else {
             out_ << "    static const int32_t kStaticRgs[] = {";
             for (size_t ri = 0; ri < p_.zone_maps.active_rg_indices.size(); ++ri) {
                 if (ri) out_ << ",";
                 out_ << p_.zone_maps.active_rg_indices[ri];
             }
-            out_ << "};\n    std::vector<int32_t> active_rgs(kStaticRgs, kStaticRgs + " << p_.zone_maps.active_rg_indices.size() << "ULL);\n";
+            out_ << "};\n    std::vector<int32_t> active_rgs = " << (is_final ? "rg_file ? load_active_rgs(rg_file, t_rows[0], rg_size) : " : "")
+                 << "std::vector<int32_t>(kStaticRgs, kStaticRgs + " << p_.zone_maps.active_rg_indices.size() << "ULL);\n";
         }
     } else if (!st.slot_inputs[0].is_stage && is_final) {
         out_ << "    std::vector<int32_t> active_rgs = load_active_rgs(rg_file, t_rows[0], rg_size);\n";
@@ -205,20 +214,7 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
     }
     emit_hoist_worker_ptrs("    ", false);
 
-    if (!p_.joins.empty()) emit_join_builds();
-    if (p_.has_windows) {
-        emit_window_pipeline();
-    } else if (p_.is_aggregate && p_.group_keys.empty()) {
-        if (can_use_fast_4way_global_agg()) emit_fast_4way_global_agg();
-        else emit_general_global_agg();
-    } else if (p_.is_aggregate && !p_.group_keys.empty()) {
-        if (p_.dense_agg_range.has_value()) emit_dense_array_group_agg();
-        else if (p_.use_sorted_streaming_agg) emit_sorted_streaming_agg();
-        else if (p_.use_radix_agg) emit_radix_group_agg();
-        else emit_thread_local_group_agg();
-    } else {
-        emit_unaggregated_scan();
-    }
+    emit_pipeline_dispatch();
     out_ << "    post_sort_limit(rows);\n";
     if (!lazy_out_lz4_cols_.empty()) {
         out_ << "    LazyLz4Ctx lzc{};\n";
@@ -249,7 +245,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         return generate_query_cpp(msp.stages[0].plan, bake_table_paths, bake_static_rgs, cg_opts);
     }
 
-    bool any_gs = false, any_date = false, any_lz4 = false, any_json = false, any_regex = false, any_spill = (msp.memory_limit_bytes > 0), any_nested = false;
+    bool any_gs = false, any_date = false, any_lz4 = false, any_json = false, any_regex = false, any_re_plugin = false, any_spill = (msp.memory_limit_bytes > 0), any_nested = false;
     std::map<std::string, std::shared_ptr<UdfSpec>> all_udfs;
     size_t n_disk = msp.disk_tables.size();
     std::vector<std::map<int32_t, ColumnMeta>> disk_cols(n_disk);
@@ -259,6 +255,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         if (codegen_detail::plan_uses_str_lz4(st.plan)) any_lz4 = true;
         if (codegen_detail::plan_uses_json_funcs(st.plan)) any_json = true;
         if (codegen_detail::plan_needs_std_regex(st.plan, cg_opts.use_re_plugin)) any_regex = true;
+        if (codegen_detail::plan_uses_re_plugin(st.plan, cg_opts.use_re_plugin)) any_re_plugin = true;
         if (codegen_detail::plan_uses_nested_types(st.plan)) any_nested = true;
         if (st.plan.memory_limit_bytes > 0) any_spill = true;
         for (const auto& u : st.plan.udfs_used) all_udfs[u->cpp_fn_name] = u;
@@ -266,7 +263,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
             if (!st.slot_inputs[s].is_stage) {
                 int32_t di = st.slot_inputs[s].index;
                 for (const auto& cm : st.plan.cols_used_per_slot[s]) {
-                    if (cm.phys_encoding != PhysEncoding::CONSTANT) {
+                    if (cm.phys_encoding != PhysEncoding::CONSTANT && !is_nested(cm.dtype)) {
                         disk_cols[static_cast<size_t>(di)][cm.index] = cm;
                     }
                 }
@@ -275,7 +272,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
     }
 
     std::ostringstream out;
-    out << codegen_detail::Codegen(msp.stages.back().plan, bake_table_paths, bake_static_rgs, cg_opts).generate_preamble_only(any_gs, any_date, any_lz4, any_json, any_regex, any_spill, any_nested);
+    out << codegen_detail::Codegen(msp.stages.back().plan, bake_table_paths, bake_static_rgs, cg_opts).generate_preamble_only(any_gs, any_date, any_lz4, any_json, any_regex, any_spill, any_nested, any_re_plugin);
     for (const auto& kv : all_udfs) {
         out << kv.second->emit_cpp(cg_opts.checked_udf_attr) << "\n\n";
     }
@@ -293,8 +290,12 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
 
     // Deduplicated disk-table mmapped column pointers
     out << "struct DiskInputs {\n"
+        << "    const char* d_dirs[" << std::max<size_t>(1, n_disk) << "] = {};\n"
         << "    int64_t d_rows[" << std::max<size_t>(1, n_disk) << "] = {};\n";
     for (size_t d = 0; d < n_disk; ++d) {
+        if (!msp.disk_tables[d].meta->tombstone_file.empty()) {
+            out << "    const uint64_t* d" << d << "_tomb = nullptr;\n";
+        }
         for (const auto& kv : disk_cols[d]) {
             const auto& cm = kv.second;
             std::string f = "d" + std::to_string(d) + "_c" + std::to_string(cm.index);
@@ -310,6 +311,9 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
             }
             if (cm.has_nulls && !cm.valid_file.empty()) {
                 out << "    const uint8_t* " << f << "_v = nullptr;\n";
+            }
+            for (size_t pvi = 0; pvi < cm.parent_valid_files.size(); ++pvi) {
+                out << "    const uint8_t* " << f << "_pv" << pvi << " = nullptr;\n";
             }
         }
     }
@@ -355,7 +359,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
     // Emit each stage inside its own namespace with a static noinline runner
     for (size_t si = 0; si < msp.stages.size(); ++si) {
         bool is_final = (si + 1 == msp.stages.size());
-        out << codegen_detail::Codegen(msp.stages[si].plan, bake_table_paths, bake_static_rgs, cg_opts).generate_stage_namespace(msp.stages[si], msp, is_final, any_gs);
+        out << codegen_detail::Codegen(msp.stages[si].plan, bake_table_paths, bake_static_rgs, cg_opts).generate_stage_namespace(msp.stages[si], msp, is_final, any_gs, any_spill);
     }
 
     // Unified main() with deduplicated mmap + single-pass run_once() + persistent --serve worker loop
@@ -412,10 +416,15 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
     }
     out << "    }\n    if (out_shm_fd >= 0 && out_shm_sz > 0) warp_init_out_shm(out_shm_fd, out_shm_sz);\n    unsigned default_nthreads = nthreads;\n";
     for (size_t d = 0; d < n_disk; ++d) {
-        out << "    if (!t_dirs[" << d << "]) { std::fprintf(stderr, \"warpdb: missing table dir " << d << "\\n\"); return 2; }\n";
+        out << "    if (!t_dirs[" << d << "]) { std::fprintf(stderr, \"warpdb: missing table dir " << d << "\\n\"); return 2; }\n"
+            << "    din.d_dirs[" << d << "] = t_dirs[" << d << "];\n";
     }
     out << "    char fpath[1024];\n";
     for (size_t d = 0; d < n_disk; ++d) {
+        if (!msp.disk_tables[d].meta->tombstone_file.empty()) {
+            out << "    MmapBuf d" << d << "_tomb_mb; std::snprintf(fpath, sizeof(fpath), \"%s/" << msp.disk_tables[d].meta->tombstone_file << "\", t_dirs[" << d << "]); d" << d << "_tomb_mb.open_ro(fpath);\n"
+                << "    din.d" << d << "_tomb = static_cast<const uint64_t*>(d" << d << "_tomb_mb.ptr);\n";
+        }
         for (const auto& kv : disk_cols[d]) {
             const auto& cm = kv.second;
             std::string f = "d" + std::to_string(d) + "_c" + std::to_string(cm.index);
@@ -435,11 +444,18 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
                 out << "    MmapBuf " << f << "_mv; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.valid_file << "\", t_dirs[" << d << "]); " << f << "_mv.open_ro(fpath);\n"
                     << "    din." << f << "_v = static_cast<const uint8_t*>(" << f << "_mv.ptr);\n";
             }
+            for (size_t pvi = 0; pvi < cm.parent_valid_files.size(); ++pvi) {
+                out << "    MmapBuf " << f << "_pv" << pvi << "_mb; std::snprintf(fpath, sizeof(fpath), \"%s/" << cm.parent_valid_files[pvi] << "\", t_dirs[" << d << "]); " << f << "_pv" << pvi << "_mb.open_ro(fpath);\n"
+                    << "    din." << f << "_pv" << pvi << " = static_cast<const uint8_t*>(" << f << "_pv" << pvi << "_mb.ptr);\n";
+            }
         }
     }
     out << "    auto run_once = [&]() {\n"
         << "        StageStore sst{};\n"
         << "        double t_exec_start = warp_now_ms();\n";
+    if (any_gs) {
+        out << "        g_arena_epoch.fetch_add(1, std::memory_order_relaxed);\n";
+    }
     if (any_spill) {
         out << "        if (g_mem_limit == 0) g_mem_limit = " << msp.memory_limit_bytes << "ULL;\n"
             << "        g_spill_bytes.store(0, std::memory_order_relaxed);\n"
@@ -451,37 +467,8 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
             << (is_final ? "rg_file" : "nullptr") << ", nthreads, "
             << (is_final ? "out_dir" : "nullptr") << ", quiet, t_exec_start);\n";
     }
-    out << "    };\n"
-        << "    if (!serve_mode) { run_once(); std::fflush(nullptr); _exit(WARP_CANCELLED() ? 130 : 0); }\n"
-        << "    char req_line[8192];\n"
-        << "    while (std::fgets(req_line, sizeof(req_line), stdin)) {\n"
-        << "        size_t rlen = std::strlen(req_line);\n"
-        << "        while (rlen > 0 && (req_line[rlen - 1] == '\\n' || req_line[rlen - 1] == '\\r')) req_line[--rlen] = '\\0';\n"
-        << "        if (rlen == 0 || std::strcmp(req_line, \"QUIT\") == 0) break;\n"
-        << "        char* fields[64]; int nf = 0; char* cur_p = req_line;\n"
-        << "        while (nf < 64) { fields[nf++] = cur_p; char* tab = std::strchr(cur_p, '\\t'); if (!tab) break; *tab = '\\0'; cur_p = tab + 1; }\n"
-        << "        if (nf < 3) break;\n"
-        << "        out_dir = fields[0];\n"
-        << "        rg_file = (std::strcmp(fields[1], \"-\") == 0) ? nullptr : fields[1];\n"
-        << "        unsigned req_t = static_cast<unsigned>(std::strtoul(fields[2], nullptr, 10));\n"
-        << "        nthreads = (req_t > 0) ? req_t : default_nthreads;\n";
-    int pord = 0;
-    for (const auto& kv : msp.params) {
-        int fidx = 3 + pord++;
-        if (kv.second == WarpType::GERMAN_STRING) {
-            out << "        if (nf > " << fidx << ") prm.param_" << kv.first << " = gs_from_cstr(fields[" << fidx << "]);\n";
-        } else if (is_float(kv.second)) {
-            out << "        if (nf > " << fidx << ") prm.param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(std::strtod(fields[" << fidx << "], nullptr));\n";
-        } else {
-            out << "        if (nf > " << fidx << ") prm.param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(std::strtoll(fields[" << fidx << "], nullptr, 10));\n";
-        }
-    }
-    out << "        run_once();\n"
-        << "        if (WARP_CANCELLED()) std::fputs(\"CANCELLED\\n\", stdout);\n"
-        << "        else if (g_out_shm_used > 0) std::fprintf(stdout, \"OK_SHM %zu\\n\", g_out_shm_used);\n"
-        << "        else std::fputs(\"OK\\n\", stdout);\n"
-        << "        std::fflush(stdout);\n    }\n"
-        << "    std::fflush(nullptr); _exit(0);\n}\n";
+    out << "    };\n";
+    codegen_detail::Codegen::emit_serve_loop_footer(out, msp.params, "prm.param_", any_gs);
     return out.str();
 }
 

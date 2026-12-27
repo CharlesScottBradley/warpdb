@@ -11,10 +11,12 @@
 
 #include "warpdb/german_string.hpp"
 #include "warpdb/json_mini.hpp"
+#include "warpdb/parser.hpp"
 #include "warpdb/pgwire.hpp"
 #include "warpdb/runtime.hpp"
 #include "warpdb/storage.hpp"
 #include "warpdb/types.hpp"
+#include "warpdb/version.hpp"
 
 namespace {
 
@@ -24,50 +26,69 @@ static void warpdb_sigint_handler(int) {
 }
 
 std::string format_cell(const warpdb::ResultColumn& col, int64_t row) {
-    if (col.nullable && static_cast<size_t>(row) < col.valid.size() && col.valid[static_cast<size_t>(row)] == 0) {
-        return "NULL";
+    return warpdb::format_cell_value(col, row, /*json_mode=*/false, /*pg_bool=*/false);
+}
+
+void write_csv_field(std::string_view s) {
+    bool need_q = false;
+    for (char c : s) {
+        if (c == ',' || c == '"' || c == '\n' || c == '\r') { need_q = true; break; }
     }
-    char buf[64];
-    switch (col.dtype) {
-        case warpdb::WarpType::INT32:
-            std::snprintf(buf, sizeof(buf), "%d", reinterpret_cast<const int32_t*>(col.data.data())[row]);
-            return buf;
-        case warpdb::WarpType::INT64:
-            std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(reinterpret_cast<const int64_t*>(col.data.data())[row]));
-            return buf;
-        case warpdb::WarpType::FLOAT32:
-            std::snprintf(buf, sizeof(buf), "%.6g", static_cast<double>(reinterpret_cast<const float*>(col.data.data())[row]));
-            return buf;
-        case warpdb::WarpType::FLOAT64:
-            std::snprintf(buf, sizeof(buf), "%.10g", reinterpret_cast<const double*>(col.data.data())[row]);
-            return buf;
-        case warpdb::WarpType::BOOL:
-            return col.data[static_cast<size_t>(row)] ? "true" : "false";
-        case warpdb::WarpType::DATE32:
-            return warpdb::format_date_literal(reinterpret_cast<const int32_t*>(col.data.data())[row]);
-        case warpdb::WarpType::TIMESTAMP:
-            return warpdb::format_timestamp_literal(reinterpret_cast<const int64_t*>(col.data.data())[row], false);
-        case warpdb::WarpType::TIMESTAMPTZ:
-            return warpdb::format_timestamp_literal(reinterpret_cast<const int64_t*>(col.data.data())[row], true);
-        case warpdb::WarpType::TIME:
-            return warpdb::format_time_literal(reinterpret_cast<const int64_t*>(col.data.data())[row]);
-        case warpdb::WarpType::DECIMAL64:
-            return warpdb::format_decimal_i128(static_cast<__int128>(reinterpret_cast<const int64_t*>(col.data.data())[row]), col.decimal_scale);
-        case warpdb::WarpType::DECIMAL128:
-            return warpdb::format_decimal_i128(reinterpret_cast<const __int128*>(col.data.data())[row], col.decimal_scale);
-        case warpdb::WarpType::DICT_STRING: {
-            int32_t code = reinterpret_cast<const int32_t*>(col.data.data())[row];
-            if (code >= 0 && static_cast<size_t>(code) < col.dict_values.size()) return col.dict_values[static_cast<size_t>(code)];
-            return "";
+    if (!need_q) {
+        std::fwrite(s.data(), 1, s.size(), stdout);
+        return;
+    }
+    std::putchar('"');
+    for (char c : s) {
+        if (c == '"') std::fputs("\"\"", stdout);
+        else std::putchar(c);
+    }
+    std::putchar('"');
+}
+
+bool repl_statement_complete(std::string_view s) {
+    bool in_sq = false, in_dq = false, in_dollar = false;
+    char last_code = '\0';
+    const size_t n = s.size();
+    for (size_t i = 0; i < n; ++i) {
+        char c = s[i];
+        if (in_dollar) {
+            if (c == '$' && i + 1 < n && s[i + 1] == '$') { in_dollar = false; ++i; last_code = '$'; }
+            continue;
         }
-        case warpdb::WarpType::GERMAN_STRING:
-            return warpdb::gs_decode(reinterpret_cast<const warpdb::GermanString*>(col.data.data())[row], col.blob.data());
-        case warpdb::WarpType::LIST:
-        case warpdb::WarpType::STRUCT:
-        case warpdb::WarpType::MAP:
-            return warpdb::format_nested_cell(col, row, false);
+        if (in_sq) {
+            if (c == '\'') {
+                if (i + 1 < n && s[i + 1] == '\'') { ++i; continue; }
+                in_sq = false;
+                last_code = '\'';
+            }
+            continue;
+        }
+        if (in_dq) {
+            if (c == '"') {
+                if (i + 1 < n && s[i + 1] == '"') { ++i; continue; }
+                in_dq = false;
+                last_code = '"';
+            }
+            continue;
+        }
+        if (c == '-' && i + 1 < n && s[i + 1] == '-') {
+            while (i < n && s[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && s[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) ++i;
+            if (i + 1 >= n) return false; // unclosed block comment
+            ++i;
+            continue;
+        }
+        if (c == '$' && i + 1 < n && s[i + 1] == '$') { in_dollar = true; ++i; continue; }
+        if (c == '\'') { in_sq = true; continue; }
+        if (c == '"') { in_dq = true; continue; }
+        if (!std::isspace(static_cast<unsigned char>(c))) last_code = c;
     }
-    return "";
+    return !in_sq && !in_dq && !in_dollar && last_code == ';';
 }
 
 std::string escape_display_cell(std::string_view s) {
@@ -96,13 +117,13 @@ void print_result(const warpdb::ExecResult& res, const std::string& fmt) {
     if (fmt == "csv") {
         for (size_t c = 0; c < tbl.columns.size(); ++c) {
             if (c) std::putchar(',');
-            std::fputs(tbl.columns[c].name.c_str(), stdout);
+            write_csv_field(tbl.columns[c].name);
         }
         std::putchar('\n');
         for (int64_t r = 0; r < tbl.num_rows; ++r) {
             for (size_t c = 0; c < tbl.columns.size(); ++c) {
                 if (c) std::putchar(',');
-                std::fputs(format_cell(tbl.columns[c], r).c_str(), stdout);
+                write_csv_field(format_cell(tbl.columns[c], r));
             }
             std::putchar('\n');
         }
@@ -117,16 +138,8 @@ void print_result(const warpdb::ExecResult& res, const std::string& fmt) {
                 if (c) std::fputs(", ", stdout);
                 std::fputs(warpdb::json_escape(tbl.columns[c].name).c_str(), stdout);
                 std::fputs(": ", stdout);
-                const auto& col = tbl.columns[c];
-                if (col.nullable && static_cast<size_t>(r) < col.valid.size() && col.valid[static_cast<size_t>(r)] == 0) {
-                    std::fputs("null", stdout);
-                } else if (warpdb::is_nested(col.dtype)) {
-                    std::fputs(warpdb::format_nested_cell(col, r, true).c_str(), stdout);
-                } else if (warpdb::is_string(col.dtype) || warpdb::is_temporal(col.dtype)) {
-                    std::fputs(warpdb::json_escape(format_cell(col, r)).c_str(), stdout);
-                } else {
-                    std::fputs(format_cell(col, r).c_str(), stdout);
-                }
+                std::string jv = warpdb::format_cell_value(tbl.columns[c], r, /*json_mode=*/true, /*pg_bool=*/false);
+                std::fwrite(jv.data(), 1, jv.size(), stdout);
             }
             std::putchar('}');
         }
@@ -194,8 +207,8 @@ std::string trim_ws(std::string_view s) {
 }
 
 void print_help() {
-    std::puts(
-        "WarpDB Native C++23 Analytical SQL Engine (v1.4.1)\n"
+    std::printf(
+        "WarpDB Native C++23 Analytical SQL Engine (v%s)\n"
         "Usage:\n"
         "  warpdb --version\n"
         "  warpdb [db_dir]                                                # Interactive SQL REPL\n"
@@ -212,8 +225,8 @@ void print_help() {
         "  .backend <name>      Switch compiler backend (ftlc, warpcc, clang, gcc)\n"
         "  .mode <fmt>          Set output mode (box, table, csv, json)\n"
         "  .explain <SQL>       Print physical query plan\n"
-        "  .quit / .exit        Exit REPL\n"
-    );
+        "  .quit / .exit        Exit REPL\n\n",
+        WARPDB_VERSION);
 }
 
 void print_schema(const warpdb::Session& sess, const std::string& filter_tbl) {
@@ -241,7 +254,7 @@ void print_schema(const warpdb::Session& sess, const std::string& filter_tbl) {
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
     if (argc >= 2 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-V") == 0)) {
-        std::puts("warpdb 1.4.1 (native C++23)");
+        std::printf("warpdb %s (native C++23)\n", WARPDB_VERSION);
         return 0;
     }
     if (argc >= 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
@@ -302,10 +315,20 @@ int main(int argc, char** argv) {
         else if (a == "--allow-local-io") { allow_local_io = true; allow_local_io_explicit = true; }
         else if (a == "--no-local-io" || a == "--disable-local-io") { allow_local_io = false; allow_local_io_explicit = true; }
         else if (a.starts_with("--udf-policy=")) {
-            udf_policy = warpdb::parse_udf_policy(a.substr(13));
+            try {
+                udf_policy = warpdb::parse_udf_policy(a.substr(13));
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "warpdb: %s\n", ex.what());
+                return 2;
+            }
             udf_policy_explicit = true;
         } else if (a == "--udf-policy" && i + 1 < argc) {
-            udf_policy = warpdb::parse_udf_policy(argv[++i]);
+            try {
+                udf_policy = warpdb::parse_udf_policy(argv[++i]);
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "warpdb: %s\n", ex.what());
+                return 2;
+            }
             udf_policy_explicit = true;
         }
         else if (a == "--table" && i + 1 < argc) {
@@ -423,27 +446,7 @@ int main(int argc, char** argv) {
 
         if (emit_cpp && !sql.empty()) {
             // Support setup statements (CREATE FUNCTION / CREATE TABLE / ...) before emitting C++ for the final SELECT
-            std::vector<std::string> stmts;
-            std::string cur;
-            bool in_sq = false, in_dq = false, in_dollar = false;
-            for (size_t i = 0; i < sql.size(); ++i) {
-                char c = sql[i];
-                if (!in_sq && !in_dq && c == '$' && i + 1 < sql.size() && sql[i + 1] == '$') {
-                    in_dollar = !in_dollar; cur += "$$"; ++i; continue;
-                }
-                if (!in_dollar) {
-                    if (c == '\'' && !in_dq) { in_sq = !in_sq; cur.push_back(c); continue; }
-                    if (c == '"' && !in_sq) { in_dq = !in_dq; cur.push_back(c); continue; }
-                    if (c == ';' && !in_sq && !in_dq) {
-                        size_t s0 = cur.find_first_not_of(" \t\r\n");
-                        if (s0 != std::string::npos) stmts.push_back(cur.substr(s0));
-                        cur.clear(); continue;
-                    }
-                }
-                cur.push_back(c);
-            }
-            size_t s0 = cur.find_first_not_of(" \t\r\n");
-            if (s0 != std::string::npos) stmts.push_back(cur.substr(s0));
+            auto stmts = warpdb::split_sql_statements(sql);
             if (stmts.empty()) { std::fprintf(stderr, "warpdb --emit-cpp requires a SQL SELECT query\n"); return 2; }
             for (size_t si = 0; si + 1 < stmts.size(); ++si) {
                 (void)sess.execute(stmts[si]);
@@ -455,41 +458,7 @@ int main(int argc, char** argv) {
         }
 
         if (!sql.empty()) {
-            // Split semicolon-separated statements (respecting quotes and $$...$$ blocks)
-            std::vector<std::string> stmts;
-            std::string cur;
-            bool in_sq = false, in_dq = false, in_dollar = false;
-            for (size_t i = 0; i < sql.size(); ++i) {
-                char c = sql[i];
-                if (!in_sq && !in_dq && c == '$' && i + 1 < sql.size() && sql[i + 1] == '$') {
-                    in_dollar = !in_dollar;
-                    cur += "$$";
-                    ++i;
-                    continue;
-                }
-                if (!in_dollar) {
-                    if (c == '\'' && !in_dq) {
-                        in_sq = !in_sq;
-                        cur.push_back(c);
-                        continue;
-                    }
-                    if (c == '"' && !in_sq) {
-                        in_dq = !in_dq;
-                        cur.push_back(c);
-                        continue;
-                    }
-                    if (c == ';' && !in_sq && !in_dq) {
-                        std::string t = trim_ws(cur);
-                        if (!t.empty()) stmts.push_back(std::move(t));
-                        cur.clear();
-                        continue;
-                    }
-                }
-                cur.push_back(c);
-            }
-            std::string tail = trim_ws(cur);
-            if (!tail.empty()) stmts.push_back(std::move(tail));
-
+            auto stmts = warpdb::split_sql_statements(sql);
             warpdb::ExecResult res;
             for (size_t si = 0; si < stmts.size(); ++si) {
                 res = sess.execute(stmts[si]);
@@ -515,7 +484,8 @@ int main(int argc, char** argv) {
         if (!format_explicit) format = "box";
         bool timer_on = false;
         if (!quiet) {
-            std::printf("WarpDB 1.4.1 interactive SQL shell (backend=%s, type .help or .quit)\n", sess.default_backend().c_str());
+            std::printf("WarpDB %s interactive SQL shell (backend=%s, type .help or .quit)\n",
+                        WARPDB_VERSION, sess.default_backend().c_str());
             std::fflush(stdout);
         }
         std::string buf;
@@ -586,7 +556,7 @@ int main(int argc, char** argv) {
             if (!buf.empty()) buf.push_back('\n');
             buf += line;
             std::string trimmed = trim_ws(buf);
-            if (!trimmed.empty() && trimmed.back() == ';') {
+            if (!trimmed.empty() && repl_statement_complete(trimmed)) {
                 try {
                     auto res = sess.execute(trimmed);
                     print_result(res, format);

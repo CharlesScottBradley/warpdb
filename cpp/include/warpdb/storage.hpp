@@ -88,12 +88,6 @@ struct ColumnMeta {
     PhysEncoding phys_encoding = PhysEncoding::RAW;
     bool is_sorted = false;
     bool is_unique = false;
-    std::string shm_data_name;
-    std::string shm_valid_name;
-    std::string shm_blob_name;
-    size_t shm_data_bytes = 0;
-    size_t shm_valid_bytes = 0;
-    size_t shm_blob_bytes = 0;
     // .warpdb v5 additive nested columnar children (empty for all v1-v4 flat columns)
     int64_t child_rows = 0;
     std::vector<ColumnMeta> children;
@@ -118,7 +112,6 @@ struct SegmentRef {
     std::string tombstone_file;
     int64_t num_rows = 0;
     int64_t deleted_count = 0;
-    std::vector<ZoneMap> col_bounds;
 };
 
 struct TableMeta {
@@ -209,6 +202,12 @@ inline bool table_has_nested_cols(const TableMeta& tm) {
 }
 
 std::string format_nested_cell(const ResultColumn& col, int64_t row_idx, bool json_mode = false);
+std::string format_cell_value(
+    const ResultColumn& col,
+    int64_t row_idx,
+    bool json_mode = false,
+    bool pg_bool = false,
+    bool* is_null_out = nullptr);
 
 // Unpack binary nested column output (written by compiled query worker) into recursive columnar ResultColumn
 ResultColumn unpack_nested_column(
@@ -267,5 +266,22 @@ void read_str_lz4_to_offsets64(
 std::string read_file_text(const std::string& path);
 void write_file_bytes_aligned(const std::string& path, const void* data, size_t nbytes);
 void ensure_dir(const std::string& path);
+
+bool pread_exact(int fd, void* dst, size_t nbytes, int64_t off);
+bool slice_disk_column(
+    const TableMeta& tm,
+    const ColumnMeta& cm,
+    int64_t start_row,
+    int64_t count,
+    const std::string& out_name,
+    ResultColumn& rc);
+bool slice_shm_column(
+    const uint8_t* shm_base,
+    size_t shm_len,
+    const ColumnMeta& cm,
+    int64_t start_row,
+    int64_t count,
+    const std::string& out_name,
+    ResultColumn& rc);
 
 }  // namespace warpdb

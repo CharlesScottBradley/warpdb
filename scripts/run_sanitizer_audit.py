@@ -765,6 +765,109 @@ int main() {
         assert "2026-12-08,1" in out_ts and "2026-12-09,1" in out_ts, f"Unexpected ts output: {out_ts!r}"
         checks_passed.append("v1_4_1_security_hardening")
 
+        # Check 11: C ABI (`libwarpdb_{mode}`) + Arrow C Data Interface sliced-struct roundtrip + NULL guards
+        capi_lib = REPO_ROOT / "build" / f"libwarpdb_{mode}.{lib_ext}"
+        if capi_lib.is_file():
+            cxx = os.environ.get("WARPDB_SAN_CXX") or ("clang++" if platform.system() == "Darwin" else "g++")
+            capi_src = tmp / "capi_san_smoke.cpp"
+            capi_bin = tmp / "capi_san_smoke"
+            capi_src.write_text(
+                """#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include "warpdb/warpdb_c.h"
+
+static void noop_release_schema(struct ArrowSchema* s) { s->release = nullptr; }
+static void noop_release_array(struct ArrowArray* a) { a->release = nullptr; }
+
+int main() {
+    // 1. NULL session guards must never crash
+    assert(warpdb_execute(nullptr, "SELECT 1", "{}") == nullptr);
+    assert(warpdb_register_table(nullptr, "t", "/tmp") == -1);
+    assert(warpdb_register_udf(nullptr, "f", "[]", "BIGINT", "return 1;", "") == -1);
+    assert(warpdb_generate_cpp(nullptr, "SELECT 1", 0) == nullptr);
+
+    // 2. Open in-memory session and register a sliced Arrow Struct column (offset = 1, length = 2)
+    warpdb_session_t* sess = warpdb_open("", "", "", 2, 1);
+    assert(sess != nullptr);
+
+    int64_t ids[2] = {1, 2};
+    int64_t st_a[4] = {10, 20, 30, 40};
+    int32_t st_b_offs[5] = {0, 4, 7, 10, 10};
+    const char st_b_chars[] = "zeroonetwo";
+
+    const void* id_bufs[2] = {nullptr, ids};
+    const void* a_bufs[2] = {nullptr, st_a};
+    const void* b_bufs[3] = {nullptr, st_b_offs, st_b_chars};
+    const void* st_bufs[1] = {nullptr};
+    const void* root_bufs[1] = {nullptr};
+
+    ArrowSchema s_a{"l", "a", nullptr, 0, 0, nullptr, nullptr, noop_release_schema, nullptr};
+    ArrowSchema s_b{"u", "b", nullptr, 0, 0, nullptr, nullptr, noop_release_schema, nullptr};
+    ArrowSchema* st_s_ch[2] = {&s_a, &s_b};
+    ArrowSchema s_st{"+s", "st", nullptr, 0, 2, st_s_ch, nullptr, noop_release_schema, nullptr};
+    ArrowSchema s_id{"l", "id", nullptr, 0, 0, nullptr, nullptr, noop_release_schema, nullptr};
+    ArrowSchema* root_s_ch[2] = {&s_id, &s_st};
+    ArrowSchema root_s{"+s", "", nullptr, 0, 2, root_s_ch, nullptr, noop_release_schema, nullptr};
+
+    ArrowArray a_a{4, 0, 0, 2, 0, a_bufs, nullptr, nullptr, noop_release_array, nullptr};
+    ArrowArray a_b{4, 0, 0, 3, 0, b_bufs, nullptr, nullptr, noop_release_array, nullptr};
+    ArrowArray* st_a_ch[2] = {&a_a, &a_b};
+    ArrowArray a_st{2, 0, 1, 1, 2, st_bufs, st_a_ch, nullptr, noop_release_array, nullptr};
+    ArrowArray a_id{2, 0, 0, 2, 0, id_bufs, nullptr, nullptr, noop_release_array, nullptr};
+    ArrowArray* root_a_ch[2] = {&a_id, &a_st};
+    ArrowArray root_a{2, 0, 0, 1, 2, root_bufs, root_a_ch, nullptr, noop_release_array, nullptr};
+
+    assert(warpdb_register_arrow(sess, "sl_san", &root_s, &root_a) == 0);
+
+    warpdb_result_t* res = warpdb_execute(sess, "SELECT id, st.a, st.b FROM sl_san ORDER BY id", "{}");
+    assert(res != nullptr);
+    assert(warpdb_result_num_rows(res) == 2);
+
+    ArrowSchema out_s{};
+    ArrowArray out_a{};
+    assert(warpdb_result_export_arrow(res, &out_s, &out_a) == 0);
+    assert(out_a.length == 2 && out_a.n_children == 3);
+    const int64_t* got_a = static_cast<const int64_t*>(out_a.children[1]->buffers[1]);
+    assert(got_a[0] == 20 && got_a[1] == 30);
+
+    if (out_a.release) out_a.release(&out_a);
+    if (out_s.release) out_s.release(&out_s);
+    warpdb_result_free(res);
+    warpdb_close(sess);
+    std::puts("CAPI_SAN_OK");
+    return 0;
+}
+""",
+                encoding="utf-8",
+            )
+            san_flags = (
+                ["-fsanitize=address,undefined"]
+                if mode == "asan"
+                else ["-fsanitize=undefined", "-fno-sanitize-recover=all"]
+            )
+            cmd = [
+                cxx,
+                "-std=c++23",
+                "-O1",
+                "-g",
+                "-fno-omit-frame-pointer",
+                *san_flags,
+                f"-I{REPO_ROOT / 'cpp' / 'include'}",
+                str(capi_src),
+                str(capi_lib),
+                f"-Wl,-rpath,{REPO_ROOT / 'build'}",
+                "-o",
+                str(capi_bin),
+                "-pthread",
+            ]
+            subprocess.run(cmd, check=True, capture_output=True, text=True)
+            proc_capi = subprocess.run([str(capi_bin)], capture_output=True, text=True, env=env, timeout=60)
+            _check_san_output("capi_arrow_sanitizer", proc_capi.stderr, proc_capi.returncode, expect_zero=True)
+            assert "CAPI_SAN_OK" in proc_capi.stdout, proc_capi.stdout
+            checks_passed.append("capi_arrow_sanitizer")
+
     return {
         "mode": mode,
         "status": "pass",

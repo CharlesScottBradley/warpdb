@@ -17,7 +17,7 @@ import pyarrow as pa
 from .compiler import CompileArtifact, CompileError
 from .dbapi import Cursor
 from .native import export_result_to_arrow, get_lib, last_error, register_arrow_native
-from .relation import WarpRelation
+from .relation import WarpRelation, _quote_ident
 from .storage import TableHandle, ingest_object, open_table
 from .types import WarpType
 
@@ -30,12 +30,63 @@ _SQL_KW_SKIP = frozenset({
 })
 
 
+def _validate_table_name(name: str) -> str:
+    if not name or len(name) > 128:
+        raise ValueError("Invalid table name: must be 1..128 characters")
+    if name in (".", "..") or name.startswith(".") or "/" in name or "\\" in name or ".." in name or "\x00" in name:
+        raise ValueError(f"Invalid table name (path traversal rejected): {name!r}")
+    return name
+
+
 def _strip_sql_literals_and_comments(sql: str) -> str:
-    s = re.sub(r"--[^\n]*", " ", sql)
-    s = re.sub(r"/\*.*?\*/", " ", s, flags=re.DOTALL)
-    s = re.sub(r"\$\$.*?\$\$", " ", s, flags=re.DOTALL)
-    s = re.sub(r"'(?:''|[^'])*'", "''", s)
-    return s
+    """Single-pass scanner replacing SQL string literals, dollar-strings, and comments with spaces."""
+    out: List[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            j = sql.find("\n", i + 2)
+            out.append(" ")
+            i = n if j == -1 else (j + 1)
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            j = sql.find("*/", i + 2)
+            out.append(" ")
+            i = n if j == -1 else (j + 2)
+            continue
+        if ch == "$" and i + 1 < n and sql[i + 1] == "$":
+            j = sql.find("$$", i + 2)
+            out.append(" ")
+            i = n if j == -1 else (j + 2)
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append("''")
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append('""')
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _to_arrow_for_shm(obj: Any) -> Optional[pa.Table]:
@@ -210,10 +261,14 @@ class Connection:
                 h = open_table(child)
                 dict.__setitem__(self.tables, h.name.lower(), h)
 
-    def _register_native_table(self, name: str, path: Path) -> None:
+    def _check_open(self) -> int:
         if not self._sess:
-            return
-        rc = self._lib.warpdb_register_table(self._sess, name.encode("utf-8"), str(path).encode("utf-8"))
+            raise RuntimeError("WarpDB Connection is closed")
+        return self._sess
+
+    def _register_native_table(self, name: str, path: Path) -> None:
+        sess = self._check_open()
+        rc = self._lib.warpdb_register_table(sess, name.encode("utf-8"), str(path).encode("utf-8"))
         if rc != 0:
             msg, _ = last_error(self._lib)
             raise RuntimeError(f"Failed to register table {name!r}: {msg}")
@@ -245,7 +300,7 @@ class Connection:
 
     def table(self, name: str) -> WarpRelation:
         """Return a lazy `WarpRelation` scanning a registered catalog table or view."""
-        return WarpRelation(self, f"SELECT * FROM {name}")
+        return WarpRelation(self, f"SELECT * FROM {_quote_ident(name)}")
 
     def from_query(self, query: str) -> WarpRelation:
         """Wrap an arbitrary SQL query in a composable lazy `WarpRelation`."""
@@ -286,9 +341,9 @@ class Connection:
             self._rel_seq += 1
             tname = f"_rel_arrow_{self._rel_seq}"
         else:
-            tname = name
+            tname = _validate_table_name(name)
         self.register_arrow(tname, obj)
-        return WarpRelation(self, f"SELECT * FROM {tname}")
+        return WarpRelation(self, f"SELECT * FROM {_quote_ident(tname)}")
 
     def cancel(self) -> None:
         """Cooperatively cancel any in-flight query on this connection (thread-safe)."""
@@ -316,9 +371,13 @@ class Connection:
         self.close()
 
     def register(self, name: str, obj: Any, *, string_mode: str = "auto", compress: bool = True) -> TableHandle:
+        sess = self._check_open()
+        _validate_table_name(name)
         # Check if object has Arrow nested columns (LIST / STRUCT / MAP) and persist cleanly as .warpdb v5 via native engine
         tbl = _to_arrow_for_shm(obj)
-        if tbl is None and isinstance(obj, Mapping) and not all(isinstance(v, np.ndarray) for v in obj.values()):
+        if tbl is None and isinstance(obj, Mapping) and not all(
+            type(v).__module__ == "numpy" and type(v).__name__ == "ndarray" for v in obj.values()
+        ):
             try:
                 tbl = pa.table(dict(obj))
             except Exception:
@@ -327,8 +386,14 @@ class Connection:
             pa.types.is_nested(f.type) for f in tbl.schema
         ):
             tmp_shm = f"__reg_nested_{name.lower()}"
-            register_arrow_native(self._lib, self._sess, tmp_shm, tbl)
-            self.sql(f"CREATE OR REPLACE TABLE {name} AS SELECT * FROM {tmp_shm}")
+            register_arrow_native(self._lib, sess, tmp_shm, tbl)
+            try:
+                self.sql(f"CREATE OR REPLACE TABLE {_quote_ident(name)} AS SELECT * FROM {_quote_ident(tmp_shm)}")
+            finally:
+                try:
+                    self.sql(f"DROP TABLE IF EXISTS {_quote_ident(tmp_shm)}")
+                except Exception:
+                    pass
             self._shm_registry.pop(name.lower(), None)
             dest = self.db_dir / name.lower()
             if (dest / "table.meta.json").exists():
@@ -354,12 +419,14 @@ class Connection:
 
     def register_arrow(self, name: str, obj: Any) -> None:
         """Register an Arrow Table, Polars DataFrame, Pandas DataFrame, or NumPy dict zero-disk via POSIX SHM."""
+        sess = self._check_open()
+        _validate_table_name(name)
         tbl = _to_arrow_for_shm(obj)
         if tbl is None and isinstance(obj, Mapping):
             tbl = pa.table(dict(obj))
         if tbl is None:
             raise TypeError(f"Unsupported object for register_arrow: {type(obj)!r}")
-        register_arrow_native(self._lib, self._sess, name, tbl)
+        register_arrow_native(self._lib, sess, name, tbl)
         self._shm_registry[name.lower()] = (id(obj), int(tbl.num_rows))
 
     def _resolve_replacement_scans(self, query: str, caller_frame: Any) -> None:
@@ -408,10 +475,11 @@ class Connection:
         *,
         helpers: str = "",
     ) -> None:
+        sess = self._check_open()
         args_list = [[an, (at.value if isinstance(at, WarpType) else str(at))] for an, at in args]
         rt = ret_type.value if isinstance(ret_type, WarpType) else str(ret_type)
         rc = self._lib.warpdb_register_udf(
-            self._sess,
+            sess,
             name.encode("utf-8"),
             json.dumps(args_list).encode("utf-8"),
             rt.encode("utf-8"),
@@ -432,10 +500,11 @@ class Connection:
         *,
         helpers: str = "",
     ) -> None:
+        sess = self._check_open()
         args_list = [[an, (at.value if isinstance(at, WarpType) else str(at))] for an, at in args]
         rt = ret_type.value if isinstance(ret_type, WarpType) else str(ret_type)
         rc = self._lib.warpdb_register_udaf(
-            self._sess,
+            sess,
             name.encode("utf-8"),
             json.dumps(args_list).encode("utf-8"),
             rt.encode("utf-8"),
@@ -472,6 +541,7 @@ class Connection:
         _caller_frame: Any = None,
     ) -> QueryResult:
         """Execute SQL via native C++23 `libwarpdb` and import results zero-copy via Arrow C Data Interface."""
+        sess = self._check_open()
         if _caller_frame is not None:
             self._resolve_replacement_scans(query, _caller_frame)
         else:
@@ -490,7 +560,7 @@ class Connection:
             "params": self._normalize_params(params),
         }
         res_ptr = self._lib.warpdb_execute(
-            self._sess,
+            sess,
             query.encode("utf-8"),
             json.dumps(opts).encode("utf-8"),
         )
@@ -546,7 +616,8 @@ class Connection:
         return PlanSummary(sql=sql, _con=self), 0.0
 
     def generate_cpp(self, query: str, *, bake_table_paths: bool = True) -> str:
-        ptr = self._lib.warpdb_generate_cpp(self._sess, query.encode("utf-8"), 1 if bake_table_paths else 0)
+        sess = self._check_open()
+        ptr = self._lib.warpdb_generate_cpp(sess, query.encode("utf-8"), 1 if bake_table_paths else 0)
         if not ptr:
             msg, _ = last_error(self._lib)
             raise RuntimeError(msg)
@@ -563,11 +634,12 @@ class Connection:
         backend: Optional[str] = None,
         bake_table_paths: bool = True,
     ) -> Tuple[CompileArtifact, PlanSummary]:
+        sess = self._check_open()
         out_p = Path(output_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         b = backend or self.backend
         nbytes = self._lib.warpdb_compile_standalone(
-            self._sess,
+            sess,
             query.encode("utf-8"),
             str(out_p).encode("utf-8"),
             b.encode("utf-8"),

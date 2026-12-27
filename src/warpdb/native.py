@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
@@ -44,6 +45,16 @@ class _ArrowArray(ctypes.Structure):
 
 
 _LIB: Optional[ctypes.CDLL] = None
+_LIB_LOCK = threading.Lock()
+_RELEASE_SCHEMA_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(_ArrowSchema))
+_RELEASE_ARRAY_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(_ArrowArray))
+
+
+def _release_arrow_pair(schema: _ArrowSchema, array: _ArrowArray) -> None:
+    if array.release:
+        _RELEASE_ARRAY_FN(array.release)(ctypes.byref(array))
+    if schema.release:
+        _RELEASE_SCHEMA_FN(schema.release)(ctypes.byref(schema))
 
 
 def repo_root() -> Path:
@@ -97,13 +108,22 @@ def get_lib() -> ctypes.CDLL:
     if _LIB is not None:
         return _LIB
 
-    lib_p = native_lib_path()
-    if not lib_p.is_file() and (repo_root() / "Makefile").is_file():
-        subprocess.run(["make", "lib"], cwd=str(repo_root()), check=True)
-    if not lib_p.is_file():
-        raise FileNotFoundError(f"Native libwarpdb not found at {lib_p}")
+    with _LIB_LOCK:
+        if _LIB is not None:
+            return _LIB
+        lib_p = native_lib_path()
+        if not lib_p.is_file() and (repo_root() / "Makefile").is_file():
+            subprocess.run(["make", "lib"], cwd=str(repo_root()), check=True)
+        if not lib_p.is_file():
+            raise FileNotFoundError(f"Native libwarpdb not found at {lib_p}")
 
-    lib = ctypes.CDLL(str(lib_p))
+        lib = ctypes.CDLL(str(lib_p))
+        _bind_lib_signatures(lib)
+        _LIB = lib
+        return lib
+
+
+def _bind_lib_signatures(lib: ctypes.CDLL) -> None:
 
     lib.warpdb_open.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_int32]
     lib.warpdb_open.restype = ctypes.c_void_p
@@ -253,9 +273,6 @@ def get_lib() -> ctypes.CDLL:
     lib.warpdb_free_string.argtypes = [ctypes.c_void_p]
     lib.warpdb_free_string.restype = None
 
-    _LIB = lib
-    return lib
-
 
 def last_error(lib: ctypes.CDLL) -> Tuple[str, List[Any]]:
     msg = (lib.warpdb_last_error() or b"Unknown native WarpDB error").decode("utf-8", errors="replace")
@@ -272,9 +289,14 @@ def export_result_to_arrow(lib: ctypes.CDLL, res_ptr: int) -> pa.Table:
     array = _ArrowArray()
     rc = lib.warpdb_result_export_arrow(res_ptr, ctypes.byref(schema), ctypes.byref(array))
     if rc != 0:
+        _release_arrow_pair(schema, array)
         msg, _ = last_error(lib)
         raise RuntimeError(f"Arrow C export failed: {msg}")
-    batch = pa.RecordBatch._import_from_c(ctypes.addressof(array), ctypes.addressof(schema))
+    try:
+        batch = pa.RecordBatch._import_from_c(ctypes.addressof(array), ctypes.addressof(schema))
+    except Exception:
+        _release_arrow_pair(schema, array)
+        raise
     return pa.Table.from_batches([batch])
 
 
@@ -292,8 +314,13 @@ def register_arrow_native(lib: ctypes.CDLL, sess_ptr: int, name: str, table: pa.
     schema = _ArrowSchema()
     array = _ArrowArray()
     batch._export_to_c(ctypes.addressof(array), ctypes.addressof(schema))
-    rc = lib.warpdb_register_arrow(sess_ptr, name.encode("utf-8"), ctypes.byref(schema), ctypes.byref(array))
+    try:
+        rc = lib.warpdb_register_arrow(sess_ptr, name.encode("utf-8"), ctypes.byref(schema), ctypes.byref(array))
+    except Exception:
+        _release_arrow_pair(schema, array)
+        raise
     if rc != 0:
+        _release_arrow_pair(schema, array)
         msg, _ = last_error(lib)
         raise RuntimeError(f"Native Arrow SHM registration failed for {name!r}: {msg}")
 

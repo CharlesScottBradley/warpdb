@@ -246,6 +246,34 @@ private:
 
     PersistentWorker* get_or_start_worker(const QueryPlan& plan, const CompileArtifact& art);
     PersistentWorker* get_or_start_worker_tables(const std::vector<DiskTableRef>& disk_tables, const CompileArtifact& art);
+    void evict_worker(PersistentWorker* w);
+
+    struct CompiledRunOutcome {
+        ResultTable table;
+        double exec_ms = 0.0;
+        double wall_ms = 0.0;
+        int64_t spilled_bytes = 0;
+        int32_t spill_files = 0;
+    };
+
+    CompiledRunOutcome run_compiled_binary(
+        const CompileArtifact& art,
+        const QueryPlan& output_plan,
+        const std::vector<const QueryPlan*>& param_plans,
+        const std::vector<DiskTableRef>& disk_tables,
+        const std::map<int32_t, WarpType>& plan_params,
+        const ZoneMapStats& zm_stats,
+        bool allow_rg_file,
+        bool allow_worker,
+        const ExecOptions& opts);
+
+    bool prepare_correlated_agg_query(
+        const SelectStmt& sub_s,
+        const SelectStmt& enclosing_stmt,
+        const std::unordered_map<std::string, std::shared_ptr<TableMeta>>& local_tables,
+        SelectStmt& out_grouped,
+        std::vector<std::pair<ExprAstPtr, ExprAstPtr>>& out_corr_eqs,
+        bool& out_is_count);
 
     bool try_build_multistage_plan(
         const QueryStmt& qstmt,
@@ -275,10 +303,12 @@ private:
         const ExecOptions& opts,
         std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
         SelectStmt* enclosing_stmt = nullptr,
+        bool in_conjunction = false,
         std::vector<std::string>* temp_dirs = nullptr,
         double* extra_compile_ms = nullptr,
         double* extra_exec_ms = nullptr,
-        double* extra_wall_ms = nullptr);
+        double* extra_wall_ms = nullptr,
+        int32_t* extra_compiles = nullptr);
 
     HttpSessionContext make_http_ctx(HttpStats* stats_out) const;
     void save_views_catalog() const;
@@ -289,6 +319,7 @@ private:
         std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
         bool force_materialize_tombstones);
     void invalidate_v4_cache(const std::string& v4_root_dir);
+    std::string tx_resolve_orig_name(const std::string& lower_name) const;
     void tx_snapshot_table_before_write(const std::string& lower_name);
     void tx_record_new_table(const std::string& lower_name, const std::string& dir_path);
     void tx_stash_dropped_table(const std::string& lower_name, const std::string& dir_path);
@@ -301,7 +332,12 @@ private:
         const SelectStmt* ctx_stmt = nullptr,
         const std::map<int32_t, ParamValue>* params = nullptr);
     ExecResult execute_single_stmt(const std::string& sql, const ExecOptions& opts);
-    std::optional<ExecResult> try_execute_fastpath(
+    bool execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& opts, ExecResult& out);
+    bool execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions& opts, ExecResult& out);
+    std::optional<ExecResult> try_execute_const_or_parquet_fastpath(
+        const SelectStmt& stmt,
+        const ExecOptions& opts);
+    std::optional<ExecResult> try_execute_table_fastpath(
         const SelectStmt& stmt,
         const ExecOptions& opts,
         const std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables);

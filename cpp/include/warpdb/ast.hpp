@@ -201,7 +201,6 @@ struct CopyToStmt {
 struct ColumnDefAst {
     std::string name;
     std::string type_name;
-    TypeDesc type_desc;
     ExprAstPtr default_expr;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
@@ -353,7 +352,8 @@ inline std::string format_expr_short_name(const ExprAstPtr& e, int depth = 0) {
         case ExprAst::Kind::Unary: {
             std::string a = format_expr_short_name(e->left, depth + 1);
             if (a.empty()) return "";
-            if (e->sval == "-" || e->sval == "+") return e->sval + a;
+            if (e->sval == "NEG" || e->sval == "-") return "-" + a;
+            if (e->sval == "+") return "+" + a;
             if (e->sval == "NOT") return "NOT " + a;
             if (e->sval == "IS_NULL") return a + " IS NULL";
             if (e->sval == "IS_NOT_NULL") return a + " IS NOT NULL";

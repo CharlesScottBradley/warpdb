@@ -137,61 +137,89 @@ inline std::string init_max_val(WarpType dt) {
     return "0";
 }
 
+template <typename Fn>
+inline void for_each_expr(const ExprIRPtr& e, const Fn& fn) {
+    if (!e) return;
+    fn(e);
+    for_each_expr(e->left, fn);
+    for_each_expr(e->right, fn);
+    for (const auto& a : e->args) for_each_expr(a, fn);
+    for (const auto& w : e->whens) {
+        for_each_expr(w.first, fn);
+        for_each_expr(w.second, fn);
+    }
+}
+
+template <typename Fn>
+inline void for_each_plan_expr(const QueryPlan& p, const Fn& fn) {
+    if (p.has_unnest) for_each_expr(p.unnest_expr, fn);
+    for_each_expr(p.probe_filter, fn);
+    for_each_expr(p.post_join_filter, fn);
+    for_each_expr(p.having, fn);
+    for (const auto& j : p.joins) {
+        for (const auto& k : j.probe_keys) for_each_expr(k, fn);
+        for (const auto& k : j.build_keys) for_each_expr(k, fn);
+        for (const auto& bsc : j.build_semi_checks) {
+            for (const auto& k : bsc.keys) for_each_expr(k, fn);
+        }
+        for_each_expr(j.build_filter, fn);
+        for_each_expr(j.post_filter, fn);
+        for_each_expr(j.asof_probe_expr, fn);
+        for_each_expr(j.asof_build_expr, fn);
+    }
+    if (p.witness.enabled) {
+        for_each_expr(p.witness.cand_key_expr, fn);
+        for (const auto& wc : p.witness.checks) {
+            for_each_expr(wc.probe_val, fn);
+            for_each_expr(wc.build_val, fn);
+        }
+    }
+    for (const auto& gk : p.group_keys) for_each_expr(std::get<1>(gk), fn);
+    for (const auto& ag : p.aggregates) {
+        for_each_expr(ag.arg, fn);
+        for_each_expr(ag.arg2, fn);
+        for_each_expr(ag.filter, fn);
+        for (const auto& ua : ag.udaf_args) for_each_expr(ua, fn);
+    }
+    for (const auto& ws : p.windows) {
+        for_each_expr(ws.arg, fn);
+        for_each_expr(ws.default_expr, fn);
+        for (const auto& pe : ws.partition_by) for_each_expr(pe, fn);
+        for (const auto& oe : ws.order_by) for_each_expr(oe.expr, fn);
+    }
+    for (const auto& oc : p.outputs) for_each_expr(oc.expr, fn);
+}
+
+template <typename Pred>
+inline bool any_plan_expr(const QueryPlan& p, const Pred& pred) {
+    bool hit = false;
+    for_each_plan_expr(p, [&](const ExprIRPtr& e) {
+        if (!hit && pred(e)) hit = true;
+    });
+    return hit;
+}
+
 inline bool col_meta_uses_gs_recursive(const ColumnMeta& cm) {
     if (cm.dtype == WarpType::GERMAN_STRING) return true;
     for (const auto& ch : cm.children) if (col_meta_uses_gs_recursive(ch)) return true;
     return false;
 }
 
-inline bool expr_uses_nested(const ExprIRPtr& e) {
-    if (!e) return false;
-    if (is_nested(e->dtype) || e->kind == ExprIR::Kind::NestedFunc ||
-        e->kind == ExprIR::Kind::UnnestElemRef || e->kind == ExprIR::Kind::LambdaParamRef) return true;
-    if (expr_uses_nested(e->left) || expr_uses_nested(e->right)) return true;
-    for (const auto& a : e->args) if (expr_uses_nested(a)) return true;
-    for (const auto& w : e->whens) if (expr_uses_nested(w.first) || expr_uses_nested(w.second)) return true;
-    return false;
-}
-
 inline bool plan_uses_nested_types(const QueryPlan& p) {
-    if (p.has_unnest || expr_uses_nested(p.unnest_expr)) return true;
+    if (p.has_unnest) return true;
     for (const auto& sc : p.cols_used_per_slot) {
         for (const auto& cm : sc) if (is_nested(cm.dtype)) return true;
     }
-    if (expr_uses_nested(p.probe_filter) || expr_uses_nested(p.post_join_filter) || expr_uses_nested(p.having)) return true;
     for (const auto& j : p.joins) {
         for (WarpType kt : j.key_types) if (is_nested(kt)) return true;
-        for (const auto& k : j.probe_keys) if (expr_uses_nested(k)) return true;
-        for (const auto& k : j.build_keys) if (expr_uses_nested(k)) return true;
-        if (expr_uses_nested(j.build_filter) || expr_uses_nested(j.post_filter)) return true;
     }
-    for (const auto& gk : p.group_keys) if (expr_uses_nested(std::get<1>(gk))) return true;
     for (const auto& ag : p.aggregates) {
-        if (ag.func == "ARRAY_AGG" || is_nested(ag.dtype) || expr_uses_nested(ag.arg) ||
-            expr_uses_nested(ag.arg2) || expr_uses_nested(ag.filter)) return true;
+        if (ag.func == "ARRAY_AGG" || is_nested(ag.dtype)) return true;
     }
-    for (const auto& ws : p.windows) {
-        if (expr_uses_nested(ws.arg) || expr_uses_nested(ws.default_expr)) return true;
-        for (const auto& pe : ws.partition_by) if (expr_uses_nested(pe)) return true;
-        for (const auto& oe : ws.order_by) if (expr_uses_nested(oe.expr)) return true;
-    }
-    for (const auto& oc : p.outputs) if (expr_uses_nested(oc.expr)) return true;
-    return false;
-}
-
-inline bool expr_uses_german_or_strfunc(const ExprIRPtr& e) {
-    if (!e) return false;
-    if (e->dtype == WarpType::GERMAN_STRING || e->kind == ExprIR::Kind::StringFunc) return true;
-    if (e->kind == ExprIR::Kind::Cast && e->left && is_string(e->left->dtype)) return true;
-    if (e->kind == ExprIR::Kind::Binary && e->left && e->right &&
-        e->left->dtype == WarpType::DICT_STRING && e->right->dtype == WarpType::DICT_STRING &&
-        !e->left->dict_values.empty() && !e->right->dict_values.empty() &&
-        e->left->dict_values != e->right->dict_values) return true;
-    if (e->kind == ExprIR::Kind::Like && e->left && e->left->dtype == WarpType::GERMAN_STRING) return true;
-    if (expr_uses_german_or_strfunc(e->left) || expr_uses_german_or_strfunc(e->right)) return true;
-    for (const auto& a : e->args) if (expr_uses_german_or_strfunc(a)) return true;
-    for (const auto& w : e->whens) if (expr_uses_german_or_strfunc(w.first) || expr_uses_german_or_strfunc(w.second)) return true;
-    return false;
+    return any_plan_expr(p, [](const ExprIRPtr& e) {
+        return is_nested(e->dtype) || e->kind == ExprIR::Kind::NestedFunc ||
+               e->kind == ExprIR::Kind::UnnestElemRef || e->kind == ExprIR::Kind::LambdaParamRef;
+    });
 }
 
 inline bool plan_uses_german_strings(const QueryPlan& p) {
@@ -199,57 +227,36 @@ inline bool plan_uses_german_strings(const QueryPlan& p) {
     for (const auto& sc : p.cols_used_per_slot) {
         for (const auto& cm : sc) if (col_meta_uses_gs_recursive(cm)) return true;
     }
-    if (expr_uses_german_or_strfunc(p.probe_filter) || expr_uses_german_or_strfunc(p.post_join_filter) || expr_uses_german_or_strfunc(p.having)) return true;
     for (const auto& j : p.joins) {
         for (WarpType kt : j.key_types) if (kt == WarpType::GERMAN_STRING) return true;
-        for (const auto& k : j.probe_keys) if (expr_uses_german_or_strfunc(k)) return true;
-        for (const auto& k : j.build_keys) if (expr_uses_german_or_strfunc(k)) return true;
-        if (expr_uses_german_or_strfunc(j.build_filter) || expr_uses_german_or_strfunc(j.post_filter)) return true;
     }
-    for (const auto& gk : p.group_keys) if (expr_uses_german_or_strfunc(std::get<1>(gk))) return true;
     for (const auto& ag : p.aggregates) {
-        if (ag.func == "STRING_AGG" || expr_uses_german_or_strfunc(ag.arg) ||
-            expr_uses_german_or_strfunc(ag.arg2) || expr_uses_german_or_strfunc(ag.filter)) return true;
-        if (ag.func == "CPP_UDAF") {
-            if (ag.dtype == WarpType::GERMAN_STRING) return true;
-            for (const auto& ua : ag.udaf_args) if (expr_uses_german_or_strfunc(ua)) return true;
-        }
-    }
-    for (const auto& ws : p.windows) {
-        if (expr_uses_german_or_strfunc(ws.arg) || expr_uses_german_or_strfunc(ws.default_expr)) return true;
-        for (const auto& pe : ws.partition_by) if (expr_uses_german_or_strfunc(pe)) return true;
-        for (const auto& oe : ws.order_by) if (expr_uses_german_or_strfunc(oe.expr)) return true;
+        if (ag.func == "STRING_AGG" || (ag.func == "CPP_UDAF" && ag.dtype == WarpType::GERMAN_STRING)) return true;
     }
     for (const auto& u : p.udfs_used) {
         if (!u) continue;
         if (u->ret_type == WarpType::GERMAN_STRING) return true;
         for (const auto& a : u->args) if (a.second == WarpType::GERMAN_STRING) return true;
     }
-    for (const auto& oc : p.outputs) if (expr_uses_german_or_strfunc(oc.expr)) return true;
-    return false;
-}
-
-inline bool expr_uses_date_func(const ExprIRPtr& e) {
-    if (!e) return false;
-    if (e->kind == ExprIR::Kind::DateFunc || is_temporal(e->dtype) ||
-        (e->kind == ExprIR::Kind::StringFunc && (e->op == "STRFTIME" || e->op == "STRPTIME"))) return true;
-    if (expr_uses_date_func(e->left) || expr_uses_date_func(e->right)) return true;
-    for (const auto& a : e->args) if (expr_uses_date_func(a)) return true;
-    for (const auto& w : e->whens) if (expr_uses_date_func(w.first) || expr_uses_date_func(w.second)) return true;
-    return false;
+    return any_plan_expr(p, [](const ExprIRPtr& e) {
+        if (e->dtype == WarpType::GERMAN_STRING || e->kind == ExprIR::Kind::StringFunc) return true;
+        if (e->kind == ExprIR::Kind::Cast && e->left && is_string(e->left->dtype)) return true;
+        if (e->kind == ExprIR::Kind::Binary && e->left && e->right &&
+            e->left->dtype == WarpType::DICT_STRING && e->right->dtype == WarpType::DICT_STRING &&
+            !e->left->dict_values.empty() && !e->right->dict_values.empty() &&
+            e->left->dict_values != e->right->dict_values) return true;
+        return e->kind == ExprIR::Kind::Like && e->left && e->left->dtype == WarpType::GERMAN_STRING;
+    });
 }
 
 inline bool plan_uses_date_funcs(const QueryPlan& p) {
-    if (expr_uses_date_func(p.probe_filter) || expr_uses_date_func(p.post_join_filter) || expr_uses_date_func(p.having)) return true;
-    for (const auto& j : p.joins) {
-        if (expr_uses_date_func(j.build_filter) || expr_uses_date_func(j.post_filter)) return true;
+    for (const auto& sc : p.cols_used_per_slot) {
+        for (const auto& cm : sc) if (is_temporal(cm.dtype)) return true;
     }
-    for (const auto& gk : p.group_keys) if (expr_uses_date_func(std::get<1>(gk))) return true;
-    for (const auto& ag : p.aggregates) {
-        if (expr_uses_date_func(ag.arg) || expr_uses_date_func(ag.arg2) || expr_uses_date_func(ag.filter)) return true;
-    }
-    for (const auto& oc : p.outputs) if (expr_uses_date_func(oc.expr)) return true;
-    return false;
+    return any_plan_expr(p, [](const ExprIRPtr& e) {
+        return e->kind == ExprIR::Kind::DateFunc || is_temporal(e->dtype) ||
+               (e->kind == ExprIR::Kind::StringFunc && (e->op == "STRFTIME" || e->op == "STRPTIME"));
+    });
 }
 
 inline bool plan_uses_str_lz4(const QueryPlan& p) {
@@ -259,33 +266,10 @@ inline bool plan_uses_str_lz4(const QueryPlan& p) {
     return false;
 }
 
-inline bool expr_uses_op_prefix(const ExprIRPtr& e, std::string_view pfx) {
-    if (!e) return false;
-    if (e->kind == ExprIR::Kind::StringFunc && e->op.rfind(pfx, 0) == 0) return true;
-    if (expr_uses_op_prefix(e->left, pfx) || expr_uses_op_prefix(e->right, pfx)) return true;
-    for (const auto& a : e->args) if (expr_uses_op_prefix(a, pfx)) return true;
-    for (const auto& w : e->whens) if (expr_uses_op_prefix(w.first, pfx) || expr_uses_op_prefix(w.second, pfx)) return true;
-    return false;
-}
-
 inline bool plan_uses_op_prefix(const QueryPlan& p, std::string_view pfx) {
-    if (expr_uses_op_prefix(p.probe_filter, pfx) || expr_uses_op_prefix(p.post_join_filter, pfx) || expr_uses_op_prefix(p.having, pfx)) return true;
-    for (const auto& j : p.joins) {
-        if (expr_uses_op_prefix(j.build_filter, pfx) || expr_uses_op_prefix(j.post_filter, pfx)) return true;
-        for (const auto& k : j.probe_keys) if (expr_uses_op_prefix(k, pfx)) return true;
-        for (const auto& k : j.build_keys) if (expr_uses_op_prefix(k, pfx)) return true;
-    }
-    for (const auto& gk : p.group_keys) if (expr_uses_op_prefix(std::get<1>(gk), pfx)) return true;
-    for (const auto& ag : p.aggregates) {
-        if (expr_uses_op_prefix(ag.arg, pfx) || expr_uses_op_prefix(ag.arg2, pfx) || expr_uses_op_prefix(ag.filter, pfx)) return true;
-    }
-    for (const auto& ws : p.windows) {
-        if (expr_uses_op_prefix(ws.arg, pfx) || expr_uses_op_prefix(ws.default_expr, pfx)) return true;
-        for (const auto& pe : ws.partition_by) if (expr_uses_op_prefix(pe, pfx)) return true;
-        for (const auto& oe : ws.order_by) if (expr_uses_op_prefix(oe.expr, pfx)) return true;
-    }
-    for (const auto& oc : p.outputs) if (expr_uses_op_prefix(oc.expr, pfx)) return true;
-    return false;
+    return any_plan_expr(p, [&](const ExprIRPtr& e) {
+        return e->kind == ExprIR::Kind::StringFunc && e->op.starts_with(pfx);
+    });
 }
 
 inline bool plan_uses_json_funcs(const QueryPlan& p) { return plan_uses_op_prefix(p, "JSON_"); }
@@ -364,37 +348,18 @@ inline bool expr_can_use_re_plugin(const ExprIRPtr& e, bool use_re_plugin) {
     return false;
 }
 
-inline bool expr_needs_std_regex(const ExprIRPtr& e, bool use_re_plugin) {
-    if (!e) return false;
-    if (e->kind == ExprIR::Kind::StringFunc && e->op.starts_with("REGEXP_")) {
-        if (!expr_can_use_re_plugin(e, use_re_plugin)) return true;
-    }
-    if (expr_needs_std_regex(e->left, use_re_plugin) || expr_needs_std_regex(e->right, use_re_plugin)) return true;
-    for (const auto& a : e->args) if (expr_needs_std_regex(a, use_re_plugin)) return true;
-    for (const auto& w : e->whens) {
-        if (expr_needs_std_regex(w.first, use_re_plugin) || expr_needs_std_regex(w.second, use_re_plugin)) return true;
-    }
-    return false;
+inline bool plan_needs_std_regex(const QueryPlan& p, bool use_re_plugin) {
+    return any_plan_expr(p, [&](const ExprIRPtr& e) {
+        return e->kind == ExprIR::Kind::StringFunc && e->op.starts_with("REGEXP_") &&
+               !expr_can_use_re_plugin(e, use_re_plugin);
+    });
 }
 
-inline bool plan_needs_std_regex(const QueryPlan& p, bool use_re_plugin) {
-    if (expr_needs_std_regex(p.probe_filter, use_re_plugin) || expr_needs_std_regex(p.post_join_filter, use_re_plugin) || expr_needs_std_regex(p.having, use_re_plugin)) return true;
-    for (const auto& js : p.joins) {
-        if (expr_needs_std_regex(js.build_filter, use_re_plugin) || expr_needs_std_regex(js.post_filter, use_re_plugin)) return true;
-        for (const auto& pk : js.probe_keys) if (expr_needs_std_regex(pk, use_re_plugin)) return true;
-        for (const auto& bk : js.build_keys) if (expr_needs_std_regex(bk, use_re_plugin)) return true;
-    }
-    for (const auto& gk : p.group_keys) if (expr_needs_std_regex(std::get<1>(gk), use_re_plugin)) return true;
-    for (const auto& ag : p.aggregates) {
-        if (expr_needs_std_regex(ag.arg, use_re_plugin) || expr_needs_std_regex(ag.arg2, use_re_plugin) || expr_needs_std_regex(ag.filter, use_re_plugin)) return true;
-    }
-    for (const auto& ws : p.windows) {
-        if (expr_needs_std_regex(ws.arg, use_re_plugin) || expr_needs_std_regex(ws.default_expr, use_re_plugin)) return true;
-        for (const auto& pe : ws.partition_by) if (expr_needs_std_regex(pe, use_re_plugin)) return true;
-        for (const auto& oe : ws.order_by) if (expr_needs_std_regex(oe.expr, use_re_plugin)) return true;
-    }
-    for (const auto& oc : p.outputs) if (expr_needs_std_regex(oc.expr, use_re_plugin)) return true;
-    return false;
+inline bool plan_uses_re_plugin(const QueryPlan& p, bool use_re_plugin) {
+    if (!use_re_plugin) return false;
+    return any_plan_expr(p, [&](const ExprIRPtr& e) {
+        return expr_can_use_re_plugin(e, true);
+    });
 }
 
 inline std::string cpp_pow10_i128_lit(int32_t s) {
@@ -418,6 +383,7 @@ public:
           uses_str_lz4_(plan_uses_str_lz4(plan)),
           uses_json_(plan_uses_json_funcs(plan)),
           uses_regex_(plan_needs_std_regex(plan, cg_opts.use_re_plugin)),
+          uses_re_plugin_(plan_uses_re_plugin(plan, cg_opts.use_re_plugin)),
           uses_spill_(plan.memory_limit_bytes > 0),
           uses_nested_(plan_uses_nested_types(plan)) {
         for (size_t i = 0; i < p_.outputs.size(); ++i) {
@@ -428,14 +394,11 @@ public:
         init_agg_cse();
     }
     std::string generate();
-    std::string generate_preamble_only(bool u_gs, bool u_date, bool u_lz4, bool u_json = false, bool u_regex = false, bool u_spill = false, bool u_nested = false);
-    static void collect_stage_scalar_ids(const ExprIRPtr& e, std::set<int32_t>& ids) {
-        if (!e) return;
-        if (e->kind == ExprIR::Kind::StageScalarRef) { ids.insert(e->ref_index); return; }
-        collect_stage_scalar_ids(e->left, ids);
-        collect_stage_scalar_ids(e->right, ids);
-        for (const auto& a : e->args) collect_stage_scalar_ids(a, ids);
-        for (const auto& w : e->whens) { collect_stage_scalar_ids(w.first, ids); collect_stage_scalar_ids(w.second, ids); }
+    std::string generate_preamble_only(bool u_gs, bool u_date, bool u_lz4, bool u_json = false, bool u_regex = false, bool u_spill = false, bool u_nested = false, bool u_re_plugin = false);
+    static void collect_stage_scalar_ids(const QueryPlan& p, std::set<int32_t>& ids) {
+        for_each_plan_expr(p, [&](const ExprIRPtr& e) {
+            if (e->kind == ExprIR::Kind::StageScalarRef) ids.insert(e->ref_index);
+        });
     }
     static std::string phys_cpp_type(const ColumnMeta& cm) {
         if (cm.phys_encoding == PhysEncoding::DICT_U8 || cm.phys_encoding == PhysEncoding::FOR_U8 || cm.phys_encoding == PhysEncoding::SCALED_U8) return "uint8_t";
@@ -445,7 +408,7 @@ public:
         if (cm.phys_encoding == PhysEncoding::SCALED_I32) return "int32_t";
         return cpp_type_name(cm.dtype);
     }
-    std::string generate_stage_namespace(const StageSpec& st, const MultiStagePlan& msp, bool is_final, bool global_gs);
+    std::string generate_stage_namespace(const StageSpec& st, const MultiStagePlan& msp, bool is_final, bool global_gs, bool global_spill);
     const ColumnMeta* col_meta_for(int32_t slot, int32_t col_index) const {
         if (slot >= 0 && static_cast<size_t>(slot) < p_.cols_used_per_slot.size()) {
             for (const auto& cm : p_.cols_used_per_slot[static_cast<size_t>(slot)]) {
@@ -457,11 +420,31 @@ public:
         return &tbl->columns[static_cast<size_t>(col_index)];
     }
     static bool expr_refs_col(const ExprIRPtr& e, int32_t slot, int32_t col_index) {
-        if (!e) return false;
-        if (e->kind == ExprIR::Kind::ColRef && e->table_slot == slot && e->col_index == col_index) return true;
-        if (expr_refs_col(e->left, slot, col_index) || expr_refs_col(e->right, slot, col_index)) return true;
-        for (const auto& a : e->args) if (expr_refs_col(a, slot, col_index)) return true;
-        for (const auto& w : e->whens) if (expr_refs_col(w.first, slot, col_index) || expr_refs_col(w.second, slot, col_index)) return true;
+        bool hit = false;
+        for_each_expr(e, [&](const ExprIRPtr& n) {
+            if (!hit && n->kind == ExprIR::Kind::ColRef && n->table_slot == slot && n->col_index == col_index) hit = true;
+        });
+        return hit;
+    }
+    int32_t dict_id_for(const ExprIRPtr& e) const {
+        if (!e || e->dtype != WarpType::DICT_STRING) return -1;
+        if (!e->dict_values.empty()) {
+            auto it = dict_tables_by_vals_.find(e->dict_values);
+            if (it != dict_tables_by_vals_.end()) return it->second;
+        }
+        if (e->kind == ExprIR::Kind::ColRef) {
+            const ColumnMeta* cm = col_meta_for(e->table_slot, e->col_index);
+            if (cm && !cm->dict_values.empty()) {
+                auto it = dict_tables_by_vals_.find(cm->dict_values);
+                if (it != dict_tables_by_vals_.end()) return it->second;
+            }
+        }
+        return -1;
+    }
+    bool has_full_or_right_join() const {
+        for (const auto& j : p_.joins) {
+            if (j.join_type == "FULL" || j.join_type == "RIGHT") return true;
+        }
         return false;
     }
     bool is_probe_stream_lz4(int32_t slot, int32_t col_index) const {
@@ -569,7 +552,7 @@ public:
         } else if (dt == WarpType::DECIMAL128) {
             os << "    { unsigned __int128 u" << tag << " = static_cast<unsigned __int128>(" << expr << "); h = warp_mix64(h ^ static_cast<uint64_t>(u" << tag << ")); h = warp_mix64(h ^ static_cast<uint64_t>(u" << tag << " >> 64)); }\n";
         } else if (is_float(dt)) {
-            os << "    uint64_t b" << tag << " = 0; double d" << tag << " = double(" << expr << "); std::memcpy(&b" << tag << ", &d" << tag << ", 8);\n";
+            os << "    uint64_t b" << tag << " = 0; double d" << tag << " = double(" << expr << "); if (d" << tag << " == 0.0) d" << tag << " = 0.0; else if (std::isnan(d" << tag << ")) d" << tag << " = std::numeric_limits<double>::quiet_NaN(); std::memcpy(&b" << tag << ", &d" << tag << ", 8);\n";
             os << "    h = warp_mix64(h ^ b" << tag << ");\n";
         } else {
             os << "    h = warp_mix64(h ^ static_cast<uint64_t>(" << expr << "));\n";
@@ -648,9 +631,21 @@ public:
     void emit_unaggregated_scan();
     void emit_post_sort_limit();
     void emit_output_writer_fn(bool emit_writer = true);
-    void emit_nested_col_mmap(const ColumnMeta& cm, size_t slot, const std::string& pfx);
+    void emit_join_key_pack(
+        const std::vector<ExprIRPtr>& key_exprs,
+        const std::vector<WarpType>& key_types,
+        const std::string& key_var,
+        const std::string& ind,
+        const std::string& row_var_0,
+        int32_t build_override_slot,
+        const std::string& build_override_idx,
+        const std::string& null_action = "continue;");
+    void emit_unmatched_outer_joins(const std::vector<std::string>& leaf_body, const std::string& ind);
+    void emit_pipeline_dispatch();
+    static void emit_serve_loop_footer(std::ostringstream& os, const std::map<int32_t, WarpType>& params, const std::string& param_prefix, bool reset_gs_arena);
+    void emit_nested_col_mmap(const ColumnMeta& cm, size_t slot, const std::string& pfx, const std::string& dir_expr = "");
     void emit_nested_col_loader(const ColumnMeta& cm, const std::string& pfx, const std::string& fn_name);
-    std::string emit_wrap_to_wn(const std::string& val, const std::string& ok, WarpType dt, const std::string& dict_ref = "") const;
+    std::string emit_wrap_to_wn(const std::string& val, const std::string& ok, WarpType dt, const std::string& dict_ref = "", size_t dict_len = 0) const;
     std::string emit_unwrap_from_wn(const std::string& wvar, WarpType dt) const;
     void emit_main();
 
@@ -659,7 +654,8 @@ private:
     CodegenOptions opts_{};
     std::ostringstream out_;
     std::vector<size_t> visible_out_indices_;
-    std::unordered_map<std::string, int32_t> col_dict_table_id_;
+    std::map<std::vector<std::string>, int32_t> dict_tables_by_vals_;
+    std::vector<size_t> dict_table_lens_;
     std::vector<int32_t> probe_stream_lz4_cols_;
     std::map<int32_t, std::vector<int32_t>> build_stream_lz4_cols_;
     std::set<std::pair<int32_t, int32_t>> lazy_out_lz4_cols_;
@@ -681,6 +677,7 @@ private:
     bool uses_str_lz4_;
     bool uses_json_;
     bool uses_regex_;
+    bool uses_re_plugin_;
     bool uses_spill_;
     bool uses_nested_;
     bool witness_collecting_ = false;
