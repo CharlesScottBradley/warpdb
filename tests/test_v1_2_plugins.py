@@ -160,9 +160,8 @@ def test_checked_udf_policy_blocks_18_attacks_and_allows_pure_udfs_udafs(tmp_pat
         assert abs(r_udaf[1][1] - 20.5) < 1e-9
 
         # 2. Attempting to bypass checked policy via non-plugin backend must fail.
-        fb_bk = "ftlc" if has_ftlc() else fallback_backend()
         with pytest.raises(RuntimeError, match="udf_policy=checked"):
-            wcon.sql("SELECT pure_score(x) FROM t", backend=fb_bk)
+            wcon.sql("SELECT pure_score(x) FROM t", backend=fallback_backend())
 
         # 3. 18 adversarial attack vectors must all be rejected at compile time by [[warpdb::udf]].
         attacks = [

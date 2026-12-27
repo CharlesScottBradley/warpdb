@@ -45,7 +45,7 @@ def _assert_rows_match(expected: List[Tuple[Any, ...]], actual: List[Tuple[Any, 
 @pytest.fixture(scope="module")
 def tpch_sf005():
     dcon = duckdb.connect(":memory:")
-    dcon.execute("LOAD tpch; CALL dbgen(sf=0.05);")
+    dcon.execute("INSTALL tpch; LOAD tpch; CALL dbgen(sf=0.05);")
     tmp = Path(tempfile.mkdtemp(prefix="warpdb_tpch_test_"))
     wcon = warpdb.connect(tmp / "db", backend="ftlc")
     for tbl in ["customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier"]:

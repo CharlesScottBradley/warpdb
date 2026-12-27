@@ -88,7 +88,7 @@ def ensure_tpch_dataset(sf: int, base_dir: Path) -> Tuple[Path, Path, Dict[str, 
     if not duck_path.exists():
         print(f"Generating official TPC-H SF{sf} via local DuckDB dbgen...", flush=True)
         dcon = duckdb.connect(str(duck_path))
-        dcon.execute(f"LOAD tpch; CALL dbgen(sf={sf});")
+        dcon.execute(f"INSTALL tpch; LOAD tpch; CALL dbgen(sf={sf});")
         dcon.close()
 
     if not ready_flag.exists():
@@ -183,7 +183,7 @@ def run_scale_factor(
     # Load DuckDB into pure RAM for fair warm in-memory comparison!
     print(f"=== TPC-H SF{sf}: Loading DuckDB in-memory & opening WarpDB v3 mmap tables ===", flush=True)
     dcon = duckdb.connect(":memory:")
-    dcon.execute("LOAD tpch;")
+    dcon.execute("INSTALL tpch; LOAD tpch;")
     dcon.execute(f"ATTACH '{duck_path}' AS diskdb (READ_ONLY);")
     for t in TPCH_TABLES:
         dcon.execute(f"CREATE TABLE {t} AS SELECT * FROM diskdb.{t};")
