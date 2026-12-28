@@ -235,8 +235,11 @@ def test_struct_field_projection_pushdown_and_zero_flat_regression(tmp_path: Pat
     wcon.register("flat_t", flat_tbl)
     c_push = tmp_path / "cache_push"
     c_flat = tmp_path / "cache_flat"
+    from conftest import fallback_backend, has_ftlc
+    sub_be = "ftlc" if has_ftlc() else fallback_backend()
     w_push = warpdb.connect(db_dir, cache_dir=c_push)
-    assert w_push.sql("SELECT id, info.a FROM s_tbl ORDER BY id", backend="ftlc").fetchall() == [(1, 100), (2, 200), (3, None), (4, 400)]
+    w_push.sql("SET jit_threshold = 0")
+    assert w_push.sql("SELECT id, info.a FROM s_tbl ORDER BY id", backend=sub_be).fetchall() == [(1, 100), (2, 200), (3, None), (4, 400)]
     push_cpps = list(c_push.glob("q_*.cpp"))
     assert len(push_cpps) == 1
     push_src = push_cpps[0].read_text(encoding="utf-8")
@@ -245,7 +248,7 @@ def test_struct_field_projection_pushdown_and_zero_flat_regression(tmp_path: Pat
 
     w_flat = warpdb.connect(db_dir, cache_dir=c_flat)
     w_flat.sql("SET jit_threshold = 0")
-    assert w_flat.sql("SELECT SUM(v) FROM flat_t WHERE k > 1", backend="ftlc").fetchall() == [(50.0,)]
+    assert w_flat.sql("SELECT SUM(v) FROM flat_t WHERE k > 1", backend=sub_be).fetchall() == [(50.0,)]
     flat_cpps = list(c_flat.glob("q_*.cpp"))
     assert len(flat_cpps) == 1
     assert "WarpNested" not in flat_cpps[0].read_text(encoding="utf-8")
