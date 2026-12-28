@@ -2,15 +2,19 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 
@@ -19,6 +23,44 @@
 #include "warpdb/v4_storage.hpp"
 
 namespace warpdb {
+
+namespace {
+
+std::atomic<uint64_t> g_storage_tmp_seq{1};
+
+std::string make_storage_tmp_path(const std::string& path) {
+    uint64_t seq = g_storage_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    return path + ".tmp." + std::to_string(static_cast<long long>(::getpid())) + "." + std::to_string(seq);
+}
+
+bool fwrite_all(FILE* f, const void* data, size_t nbytes) {
+    if (nbytes == 0) return true;
+    return std::fwrite(data, 1, nbytes, f) == nbytes;
+}
+
+}  // namespace
+
+void validate_safe_meta_filename(std::string_view fn, const char* label) {
+    if (fn.empty()) {
+        throw std::runtime_error(std::string("Invalid ") + label + ": filename cannot be empty");
+    }
+    if (fn.size() > 255) {
+        throw std::runtime_error(std::string("Invalid ") + label + ": filename exceeds 255 bytes");
+    }
+    if (fn[0] == '.') {
+        throw std::runtime_error(std::string("Invalid ") + label + " '" + std::string(fn) + "': leading '.' is forbidden");
+    }
+    if (fn.contains("..")) {
+        throw std::runtime_error(std::string("Invalid ") + label + " '" + std::string(fn) + "': '..' is forbidden");
+    }
+    for (unsigned char c : fn) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) {
+            throw std::runtime_error(std::string("Invalid ") + label + " '" + std::string(fn) + "': disallowed character in metadata filename");
+        }
+    }
+}
 
 void ensure_dir(const std::string& path) {
     std::error_code ec;
@@ -34,17 +76,30 @@ std::string read_file_text(const std::string& path) {
 }
 
 void write_file_bytes_aligned(const std::string& path, const void* data, size_t nbytes) {
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) throw std::runtime_error("Failed to write file: " + path);
+    std::string tmp = make_storage_tmp_path(path);
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) throw std::runtime_error("Failed to open temp file for write: " + tmp);
     static const uint8_t zeros[64] = {};
+    bool ok = true;
     if (nbytes > 0) {
-        std::fwrite(data, 1, nbytes, f);
+        ok = fwrite_all(f, data, nbytes);
         size_t rem = nbytes & 63U;
-        if (rem != 0) std::fwrite(zeros, 1, 64 - rem, f);
+        if (ok && rem != 0) ok = fwrite_all(f, zeros, 64 - rem);
     } else {
-        std::fwrite(zeros, 1, 64, f);
+        ok = fwrite_all(f, zeros, 64);
     }
-    std::fclose(f);
+    if (ok && std::fflush(f) != 0) ok = false;
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok) {
+        int e = errno;
+        ::unlink(tmp.c_str());
+        throw std::runtime_error("Failed writing aligned file '" + path + "': " + std::strerror(e));
+    }
+    if (::rename(tmp.c_str(), path.c_str()) != 0) {
+        int e = errno;
+        ::unlink(tmp.c_str());
+        throw std::runtime_error("Atomic rename failed for '" + path + "': " + std::strerror(e));
+    }
 }
 
 template <typename OffT>
@@ -70,89 +125,99 @@ static std::vector<ZoneMap> write_str_lz4_impl(
     if (static_cast<int64_t>(nthreads) > n_rg) nthreads = static_cast<unsigned>(n_rg);
 
     std::atomic<int64_t> next_g{0};
+    std::mutex err_mu;
+    std::exception_ptr first_err;
     auto worker = [&]() {
-        std::vector<uint8_t> raw_buf;
-        std::vector<uint8_t> comp_buf;
-        for (;;) {
-            int64_t g = next_g.fetch_add(1, std::memory_order_relaxed);
-            if (g >= n_rg) break;
-            int64_t lo = g * rg_size;
-            int64_t hi = std::min(n_rows, lo + rg_size);
-            size_t rcnt = static_cast<size_t>(hi - lo);
+        try {
+            std::vector<uint8_t> raw_buf;
+            std::vector<uint8_t> comp_buf;
+            for (;;) {
+                int64_t g = next_g.fetch_add(1, std::memory_order_relaxed);
+                if (g >= n_rg) break;
+                int64_t lo = g * rg_size;
+                int64_t hi = std::min(n_rows, lo + rg_size);
+                size_t rcnt = static_cast<size_t>(hi - lo);
 
-            ZoneMap zm;
-            size_t total_chars = 0;
-            size_t max_len = 0;
-            for (int64_t i = lo; i < hi; ++i) {
-                if (valid && valid[i] == 0) {
-                    ++zm.null_count;
-                    continue;
+                ZoneMap zm;
+                size_t total_chars = 0;
+                size_t max_len = 0;
+                for (int64_t i = lo; i < hi; ++i) {
+                    if (valid && valid[i] == 0) {
+                        ++zm.null_count;
+                        continue;
+                    }
+                    OffT o0 = offsets[i];
+                    OffT o1 = offsets[i + 1];
+                    size_t len = (o1 > o0) ? static_cast<size_t>(o1 - o0) : 0;
+                    total_chars += len;
+                    if (len > max_len) max_len = len;
+                    uint32_t p = gs_pack_prefix(bytes + o0, static_cast<uint32_t>(len));
+                    if (!zm.has_bounds) {
+                        zm.min_prefix = zm.max_prefix = p;
+                        zm.has_bounds = true;
+                    } else {
+                        if (p < zm.min_prefix) zm.min_prefix = p;
+                        if (p > zm.max_prefix) zm.max_prefix = p;
+                    }
                 }
-                OffT o0 = offsets[i];
-                OffT o1 = offsets[i + 1];
-                size_t len = (o1 > o0) ? static_cast<size_t>(o1 - o0) : 0;
-                total_chars += len;
-                if (len > max_len) max_len = len;
-                uint32_t p = gs_pack_prefix(bytes + o0, static_cast<uint32_t>(len));
-                if (!zm.has_bounds) {
-                    zm.min_prefix = zm.max_prefix = p;
-                    zm.has_bounds = true;
+                zones[static_cast<size_t>(g)] = zm;
+
+                bool use_u8_lens = (max_len <= 255);
+                size_t meta_bytes = use_u8_lens ? rcnt : ((rcnt + 1) * sizeof(uint32_t));
+                if (total_chars > 0x7FFFFFFFULL || meta_bytes > 0x7FFFFFFFULL - total_chars) {
+                    throw std::runtime_error("STR_LZ4 row group exceeds 2 GiB maximum block size");
+                }
+                size_t raw_bytes = meta_bytes + total_chars;
+                raw_buf.resize(raw_bytes);
+                uint8_t* rchars = raw_buf.data() + meta_bytes;
+                uint32_t cur = 0;
+                if (use_u8_lens) {
+                    uint8_t* rlens = raw_buf.data();
+                    for (size_t k = 0; k < rcnt; ++k) {
+                        int64_t i = lo + static_cast<int64_t>(k);
+                        if (valid && valid[i] == 0) { rlens[k] = 0; continue; }
+                        OffT o0 = offsets[i];
+                        OffT o1 = offsets[i + 1];
+                        size_t len = (o1 > o0) ? static_cast<size_t>(o1 - o0) : 0;
+                        rlens[k] = static_cast<uint8_t>(len);
+                        if (len > 0) {
+                            std::memcpy(rchars + cur, bytes + o0, len);
+                            cur += static_cast<uint32_t>(len);
+                        }
+                    }
                 } else {
-                    if (p < zm.min_prefix) zm.min_prefix = p;
-                    if (p > zm.max_prefix) zm.max_prefix = p;
-                }
-            }
-            zones[static_cast<size_t>(g)] = zm;
-
-            bool use_u8_lens = (max_len <= 255);
-            size_t meta_bytes = use_u8_lens ? rcnt : ((rcnt + 1) * sizeof(uint32_t));
-            size_t raw_bytes = meta_bytes + total_chars;
-            raw_buf.resize(raw_bytes);
-            uint8_t* rchars = raw_buf.data() + meta_bytes;
-            uint32_t cur = 0;
-            if (use_u8_lens) {
-                uint8_t* rlens = raw_buf.data();
-                for (size_t k = 0; k < rcnt; ++k) {
-                    int64_t i = lo + static_cast<int64_t>(k);
-                    if (valid && valid[i] == 0) { rlens[k] = 0; continue; }
-                    OffT o0 = offsets[i];
-                    OffT o1 = offsets[i + 1];
-                    size_t len = (o1 > o0) ? static_cast<size_t>(o1 - o0) : 0;
-                    rlens[k] = static_cast<uint8_t>(len);
-                    if (len > 0) {
-                        std::memcpy(rchars + cur, bytes + o0, len);
-                        cur += static_cast<uint32_t>(len);
+                    auto* roffs = reinterpret_cast<uint32_t*>(raw_buf.data());
+                    for (size_t k = 0; k < rcnt; ++k) {
+                        roffs[k] = cur;
+                        int64_t i = lo + static_cast<int64_t>(k);
+                        if (valid && valid[i] == 0) continue;
+                        OffT o0 = offsets[i];
+                        OffT o1 = offsets[i + 1];
+                        size_t len = (o1 > o0) ? static_cast<size_t>(o1 - o0) : 0;
+                        if (len > 0) {
+                            std::memcpy(rchars + cur, bytes + o0, len);
+                            cur += static_cast<uint32_t>(len);
+                        }
                     }
+                    roffs[rcnt] = cur;
                 }
-            } else {
-                auto* roffs = reinterpret_cast<uint32_t*>(raw_buf.data());
-                for (size_t k = 0; k < rcnt; ++k) {
-                    roffs[k] = cur;
-                    int64_t i = lo + static_cast<int64_t>(k);
-                    if (valid && valid[i] == 0) continue;
-                    OffT o0 = offsets[i];
-                    OffT o1 = offsets[i + 1];
-                    size_t len = (o1 > o0) ? static_cast<size_t>(o1 - o0) : 0;
-                    if (len > 0) {
-                        std::memcpy(rchars + cur, bytes + o0, len);
-                        cur += static_cast<uint32_t>(len);
-                    }
-                }
-                roffs[rcnt] = cur;
-            }
 
-            lz4_compress_block(raw_buf.data(), raw_bytes, comp_buf);
-            bool use_comp = (comp_buf.size() + 64 < raw_bytes);
-            uint32_t hdr[2] = {
-                static_cast<uint32_t>(raw_bytes) | (use_u8_lens ? 0x80000000U : 0U),
-                use_comp ? static_cast<uint32_t>(comp_buf.size()) : 0U
-            };
-            auto& blk = blocks[static_cast<size_t>(g)];
-            const uint8_t* payload = use_comp ? comp_buf.data() : raw_buf.data();
-            size_t psz = use_comp ? comp_buf.size() : raw_bytes;
-            blk.resize(8 + psz);
-            std::memcpy(blk.data(), hdr, 8);
-            if (psz > 0) std::memcpy(blk.data() + 8, payload, psz);
+                lz4_compress_block(raw_buf.data(), raw_bytes, comp_buf);
+                bool use_comp = (comp_buf.size() + 64 < raw_bytes && comp_buf.size() <= 0xFFFFFFFFULL);
+                uint32_t hdr[2] = {
+                    static_cast<uint32_t>(raw_bytes) | (use_u8_lens ? 0x80000000U : 0U),
+                    use_comp ? static_cast<uint32_t>(comp_buf.size()) : 0U
+                };
+                auto& blk = blocks[static_cast<size_t>(g)];
+                const uint8_t* payload = use_comp ? comp_buf.data() : raw_buf.data();
+                size_t psz = use_comp ? comp_buf.size() : raw_bytes;
+                blk.resize(8 + psz);
+                std::memcpy(blk.data(), hdr, 8);
+                if (psz > 0) std::memcpy(blk.data() + 8, payload, psz);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (!first_err) first_err = std::current_exception();
         }
     };
 
@@ -165,9 +230,11 @@ static std::vector<ZoneMap> write_str_lz4_impl(
         worker();
         for (auto& th : ths) th.join();
     }
+    if (first_err) std::rethrow_exception(first_err);
 
-    FILE* f = std::fopen(data_path.c_str(), "wb");
-    if (!f) throw std::runtime_error("Failed to write STR_LZ4 file: " + data_path);
+    std::string tmp_path = make_storage_tmp_path(data_path);
+    FILE* f = std::fopen(tmp_path.c_str(), "wb");
+    if (!f) throw std::runtime_error("Failed to open temp STR_LZ4 file: " + tmp_path);
     uint64_t n_rg_u64 = static_cast<uint64_t>(n_rg);
     std::vector<uint64_t> rg_offs(static_cast<size_t>(n_rg) + 1);
     uint64_t cur_off = 8ULL + static_cast<uint64_t>(n_rg + 1) * 8ULL;
@@ -177,16 +244,27 @@ static std::vector<ZoneMap> write_str_lz4_impl(
     }
     rg_offs[static_cast<size_t>(n_rg)] = cur_off;
 
-    std::fwrite(&n_rg_u64, sizeof(uint64_t), 1, f);
-    std::fwrite(rg_offs.data(), sizeof(uint64_t), rg_offs.size(), f);
-    for (int64_t g = 0; g < n_rg; ++g) {
+    bool ok = fwrite_all(f, &n_rg_u64, sizeof(uint64_t)) &&
+              fwrite_all(f, rg_offs.data(), rg_offs.size() * sizeof(uint64_t));
+    for (int64_t g = 0; ok && g < n_rg; ++g) {
         const auto& blk = blocks[static_cast<size_t>(g)];
-        if (!blk.empty()) std::fwrite(blk.data(), 1, blk.size(), f);
+        if (!blk.empty()) ok = fwrite_all(f, blk.data(), blk.size());
     }
     static const uint8_t zeros[64] = {};
     size_t rem = static_cast<size_t>(cur_off) & 63U;
-    if (rem != 0) std::fwrite(zeros, 1, 64 - rem, f);
-    std::fclose(f);
+    if (ok && rem != 0) ok = fwrite_all(f, zeros, 64 - rem);
+    if (ok && std::fflush(f) != 0) ok = false;
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok) {
+        int e = errno;
+        ::unlink(tmp_path.c_str());
+        throw std::runtime_error("Failed writing STR_LZ4 file '" + data_path + "': " + std::strerror(e));
+    }
+    if (::rename(tmp_path.c_str(), data_path.c_str()) != 0) {
+        int e = errno;
+        ::unlink(tmp_path.c_str());
+        throw std::runtime_error("Atomic rename failed for STR_LZ4 file '" + data_path + "': " + std::strerror(e));
+    }
     return zones;
 }
 
@@ -216,16 +294,24 @@ void read_str_lz4_to_offsets64(
     int64_t row_group_size,
     std::vector<int64_t>& out_offsets,
     std::vector<char>& out_bytes) {
+    if (n_rows < 0) throw std::runtime_error("Negative row count in STR_LZ4 reader");
     out_offsets.assign(static_cast<size_t>(n_rows) + 1, 0);
     out_bytes.clear();
-    if (n_rows <= 0) return;
+    if (n_rows == 0) return;
+    if (row_group_size <= 0) throw std::runtime_error("Invalid row_group_size in STR_LZ4 reader");
 
     FILE* f = std::fopen(data_path.c_str(), "rb");
     if (!f) throw std::runtime_error("Failed to open STR_LZ4 file: " + data_path);
-    std::fseek(f, 0, SEEK_END);
+    if (std::fseek(f, 0, SEEK_END) != 0) {
+        std::fclose(f);
+        throw std::runtime_error("Failed to seek STR_LZ4 file: " + data_path);
+    }
     long fsz = std::ftell(f);
-    std::fseek(f, 0, SEEK_SET);
-    std::vector<uint8_t> fbuf(static_cast<size_t>(std::max<long>(0, fsz)));
+    if (fsz < 0 || std::fseek(f, 0, SEEK_SET) != 0) {
+        std::fclose(f);
+        throw std::runtime_error("Failed to determine size of STR_LZ4 file: " + data_path);
+    }
+    std::vector<uint8_t> fbuf(static_cast<size_t>(fsz));
     if (!fbuf.empty()) {
         if (std::fread(fbuf.data(), 1, fbuf.size(), f) != fbuf.size()) {
             std::fclose(f);
@@ -237,7 +323,10 @@ void read_str_lz4_to_offsets64(
 
     uint64_t n_rg = 0;
     std::memcpy(&n_rg, fbuf.data(), 8);
-    if (fbuf.size() < 8 + (n_rg + 1) * 8) throw std::runtime_error("Truncated STR_LZ4 rg table");
+    uint64_t expected_rg = static_cast<uint64_t>((n_rows + row_group_size - 1) / row_group_size);
+    if (n_rg > (fbuf.size() - 16ULL) / 8ULL || n_rg != expected_rg) {
+        throw std::runtime_error("Corrupt or truncated STR_LZ4 rg table");
+    }
     std::vector<uint64_t> rg_offs(static_cast<size_t>(n_rg) + 1);
     std::memcpy(rg_offs.data(), fbuf.data() + 8, (static_cast<size_t>(n_rg) + 1) * 8);
 
@@ -245,11 +334,15 @@ void read_str_lz4_to_offsets64(
     int64_t cur_byte = 0;
     for (uint64_t g = 0; g < n_rg; ++g) {
         int64_t lo = static_cast<int64_t>(g) * row_group_size;
+        if (lo < 0 || lo >= n_rows) throw std::runtime_error("Corrupt STR_LZ4 row group bounds");
         int64_t hi = std::min(n_rows, lo + row_group_size);
         size_t rcnt = static_cast<size_t>(hi - lo);
         uint64_t bo = rg_offs[static_cast<size_t>(g)];
         uint64_t be = rg_offs[static_cast<size_t>(g) + 1];
-        if (be < bo + 8 || be > fbuf.size()) throw std::runtime_error("Corrupt STR_LZ4 block range");
+        if (bo > fbuf.size() || be > fbuf.size() || be < bo || (be - bo) < 8ULL) {
+            throw std::runtime_error("Corrupt STR_LZ4 block range");
+        }
+        uint64_t avail = be - bo - 8ULL;
         uint32_t raw_hdr = 0, comp_bytes = 0;
         std::memcpy(&raw_hdr, fbuf.data() + bo, 4);
         std::memcpy(&comp_bytes, fbuf.data() + bo + 4, 4);
@@ -257,8 +350,20 @@ void read_str_lz4_to_offsets64(
         uint32_t raw_bytes = raw_hdr & 0x7FFFFFFFU;
         const uint8_t* payload = nullptr;
         if (comp_bytes == 0) {
+            if (static_cast<uint64_t>(raw_bytes) > avail) {
+                throw std::runtime_error("Corrupt STR_LZ4 uncompressed block exceeds range");
+            }
             payload = fbuf.data() + bo + 8;
         } else {
+            if (static_cast<uint64_t>(comp_bytes) > avail) {
+                throw std::runtime_error("Corrupt STR_LZ4 compressed block exceeds range");
+            }
+            if (is_u8 && static_cast<uint64_t>(raw_bytes) > static_cast<uint64_t>(rcnt) * 256ULL) {
+                throw std::runtime_error("Corrupt STR_LZ4 u8 raw size exceeds maximum");
+            }
+            if (static_cast<uint64_t>(raw_bytes) > static_cast<uint64_t>(comp_bytes) * 255ULL + 256ULL) {
+                throw std::runtime_error("Corrupt STR_LZ4 raw size exceeds LZ4 expansion bound");
+            }
             raw_buf.resize(raw_bytes);
             if (!lz4_decompress_block(fbuf.data() + bo + 8, comp_bytes, raw_buf.data(), raw_bytes)) {
                 throw std::runtime_error("STR_LZ4 decompression failed");
@@ -270,33 +375,55 @@ void read_str_lz4_to_offsets64(
             const uint8_t* rlens = payload;
             const char* rchars = reinterpret_cast<const char*>(payload + rcnt);
             uint32_t rg_chars = raw_bytes - static_cast<uint32_t>(rcnt);
-            out_bytes.insert(out_bytes.end(), rchars, rchars + rg_chars);
-            int64_t lcur = cur_byte;
+            int64_t lcur = 0;
             for (size_t k = 0; k < rcnt; ++k) {
-                out_offsets[static_cast<size_t>(lo) + k] = lcur;
+                out_offsets[static_cast<size_t>(lo) + k] = cur_byte + lcur;
                 lcur += static_cast<int64_t>(rlens[k]);
+                if (static_cast<uint64_t>(lcur) > static_cast<uint64_t>(rg_chars)) {
+                    throw std::runtime_error("Corrupt STR_LZ4 u8 string lengths exceed block payload");
+                }
             }
-            cur_byte = lcur;
+            out_bytes.insert(out_bytes.end(), rchars, rchars + lcur);
+            cur_byte += lcur;
         } else {
-            size_t offs_bytes = (rcnt + 1) * sizeof(uint32_t);
-            if (raw_bytes < offs_bytes) throw std::runtime_error("Corrupt STR_LZ4 decoded block");
+            uint64_t offs_bytes = (static_cast<uint64_t>(rcnt) + 1ULL) * sizeof(uint32_t);
+            if (static_cast<uint64_t>(raw_bytes) < offs_bytes) {
+                throw std::runtime_error("Corrupt STR_LZ4 decoded block");
+            }
             const auto* roffs = reinterpret_cast<const uint32_t*>(payload);
             const char* rchars = reinterpret_cast<const char*>(payload + offs_bytes);
+            uint64_t chars_cap = static_cast<uint64_t>(raw_bytes) - offs_bytes;
             uint32_t rg_chars = roffs[rcnt];
-            out_bytes.insert(out_bytes.end(), rchars, rchars + rg_chars);
-            for (size_t k = 0; k < rcnt; ++k) {
-                out_offsets[static_cast<size_t>(lo) + k] = cur_byte + static_cast<int64_t>(roffs[k]);
+            if (static_cast<uint64_t>(rg_chars) > chars_cap) {
+                throw std::runtime_error("Corrupt STR_LZ4 string offset exceeds block payload");
             }
+            uint32_t prev = 0;
+            for (size_t k = 0; k < rcnt; ++k) {
+                uint32_t cur_o = roffs[k];
+                uint32_t nxt_o = roffs[k + 1];
+                if (cur_o < prev || nxt_o < cur_o || static_cast<uint64_t>(nxt_o) > static_cast<uint64_t>(rg_chars)) {
+                    throw std::runtime_error("Corrupt STR_LZ4 non-monotonic or out-of-bounds offset");
+                }
+                out_offsets[static_cast<size_t>(lo) + k] = cur_byte + static_cast<int64_t>(cur_o);
+                prev = cur_o;
+            }
+            out_bytes.insert(out_bytes.end(), rchars, rchars + rg_chars);
             cur_byte += static_cast<int64_t>(rg_chars);
         }
     }
     out_offsets[static_cast<size_t>(n_rows)] = cur_byte;
 }
 
-static ColumnMeta parse_column_meta_json(const JsonValue& cj) {
+static ColumnMeta parse_column_meta_json(const JsonValue& cj, int depth = 0) {
+    if (depth > 64) {
+        throw std::runtime_error("Column metadata nesting depth exceeds maximum (64)");
+    }
     ColumnMeta cm;
     cm.index = cj.has("index") ? static_cast<int32_t>(cj.at("index").as_int()) : 0;
     cm.name = cj.at("name").sval;
+    if (cj.has("col_id") && !cj.at("col_id").is_null()) {
+        cm.col_id = cj.at("col_id").as_int();
+    }
     cm.dtype = parse_warp_type(cj.at("dtype").sval);
     cm.has_nulls = cj.has("has_nulls") ? cj.at("has_nulls").bval : false;
     if (cj.has("phys_encoding") && cj.at("phys_encoding").is_string()) {
@@ -325,12 +452,29 @@ static ColumnMeta parse_column_meta_json(const JsonValue& cj) {
     }
     if (cj.has("data_file") && cj.at("data_file").is_string()) {
         cm.data_file = cj.at("data_file").sval;
+        if (!cm.data_file.empty()) {
+            validate_safe_meta_filename(cm.data_file, "data_file");
+        }
     }
     if (cj.has("valid_file") && cj.at("valid_file").is_string()) {
         cm.valid_file = cj.at("valid_file").sval;
+        if (!cm.valid_file.empty()) {
+            validate_safe_meta_filename(cm.valid_file, "valid_file");
+        }
     }
     if (cj.has("blob_file") && cj.at("blob_file").is_string()) {
         cm.blob_file = cj.at("blob_file").sval;
+        if (!cm.blob_file.empty()) {
+            validate_safe_meta_filename(cm.blob_file, "blob_file");
+        }
+    }
+    if (cj.has("parent_valid_files") && cj.at("parent_valid_files").is_array()) {
+        for (const auto& pv : cj.at("parent_valid_files").arr) {
+            if (pv.is_string() && !pv.sval.empty()) {
+                validate_safe_meta_filename(pv.sval, "parent_valid_file");
+                cm.parent_valid_files.push_back(pv.sval);
+            }
+        }
     }
     if (cj.has("dict_values") && cj.at("dict_values").is_array()) {
         for (const auto& dv : cj.at("dict_values").arr) {
@@ -360,13 +504,23 @@ static ColumnMeta parse_column_meta_json(const JsonValue& cj) {
             cm.zone_maps.push_back(zm);
         }
     }
+    // Zero-null row-group statistics propagation: if zone maps prove 0 nulls across
+    // all row groups, mark column non-nullable so codegen emits branchless SIMD loops.
+    if (cm.has_nulls && !cm.zone_maps.empty()) {
+        int64_t total_nulls = 0;
+        for (const auto& zm : cm.zone_maps) total_nulls += zm.null_count;
+        if (total_nulls == 0) {
+            cm.has_nulls = false;
+            cm.valid_file.clear();
+        }
+    }
     if (cj.has("child_rows") && !cj.at("child_rows").is_null()) {
         cm.child_rows = cj.at("child_rows").as_int();
     }
     if (cj.has("children") && cj.at("children").is_array()) {
         cm.children.reserve(cj.at("children").arr.size());
         for (const auto& chj : cj.at("children").arr) {
-            cm.children.push_back(parse_column_meta_json(chj));
+            cm.children.push_back(parse_column_meta_json(chj, depth + 1));
         }
     }
     return cm;
@@ -385,12 +539,22 @@ std::shared_ptr<TableMeta> open_table_meta(const std::string& dir_path, const st
     tm->format_version = root.has("version") ? static_cast<int32_t>(root.at("version").as_int()) : 2;
     tm->name = name_override.empty() ? root.at("name").sval : name_override;
     tm->num_rows = root.at("num_rows").as_int();
+    if (tm->num_rows < 0) {
+        throw std::runtime_error("Corrupt table.meta.json: negative num_rows");
+    }
     tm->row_group_size = root.has("row_group_size") ? root.at("row_group_size").as_int() : kDefaultRowGroupSize;
+    if (tm->row_group_size <= 0) {
+        throw std::runtime_error("Corrupt table.meta.json: non-positive row_group_size");
+    }
+    if (root.has("tombstone_file") && root.at("tombstone_file").is_string() && !root.at("tombstone_file").sval.empty()) {
+        validate_safe_meta_filename(root.at("tombstone_file").sval, "tombstone_file");
+        tm->tombstone_file = root.at("tombstone_file").sval;
+    }
 
     const auto& cols = root.at("columns").arr;
     tm->columns.reserve(cols.size());
     for (const auto& cj : cols) {
-        ColumnMeta cm = parse_column_meta_json(cj);
+        ColumnMeta cm = parse_column_meta_json(cj, 0);
         tm->col_index_by_lower[to_lower(cm.name)] = static_cast<int32_t>(tm->columns.size());
         tm->columns.push_back(std::move(cm));
     }
@@ -534,10 +698,21 @@ static bool try_write_scaled_f64(
     ColumnMeta& cm) {
     if (n <= 0 || !std::isfinite(gmin) || !std::isfinite(gmax)) return false;
     if (!has_nulls && gmin == gmax) {
-        cm.phys_encoding = PhysEncoding::CONSTANT;
-        cm.phys_base_d = gmin;
-        write_file_bytes_aligned(path, nullptr, 0);
-        return true;
+        bool bit_identical = true;
+        if (gmin == 0.0) {
+            for (int64_t i = 0; i < n; ++i) {
+                if (std::memcmp(&data[i], &data[0], sizeof(double)) != 0) {
+                    bit_identical = false;
+                    break;
+                }
+            }
+        }
+        if (bit_identical) {
+            cm.phys_encoding = PhysEncoding::CONSTANT;
+            cm.phys_base_d = data[0];
+            write_file_bytes_aligned(path, nullptr, 0);
+            return true;
+        }
     }
     static constexpr double kPow10[5] = {1.0, 10.0, 100.0, 1000.0, 10000.0};
     for (int scale = 0; scale <= 4; ++scale) {
@@ -556,9 +731,9 @@ static bool try_write_scaled_f64(
             double sv = v * p10;
             if (sv < -2147483648.0 || sv > 2147483647.0) { ok = false; break; }
             int64_t r = static_cast<int64_t>(std::llround(sv));
+            if (r < -2147483648LL || r > 2147483647LL) { ok = false; break; }
             double rec = static_cast<double>(r) / p10;
-            double tol = 1e-12 * std::max(1.0, std::abs(v));
-            if (std::abs(rec - v) > tol) { ok = false; break; }
+            if (std::memcmp(&rec, &v, sizeof(double)) != 0) { ok = false; break; }
             if (r < rmin) rmin = r;
             if (r > rmax) rmax = r;
         }
@@ -608,6 +783,7 @@ static void write_column_recursive(
     std::ostringstream& meta_json) {
     cm.index = col_idx;
     cm.name = rc.name;
+    cm.col_id = rc.col_id;
     cm.dtype = rc.dtype;
     cm.decimal_precision = rc.decimal_precision;
     cm.decimal_scale = rc.decimal_scale;
@@ -656,6 +832,7 @@ static void write_column_recursive(
         }
         meta_json << "{\"index\":" << cm.index
                   << ",\"name\":" << json_escape(cm.name)
+                  << ",\"col_id\":" << cm.col_id
                   << ",\"dtype\":" << json_escape(warp_type_name(cm.dtype))
                   << ",\"has_nulls\":" << (cm.has_nulls ? "true" : "false")
                   << ",\"phys_encoding\":\"RAW\",\"phys_base\":0,\"phys_base_d\":0,\"phys_scale\":0"
@@ -684,6 +861,7 @@ static void write_column_recursive(
         }
         meta_json << "{\"index\":" << cm.index
                   << ",\"name\":" << json_escape(cm.name)
+                  << ",\"col_id\":" << cm.col_id
                   << ",\"dtype\":" << json_escape(warp_type_name(cm.dtype))
                   << ",\"has_nulls\":" << (cm.has_nulls ? "true" : "false")
                   << ",\"phys_encoding\":\"RAW\",\"phys_base\":0,\"phys_base_d\":0,\"phys_scale\":0"
@@ -845,6 +1023,7 @@ static void write_column_recursive(
 
     meta_json << "{\"index\":" << cm.index
               << ",\"name\":" << json_escape(cm.name)
+              << ",\"col_id\":" << cm.col_id
               << ",\"dtype\":" << json_escape(warp_type_name(cm.dtype))
               << ",\"has_nulls\":" << (cm.has_nulls ? "true" : "false")
               << ",\"phys_encoding\":" << json_escape(phys_encoding_name(cm.phys_encoding))
@@ -924,14 +1103,33 @@ std::shared_ptr<TableMeta> write_result_as_table(
     }
     meta_json << "]}";
 
-    std::ofstream ofs(dest_dir + "/table.meta.json", std::ios::binary);
-    ofs << meta_json.str();
+    atomic_write_text_durable(dest_dir + "/table.meta.json", meta_json.str(), false);
     return tm;
 }
 
+static int64_t result_col_row_count(const ResultColumn& col) {
+    if (col.num_values >= 0) return col.num_values;
+    if (col.dtype == WarpType::LIST || col.dtype == WarpType::MAP) {
+        return (col.data.size() >= sizeof(int32_t)) ? static_cast<int64_t>(col.data.size() / sizeof(int32_t)) - 1 : 0;
+    }
+    if (col.dtype == WarpType::STRUCT) {
+        if (!col.valid.empty()) return static_cast<int64_t>(col.valid.size());
+        return col.children.empty() ? 0 : result_col_row_count(col.children[0]);
+    }
+    size_t isz = warp_type_itemsize(col.dtype);
+    return isz > 0 ? static_cast<int64_t>(col.data.size() / isz) : 0;
+}
+
 static std::string format_scalar_cell_nested(const ResultColumn& col, int64_t row_idx, bool json_mode) {
+    if (row_idx < 0) return json_mode ? "null" : "NULL";
     if (col.nullable && !col.valid.empty() && static_cast<size_t>(row_idx) < col.valid.size() && col.valid[static_cast<size_t>(row_idx)] == 0) {
         return json_mode ? "null" : "NULL";
+    }
+    if (!is_nested(col.dtype)) {
+        size_t isz = warp_type_itemsize(col.dtype);
+        if (static_cast<uint64_t>(row_idx) + 1ULL > col.data.size() / std::max<size_t>(1, isz)) {
+            return json_mode ? "null" : "NULL";
+        }
     }
     switch (col.dtype) {
         case WarpType::INT32: {
@@ -1012,6 +1210,7 @@ static std::string format_scalar_cell_nested(const ResultColumn& col, int64_t ro
 }
 
 std::string format_nested_cell(const ResultColumn& col, int64_t row_idx, bool json_mode) {
+    if (row_idx < 0) return json_mode ? "null" : "NULL";
     if (col.nullable && !col.valid.empty() && static_cast<size_t>(row_idx) < col.valid.size() && col.valid[static_cast<size_t>(row_idx)] == 0) {
         return json_mode ? "null" : "NULL";
     }
@@ -1022,6 +1221,10 @@ std::string format_nested_cell(const ResultColumn& col, int64_t row_idx, bool js
         int32_t s0 = 0, s1 = 0;
         std::memcpy(&s0, col.data.data() + static_cast<size_t>(row_idx) * 4, 4);
         std::memcpy(&s1, col.data.data() + static_cast<size_t>(row_idx + 1) * 4, 4);
+        int64_t child_cnt = result_col_row_count(col.children[0]);
+        if (s0 < 0 || s1 < s0 || static_cast<int64_t>(s1) > child_cnt) {
+            return "[]";
+        }
         std::string out = "[";
         for (int32_t i = s0; i < s1; ++i) {
             if (i > s0) out += ", ";
@@ -1051,6 +1254,10 @@ std::string format_nested_cell(const ResultColumn& col, int64_t row_idx, bool js
         std::memcpy(&s1, col.data.data() + static_cast<size_t>(row_idx + 1) * 4, 4);
         const auto& kcol = col.children[0].children[0];
         const auto& vcol = col.children[0].children[1];
+        int64_t child_cnt = std::min(result_col_row_count(kcol), result_col_row_count(vcol));
+        if (s0 < 0 || s1 < s0 || static_cast<int64_t>(s1) > child_cnt) {
+            return "{}";
+        }
         std::string out = "{";
         for (int32_t i = s0; i < s1; ++i) {
             if (i > s0) out += ", ";
@@ -1167,6 +1374,7 @@ std::string format_cell_value(
 namespace {
 
 struct NestedWireReader {
+    static constexpr int kMaxNestedDepth = 128;
     const uint8_t* p = nullptr;
     size_t len = 0;
     size_t pos = 0;
@@ -1176,28 +1384,28 @@ struct NestedWireReader {
         return p[pos++];
     }
     uint32_t read_u32() {
-        if (pos + 4 > len) throw std::runtime_error("Truncated nested binary stream");
+        if (len - pos < 4) throw std::runtime_error("Truncated nested binary stream");
         uint32_t v = 0;
         std::memcpy(&v, p + pos, 4);
         pos += 4;
         return v;
     }
     int64_t read_i64() {
-        if (pos + 8 > len) throw std::runtime_error("Truncated nested binary stream");
+        if (len - pos < 8) throw std::runtime_error("Truncated nested binary stream");
         int64_t v = 0;
         std::memcpy(&v, p + pos, 8);
         pos += 8;
         return v;
     }
     double read_f64() {
-        if (pos + 8 > len) throw std::runtime_error("Truncated nested binary stream");
+        if (len - pos < 8) throw std::runtime_error("Truncated nested binary stream");
         double v = 0.0;
         std::memcpy(&v, p + pos, 8);
         pos += 8;
         return v;
     }
     __int128 read_i128() {
-        if (pos + 16 > len) throw std::runtime_error("Truncated nested binary stream");
+        if (len - pos < 16) throw std::runtime_error("Truncated nested binary stream");
         __int128 v = 0;
         std::memcpy(&v, p + pos, 16);
         pos += 16;
@@ -1205,13 +1413,15 @@ struct NestedWireReader {
     }
     std::string_view read_str() {
         uint32_t n = read_u32();
-        if (pos + n > len) throw std::runtime_error("Truncated nested string in binary stream");
+        if (static_cast<size_t>(n) > len - pos) throw std::runtime_error("Truncated nested string in binary stream");
         std::string_view sv(reinterpret_cast<const char*>(p + pos), n);
         pos += n;
         return sv;
     }
-    void skip_value() {
-        uint8_t tag = read_u8();
+    void skip_value_body(uint8_t tag, int depth) {
+        if (depth > kMaxNestedDepth) {
+            throw std::runtime_error("Nested binary value exceeds maximum nesting depth");
+        }
         switch (tag) {
             case 0: break;
             case 1: (void)read_u8(); break;
@@ -1221,17 +1431,24 @@ struct NestedWireReader {
             case 5:
             case 6: {
                 uint32_t cnt = read_u32();
-                for (uint32_t i = 0; i < cnt; ++i) skip_value();
+                for (uint32_t i = 0; i < cnt; ++i) skip_value(depth + 1);
                 break;
             }
             case 7: {
                 uint32_t np = read_u32();
-                for (uint32_t i = 0; i < np * 2U; ++i) skip_value();
+                for (uint32_t i = 0; i < np; ++i) {
+                    skip_value(depth + 1);
+                    skip_value(depth + 1);
+                }
                 break;
             }
             case 8: (void)read_i128(); break;
             default: throw std::runtime_error("Unknown nested binary tag");
         }
+    }
+    void skip_value(int depth = 0) {
+        uint8_t tag = read_u8();
+        skip_value_body(tag, depth);
     }
 };
 
@@ -1304,7 +1521,10 @@ static void append_null_to_result_col(ResultColumn& rc, const TypeDesc& td) {
     }
 }
 
-static void append_wire_value_to_result_col(NestedWireReader& r, ResultColumn& rc, const TypeDesc& td) {
+static void append_wire_value_to_result_col(NestedWireReader& r, ResultColumn& rc, const TypeDesc& td, int depth = 0) {
+    if (depth > NestedWireReader::kMaxNestedDepth) {
+        throw std::runtime_error("Nested binary output exceeds maximum nesting depth");
+    }
     uint8_t tag = r.read_u8();
     if (tag == 0) {
         append_null_to_result_col(rc, td);
@@ -1317,9 +1537,12 @@ static void append_wire_value_to_result_col(NestedWireReader& r, ResultColumn& r
         uint32_t cnt = r.read_u32();
         int32_t cur = 0;
         std::memcpy(&cur, rc.data.data() + rc.data.size() - 4, 4);
+        if (cnt > static_cast<uint32_t>(std::numeric_limits<int32_t>::max() - cur)) {
+            throw std::runtime_error("Nested LIST offset overflow");
+        }
         TypeDesc elem_td = td.children.empty() ? TypeDesc::scalar(WarpType::INT64, 0, 0, "item") : td.children[0];
         for (uint32_t i = 0; i < cnt; ++i) {
-            append_wire_value_to_result_col(r, rc.children[0], elem_td);
+            append_wire_value_to_result_col(r, rc.children[0], elem_td, depth + 1);
         }
         append_pod_bytes<int32_t>(rc.data, cur + static_cast<int32_t>(cnt));
         return;
@@ -1329,9 +1552,9 @@ static void append_wire_value_to_result_col(NestedWireReader& r, ResultColumn& r
         uint32_t nf = r.read_u32();
         for (uint32_t k = 0; k < nf; ++k) {
             if (k < rc.children.size()) {
-                append_wire_value_to_result_col(r, rc.children[k], td.children[k]);
+                append_wire_value_to_result_col(r, rc.children[k], td.children[k], depth + 1);
             } else {
-                r.skip_value();
+                r.skip_value(depth + 1);
             }
         }
         for (size_t k = nf; k < rc.children.size(); ++k) {
@@ -1344,14 +1567,17 @@ static void append_wire_value_to_result_col(NestedWireReader& r, ResultColumn& r
         uint32_t np = r.read_u32();
         int32_t cur = 0;
         std::memcpy(&cur, rc.data.data() + rc.data.size() - 4, 4);
+        if (np > static_cast<uint32_t>(std::numeric_limits<int32_t>::max() - cur)) {
+            throw std::runtime_error("Nested MAP offset overflow");
+        }
         auto& ent = rc.children[0];
         const auto& ktd = td.children[0].children[0];
         const auto& vtd = td.children[0].children[1];
         for (uint32_t i = 0; i < np; ++i) {
             ent.valid.push_back(1);
             ent.num_values += 1;
-            append_wire_value_to_result_col(r, ent.children[0], ktd);
-            append_wire_value_to_result_col(r, ent.children[1], vtd);
+            append_wire_value_to_result_col(r, ent.children[0], ktd, depth + 1);
+            append_wire_value_to_result_col(r, ent.children[1], vtd, depth + 1);
         }
         append_pod_bytes<int32_t>(rc.data, cur + static_cast<int32_t>(np));
         return;
@@ -1364,7 +1590,7 @@ static void append_wire_value_to_result_col(NestedWireReader& r, ResultColumn& r
         if (tag == 3) return static_cast<int64_t>(r.read_f64());
         if (tag == 8) return static_cast<int64_t>(r.read_i128());
         if (tag == 4) { auto sv = r.read_str(); return std::strtoll(std::string(sv).c_str(), nullptr, 10); }
-        r.skip_value(); return 0;
+        r.skip_value_body(tag, depth + 1); return 0;
     };
     auto read_as_f64 = [&]() -> double {
         if (tag == 3) return r.read_f64();
@@ -1372,7 +1598,7 @@ static void append_wire_value_to_result_col(NestedWireReader& r, ResultColumn& r
         if (tag == 1) return r.read_u8() ? 1.0 : 0.0;
         if (tag == 8) return static_cast<double>(r.read_i128());
         if (tag == 4) { auto sv = r.read_str(); return std::strtod(std::string(sv).c_str(), nullptr); }
-        r.skip_value(); return 0.0;
+        r.skip_value_body(tag, depth + 1); return 0.0;
     };
     switch (td.dtype) {
         case WarpType::BOOL:
@@ -1407,6 +1633,7 @@ static void append_wire_value_to_result_col(NestedWireReader& r, ResultColumn& r
             else if (tag == 3) { tmp = std::to_string(r.read_f64()); sv = tmp; }
             else if (tag == 1) { tmp = r.read_u8() ? "true" : "false"; sv = tmp; }
             else if (tag == 8) { tmp = i128_to_string(r.read_i128()); sv = tmp; }
+            else { r.skip_value_body(tag, depth + 1); }
             append_pod_bytes<GermanString>(rc.data, gs_encode(sv, rc.blob));
             break;
         }
@@ -1622,12 +1849,17 @@ bool slice_disk_column(
     }
 
     if (cm.phys_encoding == PhysEncoding::STR_LZ4) {
+        struct stat st{};
+        if (::fstat(dfd, &st) != 0 || st.st_size < 16) { ::close(dfd); return false; }
+        uint64_t fsz = static_cast<uint64_t>(st.st_size);
+        if (start_row > tm.num_rows || count > tm.num_rows - start_row) { ::close(dfd); return false; }
         uint64_t n_rg = 0;
         if (!pread_exact(dfd, &n_rg, 8, 0)) { ::close(dfd); return false; }
+        if (n_rg > (fsz - 16ULL) / 8ULL) { ::close(dfd); return false; }
         int64_t rg_sz = tm.row_group_size > 0 ? tm.row_group_size : kDefaultRowGroupSize;
         int64_t g_first = start_row / rg_sz;
         int64_t g_last = (start_row + count - 1) / rg_sz;
-        if (g_first < 0 || g_last >= static_cast<int64_t>(n_rg)) { ::close(dfd); return false; }
+        if (g_first < 0 || g_last < g_first || static_cast<uint64_t>(g_last) >= n_rg) { ::close(dfd); return false; }
 
         size_t rg_span = static_cast<size_t>(g_last - g_first + 2);
         std::vector<uint64_t> rg_offs(rg_span);
@@ -1648,7 +1880,7 @@ bool slice_disk_column(
 
             uint64_t bo = rg_offs[static_cast<size_t>(g - g_first)];
             uint64_t be = rg_offs[static_cast<size_t>(g - g_first + 1)];
-            if (be < bo + 8) { ::close(dfd); return false; }
+            if (bo > fsz || be > fsz || be < bo || (be - bo) < 8ULL) { ::close(dfd); return false; }
             size_t bsz = static_cast<size_t>(be - bo);
             comp_buf.resize(bsz);
             if (!pread_exact(dfd, comp_buf.data(), bsz, static_cast<int64_t>(bo))) { ::close(dfd); return false; }
@@ -1670,6 +1902,11 @@ bool slice_disk_column(
                 payload_len = raw_bytes;
             } else if (is_u8) {
                 if (comp_bytes > bsz - 8) { ::close(dfd); return false; }
+                if (static_cast<uint64_t>(raw_bytes) > static_cast<uint64_t>(rcnt) * 256ULL ||
+                    static_cast<uint64_t>(raw_bytes) > static_cast<uint64_t>(comp_bytes) * 255ULL + 256ULL) {
+                    ::close(dfd);
+                    return false;
+                }
                 size_t stop_bytes = std::min<size_t>(raw_bytes, rcnt + k_hi * 255ULL);
                 raw_buf.resize(stop_bytes);
                 if (!lz4_decompress_prefix(comp_buf.data() + 8, comp_bytes, raw_buf.data(), stop_bytes, stop_bytes)) {
@@ -1680,6 +1917,10 @@ bool slice_disk_column(
                 payload_len = stop_bytes;
             } else {
                 if (comp_bytes > bsz - 8) { ::close(dfd); return false; }
+                if (static_cast<uint64_t>(raw_bytes) > static_cast<uint64_t>(comp_bytes) * 255ULL + 256ULL) {
+                    ::close(dfd);
+                    return false;
+                }
                 raw_buf.resize(raw_bytes);
                 if (!lz4_decompress_block(comp_buf.data() + 8, comp_bytes, raw_buf.data(), raw_bytes)) {
                     ::close(dfd);

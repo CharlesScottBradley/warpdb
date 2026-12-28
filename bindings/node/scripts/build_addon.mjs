@@ -27,9 +27,26 @@ if (!nodeInc) {
 }
 
 const warpdbInc = path.join(repoRoot, "cpp", "include");
-const warpdbLibDir = process.env.WARPDB_LIB_DIR || path.join(repoRoot, "build");
+const explicitLibDir = process.env.WARPDB_LIB_DIR || "";
+const warpdbLibDir = explicitLibDir || path.join(repoRoot, "build");
 const isMac = os.platform() === "darwin";
 const cxx = process.env.CXX || (isMac ? "clang++" : "g++");
+const portableOnly = process.env.WARPDB_PORTABLE_RPATH === "1";
+
+const rpathArgs = isMac
+  ? [
+      "-Wl,-rpath,@loader_path",
+      "-Wl,-rpath,@loader_path/../lib",
+      "-Wl,-rpath,@loader_path/../../../build",
+    ]
+  : [
+      "-Wl,-rpath,$ORIGIN",
+      "-Wl,-rpath,$ORIGIN/../lib",
+      "-Wl,-rpath,$ORIGIN/../../../build",
+    ];
+if (explicitLibDir && !portableOnly) {
+  rpathArgs.push(`-Wl,-rpath,${explicitLibDir}`);
+}
 
 const args = [
   "-std=c++23",
@@ -44,7 +61,7 @@ const args = [
   path.join(pkgRoot, "src", "addon.cc"),
   `-L${warpdbLibDir}`,
   "-lwarpdb",
-  `-Wl,-rpath,${warpdbLibDir}`,
+  ...rpathArgs,
   "-o",
   outFile,
 ];

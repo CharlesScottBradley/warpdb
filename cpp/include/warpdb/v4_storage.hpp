@@ -11,7 +11,8 @@ namespace warpdb {
 
 struct V4ColSchema {
     std::string name;
-    std::string source_name; // original column name in older segments (for RENAME COLUMN)
+    std::string source_name; // original column name in older segments (legacy fallback)
+    int64_t col_id = 0;      // immutable monotonic column ID assigned at table/column creation
     WarpType dtype = WarpType::INT64;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
@@ -28,6 +29,7 @@ struct V4Manifest {
     std::string name;
     uint64_t epoch = 1;
     int64_t row_group_size = kDefaultRowGroupSize;
+    int64_t next_col_id = 1;
     std::vector<V4ColSchema> schema;
     std::vector<SegmentRef> segments;
     int32_t version = 4;
@@ -41,8 +43,8 @@ bool is_v4_table_dir(const std::string& dir_path);
 std::shared_ptr<TableMeta> open_v4_table_meta(const std::string& dir_path, const std::string& name_override = "");
 
 // Read all live (non-tombstoned) rows of a v4 table (all segments + valid WAL frames),
-// optionally attaching a synthetic __warp_rowid__ int64 column (seg_idx << 36 | local_row)
-// when include_rowid == true (used by DELETE / UPDATE).
+// optionally attaching a synthetic __warp_rowid__ int64 column (stable seg_id << 36 | local_row,
+// or (1LL << 62) | wal_global_row for WAL rows) when include_rowid == true (used by DELETE / UPDATE).
 ResultTable v4_read_live_table(
     const std::string& dir_path,
     bool include_rowid = false,
@@ -80,25 +82,36 @@ std::shared_ptr<TableMeta> v4_append_rows(
 // Flush any pending WAL frames into a compressed segment and truncate wal.bin
 std::shared_ptr<TableMeta> v4_checkpoint(const std::string& dir_path);
 
-// Apply tombstones for encoded rowids ((seg_idx << 36) | local_row) atomically; returns deleted count
+// Apply tombstones for encoded rowids atomically (verifying expected_epoch when > 0); returns deleted count
 int64_t v4_delete_rowids(
     const std::string& dir_path,
     const std::vector<int64_t>& encoded_rowids,
-    std::shared_ptr<TableMeta>* out_tm = nullptr);
+    std::shared_ptr<TableMeta>* out_tm = nullptr,
+    uint64_t expected_epoch = 0);
 
 // Atomically apply tombstones AND append updated rows in a single manifest epoch commit
+// (verifying expected_epoch when > 0 and only inserting replacements for actually-live targets)
 int64_t v4_update_rowids(
     const std::string& dir_path,
     const std::vector<int64_t>& encoded_rowids,
     const ResultTable& replacement_rows,
-    std::shared_ptr<TableMeta>* out_tm = nullptr);
+    std::shared_ptr<TableMeta>* out_tm = nullptr,
+    uint64_t expected_epoch = 0);
 
 // Schema evolution & maintenance (all atomic manifest epoch commits)
 std::shared_ptr<TableMeta> v4_alter_add_column(const std::string& dir_path, const V4ColSchema& col);
 std::shared_ptr<TableMeta> v4_alter_drop_column(const std::string& dir_path, const std::string& col_name);
 std::shared_ptr<TableMeta> v4_alter_rename_column(const std::string& dir_path, const std::string& old_name, const std::string& new_name);
+void v4_rename_table(
+    const std::string& old_dir,
+    const std::string& new_dir,
+    const std::string& new_name,
+    bool caller_holds_tx_lock = false);
 std::shared_ptr<TableMeta> v4_truncate(const std::string& dir_path, bool preserve_segments = false);
 std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::string& order_by_col = "", bool desc = false);
+
+// Acquire an advisory flock with O_CLOEXEC, EINTR retry, and bounded timeout (throws on failure/timeout)
+int v4_acquire_flock(const std::string& lock_file_path, bool shared, int64_t timeout_ms = -1);
 
 // Helper: compute IEEE-802.3 CRC32 for WAL frame integrity
 uint32_t warp_crc32(const void* data, size_t len);

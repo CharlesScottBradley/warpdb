@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
+import platform
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -27,63 +29,114 @@ class CompileArtifact:
     facts: Optional[Dict[str, Any]] = None
 
 
+def _is_executable_file(path: str | Path) -> bool:
+    if not path:
+        return False
+    p = Path(path)
+    return p.is_file() and os.access(p, os.X_OK)
+
+
 def resolve_compiler_binary(backend: str) -> str:
     b = backend.strip().lower()
     if b == "ftlc":
-        env_bin = os.environ.get("WARPDB_FTLC_BIN") or os.environ.get("FTLC")
-        if env_bin is not None:
-            if env_bin and Path(env_bin).is_file() and os.access(env_bin, os.X_OK):
-                return env_bin
-            raise FileNotFoundError(
-                f"Configured FTLC binary not executable ({env_bin!r}). "
-                "Unset WARPDB_FTLC_BIN/FTLC or pass backend='clang' or backend='gcc'."
-            )
+        for var in ("WARPDB_FTLC_BIN", "FTLC"):
+            if var in os.environ:
+                env_bin = os.environ[var]
+                if _is_executable_file(env_bin):
+                    return env_bin
+                raise FileNotFoundError(
+                    f"Configured {var} binary not executable ({env_bin!r}). "
+                    "Unset WARPDB_FTLC_BIN/FTLC or pass backend='clang' or backend='gcc'."
+                )
         home_bin = Path.home() / ".ftlc" / "bin" / "ftlc"
-        if home_bin.is_file():
+        if _is_executable_file(home_bin):
             return str(home_bin)
         found = shutil.which("ftlc")
-        if found:
+        if found and _is_executable_file(found):
             return found
+        local_bin = Path.home() / ".local" / "bin" / "ftlc"
+        if _is_executable_file(local_bin):
+            return str(local_bin)
         raise FileNotFoundError(
-            "FTLC binary not found in $WARPDB_FTLC_BIN, ~/.ftlc/bin/ftlc, or PATH. "
+            "FTLC binary not found in $WARPDB_FTLC_BIN, $FTLC, ~/.ftlc/bin/ftlc, PATH, or ~/.local/bin/ftlc. "
             "Install FTLC or pass backend='clang' or backend='gcc'."
         )
-    if b == "warpcc":
-        env_bin = os.environ.get("WARPDB_WARPCC_BIN") or os.environ.get("WARPCC_BIN") or os.environ.get("WARPCC")
-        if env_bin is not None:
-            if env_bin and Path(env_bin).is_file() and os.access(env_bin, os.X_OK):
-                return env_bin
-            raise FileNotFoundError(
-                f"Configured warpcc binary not executable ({env_bin!r}). "
-                "Unset WARPDB_WARPCC_BIN/WARPCC_BIN/WARPCC or pass backend='ftlc', 'clang', or 'gcc'."
-            )
+    if b in ("warpcc", "warpcc-jit", "jit"):
+        for var in ("WARPDB_WARPCC_BIN", "WARPCC_BIN", "WARPCC"):
+            if var in os.environ:
+                env_bin = os.environ[var]
+                if _is_executable_file(env_bin):
+                    return env_bin
+                raise FileNotFoundError(
+                    f"Configured {var} binary not executable ({env_bin!r}). "
+                    "Unset WARPDB_WARPCC_BIN/WARPCC_BIN/WARPCC or pass backend='ftlc', 'clang', or 'gcc'."
+                )
+        home_bin = Path.home() / ".ftlc" / "bin" / "warpcc"
+        if _is_executable_file(home_bin):
+            return str(home_bin)
         found = shutil.which("warpcc")
-        if found:
+        if found and _is_executable_file(found):
             return found
         for cand in (
-            Path.home() / ".ftlc" / "bin" / "warpcc",
             Path.home() / ".local" / "bin" / "warpcc",
             Path.home() / "warpcc" / "warpcc",
         ):
-            if cand.is_file() and os.access(cand, os.X_OK):
+            if _is_executable_file(cand):
                 return str(cand)
         raise FileNotFoundError(
-            "warpcc binary not found in $WARPCC_BIN, PATH, ~/.ftlc/bin/warpcc, or ~/.local/bin/warpcc."
+            "warpcc binary not found in $WARPDB_WARPCC_BIN, $WARPCC_BIN, $WARPCC, ~/.ftlc/bin/warpcc, PATH, or ~/.local/bin/warpcc."
         )
     if b in ("clang", "clang++"):
         found = shutil.which("clang++")
-        if not found:
+        if not found or not _is_executable_file(found):
             raise FileNotFoundError("clang++ not found in PATH")
         return found
     if b in ("gcc", "g++"):
         found = shutil.which("g++")
-        if not found:
+        if not found or not _is_executable_file(found):
             raise FileNotFoundError("g++ not found in PATH")
         return found
-    raise ValueError(f"Unsupported WarpDB compiler backend: {backend!r} (expected 'ftlc', 'warpcc', 'clang', or 'gcc')")
+    raise ValueError(
+        f"Unsupported WarpDB compiler backend: {backend!r} (expected 'warpcc-jit', 'jit', 'ftlc', 'warpcc', 'clang', or 'gcc')"
+    )
+
+
+def has_libwarpcc() -> bool:
+    """Return True when both `warpcc` and `libwarpcc.{dylib,so}` are available for in-process JIT."""
+    try:
+        wbin = resolve_compiler_binary("warpcc")
+    except FileNotFoundError:
+        return False
+    lib_name = "libwarpcc.dylib" if platform.system() == "Darwin" else "libwarpcc.so"
+    env_lib = os.environ.get("WARPCC_JIT_LIB")
+    if env_lib is not None:
+        if not env_lib or not Path(env_lib).is_file():
+            return False
+        cands = [env_lib]
+    else:
+        wdir = Path(wbin).resolve().parent
+        cands = [
+            str(wdir.parent / "lib" / lib_name),
+            str(wdir / lib_name),
+            str(Path.home() / ".ftlc" / "lib" / lib_name),
+            str(Path.home() / ".local" / "lib" / lib_name),
+            lib_name,
+        ]
+    for p in cands:
+        if "/" in p and not Path(p).is_file():
+            continue
+        try:
+            lib = ctypes.CDLL(p)
+            if hasattr(lib, "warpcc_jit_create") and hasattr(lib, "warpcc_jit_load_blob"):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def default_backend() -> str:
+    if has_libwarpcc():
+        return "warpcc-jit"
     try:
         resolve_compiler_binary("ftlc")
         return "ftlc"
@@ -94,7 +147,7 @@ def default_backend() -> str:
                 return fb
             except FileNotFoundError:
                 continue
-    raise FileNotFoundError("No supported C++ compiler found (ftlc, warpcc, clang++, or g++)")
+    raise FileNotFoundError("No supported C++ compiler found (warpcc-jit, ftlc, warpcc, clang++, or g++)")
 
 
 def verify_ftlc_diff_opt(source_path: Path, run_args: List[str], *, backend: str = "ftlc") -> Tuple[bool, str]:

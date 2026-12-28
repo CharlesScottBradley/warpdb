@@ -60,12 +60,20 @@ jobs:
           python -m pip install numpy pyarrow pytest
 
       - name: Build native C++23 CLI, libwarpdb, and libwarpdb_adbc
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
+          NPROC="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
           make clean
-          make -j4 all FTLC=${{ matrix.cxx }} CXX_SHARED=${{ matrix.cxx }}
+          make -j"${NPROC}" all FTLC="" CXX_SHARED="${{ matrix.cxx }}"
           ./build/warpdb --version
 
       - name: Build and verify self-contained platform wheel
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+          WARPDB_WHEEL_REUSE_BUILD: "1"
         run: |
           mkdir -p release-dist
           python scripts/build_wheel.py --verify --out-dir release-dist --keep
@@ -142,16 +150,16 @@ jobs:
           cat > "$NOTES_FILE" <<EOF
           # WarpDB ${TAG}
 
-          Zero-dependency C++23 compiled analytical SQL engine built around FTLC and warpcc (with automatic clang++/g++ fallback).
+          In-process C++23 JIT analytical SQL engine built around FTLC and warpcc (with optional runtime-dlopen libwarpcc and automatic clang++/g++ fallback).
 
-          **License:** MITNC-1.0 (source-available, SPDX \`LicenseRef-MITNC-1.0\`; \`cpp/include/warpdb/adbc.h\` is Apache-2.0).
+          **License:** MITNC-1.0 (source-available, SPDX \`LicenseRef-MITNC-1.0\`; \`cpp/include/warpdb/adbc.h\` is Apache-2.0; \`cpp/include/warpdb/warpcc_jit.h\` is MIT).
 
           ## Prebuilt Assets
           - **Python Platform Wheels (\`*.whl\`):** Self-contained wheels bundling \`warpdb\`, \`libwarpdb\`, and \`libwarpdb_adbc\` for Apple Silicon macOS (\`darwin-arm64\`), ARM64 Linux (\`linux-aarch64\`), and x86_64 Linux (\`linux-x86_64\`).
           - **Standalone CLI & C/ADBC Archives (\`*.tar.gz\`):** Native \`warpdb\` CLI/REPL/pgwire binary, shared libraries (\`libwarpdb\`, \`libwarpdb_adbc\`), and C/ADBC headers (\`include/warpdb/{warpdb_c.h,adbc.h,version.hpp}\`).
           - **Checksums:** \`SHA256SUMS.txt\`.
 
-          See \`CHANGELOG.md\` and \`docs/milestones/V1_5_1_VERDICT.md\` for full release notes, symmetric end-to-end benchmarks, and audit verification details.
+          See \`CHANGELOG.md\` and \`docs/milestones/V2_0_VERDICT.md\` for full release notes, cold and warm symmetric end-to-end benchmarks, and audit verification details.
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

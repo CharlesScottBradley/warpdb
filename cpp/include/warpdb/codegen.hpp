@@ -9,6 +9,7 @@ namespace warpdb {
 struct CodegenOptions {
     bool use_re_plugin = false;
     bool checked_udf_attr = false;
+    bool emit_jit_entry = false;
 };
 
 std::string generate_query_cpp(

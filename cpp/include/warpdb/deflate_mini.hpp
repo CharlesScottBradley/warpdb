@@ -10,6 +10,38 @@
 namespace warpdb {
 namespace deflate_mini {
 
+constexpr size_t kDefaultMaxOutputBytes = 256ULL * 1024ULL * 1024ULL;
+
+inline uint32_t crc32_ieee(const uint8_t* data, size_t len) {
+    static constexpr auto kTable = []() {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < len; ++i) {
+        crc = kTable[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFFU;
+}
+
+inline uint32_t adler32_calc(const uint8_t* data, size_t len) {
+    constexpr uint32_t kMod = 65521U;
+    uint32_t s1 = 1U;
+    uint32_t s2 = 0U;
+    for (size_t i = 0; i < len; ++i) {
+        s1 = (s1 + data[i]) % kMod;
+        s2 = (s2 + s1) % kMod;
+    }
+    return (s2 << 16) | s1;
+}
+
 struct BitReader {
     const uint8_t* src = nullptr;
     size_t len = 0;
@@ -26,6 +58,7 @@ struct BitReader {
 
     inline uint32_t read_bits(int n) {
         if (n == 0) return 0;
+        if (n < 0 || n > 32) throw std::runtime_error("DEFLATE invalid bit count");
         ensure(n);
         if (bits < n) throw std::runtime_error("DEFLATE unexpected EOF");
         uint32_t v = static_cast<uint32_t>(buf & ((1ULL << n) - 1ULL));
@@ -38,6 +71,10 @@ struct BitReader {
         int drop = bits & 7;
         buf >>= drop;
         bits -= drop;
+    }
+
+    inline size_t remaining_aligned_bytes() const {
+        return (len - pos) + static_cast<size_t>(bits / 8);
     }
 
     inline uint8_t read_aligned_u8() {
@@ -63,7 +100,7 @@ struct HuffTable {
     std::array<uint16_t, kMaxBits + 1> count{};
     std::vector<uint16_t> symbols;
 
-    void build(const uint8_t* lengths, size_t n) {
+    void build(const uint8_t* lengths, size_t n, bool allow_empty = false) {
         count.fill(0);
         size_t total = 0;
         for (size_t i = 0; i < n; ++i) {
@@ -72,6 +109,15 @@ struct HuffTable {
                 ++count[lengths[i]];
                 ++total;
             }
+        }
+        if (total == 0 && !allow_empty) {
+            throw std::runtime_error("DEFLATE empty Huffman table");
+        }
+        // Reject oversubscribed canonical Huffman trees (Kraft sum > 1)
+        int left = 1;
+        for (int b = 1; b <= kMaxBits; ++b) {
+            left = (left << 1) - static_cast<int>(count[b]);
+            if (left < 0) throw std::runtime_error("DEFLATE oversubscribed Huffman table");
         }
         std::array<uint16_t, kMaxBits + 1> offs{};
         uint16_t cur = 0;
@@ -89,14 +135,19 @@ struct HuffTable {
     }
 
     inline uint16_t decode(BitReader& br) const {
+        if (symbols.empty()) throw std::runtime_error("DEFLATE decode on empty Huffman table");
         int code = 0;
         int first = 0;
         int index = 0;
         for (int len = 1; len <= kMaxBits; ++len) {
             code |= static_cast<int>(br.read_bits(1));
-            int cnt = count[len];
+            int cnt = static_cast<int>(count[len]);
             if (code - cnt < first) {
-                return symbols[static_cast<size_t>(index + (code - first))];
+                int sym_idx = index + (code - first);
+                if (sym_idx < 0 || static_cast<size_t>(sym_idx) >= symbols.size()) {
+                    throw std::runtime_error("DEFLATE Huffman symbol index out of range");
+                }
+                return symbols[static_cast<size_t>(sym_idx)];
             }
             index += cnt;
             first = (first + cnt) << 1;
@@ -106,7 +157,10 @@ struct HuffTable {
     }
 };
 
-inline void inflate_raw_stream(BitReader& br, std::vector<uint8_t>& dst) {
+inline void inflate_raw_stream(
+    BitReader& br,
+    std::vector<uint8_t>& dst,
+    size_t max_output_bytes = kDefaultMaxOutputBytes) {
     static constexpr uint16_t kLenBase[29] = {
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
         35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
@@ -126,6 +180,11 @@ inline void inflate_raw_stream(BitReader& br, std::vector<uint8_t>& dst) {
     static constexpr uint8_t kCodeLenOrder[19] = {
         16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
     };
+
+    if (dst.size() > max_output_bytes) {
+        throw std::runtime_error("DEFLATE output exceeds maximum size limit");
+    }
+    const size_t stream_start = dst.size();
 
     HuffTable fixed_lit, fixed_dist;
     bool fixed_init = false;
@@ -154,6 +213,12 @@ inline void inflate_raw_stream(BitReader& br, std::vector<uint8_t>& dst) {
             if (static_cast<uint16_t>(~len) != nlen) {
                 throw std::runtime_error("DEFLATE stored block NLEN mismatch");
             }
+            if (len > br.remaining_aligned_bytes()) {
+                throw std::runtime_error("DEFLATE stored block truncated");
+            }
+            if (len > max_output_bytes - dst.size()) {
+                throw std::runtime_error("DEFLATE output exceeds maximum size limit");
+            }
             for (uint16_t i = 0; i < len; ++i) {
                 dst.push_back(br.read_aligned_u8());
             }
@@ -177,30 +242,36 @@ inline void inflate_raw_stream(BitReader& br, std::vector<uint8_t>& dst) {
                 HuffTable cl_t;
                 cl_t.build(cl_lens, 19);
 
+                const size_t total_lens = static_cast<size_t>(hlit) + static_cast<size_t>(hdist);
                 std::vector<uint8_t> lengths;
-                lengths.reserve(hlit + hdist);
-                while (lengths.size() < hlit + hdist) {
+                lengths.reserve(total_lens);
+                while (lengths.size() < total_lens) {
                     uint16_t sym = cl_t.decode(br);
                     if (sym < 16) {
                         lengths.push_back(static_cast<uint8_t>(sym));
                     } else if (sym == 16) {
                         if (lengths.empty()) throw std::runtime_error("DEFLATE repeat with empty history");
                         uint32_t rep = br.read_bits(2) + 3;
+                        if (rep > total_lens - lengths.size()) throw std::runtime_error("DEFLATE code-length overrun");
                         uint8_t prev = lengths.back();
-                        for (uint32_t k = 0; k < rep; ++k) lengths.push_back(prev);
+                        lengths.insert(lengths.end(), rep, prev);
                     } else if (sym == 17) {
                         uint32_t rep = br.read_bits(3) + 3;
+                        if (rep > total_lens - lengths.size()) throw std::runtime_error("DEFLATE code-length overrun");
                         lengths.insert(lengths.end(), rep, 0);
                     } else if (sym == 18) {
                         uint32_t rep = br.read_bits(7) + 11;
+                        if (rep > total_lens - lengths.size()) throw std::runtime_error("DEFLATE code-length overrun");
                         lengths.insert(lengths.end(), rep, 0);
                     } else {
                         throw std::runtime_error("DEFLATE invalid code-length symbol");
                     }
                 }
-                if (lengths.size() != hlit + hdist) throw std::runtime_error("DEFLATE code-length overrun");
+                if (lengths.size() != total_lens) throw std::runtime_error("DEFLATE code-length overrun");
+                if (lengths[256] == 0) throw std::runtime_error("DEFLATE missing end-of-block symbol");
                 dyn_lit.build(lengths.data(), hlit);
-                dyn_dist.build(lengths.data() + hlit, hdist);
+                // RFC 1951 permits an empty distance table for literal-only blocks
+                dyn_dist.build(lengths.data() + hlit, hdist, /*allow_empty=*/true);
                 lit_t = &dyn_lit;
                 dist_t = &dyn_dist;
             }
@@ -208,6 +279,9 @@ inline void inflate_raw_stream(BitReader& br, std::vector<uint8_t>& dst) {
             for (;;) {
                 uint16_t sym = lit_t->decode(br);
                 if (sym < 256) {
+                    if (dst.size() >= max_output_bytes) {
+                        throw std::runtime_error("DEFLATE output exceeds maximum size limit");
+                    }
                     dst.push_back(static_cast<uint8_t>(sym));
                 } else if (sym == 256) {
                     break;
@@ -218,11 +292,17 @@ inline void inflate_raw_stream(BitReader& br, std::vector<uint8_t>& dst) {
                     uint16_t dsym = dist_t->decode(br);
                     if (dsym >= 30) throw std::runtime_error("DEFLATE invalid distance symbol");
                     uint32_t dist = kDistBase[dsym] + br.read_bits(kDistExtra[dsym]);
-                    if (dist == 0 || dist > dst.size()) throw std::runtime_error("DEFLATE invalid back-reference");
+                    size_t produced = dst.size() - stream_start;
+                    if (dist == 0 || dist > produced) {
+                        throw std::runtime_error("DEFLATE invalid back-reference");
+                    }
+                    if (length > max_output_bytes - dst.size()) {
+                        throw std::runtime_error("DEFLATE output exceeds maximum size limit");
+                    }
                     size_t base = dst.size() - dist;
-                    dst.reserve(dst.size() + length);
                     for (uint32_t k = 0; k < length; ++k) {
-                        dst.push_back(dst[base + k]);
+                        uint8_t b = dst[base + k];
+                        dst.push_back(b);
                     }
                 }
             }
@@ -232,55 +312,99 @@ inline void inflate_raw_stream(BitReader& br, std::vector<uint8_t>& dst) {
     }
 }
 
-inline void gzip_decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& dst) {
+inline void gzip_decompress(
+    const uint8_t* src,
+    size_t src_len,
+    std::vector<uint8_t>& dst,
+    size_t max_output_bytes = kDefaultMaxOutputBytes) {
+    if (!src && src_len > 0) throw std::runtime_error("GZIP null input buffer");
     dst.clear();
     size_t pos = 0;
     while (pos < src_len) {
-        if (pos + 18 > src_len) throw std::runtime_error("GZIP truncated header");
+        if (src_len - pos < 18) throw std::runtime_error("GZIP truncated header");
         if (src[pos] != 0x1FU || src[pos + 1] != 0x8BU) throw std::runtime_error("GZIP invalid magic");
         if (src[pos + 2] != 8U) throw std::runtime_error("GZIP unsupported compression method");
         uint8_t flg = src[pos + 3];
+        if ((flg & 0xE0U) != 0U) throw std::runtime_error("GZIP reserved header flags set");
         pos += 10;
         if (flg & 0x04U) {
-            if (pos + 2 > src_len) throw std::runtime_error("GZIP truncated FEXTRA");
+            if (src_len - pos < 2) throw std::runtime_error("GZIP truncated FEXTRA");
             uint16_t xlen = static_cast<uint16_t>(src[pos] | (src[pos + 1] << 8));
-            pos += 2 + xlen;
+            pos += 2;
+            if (xlen > src_len - pos) throw std::runtime_error("GZIP FEXTRA overflow");
+            pos += xlen;
         }
         if (flg & 0x08U) {
             while (pos < src_len && src[pos] != 0) ++pos;
+            if (pos >= src_len) throw std::runtime_error("GZIP unterminated FNAME");
             ++pos;
         }
         if (flg & 0x10U) {
             while (pos < src_len && src[pos] != 0) ++pos;
+            if (pos >= src_len) throw std::runtime_error("GZIP unterminated FCOMMENT");
             ++pos;
         }
-        if (flg & 0x02U) pos += 2;
-        if (pos > src_len) throw std::runtime_error("GZIP header overflow");
+        if (flg & 0x02U) {
+            if (src_len - pos < 2) throw std::runtime_error("GZIP truncated FHCRC");
+            pos += 2;
+        }
 
+        size_t member_start = dst.size();
         BitReader br{src, src_len, pos, 0, 0};
-        inflate_raw_stream(br, dst);
+        inflate_raw_stream(br, dst, max_output_bytes);
         br.align_byte();
-        // Rewind unused whole bytes still buffered inside br.buf
         size_t rewind_bytes = static_cast<size_t>(br.bits / 8);
+        if (rewind_bytes > br.pos) throw std::runtime_error("GZIP stream position underflow");
         pos = br.pos - rewind_bytes;
-        if (pos + 8 > src_len) throw std::runtime_error("GZIP truncated trailer");
-        pos += 8; // skip CRC32 + ISIZE
+        if (src_len - pos < 8) throw std::runtime_error("GZIP truncated trailer");
+        uint32_t expect_crc = 0;
+        uint32_t expect_isize = 0;
+        std::memcpy(&expect_crc, src + pos, 4);
+        std::memcpy(&expect_isize, src + pos + 4, 4);
+        pos += 8;
+
+        size_t member_len = dst.size() - member_start;
+        if (static_cast<uint32_t>(member_len & 0xFFFFFFFFULL) != expect_isize) {
+            throw std::runtime_error("GZIP trailer ISIZE mismatch");
+        }
+        uint32_t actual_crc = crc32_ieee(dst.data() + member_start, member_len);
+        if (actual_crc != expect_crc) {
+            throw std::runtime_error("GZIP trailer CRC32 mismatch");
+        }
     }
 }
 
-inline void zlib_decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& dst) {
+inline void zlib_decompress(
+    const uint8_t* src,
+    size_t src_len,
+    std::vector<uint8_t>& dst,
+    size_t max_output_bytes = kDefaultMaxOutputBytes) {
+    if (!src && src_len > 0) throw std::runtime_error("ZLIB null input buffer");
     dst.clear();
     if (src_len < 6) throw std::runtime_error("ZLIB truncated stream");
     uint8_t cmf = src[0];
     uint8_t flg = src[1];
-    if ((cmf & 0x0FU) != 8U || (((static_cast<uint16_t>(cmf) << 8) | flg) % 31U) != 0U) {
+    if ((cmf & 0x0FU) != 8U || (cmf >> 4) > 7U || (((static_cast<uint16_t>(cmf) << 8) | flg) % 31U) != 0U) {
         throw std::runtime_error("ZLIB invalid header");
     }
-    size_t pos = 2;
-    if (flg & 0x20U) pos += 4;
-    if (pos > src_len) throw std::runtime_error("ZLIB header overflow");
-    BitReader br{src, src_len, pos, 0, 0};
-    inflate_raw_stream(br, dst);
+    if ((flg & 0x20U) != 0U) {
+        throw std::runtime_error("ZLIB preset dictionary (FDICT) is not supported");
+    }
+    BitReader br{src, src_len, 2, 0, 0};
+    inflate_raw_stream(br, dst, max_output_bytes);
+    br.align_byte();
+    size_t rewind_bytes = static_cast<size_t>(br.bits / 8);
+    if (rewind_bytes > br.pos) throw std::runtime_error("ZLIB stream position underflow");
+    size_t pos = br.pos - rewind_bytes;
+    if (src_len - pos < 4) throw std::runtime_error("ZLIB truncated Adler-32 trailer");
+    uint32_t expect_adler = (static_cast<uint32_t>(src[pos]) << 24) |
+                            (static_cast<uint32_t>(src[pos + 1]) << 16) |
+                            (static_cast<uint32_t>(src[pos + 2]) << 8) |
+                            static_cast<uint32_t>(src[pos + 3]);
+    uint32_t actual_adler = adler32_calc(dst.data(), dst.size());
+    if (actual_adler != expect_adler) {
+        throw std::runtime_error("ZLIB trailer Adler-32 mismatch");
+    }
 }
 
 }  // namespace deflate_mini

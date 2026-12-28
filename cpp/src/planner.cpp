@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -13,6 +14,199 @@
 namespace warpdb {
 
 namespace {
+
+bool checked_zonemap_bounds(
+    const TableMeta& tbl,
+    const ColumnMeta& cm,
+    int64_t& out_lo,
+    int64_t& out_hi,
+    unsigned __int128& out_span) {
+    int32_t expected_rgs = tbl.num_row_groups();
+    if (expected_rgs <= 0 || cm.zone_maps.size() != static_cast<size_t>(expected_rgs)) {
+        return false;
+    }
+    bool any_b = false;
+    int64_t lo = 0, hi = 0;
+    for (int32_t rg = 0; rg < expected_rgs; ++rg) {
+        const auto& zm = cm.zone_maps[static_cast<size_t>(rg)];
+        if (!zm.has_bounds || zm.is_float) return false;
+        if (!any_b) {
+            lo = zm.min_i;
+            hi = zm.max_i;
+            any_b = true;
+        } else {
+            if (zm.min_i < lo) lo = zm.min_i;
+            if (zm.max_i > hi) hi = zm.max_i;
+        }
+    }
+    if (!any_b || hi < lo) return false;
+    out_lo = lo;
+    out_hi = hi;
+    out_span = static_cast<unsigned __int128>(static_cast<__int128>(hi) - static_cast<__int128>(lo) + 1);
+    return true;
+}
+
+bool checked_dense_span(
+    const TableMeta& tbl,
+    const ColumnMeta& cm,
+    int64_t max_span,
+    int64_t& out_lo,
+    int64_t& out_hi,
+    uint64_t& out_span) {
+    if (max_span <= 0) return false;
+    unsigned __int128 span = 0;
+    if (!checked_zonemap_bounds(tbl, cm, out_lo, out_hi, span)) return false;
+    if (span == 0 || span > static_cast<unsigned __int128>(max_span)) return false;
+    out_span = static_cast<uint64_t>(span);
+    return true;
+}
+
+bool parse_decimal_literal_digits(std::string_view s, int32_t& out_int_dig, int32_t& out_scale) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    if (!s.empty() && (s.front() == '+' || s.front() == '-')) s.remove_prefix(1);
+    if (s.empty()) return false;
+    bool seen_dot = false;
+    bool saw_digit = false;
+    bool saw_nonzero_int = false;
+    int32_t int_dig = 0;
+    int32_t frac_dig = 0;
+    int32_t sig_frac_dig = 0;
+    for (char ch : s) {
+        if (ch == '.') {
+            if (seen_dot) return false;
+            seen_dot = true;
+            continue;
+        }
+        if (!std::isdigit(static_cast<unsigned char>(ch))) return false;
+        saw_digit = true;
+        if (!seen_dot) {
+            if (ch != '0' || saw_nonzero_int) {
+                saw_nonzero_int = true;
+                ++int_dig;
+            }
+        } else {
+            ++frac_dig;
+            if (ch != '0') sig_frac_dig = frac_dig;
+        }
+    }
+    if (!saw_digit) return false;
+    out_int_dig = std::max<int32_t>(1, int_dig);
+    out_scale = sig_frac_dig;
+    return true;
+}
+
+bool checked_parse_decimal_i128(
+    std::string_view s,
+    int32_t prec,
+    int32_t target_scale,
+    __int128& out,
+    bool* exact_out = nullptr) {
+    if (prec <= 0 || prec > 38 || target_scale < 0 || target_scale > prec) return false;
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    bool neg = false;
+    if (!s.empty() && (s.front() == '-' || s.front() == '+')) {
+        neg = (s.front() == '-');
+        s.remove_prefix(1);
+    }
+    unsigned __int128 max_abs = static_cast<unsigned __int128>(pow10_i128(prec) - 1);
+    unsigned __int128 acc = 0;
+    bool seen_dot = false;
+    int32_t frac_digits = 0;
+    bool round_up = false;
+    bool saw_digit = false;
+    bool exact = true;
+    for (char ch : s) {
+        if (ch == '.') {
+            if (seen_dot) return false;
+            seen_dot = true;
+            continue;
+        }
+        if (!std::isdigit(static_cast<unsigned char>(ch))) return false;
+        saw_digit = true;
+        unsigned __int128 d = static_cast<unsigned __int128>(ch - '0');
+        if (!seen_dot) {
+            if (acc > (max_abs - d) / 10) return false;
+            acc = acc * 10 + d;
+        } else if (frac_digits < target_scale) {
+            if (acc > (max_abs - d) / 10) return false;
+            acc = acc * 10 + d;
+            ++frac_digits;
+        } else {
+            if (d != 0) exact = false;
+            if (frac_digits == target_scale && d >= 5) round_up = true;
+            ++frac_digits;
+        }
+    }
+    if (!saw_digit) return false;
+    while (frac_digits < target_scale) {
+        if (acc > max_abs / 10) return false;
+        acc *= 10;
+        ++frac_digits;
+    }
+    if (round_up) {
+        if (acc >= max_abs) return false;
+        acc += 1;
+    }
+    if (exact_out) *exact_out = exact;
+    out = neg ? -static_cast<__int128>(acc) : static_cast<__int128>(acc);
+    return true;
+}
+
+bool mul_dec128_rescaled(__int128 a, __int128 b, int32_t drop_scale, int32_t max_prec, __int128& out) {
+    if (drop_scale < 0 || max_prec <= 0 || max_prec > 38) return false;
+    bool neg = (a < 0) ^ (b < 0);
+    auto abs_u128 = [](__int128 v) -> unsigned __int128 {
+        if (v >= 0) return static_cast<unsigned __int128>(v);
+        return static_cast<unsigned __int128>(-(v + 1)) + 1;
+    };
+    unsigned __int128 ua = abs_u128(a);
+    unsigned __int128 ub = abs_u128(b);
+    uint64_t a0 = static_cast<uint64_t>(ua);
+    uint64_t a1 = static_cast<uint64_t>(ua >> 64);
+    uint64_t b0 = static_cast<uint64_t>(ub);
+    uint64_t b1 = static_cast<uint64_t>(ub >> 64);
+
+    unsigned __int128 p00 = static_cast<unsigned __int128>(a0) * b0;
+    unsigned __int128 p01 = static_cast<unsigned __int128>(a0) * b1;
+    unsigned __int128 p10 = static_cast<unsigned __int128>(a1) * b0;
+    unsigned __int128 p11 = static_cast<unsigned __int128>(a1) * b1;
+
+    uint64_t w[4] = {0, 0, 0, 0};
+    w[0] = static_cast<uint64_t>(p00);
+    unsigned __int128 mid = (p00 >> 64) + static_cast<uint64_t>(p01) + static_cast<uint64_t>(p10);
+    w[1] = static_cast<uint64_t>(mid);
+    unsigned __int128 hi = (mid >> 64) + (p01 >> 64) + (p10 >> 64) + static_cast<uint64_t>(p11);
+    w[2] = static_cast<uint64_t>(hi);
+    w[3] = static_cast<uint64_t>((hi >> 64) + (p11 >> 64));
+
+    uint32_t last_digit = 0;
+    for (int32_t step = 0; step < drop_scale; ++step) {
+        unsigned __int128 rem = 0;
+        for (int limb = 3; limb >= 0; --limb) {
+            unsigned __int128 cur = (rem << 64) | w[limb];
+            w[limb] = static_cast<uint64_t>(cur / 10);
+            rem = cur % 10;
+        }
+        last_digit = static_cast<uint32_t>(rem);
+    }
+    if (drop_scale > 0 && last_digit >= 5) {
+        unsigned __int128 carry = 1;
+        for (int limb = 0; limb < 4 && carry > 0; ++limb) {
+            unsigned __int128 sum = static_cast<unsigned __int128>(w[limb]) + carry;
+            w[limb] = static_cast<uint64_t>(sum);
+            carry = sum >> 64;
+        }
+        if (carry > 0) return false;
+    }
+    if (w[3] != 0 || w[2] != 0) return false;
+    unsigned __int128 res = (static_cast<unsigned __int128>(w[1]) << 64) | w[0];
+    unsigned __int128 max_abs = static_cast<unsigned __int128>(pow10_i128(max_prec) - 1);
+    if (res > max_abs) return false;
+    out = neg ? -static_cast<__int128>(res) : static_cast<__int128>(res);
+    return true;
+}
 
 bool like_match_cpp(std::string_view s, std::string_view p, bool ci) {
     size_t si = 0, pi = 0, star_pi = std::string_view::npos, star_si = 0;
@@ -240,6 +434,8 @@ struct Binder {
     std::unordered_map<std::string, int32_t> alias_to_slot;
     const std::unordered_map<std::string, std::shared_ptr<UdfSpec>>& udfs;
     std::map<int32_t, WarpType>& param_types;
+    const std::map<int32_t, ParamValue>* param_bindings = nullptr;
+    std::map<int32_t, std::vector<std::string>> param_dict_values;
     std::vector<AggSpec>* aggs = nullptr;
     std::vector<std::tuple<std::string, ExprIRPtr, std::vector<std::string>>>* group_keys = nullptr;
     std::unordered_map<std::string, int32_t> group_key_index;
@@ -349,6 +545,41 @@ struct Binder {
             if (alias_to_slot.find(to_lower(s.table->name)) == alias_to_slot.end()) {
                 alias_to_slot[to_lower(s.table->name)] = s.slot;
             }
+        }
+    }
+
+    bool is_param_bound(int32_t idx) const {
+        if (!param_bindings) return false;
+        auto it = param_bindings->find(idx);
+        return it != param_bindings->end() && !it->second.is_null;
+    }
+
+    void specialize_unbound_param(const ExprIRPtr& p, WarpType target_dt) {
+        if (!p || p->kind != ExprIR::Kind::Param) return;
+        if (is_param_bound(p->param_index)) return;
+        p->dtype = target_dt;
+        param_types[p->param_index] = target_dt;
+    }
+
+    void specialize_param_from_peer(const ExprIRPtr& p, const ExprIRPtr& peer) {
+        if (!p || !peer || p->kind != ExprIR::Kind::Param || peer->kind == ExprIR::Kind::Param) return;
+        if (!is_param_bound(p->param_index)) {
+            p->dtype = peer->dtype;
+            p->decimal_precision = peer->decimal_precision;
+            p->decimal_scale = peer->decimal_scale;
+            p->dict_values = peer->dict_values;
+            param_types[p->param_index] = peer->dtype;
+            if (!peer->dict_values.empty()) param_dict_values[p->param_index] = peer->dict_values;
+            return;
+        }
+        // Bound string parameter paired with DICT_STRING / temporal column: adapt to peer encoding
+        if (p->dtype == WarpType::GERMAN_STRING &&
+            (peer->dtype == WarpType::DICT_STRING || peer->dtype == WarpType::DATE32 ||
+             is_timestamp(peer->dtype) || peer->dtype == WarpType::TIME)) {
+            p->dtype = peer->dtype;
+            p->dict_values = peer->dict_values;
+            param_types[p->param_index] = peer->dtype;
+            if (!peer->dict_values.empty()) param_dict_values[p->param_index] = peer->dict_values;
         }
     }
 
@@ -657,11 +888,32 @@ struct Binder {
                 auto e = std::make_shared<ExprIR>();
                 e->kind = ExprIR::Kind::Param;
                 e->param_index = static_cast<int32_t>(a->ival);
-                e->dtype = WarpType::FLOAT64; // refined by context
-                if (param_types.find(e->param_index) == param_types.end()) {
-                    param_types[e->param_index] = WarpType::FLOAT64;
+                auto it_pt = param_types.find(e->param_index);
+                if (it_pt != param_types.end()) {
+                    e->dtype = it_pt->second;
+                } else if (param_bindings) {
+                    auto it_pb = param_bindings->find(e->param_index);
+                    if (it_pb != param_bindings->end() && !it_pb->second.is_null) {
+                        e->dtype = it_pb->second.dtype;
+                        if (is_decimal(e->dtype) && !it_pb->second.sval.empty()) {
+                            int32_t idig = 0, sc = 0;
+                            if (parse_decimal_literal_digits(it_pb->second.sval, idig, sc)) {
+                                e->decimal_scale = sc;
+                                e->decimal_precision = std::min<int32_t>(38, std::max<int32_t>(1, idig + sc));
+                            }
+                        }
+                        param_types[e->param_index] = e->dtype;
+                    } else {
+                        e->dtype = WarpType::FLOAT64; // refined by context
+                        param_types[e->param_index] = WarpType::FLOAT64;
+                    }
                 } else {
-                    e->dtype = param_types[e->param_index];
+                    e->dtype = WarpType::FLOAT64; // refined by context
+                    param_types[e->param_index] = WarpType::FLOAT64;
+                }
+                auto it_dv = param_dict_values.find(e->param_index);
+                if (it_dv != param_dict_values.end()) {
+                    e->dict_values = it_dv->second;
                 }
                 return e;
             }
@@ -772,8 +1024,8 @@ struct Binder {
                     else if (a->left->kind == ExprAst::Kind::LitInt) raw_s = std::to_string(a->left->ival);
                     else raw_s = !a->left->sval.empty() ? a->left->sval : std::to_string(a->left->dval);
                     if (!raw_s.contains('e') && !raw_s.contains('E')) {
-                        try {
-                            __int128 v128 = parse_decimal_i128(raw_s, scale);
+                        __int128 v128 = 0;
+                        if (checked_parse_decimal_i128(raw_s, prec, scale, v128)) {
                             auto e = std::make_shared<ExprIR>();
                             e->kind = ExprIR::Kind::Lit;
                             e->dtype = target;
@@ -782,10 +1034,10 @@ struct Binder {
                             e->i128val = v128;
                             e->ival = static_cast<int64_t>(v128);
                             return e;
-                        } catch (...) {
-                            if (is_try) return make_null_of();
-                            throw;
                         }
+                        if (is_try) return make_null_of();
+                        throw std::runtime_error("DECIMAL(" + std::to_string(prec) + "," + std::to_string(scale) +
+                                                 ") overflow or invalid literal: '" + raw_s + "'");
                     }
                 }
                 auto sub = bind(a->left, allow_agg, allow_win);
@@ -834,17 +1086,158 @@ struct Binder {
             }
             case ExprAst::Kind::InList: {
                 auto arg = bind(a->left, allow_agg, allow_win);
+                std::vector<ExprIRPtr> raw_items;
+                raw_items.reserve(a->args.size());
+                bool any_dec_item = false;
+                bool any_non_dec_float = false;
+                for (const auto& item_ast : a->args) {
+                    auto iv = bind(item_ast, allow_agg, allow_win);
+                    if (iv->kind != ExprIR::Kind::Lit) {
+                        throw std::runtime_error("IN list items must be literals");
+                    }
+                    if (!iv->is_null) {
+                        if (arg->kind == ExprIR::Kind::Param) specialize_param_from_peer(arg, iv);
+                        if (is_decimal(iv->dtype)) any_dec_item = true;
+                        if (is_float(iv->dtype)) {
+                            int32_t idig = 0, sc = 0;
+                            if (iv->sval.empty() || !std::isfinite(iv->dval) || !parse_decimal_literal_digits(iv->sval, idig, sc)) {
+                                any_non_dec_float = true;
+                            }
+                        }
+                    }
+                    raw_items.push_back(std::move(iv));
+                }
+
                 auto e = std::make_shared<ExprIR>();
                 e->kind = ExprIR::Kind::InList;
                 e->left = arg;
                 e->negated = a->negated;
                 e->dtype = WarpType::BOOL;
                 e->nullable = arg->nullable;
-                for (const auto& item_ast : a->args) {
-                    auto iv = bind(item_ast, allow_agg, allow_win);
-                    if (iv->kind != ExprIR::Kind::Lit) {
-                        throw std::runtime_error("IN list items must be literals");
+
+                if (is_decimal(arg->dtype) || any_dec_item) {
+                    if (is_float(arg->dtype) || any_non_dec_float) {
+                        if (arg->dtype != WarpType::FLOAT64) {
+                            auto c = std::make_shared<ExprIR>();
+                            c->kind = ExprIR::Kind::Cast;
+                            c->left = arg;
+                            c->dtype = WarpType::FLOAT64;
+                            c->nullable = arg->nullable;
+                            e->left = c;
+                        }
+                        for (auto& iv : raw_items) {
+                            if (iv->is_null) {
+                                e->nullable = true;
+                                e->args.push_back(iv);
+                                continue;
+                            }
+                            double dv = 0.0;
+                            if (is_float(iv->dtype)) dv = iv->dval;
+                            else if (is_decimal(iv->dtype)) dv = static_cast<double>(iv->i128val) / static_cast<double>(pow10_i128(iv->decimal_scale));
+                            else if (iv->dtype == WarpType::GERMAN_STRING) dv = std::strtod(iv->sval.c_str(), nullptr);
+                            else dv = static_cast<double>(iv->ival);
+                            iv->dtype = WarpType::FLOAT64;
+                            iv->dval = dv;
+                            e->args.push_back(iv);
+                        }
+                        return e;
                     }
+                    // Promote LHS and all non-null IN literals to a common decimal scale (never silently truncating RHS!)
+                    int32_t max_int_dig = is_decimal(arg->dtype)
+                        ? std::max<int32_t>(1, (arg->decimal_precision > 0 ? arg->decimal_precision : (arg->dtype == WarpType::DECIMAL128 ? 38 : 18)) - arg->decimal_scale)
+                        : (arg->dtype == WarpType::INT32 ? 10 : 18);
+                    int32_t max_scale = is_decimal(arg->dtype) ? arg->decimal_scale : 0;
+                    for (const auto& iv : raw_items) {
+                        if (iv->is_null) continue;
+                        if (is_decimal(iv->dtype)) {
+                            int32_t ip = iv->decimal_precision > 0 ? iv->decimal_precision : (iv->dtype == WarpType::DECIMAL128 ? 38 : 18);
+                            max_scale = std::max(max_scale, iv->decimal_scale);
+                            max_int_dig = std::max(max_int_dig, std::max<int32_t>(1, ip - iv->decimal_scale));
+                        } else if (iv->dtype == WarpType::INT32 || iv->dtype == WarpType::INT64) {
+                            max_int_dig = std::max<int32_t>(max_int_dig, iv->dtype == WarpType::INT32 ? 10 : 18);
+                        } else if ((iv->dtype == WarpType::FLOAT64 || iv->dtype == WarpType::GERMAN_STRING) && !iv->sval.empty()) {
+                            int32_t idig = 0, sc = 0;
+                            if (parse_decimal_literal_digits(iv->sval, idig, sc)) {
+                                max_scale = std::max(max_scale, sc);
+                                max_int_dig = std::max(max_int_dig, idig);
+                            }
+                        }
+                    }
+                    int32_t target_s = max_scale;
+                    int32_t target_p = max_int_dig + target_s;
+                    if (target_p > 38) {
+                        // Keep LHS scale (so LHS never loses digits); any RHS literal with finer nonzero fractional
+                        // digits or larger magnitude cannot equal any value of LHS and is skipped below.
+                        target_s = is_decimal(arg->dtype) ? arg->decimal_scale : std::min<int32_t>(38, max_scale);
+                        target_p = 38;
+                    }
+                    target_p = std::min<int32_t>(38, std::max<int32_t>(1, target_p));
+                    WarpType target_dt = (target_p <= 18) ? WarpType::DECIMAL64 : WarpType::DECIMAL128;
+                    if (arg->dtype != target_dt || arg->decimal_scale != target_s) {
+                        auto c = std::make_shared<ExprIR>();
+                        c->kind = ExprIR::Kind::Cast;
+                        c->left = arg;
+                        c->dtype = target_dt;
+                        c->decimal_precision = target_p;
+                        c->decimal_scale = target_s;
+                        c->nullable = arg->nullable;
+                        e->left = c;
+                    }
+                    unsigned __int128 max_abs = static_cast<unsigned __int128>(pow10_i128(target_p) - 1);
+                    for (auto& iv : raw_items) {
+                        if (iv->is_null) {
+                            e->nullable = true;
+                            e->args.push_back(iv);
+                            continue;
+                        }
+                        __int128 v128 = 0;
+                        bool exact = true;
+                        bool ok = true;
+                        if (is_decimal(iv->dtype)) {
+                            int32_t ds = target_s - iv->decimal_scale;
+                            if (ds >= 0) {
+                                if (ds > 38) {
+                                    ok = (iv->i128val == 0);
+                                } else {
+                                    __int128 p10 = pow10_i128(ds);
+                                    unsigned __int128 uv = (iv->i128val < 0)
+                                        ? (static_cast<unsigned __int128>(-(iv->i128val + 1)) + 1)
+                                        : static_cast<unsigned __int128>(iv->i128val);
+                                    if (uv > max_abs / static_cast<unsigned __int128>(p10)) ok = false;
+                                    else v128 = iv->i128val * p10;
+                                }
+                            } else {
+                                __int128 p10 = pow10_i128(-ds);
+                                if (iv->i128val % p10 != 0) exact = false;
+                                else v128 = iv->i128val / p10;
+                            }
+                        } else if (iv->dtype == WarpType::INT32 || iv->dtype == WarpType::INT64) {
+                            __int128 p10 = pow10_i128(target_s);
+                            unsigned __int128 uv = (iv->ival < 0)
+                                ? (static_cast<unsigned __int128>(-(iv->ival + 1)) + 1)
+                                : static_cast<unsigned __int128>(iv->ival);
+                            if (uv > max_abs / static_cast<unsigned __int128>(p10)) ok = false;
+                            else v128 = static_cast<__int128>(iv->ival) * p10;
+                        } else if ((iv->dtype == WarpType::FLOAT64 || iv->dtype == WarpType::GERMAN_STRING) && !iv->sval.empty()) {
+                            ok = checked_parse_decimal_i128(iv->sval, target_p, target_s, v128, &exact);
+                        } else {
+                            ok = false;
+                        }
+                        if (!ok || !exact) {
+                            // Exact equality with LHS is impossible (never silently round/truncate)
+                            continue;
+                        }
+                        iv->dtype = target_dt;
+                        iv->decimal_precision = target_p;
+                        iv->decimal_scale = target_s;
+                        iv->i128val = v128;
+                        iv->ival = static_cast<int64_t>(v128);
+                        e->args.push_back(iv);
+                    }
+                    return e;
+                }
+
+                for (auto& iv : raw_items) {
                     if (iv->is_null) {
                         e->nullable = true;
                     } else if (arg->dtype == WarpType::DICT_STRING && iv->dtype == WarpType::GERMAN_STRING) {
@@ -863,27 +1256,6 @@ struct Binder {
                     } else if (arg->dtype == WarpType::TIME && iv->dtype == WarpType::GERMAN_STRING) {
                         iv->dtype = WarpType::TIME;
                         iv->ival = parse_time_literal(iv->sval);
-                    } else if (is_decimal(arg->dtype)) {
-                        int32_t ts = arg->decimal_scale;
-                        __int128 v128 = 0;
-                        if (is_decimal(iv->dtype)) {
-                            v128 = (ts >= iv->decimal_scale)
-                                ? (iv->i128val * pow10_i128(ts - iv->decimal_scale))
-                                : (iv->i128val / pow10_i128(iv->decimal_scale - ts));
-                        } else if (iv->dtype == WarpType::INT32 || iv->dtype == WarpType::INT64) {
-                            v128 = static_cast<__int128>(iv->ival) * pow10_i128(ts);
-                        } else if (iv->dtype == WarpType::FLOAT64 && !iv->sval.empty() && !iv->sval.contains('e') && !iv->sval.contains('E')) {
-                            v128 = parse_decimal_i128(iv->sval, ts);
-                        } else if (iv->dtype == WarpType::GERMAN_STRING) {
-                            v128 = parse_decimal_i128(iv->sval, ts);
-                        } else {
-                            v128 = static_cast<__int128>(std::llround(iv->dval * static_cast<double>(pow10_i64(ts))));
-                        }
-                        iv->dtype = arg->dtype;
-                        iv->decimal_precision = arg->decimal_precision;
-                        iv->decimal_scale = ts;
-                        iv->i128val = v128;
-                        iv->ival = static_cast<int64_t>(v128);
                     }
                     e->args.push_back(iv);
                 }
@@ -891,6 +1263,7 @@ struct Binder {
             }
             case ExprAst::Kind::Like: {
                 auto arg = bind(a->left, allow_agg, allow_win);
+                specialize_unbound_param(arg, WarpType::GERMAN_STRING);
                 if (a->right->kind != ExprAst::Kind::LitString) {
                     throw std::runtime_error("LIKE pattern must be a string literal");
                 }
@@ -1053,6 +1426,8 @@ struct Binder {
                 if (a->sval == "||") {
                     auto lhs = bind(a->left, allow_agg, allow_win);
                     auto rhs = bind(a->right, allow_agg, allow_win);
+                    specialize_unbound_param(lhs, WarpType::GERMAN_STRING);
+                    specialize_unbound_param(rhs, WarpType::GERMAN_STRING);
                     auto e = std::make_shared<ExprIR>();
                     e->kind = ExprIR::Kind::StringFunc;
                     e->op = "CONCAT_STRICT";
@@ -1065,17 +1440,11 @@ struct Binder {
                 auto lhs = bind(a->left, allow_agg, allow_win);
                 auto rhs = bind(a->right, allow_agg, allow_win);
 
-                // Infer parameter types from peer operand
+                // Infer/adapt parameter types from peer operand (preserving bound parameter dtypes)
                 if (lhs->kind == ExprIR::Kind::Param && rhs->kind != ExprIR::Kind::Param) {
-                    lhs->dtype = rhs->dtype;
-                    lhs->decimal_precision = rhs->decimal_precision;
-                    lhs->decimal_scale = rhs->decimal_scale;
-                    param_types[lhs->param_index] = rhs->dtype;
+                    specialize_param_from_peer(lhs, rhs);
                 } else if (rhs->kind == ExprIR::Kind::Param && lhs->kind != ExprIR::Kind::Param) {
-                    rhs->dtype = lhs->dtype;
-                    rhs->decimal_precision = lhs->decimal_precision;
-                    rhs->decimal_scale = lhs->decimal_scale;
-                    param_types[rhs->param_index] = lhs->dtype;
+                    specialize_param_from_peer(rhs, lhs);
                 }
 
                 // Resolve DATE / TIMESTAMP / TIME literal strings
@@ -1102,14 +1471,14 @@ struct Binder {
                 // Promote exact base-10 float literals (e.g. 12.34, 0.05) to DECIMAL when paired with a DECIMAL operand
                 auto promote_lit_dec = [](ExprIRPtr& lit) {
                     if (lit->kind == ExprIR::Kind::Lit && lit->dtype == WarpType::FLOAT64 &&
-                        !lit->sval.empty() && !lit->sval.contains('e') && !lit->sval.contains('E')) {
-                        size_t dot = lit->sval.find('.');
-                        int32_t sc = (dot == std::string::npos) ? 0 : static_cast<int32_t>(lit->sval.size() - dot - 1);
-                        int32_t dig = 0;
-                        for (char c : lit->sval) if (std::isdigit(static_cast<unsigned char>(c))) ++dig;
-                        int32_t pr = std::max(std::max(dig, sc + 1), 1);
-                        if (pr > 38) pr = 38;
-                        __int128 v128 = parse_decimal_i128(lit->sval, sc);
+                        !lit->sval.empty() && !lit->sval.contains('e') && !lit->sval.contains('E') &&
+                        std::isfinite(lit->dval)) {
+                        int32_t idig = 0, sc = 0;
+                        if (!parse_decimal_literal_digits(lit->sval, idig, sc)) return;
+                        int32_t pr = idig + sc;
+                        if (pr <= 0 || pr > 38) return;
+                        __int128 v128 = 0;
+                        if (!checked_parse_decimal_i128(lit->sval, pr, sc, v128)) return;
                         lit->dtype = (pr <= 18) ? WarpType::DECIMAL64 : WarpType::DECIMAL128;
                         lit->decimal_precision = pr;
                         lit->decimal_scale = sc;
@@ -1150,9 +1519,30 @@ struct Binder {
                 } else if (e->op == "/") {
                     e->dtype = WarpType::FLOAT64;
                 } else if (e->op == "%") {
-                    e->dtype = WarpType::INT64;
-                    if (!(rhs->kind == ExprIR::Kind::Lit && !rhs->is_null && rhs->ival != 0)) {
-                        e->nullable = true;
+                    if (is_float(lhs->dtype) || is_float(rhs->dtype)) {
+                        e->dtype = promote_numeric(lhs->dtype, rhs->dtype);
+                        bool rhs_nonzero = (rhs->kind == ExprIR::Kind::Lit && !rhs->is_null &&
+                            (is_float(rhs->dtype) ? (rhs->dval != 0.0 && std::isfinite(rhs->dval))
+                                                  : (is_decimal(rhs->dtype) ? (rhs->i128val != 0) : (rhs->ival != 0))));
+                        if (!rhs_nonzero) e->nullable = true;
+                    } else if (is_decimal(lhs->dtype) || is_decimal(rhs->dtype)) {
+                        int32_t lp = is_decimal(lhs->dtype) ? (lhs->decimal_precision > 0 ? lhs->decimal_precision : (lhs->dtype == WarpType::DECIMAL128 ? 38 : 18)) : (lhs->dtype == WarpType::INT32 ? 10 : 18);
+                        int32_t ls = is_decimal(lhs->dtype) ? lhs->decimal_scale : 0;
+                        int32_t rp = is_decimal(rhs->dtype) ? (rhs->decimal_precision > 0 ? rhs->decimal_precision : (rhs->dtype == WarpType::DECIMAL128 ? 38 : 18)) : (rhs->dtype == WarpType::INT32 ? 10 : 18);
+                        int32_t rs = is_decimal(rhs->dtype) ? rhs->decimal_scale : 0;
+                        int32_t out_s = std::max(ls, rs);
+                        int32_t out_p = std::min<int32_t>(38, std::max<int32_t>(1, std::max(lp - ls, rp - rs) + out_s));
+                        e->dtype = (out_p <= 18) ? WarpType::DECIMAL64 : WarpType::DECIMAL128;
+                        e->decimal_precision = out_p;
+                        e->decimal_scale = out_s;
+                        bool rhs_nonzero = (rhs->kind == ExprIR::Kind::Lit && !rhs->is_null &&
+                            (is_decimal(rhs->dtype) ? (rhs->i128val != 0) : (rhs->ival != 0)));
+                        if (!rhs_nonzero) e->nullable = true;
+                    } else {
+                        e->dtype = WarpType::INT64;
+                        if (!(rhs->kind == ExprIR::Kind::Lit && !rhs->is_null && rhs->ival != 0)) {
+                            e->nullable = true;
+                        }
                     }
                 } else if ((is_decimal(lhs->dtype) || is_decimal(rhs->dtype)) && !is_float(lhs->dtype) && !is_float(rhs->dtype)) {
                     int32_t lp = is_decimal(lhs->dtype) ? (lhs->decimal_precision > 0 ? lhs->decimal_precision : (lhs->dtype == WarpType::DECIMAL128 ? 38 : 18)) : (lhs->dtype == WarpType::INT32 ? 10 : 18);
@@ -1164,8 +1554,16 @@ struct Binder {
                         out_s = std::max(ls, rs);
                         out_p = std::min(38, std::max(lp - ls, rp - rs) + out_s + 1);
                     } else if (e->op == "*") {
-                        out_s = std::min(38, ls + rs);
-                        out_p = std::min(38, lp + rp);
+                        int32_t raw_p = lp + rp;
+                        int32_t raw_s = ls + rs;
+                        if (raw_p <= 38) {
+                            out_p = raw_p;
+                            out_s = raw_s;
+                        } else {
+                            out_p = 38;
+                            int32_t int_dig = (lp - ls) + (rp - rs);
+                            out_s = std::min<int32_t>(raw_s, std::max<int32_t>(6, 38 - int_dig));
+                        }
                     } else {
                         out_s = std::max(ls, rs);
                         out_p = std::min(38, std::max(lp, rp));
@@ -1276,9 +1674,17 @@ struct Binder {
                         ws.order_by.push_back(std::move(ok));
                     }
                     ws.has_frame = w_ast.has_frame;
+                    ws.is_range = w_ast.is_range;
                     if (w_ast.has_frame) {
                         ws.frame_start = w_ast.start;
                         ws.frame_end = w_ast.end;
+                        if (ws.is_range &&
+                            (ws.frame_start.kind == FrameBoundAst::Kind::Preceding ||
+                             ws.frame_start.kind == FrameBoundAst::Kind::Following ||
+                             ws.frame_end.kind == FrameBoundAst::Kind::Preceding ||
+                             ws.frame_end.kind == FrameBoundAst::Kind::Following)) {
+                            throw std::runtime_error("Numeric offset bounds are not supported for RANGE window frames");
+                        }
                     } else if (!ws.order_by.empty()) {
                         ws.frame_start = {FrameBoundAst::Kind::UnboundedPreceding, 0};
                         ws.frame_end = {FrameBoundAst::Kind::CurrentRow, 0};
@@ -1313,6 +1719,9 @@ struct Binder {
                     }
                     auto udaf_it = udfs.find(to_lower(fn));
                     if (udaf_it != udfs.end() && udaf_it->second && udaf_it->second->is_aggregate) {
+                        if (a->distinct) {
+                            throw std::runtime_error("Unsupported DISTINCT modifier on UDAF " + fn + "()");
+                        }
                         const auto& u = udaf_it->second;
                         if (a->args.size() != u->args.size()) {
                             throw std::runtime_error("Aggregate '" + fn + "' expects " + std::to_string(u->args.size()) +
@@ -1326,21 +1735,22 @@ struct Binder {
                             spec.udaf_args.push_back(bind(a->args[k], false, false));
                         }
                     } else if (fn == "COUNT" && (a->args.empty() || a->args[0]->kind == ExprAst::Kind::Star)) {
+                        if (a->distinct) throw std::runtime_error("COUNT(DISTINCT *) is not supported");
                         spec.func = "COUNT_STAR";
                         spec.dtype = WarpType::INT64;
                         spec.nullable = false;
                     } else if (fn == "COUNT" && a->distinct) {
                         if (a->args.empty()) throw std::runtime_error("COUNT(DISTINCT ...) requires 1 argument");
                         spec.func = "COUNT_DISTINCT";
+                        spec.distinct = true;
                         spec.arg = bind(a->args[0], false, false);
                         spec.dtype = WarpType::INT64;
                         spec.nullable = false;
                     } else if (fn == "COUNT" || fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX") {
-                        if (a->distinct && fn != "MIN" && fn != "MAX") {
-                            throw std::runtime_error("Unsupported DISTINCT modifier on aggregate " + fn + "() (supported on COUNT/MIN/MAX)");
-                        }
                         if (a->args.empty()) throw std::runtime_error(fn + " requires 1 argument");
                         spec.func = fn;
+                        // MIN/MAX are mathematically idempotent under DISTINCT; propagate DISTINCT for SUM/AVG
+                        spec.distinct = (a->distinct && fn != "MIN" && fn != "MAX");
                         spec.arg = bind(a->args[0], false, false);
                         if (fn == "COUNT") { spec.dtype = WarpType::INT64; spec.nullable = false; }
                         else if (fn == "AVG") { spec.dtype = WarpType::FLOAT64; spec.nullable = true; }
@@ -1362,6 +1772,7 @@ struct Binder {
                     } else if (fn == "ARRAY_AGG" || fn == "LIST") {
                         if (a->args.size() != 1) throw std::runtime_error(fn + " requires 1 argument");
                         spec.func = "ARRAY_AGG";
+                        spec.distinct = a->distinct;
                         spec.arg = bind(a->args[0], false, false);
                         spec.dtype = WarpType::LIST;
                         spec.nested_type = TypeDesc::list_of(infer_expr_type_desc(spec.arg));
@@ -1369,6 +1780,7 @@ struct Binder {
                     } else if (fn == "STRING_AGG" || fn == "GROUP_CONCAT") {
                         if (a->args.empty()) throw std::runtime_error(fn + " requires at least 1 argument");
                         spec.func = "STRING_AGG";
+                        spec.distinct = a->distinct;
                         spec.arg = bind(a->args[0], false, false);
                         if (a->args.size() >= 2) spec.arg2 = bind(a->args[1], false, false);
                         else spec.arg2 = make_lit_str(",");
@@ -1380,11 +1792,13 @@ struct Binder {
                         if (fn == "STDDEV") spec.func = "STDDEV_SAMP";
                         else if (fn == "VARIANCE") spec.func = "VAR_SAMP";
                         else spec.func = fn;
+                        spec.distinct = a->distinct;
                         spec.arg = bind(a->args[0], false, false);
                         spec.dtype = WarpType::FLOAT64;
                         spec.nullable = true;
                     } else if (fn == "MEDIAN" || fn == "QUANTILE" || fn == "QUANTILE_CONT" || fn == "PERCENTILE_CONT") {
                         spec.func = "QUANTILE";
+                        spec.distinct = a->distinct;
                         if (fn == "MEDIAN") {
                             if (a->args.size() != 1) throw std::runtime_error("MEDIAN requires 1 argument");
                             spec.arg = bind(a->args[0], false, false);
@@ -1392,7 +1806,12 @@ struct Binder {
                         } else if (fn == "PERCENTILE_CONT") {
                             if (a->args.size() != 2) throw std::runtime_error("PERCENTILE_CONT(p) WITHIN GROUP (ORDER BY x) expected");
                             auto p_ir = bind(a->args[0], false, false);
-                            spec.quantile_p = (p_ir->kind == ExprIR::Kind::Lit) ? (is_float(p_ir->dtype) ? p_ir->dval : static_cast<double>(p_ir->ival)) : 0.5;
+                            double p_val = (p_ir->kind == ExprIR::Kind::Lit) ? (is_float(p_ir->dtype) ? p_ir->dval : static_cast<double>(p_ir->ival)) : 0.5;
+                            if (std::isnan(p_val) || p_val < 0.0 || p_val > 1.0) {
+                                throw std::runtime_error("PERCENTILE_CONT fraction must be in [0.0, 1.0]");
+                            }
+                            spec.quantile_desc = a->within_group_desc;
+                            spec.quantile_p = p_val;
                             spec.arg = bind(a->args[1], false, false);
                         } else {
                             if (a->args.size() != 2) throw std::runtime_error(fn + " requires 2 arguments (x, p)");
@@ -1403,6 +1822,7 @@ struct Binder {
                         spec.dtype = WarpType::FLOAT64;
                         spec.nullable = true;
                     } else if (fn == "ARG_MAX" || fn == "MAX_BY" || fn == "ARG_MIN" || fn == "MIN_BY") {
+                        if (a->distinct) throw std::runtime_error("Unsupported DISTINCT modifier on aggregate " + fn + "()");
                         if (a->args.size() != 2) throw std::runtime_error(fn + " requires 2 arguments");
                         spec.func = (fn == "ARG_MAX" || fn == "MAX_BY") ? "ARG_MAX" : "ARG_MIN";
                         spec.arg = bind(a->args[0], false, false);
@@ -1412,6 +1832,7 @@ struct Binder {
                         spec.decimal_scale = spec.arg->decimal_scale;
                         spec.nullable = true;
                     } else if (fn == "FIRST" || fn == "ANY_VALUE" || fn == "LAST") {
+                        if (a->distinct && fn == "LAST") throw std::runtime_error("Unsupported DISTINCT modifier on aggregate LAST()");
                         if (a->args.size() != 1) throw std::runtime_error(fn + " requires 1 argument");
                         spec.func = (fn == "LAST") ? "LAST" : "FIRST";
                         spec.arg = bind(a->args[0], false, false);
@@ -1423,7 +1844,9 @@ struct Binder {
                     // Deduplicate identical aggregate specs
                     int32_t aidx = -1;
                     auto agg_key_of = [](const AggSpec& sp) {
-                        std::string k = sp.func + ":" + (sp.udaf ? sp.udaf->name : "") + ":" + expr_key_str(sp.arg) + ":" + expr_key_str(sp.arg2) + ":" + expr_key_str(sp.filter) + ":" + std::to_string(sp.quantile_p);
+                        std::string k = sp.func + ":" + (sp.distinct ? "D:" : "") + (sp.quantile_desc ? "DESC:" : "") +
+                                        (sp.udaf ? sp.udaf->name : "") + ":" + expr_key_str(sp.arg) + ":" +
+                                        expr_key_str(sp.arg2) + ":" + expr_key_str(sp.filter) + ":" + std::to_string(sp.quantile_p);
                         for (const auto& ua : sp.udaf_args) k += ":" + expr_key_str(ua);
                         return k;
                     };
@@ -1564,6 +1987,8 @@ struct Binder {
                 if ((fn == "JSON_EXTRACT" || fn == "JSON_EXTRACT_STRING" || fn == "JSON_EXTRACT_DOUBLE" || fn == "JSON_EXTRACT_INT") && a->args.size() == 2) {
                     auto doc = bind(a->args[0], allow_agg, allow_win);
                     auto pth = bind(a->args[1], allow_agg, allow_win);
+                    specialize_unbound_param(doc, WarpType::GERMAN_STRING);
+                    specialize_unbound_param(pth, WarpType::GERMAN_STRING);
                     auto e = std::make_shared<ExprIR>();
                     e->kind = ExprIR::Kind::StringFunc;
                     e->op = fn;
@@ -1605,6 +2030,8 @@ struct Binder {
                 if (fn == "STRPTIME" && a->args.size() == 2) {
                     auto s = bind(a->args[0], allow_agg, allow_win);
                     auto fmt = bind(a->args[1], allow_agg, allow_win);
+                    specialize_unbound_param(s, WarpType::GERMAN_STRING);
+                    specialize_unbound_param(fmt, WarpType::GERMAN_STRING);
                     auto e = std::make_shared<ExprIR>();
                     e->kind = ExprIR::Kind::StringFunc;
                     e->op = "STRPTIME";
@@ -1619,6 +2046,8 @@ struct Binder {
                     if (a->args.size() != 2) throw std::runtime_error(fn + " requires 2 arguments");
                     auto s = bind(a->args[0], allow_agg, allow_win);
                     auto sub = bind(a->args[1], allow_agg, allow_win);
+                    specialize_unbound_param(s, WarpType::GERMAN_STRING);
+                    specialize_unbound_param(sub, WarpType::GERMAN_STRING);
                     auto e = std::make_shared<ExprIR>();
                     e->kind = ExprIR::Kind::StringFunc;
                     e->op = "STRPOS";
@@ -1631,6 +2060,8 @@ struct Binder {
                     if (a->args.size() != 2) throw std::runtime_error("REGEXP_MATCHES requires 2 arguments");
                     auto s = bind(a->args[0], allow_agg, allow_win);
                     auto pat = bind(a->args[1], allow_agg, allow_win);
+                    specialize_unbound_param(s, WarpType::GERMAN_STRING);
+                    specialize_unbound_param(pat, WarpType::GERMAN_STRING);
                     auto e = std::make_shared<ExprIR>();
                     e->kind = ExprIR::Kind::StringFunc;
                     e->op = "REGEXP_MATCHES";
@@ -1648,6 +2079,7 @@ struct Binder {
                     bool any_n = false;
                     for (const auto& arg_a : a->args) {
                         auto ai = bind(arg_a, allow_agg, allow_win);
+                        specialize_unbound_param(ai, WarpType::GERMAN_STRING);
                         any_n = any_n || ai->nullable;
                         e->args.push_back(ai);
                     }
@@ -1661,8 +2093,9 @@ struct Binder {
                     e->op = "REGEXP_EXTRACT";
                     e->dtype = WarpType::GERMAN_STRING;
                     bool any_n = false;
-                    for (const auto& arg_a : a->args) {
-                        auto ai = bind(arg_a, allow_agg, allow_win);
+                    for (size_t idx = 0; idx < a->args.size(); ++idx) {
+                        auto ai = bind(a->args[idx], allow_agg, allow_win);
+                        specialize_unbound_param(ai, idx == 2 ? WarpType::INT64 : WarpType::GERMAN_STRING);
                         any_n = any_n || ai->nullable;
                         e->args.push_back(ai);
                     }
@@ -1673,6 +2106,8 @@ struct Binder {
                     if (a->args.size() != 2) throw std::runtime_error("REGEXP_COUNT requires 2 arguments");
                     auto s = bind(a->args[0], allow_agg, allow_win);
                     auto pat = bind(a->args[1], allow_agg, allow_win);
+                    specialize_unbound_param(s, WarpType::GERMAN_STRING);
+                    specialize_unbound_param(pat, WarpType::GERMAN_STRING);
                     auto e = std::make_shared<ExprIR>();
                     e->kind = ExprIR::Kind::StringFunc;
                     e->op = "REGEXP_COUNT";
@@ -1688,8 +2123,11 @@ struct Binder {
                     e->op = fn;
                     e->dtype = WarpType::GERMAN_STRING;
                     bool any_n = false;
-                    for (const auto& arg_a : a->args) {
-                        auto ai = bind(arg_a, allow_agg, allow_win);
+                    for (size_t idx = 0; idx < a->args.size(); ++idx) {
+                        auto ai = bind(a->args[idx], allow_agg, allow_win);
+                        bool is_int_pos = ((fn == "LEFT" || fn == "RIGHT" || fn == "LPAD" || fn == "RPAD") && idx == 1) ||
+                                          (fn == "SPLIT_PART" && idx == 2);
+                        specialize_unbound_param(ai, is_int_pos ? WarpType::INT64 : WarpType::GERMAN_STRING);
                         any_n = any_n || ai->nullable;
                         e->args.push_back(ai);
                     }
@@ -1813,6 +2251,35 @@ struct Binder {
                     e->nullable = arr->nullable;
                     return e;
                 }
+                if (fn == "VEC_DOT" || fn == "ARRAY_DOT_PRODUCT" || fn == "LIST_DOT_PRODUCT" ||
+                    fn == "VEC_L2" || fn == "ARRAY_DISTANCE" || fn == "LIST_DISTANCE" ||
+                    fn == "VEC_COSINE" || fn == "ARRAY_COSINE_SIMILARITY" || fn == "LIST_COSINE_SIMILARITY") {
+                    if (a->args.size() != 2) throw std::runtime_error(fn + " requires 2 LIST arguments");
+                    auto v1 = bind(a->args[0], allow_agg, allow_win);
+                    auto v2 = bind(a->args[1], allow_agg, allow_win);
+                    if (v1->dtype != WarpType::LIST || v2->dtype != WarpType::LIST) {
+                        throw std::runtime_error(fn + " arguments must be LISTs of numeric values");
+                    }
+                    auto check_vec_elem = [&](const ExprIRPtr& v) {
+                        if (!v->nested_type.children.empty()) {
+                            WarpType et = v->nested_type.children[0].dtype;
+                            if (!is_numeric(et)) {
+                                throw std::runtime_error(fn + " requires numeric LIST elements");
+                            }
+                        }
+                    };
+                    check_vec_elem(v1);
+                    check_vec_elem(v2);
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::NestedFunc;
+                    if (fn == "VEC_DOT" || fn == "ARRAY_DOT_PRODUCT" || fn == "LIST_DOT_PRODUCT") e->op = "VEC_DOT";
+                    else if (fn == "VEC_L2" || fn == "ARRAY_DISTANCE" || fn == "LIST_DISTANCE") e->op = "VEC_L2";
+                    else e->op = "VEC_COSINE";
+                    e->args = {v1, v2};
+                    e->dtype = WarpType::FLOAT64;
+                    e->nullable = v1->nullable || v2->nullable;
+                    return e;
+                }
                 if (fn == "LIST_CONCAT" || fn == "ARRAY_CONCAT") {
                     if (a->args.size() != 2) throw std::runtime_error(fn + " requires 2 arguments");
                     auto l1 = bind(a->args[0], allow_agg, allow_win);
@@ -1922,6 +2389,7 @@ struct Binder {
                 if (fn == "LENGTH" || fn == "CHAR_LENGTH" || fn == "STRLEN") {
                     if (a->args.size() != 1) throw std::runtime_error(fn + " requires 1 argument");
                     auto arg = bind(a->args[0], allow_agg, allow_win);
+                    specialize_unbound_param(arg, WarpType::GERMAN_STRING);
                     auto e = std::make_shared<ExprIR>();
                     e->kind = ExprIR::Kind::StringFunc;
                     e->op = "LENGTH";
@@ -1940,8 +2408,10 @@ struct Binder {
                     else e->op = fn;
                     e->dtype = WarpType::GERMAN_STRING;
                     bool any_n = false;
-                    for (const auto& arg_a : a->args) {
-                        auto ai = bind(arg_a, allow_agg, allow_win);
+                    for (size_t idx = 0; idx < a->args.size(); ++idx) {
+                        auto ai = bind(a->args[idx], allow_agg, allow_win);
+                        if (e->op == "SUBSTRING" && idx > 0) specialize_unbound_param(ai, WarpType::INT64);
+                        else specialize_unbound_param(ai, WarpType::GERMAN_STRING);
                         any_n = any_n || ai->nullable;
                         e->args.push_back(ai);
                     }
@@ -2710,39 +3180,49 @@ ExprIRPtr fold_ir_constants(const ExprIRPtr& e) {
                     int32_t rs = is_decimal(r.dtype) ? r.decimal_scale : 0;
                     __int128 lv = is_decimal(l.dtype) ? l.i128val : static_cast<__int128>(l.ival);
                     __int128 rv = is_decimal(r.dtype) ? r.i128val : static_cast<__int128>(r.ival);
-                    auto ok_mag = [](__int128 x) {
-                        __int128 ax = (x < 0) ? -x : x;
-                        return ax <= static_cast<__int128>(100000000000000000LL);
-                    };
-                    if (ok_mag(lv) && ok_mag(rv)) {
-                        __int128 res = 0;
-                        bool ok = true;
-                        if (cur->op == "+" || cur->op == "-") {
-                            int32_t ts = cur->decimal_scale;
-                            if (ts < ls || ts < rs || (ts - ls) > 18 || (ts - rs) > 18) {
-                                ok = false;
-                            } else {
-                                __int128 sl = lv * pow10_i128(ts - ls);
-                                __int128 sr = rv * pow10_i128(ts - rs);
-                                res = (cur->op == "+") ? (sl + sr) : (sl - sr);
+                    int32_t max_p = cur->decimal_precision > 0 ? cur->decimal_precision : (cur->dtype == WarpType::DECIMAL128 ? 38 : 18);
+                    __int128 res = 0;
+                    bool ok = false;
+                    if (cur->op == "+" || cur->op == "-") {
+                        int32_t ts = cur->decimal_scale;
+                        if (ts >= ls && ts >= rs && (ts - ls) <= 38 && (ts - rs) <= 38) {
+                            unsigned __int128 max_abs = static_cast<unsigned __int128>(pow10_i128(max_p) - 1);
+                            auto abs_u128 = [](__int128 x) -> unsigned __int128 {
+                                return (x < 0) ? (static_cast<unsigned __int128>(-(x + 1)) + 1) : static_cast<unsigned __int128>(x);
+                            };
+                            __int128 pl = pow10_i128(ts - ls);
+                            __int128 pr = pow10_i128(ts - rs);
+                            if (abs_u128(lv) <= max_abs / static_cast<unsigned __int128>(pl) &&
+                                abs_u128(rv) <= max_abs / static_cast<unsigned __int128>(pr)) {
+                                __int128 sl = lv * pl;
+                                __int128 sr = rv * pr;
+                                __int128 sum = 0;
+                                bool ov = (cur->op == "+") ? __builtin_add_overflow(sl, sr, &sum)
+                                                           : __builtin_sub_overflow(sl, sr, &sum);
+                                if (!ov && abs_u128(sum) <= max_abs) {
+                                    res = sum;
+                                    ok = true;
+                                }
                             }
-                        } else {
-                            if (cur->decimal_scale == ls + rs) res = lv * rv;
-                            else ok = false;
                         }
-                        if (ok) {
-                            bool fits = (cur->dtype == WarpType::DECIMAL128) ||
-                                        (res >= INT64_MIN && res <= INT64_MAX);
-                            if (fits) {
-                                auto out = std::make_shared<ExprIR>();
-                                out->kind = ExprIR::Kind::Lit;
-                                out->dtype = cur->dtype;
-                                out->decimal_precision = cur->decimal_precision;
-                                out->decimal_scale = cur->decimal_scale;
-                                out->i128val = res;
-                                out->ival = static_cast<int64_t>(res);
-                                return out;
-                            }
+                    } else if (cur->op == "*") {
+                        int32_t drop = (ls + rs) - cur->decimal_scale;
+                        if (drop >= 0) {
+                            ok = mul_dec128_rescaled(lv, rv, drop, max_p, res);
+                        }
+                    }
+                    if (ok) {
+                        bool fits = (cur->dtype == WarpType::DECIMAL128) ||
+                                    (res >= INT64_MIN && res <= INT64_MAX);
+                        if (fits) {
+                            auto out = std::make_shared<ExprIR>();
+                            out->kind = ExprIR::Kind::Lit;
+                            out->dtype = cur->dtype;
+                            out->decimal_precision = cur->decimal_precision;
+                            out->decimal_scale = cur->decimal_scale;
+                            out->i128val = res;
+                            out->ival = static_cast<int64_t>(res);
+                            return out;
                         }
                     }
                 }
@@ -3043,6 +3523,11 @@ ExprIRPtr coalesce_or_intervals(const ExprIRPtr& e) {
                 if (nxt.lo_d < cur.hi_d) can_merge = true;
                 else if (nxt.lo_d == cur.hi_d && (cur.hi_inc || nxt.lo_inc)) can_merge = true;
             }
+            // Do NOT collapse floating-point full-line disjunctions (e.g. f < 5.0 OR f >= 5.0) to
+            // unbounded tautology: under IEEE-754 both sides are FALSE for NaN!
+            if (!is_int && !cur.has_lo && !nxt.has_hi) {
+                can_merge = false;
+            }
             if (can_merge) {
                 any_simplified = true;
                 if (!nxt.has_hi) {
@@ -3084,6 +3569,11 @@ ExprIRPtr coalesce_or_intervals(const ExprIRPtr& e) {
 
         for (const auto& iv : merged) {
             if (!iv.has_lo && !iv.has_hi) {
+                if (!is_int) {
+                    // Safety fallback: for floating-point, f = f is FALSE on NaN and NULL on NULL
+                    out_branches.push_back(make_cmp(col, "=", col));
+                    continue;
+                }
                 if (!col->nullable) {
                     auto tl = std::make_shared<ExprIR>();
                     tl->kind = ExprIR::Kind::Lit;
@@ -3246,7 +3736,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
 
         // Probe-bind all ON clauses inside the clique + WHERE to discover single-table filters & equi-join edges
         std::map<int32_t, WarpType> tmp_params;
-        Binder probe_b{{}, {}, udfs_, tmp_params, nullptr, nullptr, {}, nullptr, using_cols_lower, {}, {}, "", "", nullptr, nullptr, nullptr, {}, 10000, 0};
+        Binder probe_b{{}, {}, udfs_, tmp_params, &param_bindings, {}, nullptr, nullptr, {}, nullptr, using_cols_lower, {}, {}, "", "", nullptr, nullptr, nullptr, {}, 10000, 0};
         for (size_t m = 0; m < M; ++m) probe_b.slots.push_back({nodes[m].alias, nodes[m].table, static_cast<int32_t>(m), false, false});
         for (size_t k = clique_joins; k < raw_joins.size(); ++k) {
             bool is_sa = (raw_joins[k].join_type == "SEMI" || raw_joins[k].join_type == "ANTI");
@@ -3385,7 +3875,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     plan.probe_table = probe_tbl;
     plan.probe_alias = probe_alias;
 
-    Binder binder{{}, {}, udfs_, plan.params, nullptr, nullptr, {}, nullptr, using_cols_lower, {}, {}, "", "", nullptr, nullptr, nullptr, {}, 10000, 0};
+    Binder binder{{}, {}, udfs_, plan.params, &param_bindings, {}, nullptr, nullptr, {}, nullptr, using_cols_lower, {}, {}, "", "", nullptr, nullptr, nullptr, {}, 10000, 0};
     binder.unnest_expr_out = &plan.unnest_expr;
     binder.unnest_elem_type_out = &plan.unnest_elem_type;
     binder.has_unnest_out = &plan.has_unnest;
@@ -3645,15 +4135,9 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
             js.build_keys[0]->col_index >= 0 &&
             static_cast<size_t>(js.build_keys[0]->col_index) < rj.table->columns.size()) {
             const auto& bcm = rj.table->columns[static_cast<size_t>(js.build_keys[0]->col_index)];
-            bool any_b = false;
             int64_t jlo = 0, jhi = 0;
-            for (const auto& z : bcm.zone_maps) {
-                if (z.has_bounds && !z.is_float) {
-                    if (!any_b) { jlo = z.min_i; jhi = z.max_i; any_b = true; }
-                    else { if (z.min_i < jlo) jlo = z.min_i; if (z.max_i > jhi) jhi = z.max_i; }
-                }
-            }
-            if (any_b && jhi >= jlo && (jhi - jlo + 1) <= 2097152LL) {
+            uint64_t jspan = 0;
+            if (checked_dense_span(*rj.table, bcm, 2097152LL, jlo, jhi, jspan)) {
                 js.perfect_join_range = std::make_pair(jlo, jhi);
             }
         }
@@ -4129,7 +4613,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
                 ag.func != "AVG" && ag.func != "MIN" && ag.func != "MAX") {
                 has_cd = true;
             }
-            if (ag.filter != nullptr) has_cd = true;
+            if (ag.filter != nullptr || ag.distinct) has_cd = true;
         }
 
         int64_t est = 64;
@@ -4144,22 +4628,16 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
             uint64_t m = mp + (mp < 10ULL ? 3ULL : static_cast<uint64_t>(-9LL));
             return y + (m <= 2ULL ? 1LL : 0LL);
         };
-        auto key_bounds = [&](const ExprIRPtr& g_ir, int64_t& lo_out, int64_t& hi_out) -> bool {
+        auto key_bounds = [&](const ExprIRPtr& g_ir, int64_t& lo_out, int64_t& hi_out, unsigned __int128& span_out) -> bool {
             if (!g_ir || g_ir->nullable) return false;
             if (g_ir->kind == ExprIR::Kind::DateFunc && g_ir->op == "EXTRACT_YEAR" &&
                 g_ir->left && !g_ir->left->nullable && g_ir->left->kind == ExprIR::Kind::ColRef &&
                 (g_ir->left->dtype == WarpType::DATE32 || is_timestamp(g_ir->left->dtype))) {
+                const auto& slot_tbl = *binder.slots[static_cast<size_t>(g_ir->left->table_slot)].table;
                 const auto& cm = binder.lookup_col_meta(g_ir->left->table_slot, g_ir->left->col_index);
-                if (cm.zone_maps.empty()) return false;
-                bool any_b = false;
                 int64_t lo = 0, hi = 0;
-                for (const auto& z : cm.zone_maps) {
-                    if (z.has_bounds && !z.is_float) {
-                        if (!any_b) { lo = z.min_i; hi = z.max_i; any_b = true; }
-                        else { if (z.min_i < lo) lo = z.min_i; if (z.max_i > hi) hi = z.max_i; }
-                    }
-                }
-                if (!any_b || hi < lo) return false;
+                unsigned __int128 raw_span = 0;
+                if (!checked_zonemap_bounds(slot_tbl, cm, lo, hi, raw_span)) return false;
                 if (is_timestamp(g_ir->left->dtype)) {
                     auto ts_days = [](int64_t us) -> int64_t {
                         int64_t q = us / 86400000000LL;
@@ -4171,40 +4649,42 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
                 }
                 int64_t ylo = date32_to_year(lo);
                 int64_t yhi = date32_to_year(hi);
-                if (yhi >= ylo && (yhi - ylo + 1) <= 4096) {
-                    lo_out = ylo;
-                    hi_out = yhi;
-                    return true;
+                if (yhi >= ylo) {
+                    unsigned __int128 yspan = static_cast<unsigned __int128>(
+                        static_cast<__int128>(yhi) - static_cast<__int128>(ylo) + 1);
+                    if (yspan > 0 && yspan <= 4096ULL) {
+                        lo_out = ylo;
+                        hi_out = yhi;
+                        span_out = yspan;
+                        return true;
+                    }
                 }
                 return false;
             }
             if (g_ir->kind != ExprIR::Kind::ColRef) return false;
+            const auto& slot_tbl = *binder.slots[static_cast<size_t>(g_ir->table_slot)].table;
             const auto& cm = binder.lookup_col_meta(g_ir->table_slot, g_ir->col_index);
             if (cm.dtype == WarpType::DICT_STRING && !cm.dict_values.empty()) {
                 lo_out = 0;
                 hi_out = static_cast<int64_t>(cm.dict_values.size()) - 1;
+                span_out = static_cast<unsigned __int128>(cm.dict_values.size());
                 return true;
             }
-            if (is_integer(cm.dtype) && !cm.zone_maps.empty()) {
-                bool any_b = false;
-                int64_t lo = 0, hi = 0;
-                for (const auto& z : cm.zone_maps) {
-                    if (z.has_bounds && !z.is_float) {
-                        if (!any_b) { lo = z.min_i; hi = z.max_i; any_b = true; }
-                        else { if (z.min_i < lo) lo = z.min_i; if (z.max_i > hi) hi = z.max_i; }
-                    }
-                }
-                if (any_b && hi >= lo) { lo_out = lo; hi_out = hi; return true; }
+            if (is_integer(cm.dtype)) {
+                return checked_zonemap_bounds(slot_tbl, cm, lo_out, hi_out, span_out);
             }
             return false;
         };
         if (plan.group_keys.size() == 1) {
             const auto& g_ir = std::get<1>(plan.group_keys[0]);
             int64_t lo = 0, hi = 0;
-            if (key_bounds(g_ir, lo, hi)) {
-                int64_t span = hi - lo + 1;
-                est = std::min(plan.probe_table->num_rows, std::max<int64_t>(16, span));
-                if (!has_cd && span <= 262144) {
+            unsigned __int128 span = 0;
+            if (key_bounds(g_ir, lo, hi, span)) {
+                int64_t capped_span = (plan.probe_table && span > static_cast<unsigned __int128>(std::max<int64_t>(0, plan.probe_table->num_rows)))
+                                          ? plan.probe_table->num_rows
+                                          : static_cast<int64_t>(span);
+                est = std::max<int64_t>(16, capped_span);
+                if (!has_cd && span > 0 && span <= 262144ULL) {
                     plan.dense_agg_range = std::make_pair(lo, hi);
                     plan.dense_agg_key_ranges.push_back({lo, hi});
                 }
@@ -4213,20 +4693,20 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
             }
         } else if (!has_cd && plan.group_keys.size() >= 2 && plan.group_keys.size() <= 4) {
             std::vector<std::pair<int64_t, int64_t>> kr;
-            int64_t prod = 1;
+            uint64_t prod = 1;
             bool all_ok = true;
             for (const auto& gk : plan.group_keys) {
                 int64_t lo = 0, hi = 0;
-                if (!key_bounds(std::get<1>(gk), lo, hi)) { all_ok = false; break; }
-                int64_t sp = hi - lo + 1;
-                if (sp <= 0 || prod > 8192 / sp) { all_ok = false; break; }
-                prod *= sp;
+                unsigned __int128 sp = 0;
+                if (!key_bounds(std::get<1>(gk), lo, hi, sp)) { all_ok = false; break; }
+                if (sp == 0 || sp > 8192ULL || static_cast<unsigned __int128>(prod) * sp > 8192ULL) { all_ok = false; break; }
+                prod *= static_cast<uint64_t>(sp);
                 kr.push_back({lo, hi});
             }
-            if (all_ok && prod <= 8192) {
-                plan.dense_agg_range = std::make_pair(0LL, prod - 1);
+            if (all_ok && prod <= 8192ULL) {
+                plan.dense_agg_range = std::make_pair(0LL, static_cast<int64_t>(prod) - 1);
                 plan.dense_agg_key_ranges = std::move(kr);
-                est = prod;
+                est = static_cast<int64_t>(prod);
             } else {
                 est = std::min<int64_t>(plan.probe_table->num_rows, 4096);
             }
@@ -4237,7 +4717,8 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         // Certified Sorted/Clustered Streaming GROUP BY (zero hash table, zero radix buffer, inline HAVING!)
         // Sound whenever probe slot 0 is sorted on the sole non-null integer group key and no join reorders probe rows!
         bool small_dense = plan.dense_agg_range.has_value() &&
-            (plan.dense_agg_range->second - plan.dense_agg_range->first + 1) <= 4096;
+            static_cast<unsigned __int128>(static_cast<__int128>(plan.dense_agg_range->second) -
+                                           static_cast<__int128>(plan.dense_agg_range->first) + 1) <= 4096ULL;
         bool has_full_join = false;
         for (const auto& js : plan.joins) if (js.join_type == "FULL" || js.join_type == "RIGHT") has_full_join = true;
         bool inv_semi_cand = (plan.joins.size() == 1 && plan.joins[0].join_type == "SEMI" &&
@@ -4487,7 +4968,8 @@ std::string format_explain_plan(const QueryPlan& plan) {
         if (js.join_type == "ASOF" || js.join_type == "LEFT_ASOF") {
             oss << "ASOF MERGE/BSEARCH (" << js.asof_op << ")";
         } else if (js.perfect_join_range.has_value()) {
-            oss << "PERFECT HASH JOIN (span=" << (js.perfect_join_range->second - js.perfect_join_range->first + 1) << ")";
+            __int128 pspan = static_cast<__int128>(js.perfect_join_range->second) - static_cast<__int128>(js.perfect_join_range->first) + 1;
+            oss << "PERFECT HASH JOIN (span=" << i128_to_string(pspan) << ")";
         } else if (js.late_build_inverted) {
             oss << "LATE-BUILD INVERTED HASH JOIN (bloom=true)";
         } else {
@@ -4498,7 +4980,8 @@ std::string format_explain_plan(const QueryPlan& plan) {
     if (plan.is_aggregate) {
         oss << "  Aggregation: ";
         if (plan.dense_agg_range.has_value()) {
-            oss << "Direct-Indexed Dense Array (span=" << (plan.dense_agg_range->second - plan.dense_agg_range->first + 1) << ")";
+            __int128 dspan = static_cast<__int128>(plan.dense_agg_range->second) - static_cast<__int128>(plan.dense_agg_range->first) + 1;
+            oss << "Direct-Indexed Dense Array (span=" << i128_to_string(dspan) << ")";
         } else if (plan.use_sorted_streaming_agg) {
             oss << "Certified Sorted Streaming Agg (zero hash table)";
         } else if (plan.use_radix_agg) {

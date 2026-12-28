@@ -163,7 +163,7 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
             http_ca_bundle_ = v;
         } else if (k == "http_cache") {
             http_cache_ = (vl == "true" || vl == "1" || vl == "on");
-            if (!http_cache_) http_clear_global_cache();
+            if (!http_cache_) http_clear_cache_scope(session_http_scope_);
         } else if (k == "extra_float_digits" || k == "application_name" || k == "client_encoding" ||
                    k == "datestyle" || k == "search_path" || k == "time_zone" || k == "timezone" ||
                    k == "standard_conforming_strings" || k == "client_min_messages" ||
@@ -406,20 +406,34 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
                 out = ExecResult{}; out.table = make_status_table("status", "exists:" + lname); out.stats.num_compiles = 0; out.stats.rows_returned = 1; return true;
             }
             if (!parsed.replace) throw std::runtime_error("Table already exists: " + parsed.target_name);
+        }
+        std::vector<V4ColSchema> schema;
+        schema.reserve(parsed.table_cols.size());
+        for (const auto& cd : parsed.table_cols) schema.push_back(col_def_to_v4(cd, opts.params));
+
+        std::vector<std::string> lock_dirs;
+        if (tables_.contains(lname)) {
+            auto old = tables_[lname];
+            std::string old_dir = !old->v4_root_dir.empty() ? old->v4_root_dir : tdir;
+            if (!old->is_inmem_shm && safe_dir_inside_db(db_dir_, old_dir)) lock_dirs.push_back(old_dir);
+        }
+        lock_dirs.push_back(tdir);
+        AutocommitLockGuard ac_lk(this, std::move(lock_dirs));
+
+        if (tables_.contains(lname)) {
             close_workers();
             auto old = tables_[lname];
             std::string old_dir = !old->v4_root_dir.empty() ? old->v4_root_dir : tdir;
             if (!old->v4_root_dir.empty()) invalidate_v4_cache(old->v4_root_dir);
-            if (in_tx_) {
+            if (old->is_inmem_shm) {
+                unlink_table_shm(*old);
+            } else if (in_tx_) {
                 tx_stash_dropped_table(lname, old_dir);
             } else if (safe_dir_inside_db(db_dir_, old_dir)) {
                 remove_dir_quiet(old_dir);
             }
             tables_.erase(lname);
         }
-        std::vector<V4ColSchema> schema;
-        schema.reserve(parsed.table_cols.size());
-        for (const auto& cd : parsed.table_cols) schema.push_back(col_def_to_v4(cd, opts.params));
         tx_record_new_table(lname, tdir);
         tables_[lname] = v4_create_table(tdir, lname, schema);
         out = ExecResult{};
@@ -438,21 +452,35 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
                 out = ExecResult{}; out.table = make_status_table("status", "exists:" + lname); out.stats.num_compiles = 0; out.stats.rows_returned = 1; return true;
             }
             if (!parsed.replace) throw std::runtime_error("Table already exists: " + parsed.target_name);
+        }
+        auto local_tables = tables_;
+        ExecOptions qopts = opts;
+        qopts.use_worker = 0;
+        auto qr = execute_query_stmt(*parsed.query, qopts, local_tables);
+
+        std::vector<std::string> lock_dirs;
+        if (tables_.contains(lname)) {
+            auto old = tables_[lname];
+            std::string old_dir = !old->v4_root_dir.empty() ? old->v4_root_dir : tdir;
+            if (!old->is_inmem_shm && safe_dir_inside_db(db_dir_, old_dir)) lock_dirs.push_back(old_dir);
+        }
+        lock_dirs.push_back(tdir);
+        AutocommitLockGuard ac_lk(this, std::move(lock_dirs));
+
+        if (tables_.contains(lname)) {
             close_workers();
             auto old = tables_[lname];
             std::string old_dir = !old->v4_root_dir.empty() ? old->v4_root_dir : tdir;
             if (!old->v4_root_dir.empty()) invalidate_v4_cache(old->v4_root_dir);
-            if (in_tx_) {
+            if (old->is_inmem_shm) {
+                unlink_table_shm(*old);
+            } else if (in_tx_) {
                 tx_stash_dropped_table(lname, old_dir);
             } else if (safe_dir_inside_db(db_dir_, old_dir)) {
                 remove_dir_quiet(old_dir);
             }
             tables_.erase(lname);
         }
-        auto local_tables = tables_;
-        ExecOptions qopts = opts;
-        qopts.use_worker = 0;
-        auto qr = execute_query_stmt(*parsed.query, qopts, local_tables);
         tx_record_new_table(lname, tdir);
         bool has_nested_col = false;
         for (const auto& c : qr.table.columns) {
@@ -480,8 +508,10 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
         auto tm = it->second;
         if (tm->is_inmem_shm) throw std::runtime_error("Cannot ALTER read-only in-memory Arrow table");
         std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
-        v4_ensure_upgraded(root_dir);
+        AutocommitLockGuard ac_lk(this, root_dir);
         tx_snapshot_table_before_write(lname);
+        v4_ensure_upgraded(root_dir);
+        tm = open_v4_table_meta(root_dir, tm->name);
         close_workers();
         invalidate_v4_cache(root_dir);
 
@@ -501,10 +531,8 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
             std::string new_l = to_lower(parsed.alter_stmt.new_name);
             if (tables_.contains(new_l)) throw std::runtime_error("Target table already exists: " + parsed.alter_stmt.new_name);
             std::string new_dir = safe_table_dir_path(db_dir_, new_l);
-            if (::rename(root_dir.c_str(), new_dir.c_str()) != 0) {
-                throw std::runtime_error("Failed to rename table directory");
-            }
-            tx_record_rename(lname, new_l, root_dir, new_dir);
+            v4_rename_table(root_dir, new_dir, new_l, /*caller_holds_tx_lock=*/true);
+            tx_record_rename(lname, new_l, root_dir, new_dir, tm->name);
             tables_.erase(lname);
             tables_[new_l] = open_v4_table_meta(new_dir, new_l);
         }
@@ -523,8 +551,9 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
         auto tm = it->second;
         if (tm->is_inmem_shm) throw std::runtime_error("Cannot TRUNCATE read-only in-memory Arrow table");
         std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
-        v4_ensure_upgraded(root_dir);
+        AutocommitLockGuard ac_lk(this, root_dir);
         tx_snapshot_table_before_write(lname);
+        v4_ensure_upgraded(root_dir);
         close_workers();
         invalidate_v4_cache(root_dir);
         tables_[lname] = v4_truncate(root_dir, /*preserve_segments=*/in_tx_);
@@ -540,16 +569,26 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
         if (in_tx_) {
             throw std::runtime_error("VACUUM cannot run inside a transaction block");
         }
-        close_workers();
         if (!parsed.vacuum_stmt.table_name.empty()) {
             std::string lname = to_lower(parsed.vacuum_stmt.table_name);
             auto it = tables_.find(lname);
             if (it == tables_.end()) throw std::runtime_error("Unknown table in VACUUM: " + parsed.vacuum_stmt.table_name);
             auto tm = it->second;
+            if (tm->is_inmem_shm) throw std::runtime_error("Cannot VACUUM read-only in-memory Arrow table");
             std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
+            AutocommitLockGuard ac_lk(this, root_dir);
+            close_workers();
             invalidate_v4_cache(root_dir);
             tables_[lname] = v4_vacuum(root_dir, parsed.vacuum_stmt.order_by_col, parsed.vacuum_stmt.desc);
         } else {
+            std::vector<std::string> dirs;
+            for (const auto& kv : tables_) {
+                if (kv.second && kv.second->format_version >= 4 && !kv.second->v4_root_dir.empty()) {
+                    dirs.push_back(kv.second->v4_root_dir);
+                }
+            }
+            AutocommitLockGuard ac_lk(this, std::move(dirs));
+            close_workers();
             for (auto& kv : tables_) {
                 if (kv.second && kv.second->format_version >= 4 && !kv.second->v4_root_dir.empty()) {
                     invalidate_v4_cache(kv.second->v4_root_dir);
@@ -566,6 +605,28 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
     }
 
     if (parsed.kind == ParsedStmt::Kind::Checkpoint) {
+        std::vector<std::string> dirs;
+        for (const auto& kv : tables_) {
+            if (kv.second && kv.second->format_version >= 4 && !kv.second->v4_root_dir.empty()) {
+                dirs.push_back(kv.second->v4_root_dir);
+            }
+        }
+        // Acquire exclusive .tx.lock in canonical sorted order on all v4 tables not already locked by this TX
+        std::sort(dirs.begin(), dirs.end());
+        dirs.erase(std::unique(dirs.begin(), dirs.end()), dirs.end());
+        std::vector<std::string> temp_locked;
+        struct TempLockReleaser {
+            Session* s;
+            std::vector<std::string>& locked;
+            ~TempLockReleaser() {
+                for (auto it = locked.rbegin(); it != locked.rend(); ++it) {
+                    s->tx_release_autocommit_ex(*it);
+                }
+            }
+        } rel{this, temp_locked};
+        for (const auto& d : dirs) {
+            if (tx_acquire_autocommit_ex(d)) temp_locked.push_back(d);
+        }
         close_workers();
         for (auto& kv : tables_) {
             if (kv.second && kv.second->format_version >= 4 && !kv.second->v4_root_dir.empty()) {
@@ -607,9 +668,11 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
             }
             throw std::runtime_error("Table does not exist: " + parsed.target_name);
         }
-        close_workers();
         auto old_tm = tables_[lname];
         std::string p = !old_tm->v4_root_dir.empty() ? old_tm->v4_root_dir : old_tm->path;
+        std::string lock_dir = (!old_tm->is_inmem_shm && safe_dir_inside_db(db_dir_, p)) ? p : std::string{};
+        AutocommitLockGuard ac_lk(this, lock_dir);
+        close_workers();
         if (!old_tm->v4_root_dir.empty()) invalidate_v4_cache(old_tm->v4_root_dir);
         if (in_tx_ && !old_tm->is_inmem_shm) {
             tx_stash_dropped_table(lname, p);

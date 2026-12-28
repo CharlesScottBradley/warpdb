@@ -36,6 +36,7 @@ struct WindowSpecAst {
     std::vector<ExprAstPtr> partition_by;
     std::vector<OrderAst> order_by;
     bool has_frame = false;
+    bool is_range = false;
     FrameBoundAst start{FrameBoundAst::Kind::UnboundedPreceding, 0};
     FrameBoundAst end{FrameBoundAst::Kind::CurrentRow, 0};
 };
@@ -99,6 +100,7 @@ struct ExprAst {
     bool negated = false;
     bool case_insensitive = false;
     bool distinct = false;
+    bool within_group_desc = false;
 };
 
 struct SelectItemAst {

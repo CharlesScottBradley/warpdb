@@ -1,12 +1,17 @@
 #include "warpdb/warpdb_c.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "warpdb/german_string.hpp"
@@ -15,9 +20,39 @@
 #include "warpdb/storage.hpp"
 #include "warpdb/types.hpp"
 
-struct warpdb_session {
+namespace {
+
+struct SessionHolder {
+    std::recursive_mutex mu;
     std::unique_ptr<warpdb::Session> impl;
     std::string backend_buf;
+    std::mutex cancel_mu;
+    bool closed = false;
+};
+
+struct LiveSessionRegistry {
+    std::mutex mu;
+    std::unordered_map<warpdb_session_t*, std::shared_ptr<SessionHolder>> sessions;
+};
+
+LiveSessionRegistry& live_sessions() {
+    static auto* reg = new LiveSessionRegistry();
+    return *reg;
+}
+
+std::shared_ptr<SessionHolder> lookup_session(warpdb_session_t* sess) {
+    if (!sess) return nullptr;
+    auto& reg = live_sessions();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    auto it = reg.sessions.find(sess);
+    if (it == reg.sessions.end()) return nullptr;
+    return it->second;
+}
+
+}  // namespace
+
+struct warpdb_session {
+    std::shared_ptr<SessionHolder> holder;
 };
 
 struct warpdb_result {
@@ -76,11 +111,31 @@ std::string build_stats_json(const warpdb::ExecStats& st) {
     return oss.str();
 }
 
-// Arrow C Data Interface schema/array holders with clean ownership transfer
+// Arrow C Data Interface schema/array holders with RAII release-on-unwind
+struct ArrowSchemaDeleter {
+    void operator()(ArrowSchema* s) const noexcept {
+        if (s) {
+            if (s->release) s->release(s);
+            delete s;
+        }
+    }
+};
+using OwnedArrowSchema = std::unique_ptr<ArrowSchema, ArrowSchemaDeleter>;
+
+struct ArrowArrayDeleter {
+    void operator()(ArrowArray* a) const noexcept {
+        if (a) {
+            if (a->release) a->release(a);
+            delete a;
+        }
+    }
+};
+using OwnedArrowArray = std::unique_ptr<ArrowArray, ArrowArrayDeleter>;
+
 struct ArrowSchemaPriv {
     std::string format;
     std::string name;
-    std::vector<std::unique_ptr<ArrowSchema>> children;
+    std::vector<OwnedArrowSchema> children;
     std::vector<ArrowSchema*> child_ptrs;
 };
 
@@ -103,7 +158,7 @@ struct ArrowArrayPriv {
     std::vector<int64_t> offsets64;      // for large_string (U)
     std::vector<int32_t> offsets32;      // for string (u)
     std::vector<const void*> buffers;
-    std::vector<std::unique_ptr<ArrowArray>> children;
+    std::vector<OwnedArrowArray> children;
     std::vector<ArrowArray*> child_ptrs;
 };
 
@@ -118,6 +173,95 @@ void release_arrow_array(struct ArrowArray* a) {
     delete priv;
     a->private_data = nullptr;
     a->release = nullptr;
+}
+
+static constexpr int kMaxArrowDepth = 64;
+static constexpr int64_t kMaxArrowChildren = 100000;
+static constexpr int64_t kMaxArrowRows = (1LL << 32);
+
+int64_t checked_add_i64(int64_t a, int64_t b, const char* ctx) {
+    __int128 sum = static_cast<__int128>(a) + static_cast<__int128>(b);
+    if (sum < std::numeric_limits<int64_t>::min() || sum > std::numeric_limits<int64_t>::max()) {
+        throw std::runtime_error(std::string("Integer overflow in ") + ctx);
+    }
+    return static_cast<int64_t>(sum);
+}
+
+int64_t checked_mul_i64(int64_t a, int64_t b, const char* ctx) {
+    __int128 prod = static_cast<__int128>(a) * static_cast<__int128>(b);
+    if (prod < std::numeric_limits<int64_t>::min() || prod > std::numeric_limits<int64_t>::max()) {
+        throw std::runtime_error(std::string("Integer overflow in ") + ctx);
+    }
+    return static_cast<int64_t>(prod);
+}
+
+size_t checked_alloc_bytes(int64_t n, size_t elem_size, const char* ctx) {
+    if (n < 0 || n > kMaxArrowRows) {
+        throw std::runtime_error(std::string("Invalid element count in ") + ctx);
+    }
+    unsigned __int128 tot = static_cast<unsigned __int128>(static_cast<uint64_t>(n)) *
+                           static_cast<unsigned __int128>(elem_size);
+    if (tot > static_cast<unsigned __int128>(std::numeric_limits<size_t>::max() / 2)) {
+        throw std::runtime_error(std::string("Allocation size overflow in ") + ctx);
+    }
+    return static_cast<size_t>(tot);
+}
+
+bool parse_strict_i32(std::string_view sv, int32_t& out) {
+    if (sv.empty()) return false;
+    size_t i = 0;
+    bool neg = false;
+    if (sv[0] == '-') {
+        neg = true;
+        i = 1;
+    }
+    if (i >= sv.size()) return false;
+    int64_t acc = 0;
+    for (; i < sv.size(); ++i) {
+        char c = sv[i];
+        if (c < '0' || c > '9') return false;
+        acc = acc * 10 + (c - '0');
+        if (acc > 2147483648LL) return false;
+    }
+    int64_t val = neg ? -acc : acc;
+    if (val < std::numeric_limits<int32_t>::min() || val > std::numeric_limits<int32_t>::max()) return false;
+    out = static_cast<int32_t>(val);
+    return true;
+}
+
+void parse_arrow_decimal_fmt(std::string_view fmt, int32_t& out_prec, int32_t& out_scale) {
+    if (fmt.size() < 5 || fmt[0] != 'd' || fmt[1] != ':') {
+        throw std::runtime_error("Invalid Arrow decimal format: " + std::string(fmt));
+    }
+    std::string_view body = fmt.substr(2);
+    size_t c1 = body.find(',');
+    if (c1 == std::string_view::npos) {
+        throw std::runtime_error("Invalid Arrow decimal format: " + std::string(fmt));
+    }
+    std::string_view p_sv = body.substr(0, c1);
+    std::string_view rest = body.substr(c1 + 1);
+    size_t c2 = rest.find(',');
+    std::string_view s_sv = (c2 == std::string_view::npos) ? rest : rest.substr(0, c2);
+    int32_t p = 0, s = 0, bw = 128;
+    if (!parse_strict_i32(p_sv, p) || !parse_strict_i32(s_sv, s)) {
+        throw std::runtime_error("Invalid Arrow decimal precision/scale: " + std::string(fmt));
+    }
+    if (c2 != std::string_view::npos) {
+        std::string_view bw_sv = rest.substr(c2 + 1);
+        if (bw_sv.contains(',') || !parse_strict_i32(bw_sv, bw)) {
+            throw std::runtime_error("Invalid Arrow decimal bitwidth: " + std::string(fmt));
+        }
+        if (bw != 128) {
+            throw std::runtime_error(
+                "Unsupported Arrow decimal bitwidth " + std::to_string(bw) +
+                " in format '" + std::string(fmt) + "' (only 128-bit DECIMAL is supported)");
+        }
+    }
+    if (p < 1 || p > 38 || s < 0 || s > p) {
+        throw std::runtime_error("Unsupported Arrow decimal precision/scale: " + std::string(fmt));
+    }
+    out_prec = p;
+    out_scale = s;
 }
 
 std::string arrow_format_for(const warpdb::ResultColumn& col, bool large_str) {
@@ -153,18 +297,49 @@ void import_arrow_column_recursive(
     int64_t slice_off,
     int64_t slice_len,
     const std::string& fallback_name,
-    warpdb::ResultColumn& rc) {
+    warpdb::ResultColumn& rc,
+    int depth,
+    std::vector<const void*>& active_schemas,
+    std::vector<const void*>& active_arrays) {
+    if (depth > kMaxArrowDepth) {
+        throw std::runtime_error("Maximum Arrow C nesting depth (64) exceeded");
+    }
     if (!cs || !ca || !cs->format) throw std::runtime_error("Invalid Arrow column");
+    for (const void* p : active_schemas) {
+        if (p == static_cast<const void*>(cs)) {
+            throw std::runtime_error("Cyclic ArrowSchema detected");
+        }
+    }
+    for (const void* p : active_arrays) {
+        if (p == static_cast<const void*>(ca)) {
+            throw std::runtime_error("Cyclic ArrowArray detected");
+        }
+    }
+    active_schemas.push_back(cs);
+    active_arrays.push_back(ca);
+    struct ActivePopGuard {
+        std::vector<const void*>& s;
+        std::vector<const void*>& a;
+        ~ActivePopGuard() {
+            s.pop_back();
+            a.pop_back();
+        }
+    } pop_guard{active_schemas, active_arrays};
+
     if (slice_len < 0 || slice_off < 0 || ca->length < 0 || ca->offset < 0 ||
-        slice_off > ca->length || slice_len > ca->length - slice_off) {
+        slice_off > ca->length || slice_len > ca->length - slice_off || slice_len > kMaxArrowRows) {
         throw std::runtime_error("Arrow C array slice bounds invalid");
     }
     if (ca->n_buffers < 0 || (ca->n_buffers > 0 && !ca->buffers)) {
         throw std::runtime_error("Arrow C array buffers pointer null");
     }
+    if (cs->n_children < 0 || ca->n_children < 0 || cs->n_children > kMaxArrowChildren || ca->n_children > kMaxArrowChildren) {
+        throw std::runtime_error("Arrow C child count invalid");
+    }
     std::string_view fmt(cs->format);
     int64_t n = slice_len;
-    int64_t off = ca->offset + slice_off;
+    int64_t off = checked_add_i64(ca->offset, slice_off, "Arrow column offset");
+    (void)checked_add_i64(off, n, "Arrow column end index");
     rc.name = (cs->name && *cs->name) ? cs->name : fallback_name;
     rc.num_values = n;
     rc.nullable = false;
@@ -195,9 +370,18 @@ void import_arrow_column_recursive(
         if (cs->n_children < 1 || ca->n_children < 1 || !cs->children || !ca->children || !cs->children[0] || !ca->children[0]) {
             throw std::runtime_error("Arrow LIST/MAP missing child schema/array");
         }
+        if (fmt == "+m") {
+            const ArrowSchema* es = cs->children[0];
+            if (!es->format || std::string_view(es->format) != "+s" || es->n_children != 2) {
+                throw std::runtime_error("Arrow MAP child must be a 2-field struct");
+            }
+        }
+        if (ca->children[0]->length < 0) {
+            throw std::runtime_error("Arrow LIST/MAP child array has negative length");
+        }
         require_buf(1);
         rc.dtype = (fmt == "+m") ? warpdb::WarpType::MAP : warpdb::WarpType::LIST;
-        rc.data.resize(static_cast<size_t>(n + 1) * sizeof(int32_t), 0);
+        rc.data.resize(checked_alloc_bytes(checked_add_i64(n, 1, "Arrow list offsets"), sizeof(int32_t), "Arrow list offsets"), 0);
         auto* dst_offs = reinterpret_cast<int32_t*>(rc.data.data());
         int64_t base_child = 0;
         int64_t end_child = 0;
@@ -209,20 +393,35 @@ void import_arrow_column_recursive(
                 if (base_child < 0 || end_child < base_child || end_child > ca->children[0]->length) {
                     throw std::runtime_error("Arrow LargeList offsets out of bounds");
                 }
+                int64_t span = end_child - base_child;
+                if (span > std::numeric_limits<int32_t>::max()) {
+                    throw std::runtime_error("Arrow LargeList span exceeds 32-bit offset limit");
+                }
                 for (int64_t i = 0; i <= n; ++i) {
-                    if (i > 0 && src_offs[i] < src_offs[i - 1]) throw std::runtime_error("Arrow LargeList non-monotonic offsets");
+                    if (src_offs[i] < base_child || src_offs[i] > end_child) {
+                        throw std::runtime_error("Arrow LargeList offsets out of bounds");
+                    }
+                    if (i > 0 && src_offs[i] < src_offs[i - 1]) {
+                        throw std::runtime_error("Arrow LargeList non-monotonic offsets");
+                    }
                     dst_offs[i] = static_cast<int32_t>(src_offs[i] - base_child);
                 }
             } else {
                 const auto* src_offs = static_cast<const int32_t*>(ca->buffers[1]) + off;
-                base_child = src_offs[0];
-                end_child = src_offs[n];
+                base_child = static_cast<int64_t>(src_offs[0]);
+                end_child = static_cast<int64_t>(src_offs[n]);
                 if (base_child < 0 || end_child < base_child || end_child > ca->children[0]->length) {
                     throw std::runtime_error("Arrow LIST/MAP offsets out of bounds");
                 }
                 for (int64_t i = 0; i <= n; ++i) {
-                    if (i > 0 && src_offs[i] < src_offs[i - 1]) throw std::runtime_error("Arrow LIST/MAP non-monotonic offsets");
-                    dst_offs[i] = src_offs[i] - static_cast<int32_t>(base_child);
+                    int64_t cur = static_cast<int64_t>(src_offs[i]);
+                    if (cur < base_child || cur > end_child) {
+                        throw std::runtime_error("Arrow LIST/MAP offsets out of bounds");
+                    }
+                    if (i > 0 && cur < static_cast<int64_t>(src_offs[i - 1])) {
+                        throw std::runtime_error("Arrow LIST/MAP non-monotonic offsets");
+                    }
+                    dst_offs[i] = static_cast<int32_t>(cur - base_child);
                 }
             }
         }
@@ -231,7 +430,8 @@ void import_arrow_column_recursive(
             cs->children[0], ca->children[0],
             base_child, std::max<int64_t>(0, end_child - base_child),
             (fmt == "+m") ? "entries" : "item",
-            rc.children[0]);
+            rc.children[0],
+            depth + 1, active_schemas, active_arrays);
         return;
     }
 
@@ -249,7 +449,8 @@ void import_arrow_column_recursive(
                 cs->children[k], ca->children[k],
                 off, n,
                 "f" + std::to_string(k),
-                rc.children[static_cast<size_t>(k)]);
+                rc.children[static_cast<size_t>(k)],
+                depth + 1, active_schemas, active_arrays);
         }
         return;
     }
@@ -257,12 +458,12 @@ void import_arrow_column_recursive(
     if (fmt == "i") {
         require_buf(1);
         rc.dtype = warpdb::WarpType::INT32;
-        rc.data.resize(static_cast<size_t>(n) * 4);
+        rc.data.resize(checked_alloc_bytes(n, 4, "Arrow INT32"));
         if (n > 0) std::memcpy(rc.data.data(), static_cast<const int32_t*>(ca->buffers[1]) + off, static_cast<size_t>(n) * 4);
     } else if (fmt == "c" || fmt == "s" || fmt == "C" || fmt == "S") {
         require_buf(1);
         rc.dtype = warpdb::WarpType::INT32;
-        rc.data.resize(static_cast<size_t>(n) * 4);
+        rc.data.resize(checked_alloc_bytes(n, 4, "Arrow small int"));
         if (n > 0) {
             auto* dst = reinterpret_cast<int32_t*>(rc.data.data());
             if (fmt == "c") { const auto* src = static_cast<const int8_t*>(ca->buffers[1]) + off; for (int64_t i = 0; i < n; ++i) dst[i] = src[i]; }
@@ -273,12 +474,12 @@ void import_arrow_column_recursive(
     } else if (fmt == "l") {
         require_buf(1);
         rc.dtype = warpdb::WarpType::INT64;
-        rc.data.resize(static_cast<size_t>(n) * 8);
+        rc.data.resize(checked_alloc_bytes(n, 8, "Arrow INT64"));
         if (n > 0) std::memcpy(rc.data.data(), static_cast<const int64_t*>(ca->buffers[1]) + off, static_cast<size_t>(n) * 8);
     } else if (fmt == "I" || fmt == "L") {
         require_buf(1);
         rc.dtype = warpdb::WarpType::INT64;
-        rc.data.resize(static_cast<size_t>(n) * 8);
+        rc.data.resize(checked_alloc_bytes(n, 8, "Arrow UINT"));
         if (n > 0) {
             auto* dst = reinterpret_cast<int64_t*>(rc.data.data());
             if (fmt == "I") { const auto* src = static_cast<const uint32_t*>(ca->buffers[1]) + off; for (int64_t i = 0; i < n; ++i) dst[i] = static_cast<int64_t>(src[i]); }
@@ -287,17 +488,17 @@ void import_arrow_column_recursive(
     } else if (fmt == "f") {
         require_buf(1);
         rc.dtype = warpdb::WarpType::FLOAT32;
-        rc.data.resize(static_cast<size_t>(n) * 4);
+        rc.data.resize(checked_alloc_bytes(n, 4, "Arrow FLOAT32"));
         if (n > 0) std::memcpy(rc.data.data(), static_cast<const float*>(ca->buffers[1]) + off, static_cast<size_t>(n) * 4);
     } else if (fmt == "g") {
         require_buf(1);
         rc.dtype = warpdb::WarpType::FLOAT64;
-        rc.data.resize(static_cast<size_t>(n) * 8);
+        rc.data.resize(checked_alloc_bytes(n, 8, "Arrow FLOAT64"));
         if (n > 0) std::memcpy(rc.data.data(), static_cast<const double*>(ca->buffers[1]) + off, static_cast<size_t>(n) * 8);
     } else if (fmt == "b") {
         require_buf(1);
         rc.dtype = warpdb::WarpType::BOOL;
-        rc.data.resize(static_cast<size_t>(n), 0);
+        rc.data.resize(checked_alloc_bytes(n, 1, "Arrow BOOL"), 0);
         if (n > 0) {
             const auto* bm = static_cast<const uint8_t*>(ca->buffers[1]);
             for (int64_t i = 0; i < n; ++i) {
@@ -308,36 +509,58 @@ void import_arrow_column_recursive(
     } else if (fmt == "tdD") {
         require_buf(1);
         rc.dtype = warpdb::WarpType::DATE32;
-        rc.data.resize(static_cast<size_t>(n) * 4);
+        rc.data.resize(checked_alloc_bytes(n, 4, "Arrow DATE32"));
         if (n > 0) std::memcpy(rc.data.data(), static_cast<const int32_t*>(ca->buffers[1]) + off, static_cast<size_t>(n) * 4);
     } else if (fmt == "tdm") {
         require_buf(1);
         rc.dtype = warpdb::WarpType::DATE32;
-        rc.data.resize(static_cast<size_t>(n) * 4);
+        rc.data.resize(checked_alloc_bytes(n, 4, "Arrow DATE64"));
         if (n > 0) {
             const auto* src = static_cast<const int64_t*>(ca->buffers[1]) + off;
             auto* dst = reinterpret_cast<int32_t*>(rc.data.data());
-            for (int64_t i = 0; i < n; ++i) dst[i] = static_cast<int32_t>(src[i] / 86400000LL);
+            for (int64_t i = 0; i < n; ++i) {
+                if (rc.nullable && rc.valid[static_cast<size_t>(i)] == 0) { dst[i] = 0; continue; }
+                int64_t d = src[i] / 86400000LL;
+                if (d < std::numeric_limits<int32_t>::min() || d > std::numeric_limits<int32_t>::max()) {
+                    throw std::runtime_error("Arrow DATE64 value out of DATE32 range");
+                }
+                dst[i] = static_cast<int32_t>(d);
+            }
         }
     } else if (fmt.size() >= 4 && fmt[0] == 't' && fmt[1] == 's' && fmt[3] == ':') {
         require_buf(1);
         char unit = fmt[2];
         rc.dtype = (fmt.size() > 4) ? warpdb::WarpType::TIMESTAMPTZ : warpdb::WarpType::TIMESTAMP;
-        rc.data.resize(static_cast<size_t>(n) * 8);
+        rc.data.resize(checked_alloc_bytes(n, 8, "Arrow TIMESTAMP"));
         if (n > 0) {
             const auto* src = static_cast<const int64_t*>(ca->buffers[1]) + off;
             auto* dst = reinterpret_cast<int64_t*>(rc.data.data());
-            if (unit == 'u') std::memcpy(dst, src, static_cast<size_t>(n) * 8);
-            else if (unit == 's') for (int64_t i = 0; i < n; ++i) dst[i] = src[i] * 1000000LL;
-            else if (unit == 'm') for (int64_t i = 0; i < n; ++i) dst[i] = src[i] * 1000LL;
-            else if (unit == 'n') for (int64_t i = 0; i < n; ++i) dst[i] = src[i] / 1000LL;
-            else throw std::runtime_error("Unsupported Arrow timestamp unit: " + std::string(fmt));
+            if (unit == 'u') {
+                std::memcpy(dst, src, static_cast<size_t>(n) * 8);
+            } else if (unit == 's') {
+                for (int64_t i = 0; i < n; ++i) {
+                    if (rc.nullable && rc.valid[static_cast<size_t>(i)] == 0) { dst[i] = 0; continue; }
+                    dst[i] = checked_mul_i64(src[i], 1000000LL, "Arrow timestamp(s) scaling");
+                }
+            } else if (unit == 'm') {
+                for (int64_t i = 0; i < n; ++i) {
+                    if (rc.nullable && rc.valid[static_cast<size_t>(i)] == 0) { dst[i] = 0; continue; }
+                    dst[i] = checked_mul_i64(src[i], 1000LL, "Arrow timestamp(ms) scaling");
+                }
+            } else if (unit == 'n') {
+                for (int64_t i = 0; i < n; ++i) {
+                    if (rc.nullable && rc.valid[static_cast<size_t>(i)] == 0) { dst[i] = 0; continue; }
+                    dst[i] = src[i] / 1000LL;
+                }
+            } else {
+                throw std::runtime_error("Unsupported Arrow timestamp unit: " + std::string(fmt));
+            }
         }
     } else if (fmt.size() == 3 && fmt[0] == 't' && fmt[1] == 't') {
         require_buf(1);
         char unit = fmt[2];
         rc.dtype = warpdb::WarpType::TIME;
-        rc.data.resize(static_cast<size_t>(n) * 8);
+        rc.data.resize(checked_alloc_bytes(n, 8, "Arrow TIME"));
         if (n > 0) {
             auto* dst = reinterpret_cast<int64_t*>(rc.data.data());
             if (unit == 'u') std::memcpy(dst, static_cast<const int64_t*>(ca->buffers[1]) + off, static_cast<size_t>(n) * 8);
@@ -348,54 +571,64 @@ void import_arrow_column_recursive(
         }
     } else if (fmt.size() >= 5 && fmt[0] == 'd' && fmt[1] == ':') {
         require_buf(1);
-        int p = 18, s = 0;
-        std::string ftmp(fmt.substr(2));
-        if (std::sscanf(ftmp.c_str(), "%d,%d", &p, &s) < 2) {
-            throw std::runtime_error("Invalid Arrow decimal format: " + std::string(fmt));
-        }
+        int32_t p = 18, s = 0;
+        parse_arrow_decimal_fmt(fmt, p, s);
         rc.decimal_precision = p;
         rc.decimal_scale = s;
+        const auto* raw_bytes = static_cast<const uint8_t*>(ca->buffers[1]);
         if (p <= 18) {
             rc.dtype = warpdb::WarpType::DECIMAL64;
-            rc.data.resize(static_cast<size_t>(n) * 8);
+            rc.data.resize(checked_alloc_bytes(n, 8, "Arrow DECIMAL64"));
             if (n > 0) {
-                const auto* src128 = static_cast<const __int128*>(ca->buffers[1]) + off;
                 auto* dst = reinterpret_cast<int64_t*>(rc.data.data());
-                for (int64_t i = 0; i < n; ++i) dst[i] = static_cast<int64_t>(src128[i]);
+                for (int64_t i = 0; i < n; ++i) {
+                    if (rc.nullable && rc.valid[static_cast<size_t>(i)] == 0) { dst[i] = 0; continue; }
+                    __int128 v128 = 0;
+                    std::memcpy(&v128, raw_bytes + static_cast<size_t>(off + i) * 16, 16);
+                    if (v128 < std::numeric_limits<int64_t>::min() || v128 > std::numeric_limits<int64_t>::max()) {
+                        throw std::runtime_error("Arrow DECIMAL64 element exceeds 64-bit integer range");
+                    }
+                    dst[i] = static_cast<int64_t>(v128);
+                }
             }
         } else {
             rc.dtype = warpdb::WarpType::DECIMAL128;
-            rc.data.resize(static_cast<size_t>(n) * 16);
+            rc.data.resize(checked_alloc_bytes(n, 16, "Arrow DECIMAL128"));
             if (n > 0) {
-                const auto* src128 = static_cast<const __int128*>(ca->buffers[1]) + off;
-                std::memcpy(rc.data.data(), src128, static_cast<size_t>(n) * 16);
+                std::memcpy(rc.data.data(), raw_bytes + static_cast<size_t>(off) * 16, static_cast<size_t>(n) * 16);
             }
         }
     } else if (fmt == "u" || fmt == "U") {
         require_buf(1);
         if (n > 0 && ca->n_buffers < 3) throw std::runtime_error("Arrow string array missing data buffer");
         rc.dtype = warpdb::WarpType::GERMAN_STRING;
-        rc.data.resize(static_cast<size_t>(n) * sizeof(warpdb::GermanString));
+        rc.data.resize(checked_alloc_bytes(n, sizeof(warpdb::GermanString), "Arrow STRING"));
         if (n > 0) {
             auto* dst = reinterpret_cast<warpdb::GermanString*>(rc.data.data());
             const char* bytes = static_cast<const char*>(ca->buffers[2]);
             if (fmt == "u") {
                 const auto* offs = static_cast<const int32_t*>(ca->buffers[1]) + off;
+                if (offs[0] < 0) throw std::runtime_error("Arrow string offsets invalid (negative)");
                 for (int64_t i = 0; i < n; ++i) {
-                    if (rc.nullable && rc.valid[static_cast<size_t>(i)] == 0) { dst[i] = warpdb::GermanString{}; continue; }
                     int32_t o0 = offs[i], o1 = offs[i + 1];
                     if (o0 < 0 || o1 < o0) throw std::runtime_error("Arrow string offsets invalid");
-                    size_t ln = static_cast<size_t>(o1 - o0);
+                    if (rc.nullable && rc.valid[static_cast<size_t>(i)] == 0) { dst[i] = warpdb::GermanString{}; continue; }
+                    size_t ln = static_cast<size_t>(static_cast<int64_t>(o1) - static_cast<int64_t>(o0));
                     if (ln > 0 && !bytes) throw std::runtime_error("Arrow string data buffer null");
                     dst[i] = (ln > 0) ? warpdb::gs_encode(std::string_view(bytes + o0, ln), rc.blob) : warpdb::GermanString{};
                 }
             } else {
                 const auto* offs = static_cast<const int64_t*>(ca->buffers[1]) + off;
+                if (offs[0] < 0) throw std::runtime_error("Arrow large_string offsets invalid (negative)");
                 for (int64_t i = 0; i < n; ++i) {
-                    if (rc.nullable && rc.valid[static_cast<size_t>(i)] == 0) { dst[i] = warpdb::GermanString{}; continue; }
                     int64_t o0 = offs[i], o1 = offs[i + 1];
                     if (o0 < 0 || o1 < o0) throw std::runtime_error("Arrow large_string offsets invalid");
-                    size_t ln = static_cast<size_t>(o1 - o0);
+                    if (rc.nullable && rc.valid[static_cast<size_t>(i)] == 0) { dst[i] = warpdb::GermanString{}; continue; }
+                    uint64_t uln = static_cast<uint64_t>(o1) - static_cast<uint64_t>(o0);
+                    if (uln > std::numeric_limits<uint32_t>::max()) {
+                        throw std::runtime_error("Arrow large_string element exceeds 4GB GermanString limit");
+                    }
+                    size_t ln = static_cast<size_t>(uln);
                     if (ln > 0 && !bytes) throw std::runtime_error("Arrow large_string data buffer null");
                     dst[i] = (ln > 0) ? warpdb::gs_encode(std::string_view(bytes + o0, ln), rc.blob) : warpdb::GermanString{};
                 }
@@ -404,7 +637,7 @@ void import_arrow_column_recursive(
     } else if (fmt == "n") {
         // Null array (e.g. empty list element type)
         rc.dtype = warpdb::WarpType::INT64;
-        rc.data.assign(static_cast<size_t>(n) * 8, 0);
+        rc.data.assign(checked_alloc_bytes(n, 8, "Arrow NULL"), 0);
         if (n > 0) { rc.nullable = true; rc.valid.assign(static_cast<size_t>(n), 0); }
     } else {
         throw std::runtime_error("Unsupported Arrow C Data Interface format: " + std::string(fmt));
@@ -448,28 +681,32 @@ void export_arrow_column_recursive(
             c_apriv->offsets32.data(),
         };
         if (!col.children.empty()) {
-            auto ch_s = std::make_unique<ArrowSchema>();
-            auto ch_a = std::make_unique<ArrowArray>();
+            OwnedArrowSchema ch_s(new ArrowSchema{});
+            OwnedArrowArray ch_a(new ArrowArray{});
             int64_t cn = (col.children[0].num_values >= 0) ? col.children[0].num_values : child_n;
             export_arrow_column_recursive(col.children[0], cn, ch_s.get(), ch_a.get(), col.dtype == warpdb::WarpType::MAP);
-            c_spriv->child_ptrs.push_back(ch_s.get());
+            ArrowSchema* sp = ch_s.get();
+            ArrowArray* ap = ch_a.get();
             c_spriv->children.push_back(std::move(ch_s));
-            c_apriv->child_ptrs.push_back(ch_a.get());
+            c_spriv->child_ptrs.push_back(sp);
             c_apriv->children.push_back(std::move(ch_a));
+            c_apriv->child_ptrs.push_back(ap);
         }
     } else if (col.dtype == warpdb::WarpType::STRUCT) {
         c_apriv->buffers = {null_cnt > 0 ? c_apriv->validity_bitmap.data() : nullptr};
         for (size_t k = 0; k < col.children.size(); ++k) {
-            auto ch_s = std::make_unique<ArrowSchema>();
-            auto ch_a = std::make_unique<ArrowArray>();
+            OwnedArrowSchema ch_s(new ArrowSchema{});
+            OwnedArrowArray ch_a(new ArrowArray{});
             int64_t cn = (col.children[k].num_values >= 0) ? col.children[k].num_values : n_rows;
             // Inside MAP entries struct, key (k==0) must be non-nullable per Arrow spec
             bool non_null_child = (force_non_nullable && k == 0);
             export_arrow_column_recursive(col.children[k], cn, ch_s.get(), ch_a.get(), non_null_child);
-            c_spriv->child_ptrs.push_back(ch_s.get());
+            ArrowSchema* sp = ch_s.get();
+            ArrowArray* ap = ch_a.get();
             c_spriv->children.push_back(std::move(ch_s));
-            c_apriv->child_ptrs.push_back(ch_a.get());
+            c_spriv->child_ptrs.push_back(sp);
             c_apriv->children.push_back(std::move(ch_a));
+            c_apriv->child_ptrs.push_back(ap);
         }
     } else if (col.dtype == warpdb::WarpType::GERMAN_STRING || col.dtype == warpdb::WarpType::DICT_STRING) {
         uint64_t tot_bytes = 0;
@@ -605,22 +842,54 @@ int32_t encode_german_col_impl(
     const char* blob_path,
     int64_t rg_size,
     char** out_zones_json) {
+    if (out_zones_json) *out_zones_json = nullptr;
     try {
+        clear_error();
+        if (n_rows < 0 || n_rows > kMaxArrowRows) {
+            throw std::runtime_error("Invalid n_rows for German string encoder");
+        }
+        if (rg_size <= 0) {
+            throw std::runtime_error("row_group_size must be positive");
+        }
+        if (!data_path || !*data_path || !blob_path || !*blob_path) {
+            throw std::runtime_error("Null or empty output path for German string encoder");
+        }
+        if (n_rows > 0 && !offsets) {
+            throw std::runtime_error("Null offsets buffer for German string encoder");
+        }
+
         std::vector<warpdb::GermanString> dgs(static_cast<size_t>(n_rows));
         std::vector<char> blob;
         if (n_rows > 0) {
-            int64_t total_b = static_cast<int64_t>(offsets[n_rows] - offsets[0]);
-            if (total_b > 0) blob.reserve(static_cast<size_t>(total_b));
+            if (offsets[0] < 0) {
+                throw std::runtime_error("Negative starting offset in German string encoder");
+            }
+            if (offsets[n_rows] >= offsets[0]) {
+                uint64_t total_b = static_cast<uint64_t>(offsets[n_rows]) - static_cast<uint64_t>(offsets[0]);
+                if (total_b > 0) {
+                    blob.reserve(static_cast<size_t>(std::min<uint64_t>(total_b, 256ULL * 1024 * 1024)));
+                }
+            }
         }
         for (int64_t i = 0; i < n_rows; ++i) {
+            OffT s0 = offsets[i];
+            OffT s1 = offsets[i + 1];
+            if (s0 < 0 || s1 < s0) {
+                throw std::runtime_error("German string offsets must be non-negative and monotonic");
+            }
+            uint64_t ulen = static_cast<uint64_t>(s1) - static_cast<uint64_t>(s0);
+            if (ulen > std::numeric_limits<uint32_t>::max()) {
+                throw std::runtime_error("String length exceeds 4GB GermanString limit");
+            }
             if (valid && valid[i] == 0) {
                 dgs[static_cast<size_t>(i)] = warpdb::GermanString{};
                 continue;
             }
-            OffT s0 = offsets[i];
-            OffT s1 = offsets[i + 1];
-            size_t len = (s1 > s0) ? static_cast<size_t>(s1 - s0) : 0U;
-            const char* p = bytes + s0;
+            if (ulen > 0 && !bytes) {
+                throw std::runtime_error("Null bytes buffer with non-empty string");
+            }
+            size_t len = static_cast<size_t>(ulen);
+            const char* p = (len > 0) ? (bytes + s0) : "";
             dgs[static_cast<size_t>(i)] = warpdb::gs_encode(std::string_view(p, len), blob);
         }
         warpdb::write_file_bytes_aligned(data_path, dgs.data(), dgs.size() * sizeof(warpdb::GermanString));
@@ -629,10 +898,13 @@ int32_t encode_german_col_impl(
         // Compute 4-byte prefix zone maps
         std::ostringstream zos;
         zos << "[";
-        int64_t n_rg = (n_rows > 0) ? ((n_rows + rg_size - 1) / rg_size) : 0;
-        for (int64_t g = 0; g < n_rg; ++g) {
+        uint64_t n_rg_u = (n_rows > 0)
+                              ? ((static_cast<uint64_t>(n_rows) + static_cast<uint64_t>(rg_size) - 1ULL) /
+                                 static_cast<uint64_t>(rg_size))
+                              : 0ULL;
+        for (uint64_t g = 0; g < n_rg_u; ++g) {
             if (g > 0) zos << ",";
-            int64_t lo = g * rg_size;
+            int64_t lo = static_cast<int64_t>(g * static_cast<uint64_t>(rg_size));
             int64_t hi = std::min(n_rows, lo + rg_size);
             bool any = false;
             uint32_t pmin = 0xFFFFFFFFU, pmax = 0;
@@ -656,6 +928,177 @@ int32_t encode_german_col_impl(
     }
 }
 
+std::string decode_hex_bytes(std::string_view hex) {
+    if ((hex.size() & 1U) != 0U) {
+        throw std::runtime_error("Invalid hex byte parameter (odd length)");
+    }
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    out.reserve(hex.size() / 2);
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        int hi = nib(hex[i]);
+        int lo = nib(hex[i + 1]);
+        if (hi < 0 || lo < 0) throw std::runtime_error("Invalid hex character in byte parameter");
+        out.push_back(static_cast<char>((hi << 4) | lo));
+    }
+    return out;
+}
+
+warpdb::ParamValue decode_json_param(const warpdb::JsonValue& v) {
+    warpdb::ParamValue pv;
+    if (v.is_null()) {
+        pv.is_null = true;
+        return pv;
+    }
+    if (v.is_bool()) {
+        pv.dtype = warpdb::WarpType::BOOL;
+        pv.ival = v.bval ? 1 : 0;
+        return pv;
+    }
+    if (v.is_int()) {
+        pv.dtype = warpdb::WarpType::INT64;
+        pv.ival = v.ival;
+        pv.dval = static_cast<double>(v.ival);
+        return pv;
+    }
+    if (v.is_double()) {
+        pv.dtype = warpdb::WarpType::FLOAT64;
+        pv.dval = v.dval;
+        if (std::isfinite(v.dval) && v.dval >= -9223372036854775808.0 && v.dval < 9223372036854775808.0) {
+            pv.ival = static_cast<int64_t>(v.dval);
+        }
+        return pv;
+    }
+    if (v.is_string()) {
+        pv.dtype = warpdb::WarpType::GERMAN_STRING;
+        pv.sval = v.sval;
+        return pv;
+    }
+    if (v.is_object() && v.has("__warp_type__") && v.at("__warp_type__").is_string()) {
+        std::string wt = warpdb::to_lower(v.at("__warp_type__").sval);
+        if (wt == "float64" || wt == "float32") {
+            pv.dtype = (wt == "float32") ? warpdb::WarpType::FLOAT32 : warpdb::WarpType::FLOAT64;
+            if (!v.has("v")) { pv.is_null = true; return pv; }
+            const auto& fv = v.at("v");
+            if (fv.is_number()) {
+                pv.dval = fv.as_double();
+            } else if (fv.is_string()) {
+                std::string lo = warpdb::to_lower(fv.sval);
+                if (lo == "nan" || lo == "+nan" || lo == "-nan") {
+                    pv.dval = std::numeric_limits<double>::quiet_NaN();
+                } else if (lo == "inf" || lo == "+inf" || lo == "infinity" || lo == "+infinity") {
+                    pv.dval = std::numeric_limits<double>::infinity();
+                } else if (lo == "-inf" || lo == "-infinity") {
+                    pv.dval = -std::numeric_limits<double>::infinity();
+                } else {
+                    pv.dval = std::strtod(fv.sval.c_str(), nullptr);
+                }
+            } else {
+                throw std::runtime_error("Invalid typed float parameter value");
+            }
+            if (std::isfinite(pv.dval) && pv.dval >= -9223372036854775808.0 && pv.dval < 9223372036854775808.0) {
+                pv.ival = static_cast<int64_t>(pv.dval);
+            }
+            return pv;
+        }
+        if (wt == "date32") {
+            pv.dtype = warpdb::WarpType::DATE32;
+            const auto& dv = v.at("v");
+            if (dv.is_int()) { pv.ival = dv.ival; }
+            else if (dv.is_string()) { pv.ival = warpdb::parse_date_literal(dv.sval); pv.sval = dv.sval; }
+            else throw std::runtime_error("Invalid typed date32 parameter value");
+            return pv;
+        }
+        if (wt == "timestamp" || wt == "timestamptz") {
+            pv.dtype = (wt == "timestamptz") ? warpdb::WarpType::TIMESTAMPTZ : warpdb::WarpType::TIMESTAMP;
+            const auto& tv = v.at("v");
+            if (tv.is_int()) { pv.ival = tv.ival; }
+            else if (tv.is_string()) { pv.ival = warpdb::parse_timestamp_literal(tv.sval); pv.sval = tv.sval; }
+            else throw std::runtime_error("Invalid typed timestamp parameter value");
+            return pv;
+        }
+        if (wt == "time") {
+            pv.dtype = warpdb::WarpType::TIME;
+            const auto& tv = v.at("v");
+            if (tv.is_int()) { pv.ival = tv.ival; }
+            else if (tv.is_string()) { pv.ival = warpdb::parse_time_literal(tv.sval); pv.sval = tv.sval; }
+            else throw std::runtime_error("Invalid typed time parameter value");
+            return pv;
+        }
+        if (wt == "decimal" || wt == "decimal64" || wt == "decimal128") {
+            const auto& dv = v.at("v");
+            std::string ds = dv.is_string() ? dv.sval : std::to_string(dv.as_double());
+            int32_t sc = 0;
+            if (v.has("scale") && v.at("scale").is_number()) {
+                sc = static_cast<int32_t>(v.at("scale").as_int());
+            } else {
+                size_t dot = ds.find('.');
+                if (dot != std::string::npos) {
+                    sc = static_cast<int32_t>(ds.size() - dot - 1);
+                }
+            }
+            if (sc < 0 || sc > 38) throw std::runtime_error("Decimal parameter scale out of range");
+            int32_t prec = 0;
+            if (v.has("precision") && v.at("precision").is_number()) {
+                prec = static_cast<int32_t>(v.at("precision").as_int());
+            } else {
+                for (char ch : ds) {
+                    if (ch >= '0' && ch <= '9') ++prec;
+                }
+                if (prec < 1) prec = 1;
+            }
+            __int128 raw = warpdb::parse_decimal_i128(ds, sc);
+            pv.sval = ds;
+            pv.i128val = raw;
+            pv.ival = static_cast<int64_t>(raw);
+            pv.dval = std::strtod(ds.c_str(), nullptr);
+            bool need128 = (wt == "decimal128") || (prec > 18) ||
+                           (raw < std::numeric_limits<int64_t>::min()) ||
+                           (raw > std::numeric_limits<int64_t>::max());
+            pv.dtype = need128 ? warpdb::WarpType::DECIMAL128 : warpdb::WarpType::DECIMAL64;
+            return pv;
+        }
+        if (wt == "int64" || wt == "int32") {
+            const auto& iv = v.at("v");
+            int64_t val = 0;
+            if (iv.is_int()) {
+                val = iv.ival;
+            } else if (iv.is_string()) {
+                char* endp = nullptr;
+                errno = 0;
+                val = std::strtoll(iv.sval.c_str(), &endp, 10);
+                if (errno == ERANGE || !endp || *endp != '\0') {
+                    throw std::runtime_error("Integer parameter out of int64 range: " + iv.sval);
+                }
+            } else {
+                throw std::runtime_error("Invalid typed integer parameter value");
+            }
+            pv.dtype = (wt == "int32") ? warpdb::WarpType::INT32 : warpdb::WarpType::INT64;
+            pv.ival = val;
+            pv.dval = static_cast<double>(val);
+            return pv;
+        }
+        if (wt == "bytes" || wt == "binary") {
+            pv.dtype = warpdb::WarpType::GERMAN_STRING;
+            if (v.has("hex") && v.at("hex").is_string()) {
+                pv.sval = decode_hex_bytes(v.at("hex").sval);
+            } else if (v.has("v") && v.at("v").is_string()) {
+                pv.sval = v.at("v").sval;
+            } else {
+                throw std::runtime_error("Invalid typed bytes parameter value");
+            }
+            return pv;
+        }
+        throw std::runtime_error("Unsupported typed parameter kind: " + wt);
+    }
+    throw std::runtime_error("Unsupported parameter JSON value type");
+}
+
 }  // namespace
 
 extern "C" {
@@ -668,14 +1111,21 @@ warpdb_session_t* warpdb_open(
     int32_t persistent_workers) {
     try {
         clear_error();
-        auto* s = new warpdb_session();
-        s->impl = std::make_unique<warpdb::Session>(
+        auto holder = std::make_shared<SessionHolder>();
+        holder->impl = std::make_unique<warpdb::Session>(
             db_dir ? db_dir : "",
             backend ? backend : "",
             cache_dir ? cache_dir : "",
             threads,
             persistent_workers != 0);
-        s->backend_buf = s->impl->default_backend();
+        holder->backend_buf = holder->impl->default_backend();
+        auto* s = new warpdb_session();
+        s->holder = holder;
+        {
+            auto& reg = live_sessions();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            reg.sessions.emplace(s, std::move(holder));
+        }
         return s;
     } catch (const std::exception& ex) {
         set_error(ex.what());
@@ -684,23 +1134,45 @@ warpdb_session_t* warpdb_open(
 }
 
 void warpdb_close(warpdb_session_t* sess) {
+    if (!sess) return;
+    std::shared_ptr<SessionHolder> h;
+    {
+        auto& reg = live_sessions();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        auto it = reg.sessions.find(sess);
+        if (it == reg.sessions.end()) return;
+        h = std::move(it->second);
+        reg.sessions.erase(it);
+    }
+    if (h) {
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        std::lock_guard<std::mutex> clk(h->cancel_mu);
+        h->closed = true;
+        h->impl.reset();
+    }
     delete sess;
 }
 
 int32_t warpdb_cancel(warpdb_session_t* sess) {
-    if (!sess || !sess->impl) return -1;
-    sess->impl->cancel();
+    auto h = lookup_session(sess);
+    if (!h) return -1;
+    std::lock_guard<std::mutex> clk(h->cancel_mu);
+    if (h->closed || !h->impl) return -1;
+    h->impl->cancel();
     return 0;
 }
 
 int32_t warpdb_set_udf_policy(warpdb_session_t* sess, const char* policy) {
-    if (!sess || !sess->impl || !policy) {
+    auto h = lookup_session(sess);
+    if (!h || !policy) {
         set_error("Invalid session or policy");
         return -1;
     }
     try {
         clear_error();
-        sess->impl->set_udf_policy(warpdb::parse_udf_policy(policy));
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->set_udf_policy(warpdb::parse_udf_policy(policy));
         return 0;
     } catch (const std::exception& ex) {
         set_error(ex.what());
@@ -708,16 +1180,57 @@ int32_t warpdb_set_udf_policy(warpdb_session_t* sess, const char* policy) {
     }
 }
 
+int32_t warpdb_set_allow_local_io(warpdb_session_t* sess, int32_t allow) {
+    auto h = lookup_session(sess);
+    if (!h) {
+        set_error("Invalid session");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->set_allow_local_io(allow != 0);
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_get_allow_local_io(warpdb_session_t* sess) {
+    auto h = lookup_session(sess);
+    if (!h) {
+        set_error("Invalid session");
+        return -1;
+    }
+    std::lock_guard<std::recursive_mutex> lk(h->mu);
+    if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+    return h->impl->allow_local_io() ? 1 : 0;
+}
+
 const char* warpdb_default_backend(warpdb_session_t* sess) {
-    if (!sess || !sess->impl) return "";
-    return sess->backend_buf.c_str();
+    auto h = lookup_session(sess);
+    if (!h) return "";
+    std::lock_guard<std::recursive_mutex> lk(h->mu);
+    if (h->closed || !h->impl) return "";
+    h->backend_buf = h->impl->default_backend();
+    if (h->backend_buf == "ftlc") return "ftlc";
+    if (h->backend_buf == "clang") return "clang";
+    if (h->backend_buf == "g++") return "g++";
+    if (h->backend_buf == "eval") return "eval";
+    if (h->backend_buf == "warpcc_jit") return "warpcc_jit";
+    return h->backend_buf.c_str();
 }
 
 int32_t warpdb_register_table(warpdb_session_t* sess, const char* name, const char* dir_path) {
-    if (!sess || !sess->impl) { set_error("Null session"); return -1; }
+    auto h = lookup_session(sess);
+    if (!h) { set_error("Null or closed session"); return -1; }
     try {
         clear_error();
-        sess->impl->register_table_dir(name ? name : "", dir_path ? dir_path : "");
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->register_table_dir(name ? name : "", dir_path ? dir_path : "");
         return 0;
     } catch (const std::exception& ex) {
         set_error(ex.what());
@@ -740,7 +1253,8 @@ int32_t warpdb_register_arrow(
     } guard{schema, array};
     try {
         clear_error();
-        if (!sess || !sess->impl || !name || !schema || !array) {
+        auto h = lookup_session(sess);
+        if (!h || !name || !schema || !array) {
             set_error("Null argument to warpdb_register_arrow");
             return -1;
         }
@@ -748,11 +1262,12 @@ int32_t warpdb_register_arrow(
             set_error("warpdb_register_arrow expects a struct ArrowSchema ('+s')");
             return -1;
         }
-        if (array->length < 0 || array->offset < 0) {
+        if (array->length < 0 || array->offset < 0 || array->length > kMaxArrowRows) {
             set_error("Invalid ArrowArray length or offset");
             return -1;
         }
-        if (schema->n_children < 0 || schema->n_children != array->n_children) {
+        if (schema->n_children < 0 || schema->n_children > kMaxArrowChildren ||
+            schema->n_children != array->n_children) {
             set_error("ArrowSchema and ArrowArray child count mismatch");
             return -1;
         }
@@ -761,21 +1276,32 @@ int32_t warpdb_register_arrow(
             return -1;
         }
 
+        int64_t total_end = checked_add_i64(array->offset, array->length, "Arrow root slice");
         warpdb::ResultTable rt;
         rt.num_rows = array->length;
         rt.columns.resize(static_cast<size_t>(schema->n_children));
+
+        std::vector<const void*> active_schemas;
+        std::vector<const void*> active_arrays;
+        active_schemas.reserve(16);
+        active_arrays.reserve(16);
+        active_schemas.push_back(schema);
+        active_arrays.push_back(array);
 
         for (int64_t ci = 0; ci < schema->n_children; ++ci) {
             const struct ArrowSchema* cs = schema->children[ci];
             const struct ArrowArray* ca = array->children[ci];
             if (!cs || !ca || !cs->format) throw std::runtime_error("Invalid Arrow child column");
-            if (ca->length < array->offset + rt.num_rows) throw std::runtime_error("Arrow child column length mismatch");
+            if (ca->length < total_end) throw std::runtime_error("Arrow child column length mismatch");
             import_arrow_column_recursive(
                 cs, ca, array->offset, rt.num_rows, "c" + std::to_string(ci),
-                rt.columns[static_cast<size_t>(ci)]);
+                rt.columns[static_cast<size_t>(ci)],
+                1, active_schemas, active_arrays);
         }
 
-        sess->impl->register_arrow_table(name, rt);
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->register_arrow_table(name, rt);
         return 0;
     } catch (const std::exception& ex) {
         set_error(ex.what());
@@ -790,7 +1316,8 @@ int32_t warpdb_register_udf(
     const char* ret_type,
     const char* body,
     const char* helpers) {
-    if (!sess || !sess->impl) { set_error("Null session"); return -1; }
+    auto h = lookup_session(sess);
+    if (!h) { set_error("Null or closed session"); return -1; }
     try {
         clear_error();
         std::vector<std::pair<std::string, warpdb::WarpType>> args;
@@ -804,7 +1331,9 @@ int32_t warpdb_register_udf(
                 }
             }
         }
-        sess->impl->register_cpp_udf(
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->register_cpp_udf(
             name ? name : "",
             args,
             warpdb::sql_type_to_warp(ret_type ? ret_type : "DOUBLE"),
@@ -824,7 +1353,8 @@ int32_t warpdb_register_udaf(
     const char* ret_type,
     const char* body,
     const char* helpers) {
-    if (!sess || !sess->impl) { set_error("Null session"); return -1; }
+    auto h = lookup_session(sess);
+    if (!h) { set_error("Null or closed session"); return -1; }
     try {
         clear_error();
         std::vector<std::pair<std::string, warpdb::WarpType>> args;
@@ -838,7 +1368,9 @@ int32_t warpdb_register_udaf(
                 }
             }
         }
-        sess->impl->register_cpp_udaf(
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->register_cpp_udaf(
             name ? name : "",
             args,
             warpdb::sql_type_to_warp(ret_type ? ret_type : "DOUBLE"),
@@ -852,7 +1384,8 @@ int32_t warpdb_register_udaf(
 }
 
 warpdb_result_t* warpdb_execute(warpdb_session_t* sess, const char* sql, const char* options_json) {
-    if (!sess || !sess->impl) { set_error("Null session"); return nullptr; }
+    auto h = lookup_session(sess);
+    if (!h) { set_error("Null or closed session"); return nullptr; }
     try {
         clear_error();
         warpdb::ExecOptions opts;
@@ -867,22 +1400,17 @@ warpdb_result_t* warpdb_execute(warpdb_session_t* sess, const char* sql, const c
                 if (j.has("params") && j.at("params").is_object()) {
                     for (const auto& kv : j.at("params").obj) {
                         int32_t pidx = static_cast<int32_t>(std::strtol(kv.first.c_str(), nullptr, 10));
-                        warpdb::ParamValue pv;
-                        const auto& v = kv.second;
-                        if (v.is_null()) { pv.is_null = true; }
-                        else if (v.is_bool()) { pv.dtype = warpdb::WarpType::BOOL; pv.ival = v.bval ? 1 : 0; }
-                        else if (v.is_int()) { pv.dtype = warpdb::WarpType::INT64; pv.ival = v.ival; pv.dval = static_cast<double>(v.ival); }
-                        else if (v.is_double()) { pv.dtype = warpdb::WarpType::FLOAT64; pv.dval = v.dval; pv.ival = static_cast<int64_t>(v.dval); }
-                        else if (v.is_string()) { pv.dtype = warpdb::WarpType::GERMAN_STRING; pv.sval = v.sval; }
-                        opts.params[pidx] = pv;
+                        opts.params[pidx] = decode_json_param(kv.second);
                     }
                 }
             }
         }
-        auto* r = new warpdb_result();
-        r->impl = sess->impl->execute(sql ? sql : "", opts);
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return nullptr; }
+        auto r = std::make_unique<warpdb_result>();
+        r->impl = h->impl->execute(sql ? sql : "", opts);
         r->stats_json = build_stats_json(r->impl.stats);
-        return r;
+        return r.release();
     } catch (const warpdb::CompileError& cex) {
         set_error(cex.what(), cex.diagnostics_json);
         return nullptr;
@@ -896,6 +1424,8 @@ int32_t warpdb_result_export_arrow(
     warpdb_result_t* res,
     struct ArrowSchema* out_schema,
     struct ArrowArray* out_array) {
+    if (out_schema) std::memset(out_schema, 0, sizeof(ArrowSchema));
+    if (out_array) std::memset(out_array, 0, sizeof(ArrowArray));
     try {
         clear_error();
         if (!res || !out_schema || !out_array) { set_error("Null argument to warpdb_result_export_arrow"); return -1; }
@@ -912,16 +1442,17 @@ int32_t warpdb_result_export_arrow(
 
         for (size_t c = 0; c < n_cols; ++c) {
             const auto& col = tbl.columns[c];
-            auto cs = std::make_unique<ArrowSchema>();
-            auto ca = std::make_unique<ArrowArray>();
+            OwnedArrowSchema cs(new ArrowSchema{});
+            OwnedArrowArray ca(new ArrowArray{});
             export_arrow_column_recursive(col, n_rows, cs.get(), ca.get(), false);
-            spriv->child_ptrs.push_back(cs.get());
+            ArrowSchema* sp = cs.get();
+            ArrowArray* ap = ca.get();
             spriv->children.push_back(std::move(cs));
-            apriv->child_ptrs.push_back(ca.get());
+            spriv->child_ptrs.push_back(sp);
             apriv->children.push_back(std::move(ca));
+            apriv->child_ptrs.push_back(ap);
         }
 
-        std::memset(out_schema, 0, sizeof(ArrowSchema));
         out_schema->format = spriv->format.c_str();
         out_schema->name = spriv->name.c_str();
         out_schema->n_children = static_cast<int64_t>(n_cols);
@@ -929,7 +1460,6 @@ int32_t warpdb_result_export_arrow(
         out_schema->release = release_arrow_schema;
         out_schema->private_data = spriv.release();
 
-        std::memset(out_array, 0, sizeof(ArrowArray));
         out_array->length = n_rows;
         out_array->null_count = 0;
         out_array->offset = 0;
@@ -967,10 +1497,13 @@ int64_t warpdb_compile_standalone(
     const char* out_bin_path,
     const char* backend,
     int32_t bake_table_paths) {
-    if (!sess || !sess->impl) { set_error("Null session"); return -1; }
+    auto h = lookup_session(sess);
+    if (!h) { set_error("Null or closed session"); return -1; }
     try {
         clear_error();
-        return sess->impl->compile_standalone(
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        return h->impl->compile_standalone(
             sql ? sql : "",
             out_bin_path ? out_bin_path : "",
             backend ? backend : "",
@@ -985,10 +1518,13 @@ int64_t warpdb_compile_standalone(
 }
 
 char* warpdb_generate_cpp(warpdb_session_t* sess, const char* sql, int32_t bake_table_paths) {
-    if (!sess || !sess->impl) { set_error("Null session"); return nullptr; }
+    auto h = lookup_session(sess);
+    if (!h) { set_error("Null or closed session"); return nullptr; }
     try {
         clear_error();
-        std::string src = sess->impl->generate_cpp_for_sql(sql ? sql : "", bake_table_paths != 0);
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return nullptr; }
+        std::string src = h->impl->generate_cpp_for_sql(sql ? sql : "", bake_table_paths != 0);
         return dup_cstr(src);
     } catch (const std::exception& ex) {
         set_error(ex.what());
@@ -1001,7 +1537,8 @@ int32_t warpdb_diff_opt(
     const char* source_path,
     const char* run_args_json,
     char** out_msg) {
-    if (!sess || !sess->impl) { set_error("Null session"); return -1; }
+    auto h = lookup_session(sess);
+    if (!h) { set_error("Null or closed session"); return -1; }
     try {
         clear_error();
         std::vector<std::string> args;
@@ -1011,7 +1548,9 @@ int32_t warpdb_diff_opt(
                 for (const auto& it : j.arr) args.push_back(it.sval);
             }
         }
-        auto [ok, msg] = sess->impl->verify_diff_opt(source_path ? source_path : "", args);
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        auto [ok, msg] = h->impl->verify_diff_opt(source_path ? source_path : "", args);
         if (out_msg) *out_msg = dup_cstr(msg);
         return ok ? 0 : 1;
     } catch (const std::exception& ex) {
@@ -1066,9 +1605,13 @@ int32_t warpdb_write_str_lz4_col(
     const char* data_path,
     int64_t row_group_size,
     char** out_zones_json) {
+    if (out_zones_json) *out_zones_json = nullptr;
     try {
         clear_error();
-        auto zones = warpdb::write_str_lz4_from_offsets32(n_rows, offsets, bytes, valid, data_path ? data_path : "", row_group_size);
+        if (n_rows < 0 || row_group_size <= 0 || !data_path || !*data_path || (n_rows > 0 && !offsets)) {
+            throw std::runtime_error("Invalid arguments to warpdb_write_str_lz4_col");
+        }
+        auto zones = warpdb::write_str_lz4_from_offsets32(n_rows, offsets, bytes, valid, data_path, row_group_size);
         if (out_zones_json) *out_zones_json = dup_cstr(serialize_gs_zones_json(zones));
         return 0;
     } catch (const std::exception& ex) {
@@ -1085,9 +1628,13 @@ int32_t warpdb_write_str_lz4_col64(
     const char* data_path,
     int64_t row_group_size,
     char** out_zones_json) {
+    if (out_zones_json) *out_zones_json = nullptr;
     try {
         clear_error();
-        auto zones = warpdb::write_str_lz4_from_offsets64(n_rows, offsets, bytes, valid, data_path ? data_path : "", row_group_size);
+        if (n_rows < 0 || row_group_size <= 0 || !data_path || !*data_path || (n_rows > 0 && !offsets)) {
+            throw std::runtime_error("Invalid arguments to warpdb_write_str_lz4_col64");
+        }
+        auto zones = warpdb::write_str_lz4_from_offsets64(n_rows, offsets, bytes, valid, data_path, row_group_size);
         if (out_zones_json) *out_zones_json = dup_cstr(serialize_gs_zones_json(zones));
         return 0;
     } catch (const std::exception& ex) {
@@ -1103,12 +1650,19 @@ int32_t warpdb_read_str_lz4_col(
     int64_t** out_offsets,
     char** out_bytes,
     int64_t* out_nbytes) {
+    if (out_offsets) *out_offsets = nullptr;
+    if (out_bytes) *out_bytes = nullptr;
+    if (out_nbytes) *out_nbytes = 0;
     try {
         clear_error();
+        if (!data_path || !*data_path || n_rows < 0 || row_group_size <= 0 ||
+            !out_offsets || !out_bytes || !out_nbytes) {
+            throw std::runtime_error("Invalid arguments to warpdb_read_str_lz4_col");
+        }
         std::vector<int64_t> offs;
         std::vector<char> chars;
-        warpdb::read_str_lz4_to_offsets64(data_path ? data_path : "", n_rows, row_group_size, offs, chars);
-        int64_t* ob = static_cast<int64_t*>(std::malloc(offs.size() * sizeof(int64_t)));
+        warpdb::read_str_lz4_to_offsets64(data_path, n_rows, row_group_size, offs, chars);
+        int64_t* ob = static_cast<int64_t*>(std::malloc(std::max<size_t>(1, offs.size() * sizeof(int64_t))));
         char* cb = static_cast<char*>(std::malloc(std::max<size_t>(1, chars.size())));
         if (!ob || !cb) {
             std::free(ob);

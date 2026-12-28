@@ -57,6 +57,10 @@ int32_t warpdb_cancel(warpdb_session_t* sess);
 // Configure inline C++23 UDF/UDAF policy ("off", "checked", or "unrestricted")
 int32_t warpdb_set_udf_policy(warpdb_session_t* sess, const char* policy);
 
+// Configure local filesystem I/O access (non-zero = allow, 0 = deny)
+int32_t warpdb_set_allow_local_io(warpdb_session_t* sess, int32_t allow);
+int32_t warpdb_get_allow_local_io(warpdb_session_t* sess);
+
 const char* warpdb_default_backend(warpdb_session_t* sess);
 
 int32_t warpdb_register_table(warpdb_session_t* sess, const char* name, const char* dir_path);

@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1060" viewBox="0 0 1600 1060">
+<defs>
+  <style>
+    .sans { font-family: SF Pro Display, Helvetica Neue, Arial, sans-serif; }
+    .mono { font-family: SF Mono, Menlo, Monaco, Consolas, monospace; }
+  </style>
+</defs>
+<rect width="1600" height="1060" fill="#0b0d10"/>
+<text x="52" y="58" class="sans" fill="#f2f4f8" font-size="30" font-weight="700" letter-spacing="-0.5">warpdb</text>
+<text x="170" y="58" class="sans" fill="#bcc3d0" font-size="18.5" font-weight="400">In-Process C++23 JIT Analytical SQL Engine</text>
+<text x="1548" y="56" text-anchor="end" class="mono" fill="#767d8e" font-size="13.5">v2.0.0  ·  MITNC-1.0  ·  755 tests  ·  ASan / UBSan clean</text>
+<rect x="52" y="94" width="13" height="13" fill="#9de6bd"/>
+<text x="75" y="105.5" class="mono" fill="#c4cbd8" font-size="13.5">warpdb v2.0 (warpcc-jit / FTLC 0.5.0)</text>
+<rect x="467" y="94" width="13" height="13" fill="#9fc2f7"/>
+<text x="490" y="105.5" class="mono" fill="#c4cbd8" font-size="13.5">warpdb (Clang / GCC -O3)</text>
+<rect x="767" y="94" width="13" height="13" fill="#efa6b0"/>
+<text x="790" y="105.5" class="mono" fill="#c4cbd8" font-size="13.5">Polars 2.2.0</text>
+<rect x="972" y="94" width="13" height="13" fill="#6c7487"/>
+<text x="995" y="105.5" class="mono" fill="#c4cbd8" font-size="13.5">DuckDB 2.0.1 / baseline</text>
+<line x1="52" y1="138" x2="1548" y2="138" stroke="#212228" stroke-width="1"/>
+<line x1="52" y1="994" x2="1548" y2="994" stroke="#212228" stroke-width="1"/>
+<line x1="800" y1="156" x2="800" y2="976" stroke="#1a1c22" stroke-width="1"/>
+<text x="52" y="178" class="mono" fill="#737b8c" font-size="12" letter-spacing="1.6">TPC-H (22 QUERIES)  ·  COLD &amp; WARM E2E  ·  STORAGE</text>
+<text x="828" y="178" class="mono" fill="#737b8c" font-size="12" letter-spacing="1.6">SIMD VECTOR  ·  ZERO-FFI C++23  ·  PLUGINS  ·  SHM  ·  S3</text>
+<text x="52" y="258.0" class="sans" fill="#f2f4f8" font-size="15.5" font-weight="700">Cold Ad-Hoc SF10</text>
+<text x="52" y="279.0" class="mono" fill="#767d8e" font-size="11.5">60M · empty cache</text>
+<rect x="222" y="247.2" width="186.0" height="7.5" fill="#9de6bd"/>
+<rect x="222" y="259.2" width="158.9" height="7.5" fill="#6c7487"/>
+<rect x="222" y="271.2" width="28.4" height="7.5" fill="#4b5263"/>
+<text x="430" y="258.0" class="sans" font-size="15.5"><tspan fill="#f2f4f8" font-weight="700">7.24x</tspan><tspan dx="6" fill="#bcc3d0" font-weight="400">faster cold than FTLC subproc</tspan></text>
+<text x="430" y="279.0" class="mono" fill="#767d8e" font-size="11.5">748 vs 876 ms warm Duck · 15.5 ms (44x)</text>
+<line x1="52" y1="328" x2="772" y2="328" stroke="#16181e" stroke-width="1"/>
+<text x="52" y="388.0" class="sans" fill="#f2f4f8" font-size="15.5" font-weight="700">TPC-H SF10 macOS</text>
+<text x="52" y="409.0" class="mono" fill="#767d8e" font-size="11.5">60M · M5 Max 18c</text>
+<rect x="222" y="374.9" width="184.4" height="6.2" fill="#9de6bd"/>
+<rect x="222" y="384.9" width="186.0" height="6.2" fill="#9fc2f7"/>
+<rect x="222" y="394.9" width="54.1" height="6.2" fill="#efa6b0"/>
+<rect x="222" y="404.9" width="70.8" height="6.2" fill="#6c7487"/>
+<text x="430" y="388.0" class="sans" font-size="15.5"><tspan fill="#f2f4f8" font-weight="700">2.60x</tspan><tspan dx="6" fill="#bcc3d0" font-weight="400">faster e2e than DuckDB (21/22)</tspan></text>
+<text x="430" y="409.0" class="mono" fill="#767d8e" font-size="11.5">350 vs 876 ms · 3.13x Polars · 22/22 exec</text>
+<line x1="52" y1="458" x2="772" y2="458" stroke="#16181e" stroke-width="1"/>
+<text x="52" y="518.0" class="sans" fill="#f2f4f8" font-size="15.5" font-weight="700">TPC-H SF10 Linux</text>
+<text x="52" y="539.0" class="mono" fill="#767d8e" font-size="11.5">60M · ARM64 20c</text>
+<rect x="222" y="504.9" width="186.0" height="6.2" fill="#9de6bd"/>
+<rect x="222" y="514.9" width="157.6" height="6.2" fill="#9fc2f7"/>
+<rect x="222" y="524.9" width="37.0" height="6.2" fill="#efa6b0"/>
+<rect x="222" y="534.9" width="56.9" height="6.2" fill="#6c7487"/>
+<text x="430" y="518.0" class="sans" font-size="15.5"><tspan fill="#f2f4f8" font-weight="700">3.27x</tspan><tspan dx="6" fill="#bcc3d0" font-weight="400">faster e2e than DuckDB (22/22)</tspan></text>
+<text x="430" y="539.0" class="mono" fill="#767d8e" font-size="11.5">439 vs 1,325 ms · 4.66x Polars · beats GCC</text>
+<line x1="52" y1="588" x2="772" y2="588" stroke="#16181e" stroke-width="1"/>
+<text x="52" y="648.0" class="sans" fill="#f2f4f8" font-size="15.5" font-weight="700">TPC-H SF1 x86_64</text>
+<text x="52" y="669.0" class="mono" fill="#767d8e" font-size="11.5">6M · AVX2 4c CI</text>
+<rect x="222" y="634.9" width="170.2" height="6.2" fill="#9de6bd"/>
+<rect x="222" y="644.9" width="186.0" height="6.2" fill="#9fc2f7"/>
+<rect x="222" y="654.9" width="61.3" height="6.2" fill="#efa6b0"/>
+<rect x="222" y="664.9" width="69.7" height="6.2" fill="#6c7487"/>
+<text x="430" y="648.0" class="sans" font-size="15.5"><tspan fill="#f2f4f8" font-weight="700">2.44x</tspan><tspan dx="6" fill="#bcc3d0" font-weight="400">faster e2e than DuckDB (21/22)</tspan></text>
+<text x="430" y="669.0" class="mono" fill="#767d8e" font-size="11.5">281 vs 606 ms · 2.74x Polars · 26.6x comp</text>
+<line x1="52" y1="718" x2="772" y2="718" stroke="#16181e" stroke-width="1"/>
+<text x="52" y="778.0" class="sans" fill="#f2f4f8" font-size="15.5" font-weight="700">TPC-H Q19 SF10</text>
+<text x="52" y="799.0" class="mono" fill="#767d8e" font-size="11.5">60M · SWAR-8 join</text>
+<rect x="222" y="764.9" width="186.0" height="6.2" fill="#9de6bd"/>
+<rect x="222" y="774.9" width="154.1" height="6.2" fill="#9fc2f7"/>
+<rect x="222" y="784.9" width="10.5" height="6.2" fill="#efa6b0"/>
+<rect x="222" y="794.9" width="12.4" height="6.2" fill="#6c7487"/>
+<text x="430" y="778.0" class="sans" font-size="15.5"><tspan fill="#f2f4f8" font-weight="700">15.0x</tspan><tspan dx="6" fill="#bcc3d0" font-weight="400">faster than DuckDB (17.8x Polars)</tspan></text>
+<text x="430" y="799.0" class="mono" fill="#767d8e" font-size="11.5">2.85 vs 42.7 ms · beats Clang · 9.7x Linux</text>
+<line x1="52" y1="848" x2="772" y2="848" stroke="#16181e" stroke-width="1"/>
+<text x="52" y="908.0" class="sans" fill="#f2f4f8" font-size="15.5" font-weight="700">Storage v3</text>
+<text x="52" y="929.0" class="mono" fill="#767d8e" font-size="11.5">SF10 · 60M mmap</text>
+<rect x="222" y="894.8" width="186.0" height="15.0" fill="#9de6bd"/>
+<rect x="222" y="916.2" width="61.2" height="15.0" fill="#6c7487"/>
+<text x="430" y="908.0" class="sans" font-size="15.5"><tspan fill="#f2f4f8" font-weight="700">3.04x</tspan><tspan dx="6" fill="#bcc3d0" font-weight="400">smaller than uncompressed v2</tspan></text>
+<text x="430" y="929.0" class="mono" fill="#767d8e" font-size="11.5">3.67 vs 11.16 GiB · direct-on-compressed</text>
+<text x="828" y="258.0" class="sans" fill="#f2f4f8" font-size="15.5" font-weight="700">Filtered VEC_TOPK</text>
+<text x="828" y="279.0" class="mono" fill="#767d8e" font-size="11.5">100K x 128d · SIMD</text>
+<rect x="998" y="247.2" width="186.0" height="7.5" fill="#9de6bd"/>
+<rect x="998" y="259.2" width="61.2" height="7.5" fill="#4b5263"/>
+<rect x="998" y="271.2" width="24.9" height="7.5" fill="#6c7487"/>
+<text x="1206" y="258.0" class="sans" font-size="15.5"><tspan fill="#f2f4f8" font-weight="700">7.45x</tspan><tspan dx="6" fill="#bcc3d0" font-weight="400">vs DuckDB FLOAT[128] (3.04x NumPy)</tspan></text>
+<text x="1206" y="279.0" class="mono" fill="#767d8e" font-size="11.5">0.56 ms cos · 0.51 ms L2 · 8.38x L2 Lin</text>
+<line x1="828" y1="328" x2="1548" y2="328" stroke="#16181e" stroke-width="1"/>
+<text x="828" y="388.0" class="sans" fill="#f2f4f8" font-size="15.5" font-weight="700">Inline C++23 UDAF</text>
+<text x="828" y="409.0" class="mono" fill="#767d8e" font-size="11.5">20M rows · 1-pass</text>
+<rect x="998" y="377.2" width="186.0" height="7.5" fill="#9de6bd"/>
+<rect x="998" y="389.2" width="100.7" height="7.5" fill="#6c7487"/>
+<rect x="998" y="401.2" width="4.5" height="7.5" fill="#4b5263"/>
+<text x="1206" y="388.0" class="sans" font-size="15.5"><tspan fill="#f2f4f8" font-weight="700">276x</tspan><tspan dx="6" fill="#bcc3d0" font-weight="400">vs DuckDB Python (478x Linux)</tspan></text>
+<text x="1206" y="409.0" class="mono" fill="#767d8e" font-size="11.5">4.80 ms (4.17B/s) · 1.85x SQL · 215x PyArrow</text>
+<line x1="828" y1="458" x2="1548" y2="458" stroke="#16181e" stroke-width="1"/>
+<text x="828" y="518.0" class="sans" fill="#f2f4f8" font-size="15.5" font-weight="700">Compile-Time Regex</text>
+<text x="828" y="539.0" class="mono" fill="#767d8e" font-size="11.5">10M rows · re DFA</text>
+<rect x="998" y="507.2" width="186.0" height="7.5" fill="#9de6bd"/>
+<rect x="998" y="519.2" width="61.2" height="7.5" fill="#efa6b0"/>
+<rect x="998" y="531.2" width="52.0" height="7.5" fill="#6c7487"/>
+<text x="1206" y="518.0" class="sans" font-size="15.5"><tspan fill="#f2f4f8" font-weight="700">4.25x</tspan><tspan dx="6" fill="#bcc3d0" font-weight="400">vs DuckDB Linux (3.58x Mac)</tspan></text>
+<text x="1206" y="539.0" class="mono" fill="#767d8e" font-size="11.5">8.36 ms Mac · 11.5 ms Lin · 17.8x std::regex</text>
+<line x1="828" y1="588" x2="1548" y2="588" stroke="#16181e" stroke-width="1"/>
+<text x="828" y="648.0" class="sans" fill="#f2f4f8" font-size="15.5" font-weight="700">Tiered Cold Eval</text>
+<text x="828" y="669.0" class="mono" fill="#767d8e" font-size="11.5">10q · 0 compiles</text>
+<rect x="998" y="634.8" width="186.0" height="15.0" fill="#9de6bd"/>
+<rect x="998" y="656.2" width="53.2" height="15.0" fill="#6c7487"/>
+<text x="1206" y="648.0" class="sans" font-size="15.5"><tspan fill="#f2f4f8" font-weight="700">3.50x</tspan><tspan dx="6" fill="#bcc3d0" font-weight="400">cold vs DuckDB Linux (1.84x Mac)</tspan></text>
+<text x="1206" y="669.0" class="mono" fill="#767d8e" font-size="11.5">4.41 vs 15.43 ms Lin · 4.24 vs 7.82 ms Mac</text>
+<line x1="828" y1="718" x2="1548" y2="718" stroke="#16181e" stroke-width="1"/>
+<text x="828" y="778.0" class="sans" fill="#f2f4f8" font-size="15.5" font-weight="700">Zero-Disk SHM</text>
+<text x="828" y="799.0" class="mono" fill="#767d8e" font-size="11.5">10M Arrow · 0 B</text>
+<rect x="998" y="764.8" width="186.0" height="15.0" fill="#9de6bd"/>
+<rect x="998" y="786.2" width="32.3" height="15.0" fill="#6c7487"/>
+<text x="1206" y="778.0" class="sans" font-size="15.5"><tspan fill="#f2f4f8" font-weight="700">5.77x</tspan><tspan dx="6" fill="#bcc3d0" font-weight="400">vs DuckDB Linux (5.70x Mac)</tspan></text>
+<text x="1206" y="799.0" class="mono" fill="#767d8e" font-size="11.5">2.88 vs 16.61 ms Lin · 1.51 vs 8.61 ms Mac</text>
+<line x1="828" y1="848" x2="1548" y2="848" stroke="#16181e" stroke-width="1"/>
+<text x="828" y="908.0" class="sans" fill="#f2f4f8" font-size="15.5" font-weight="700">Remote S3 Parquet</text>
+<text x="828" y="929.0" class="mono" fill="#767d8e" font-size="11.5">23.2 MB · Range</text>
+<rect x="998" y="894.8" width="186.0" height="15.0" fill="#9de6bd"/>
+<rect x="998" y="916.2" width="4.5" height="15.0" fill="#6c7487"/>
+<text x="1206" y="908.0" class="sans" font-size="15.5"><tspan fill="#f2f4f8" font-weight="700">176x</tspan><tspan dx="6" fill="#bcc3d0" font-weight="400">less S3 transfer (0.57%)</tspan></text>
+<text x="1206" y="929.0" class="mono" fill="#767d8e" font-size="11.5">132 KB vs 23.2 MB · 441x COUNT(*) · LRU 0 B</text>
+<text x="52" y="1030"><tspan class="sans" fill="#f2f4f8" font-size="13" font-weight="700">Longer bar = faster / better.</tspan><tspan dx="8" class="mono" fill="#767d8e" font-size="12.5">Symmetric .fetchall() e2e · macOS 18c · ARM64 Linux 20c · x86_64 AVX2 4c · CLI build: 528 ms</tspan></text>
+<text x="1548" y="1030" text-anchor="end" class="mono" fill="#767d8e" font-size="12.5">bench/reproduce_all.sh</text>
+</svg>

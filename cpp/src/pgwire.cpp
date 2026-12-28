@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
@@ -14,6 +16,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -23,7 +26,6 @@
 #include <optional>
 #include <poll.h>
 #include <random>
-#include <regex.h>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -35,6 +37,7 @@
 #include <unistd.h>
 
 #include "warpdb/german_string.hpp"
+#include "warpdb/http_io.hpp"
 #include "warpdb/runtime.hpp"
 #include "warpdb/storage.hpp"
 #include "warpdb/types.hpp"
@@ -188,11 +191,14 @@ std::string sqlstate_for_error(const std::string& em) {
     return "42000";
 }
 
-bool sock_read_exact(int fd, void* dst, size_t len, int32_t timeout_sec = 0) {
+bool sock_read_exact_deadline(
+    int fd,
+    void* dst,
+    size_t len,
+    bool has_deadline,
+    std::chrono::steady_clock::time_point deadline) {
     auto* p = static_cast<uint8_t*>(dst);
     size_t got = 0;
-    const bool has_deadline = (timeout_sec > 0);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_sec);
     while (got < len) {
         if (g_pgwire_stop.load(std::memory_order_acquire)) return false;
         int poll_ms = 200;
@@ -223,11 +229,22 @@ bool sock_read_exact(int fd, void* dst, size_t len, int32_t timeout_sec = 0) {
     return true;
 }
 
+bool sock_read_exact(int fd, void* dst, size_t len, int32_t timeout_sec = 0) {
+    const bool has_deadline = (timeout_sec > 0);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_sec);
+    return sock_read_exact_deadline(fd, dst, len, has_deadline, deadline);
+}
+
 bool sock_write_all(int fd, const void* src, size_t len) {
     const auto* p = static_cast<const uint8_t*>(src);
     size_t sent = 0;
+#ifdef MSG_NOSIGNAL
+    constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+    constexpr int kSendFlags = 0;
+#endif
     while (sent < len) {
-        ssize_t n = ::send(fd, p + sent, len - sent, 0);
+        ssize_t n = ::send(fd, p + sent, len - sent, kSendFlags);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -280,6 +297,13 @@ std::string format_cell_pg_text(const ResultColumn& col, int64_t row) {
     return format_cell_value(col, row, /*json_mode=*/false, /*pg_bool=*/true);
 }
 
+int64_t safe_double_to_i64(double d) {
+    if (!std::isfinite(d)) return 0;
+    if (d >= 9223372036854775808.0) return std::numeric_limits<int64_t>::max();
+    if (d < -9223372036854775808.0) return std::numeric_limits<int64_t>::min();
+    return static_cast<int64_t>(d);
+}
+
 void encode_cell_pg_binary(const ResultColumn& col, int64_t row, std::vector<uint8_t>& dst) {
     switch (col.dtype) {
         case WarpType::BOOL:
@@ -305,7 +329,11 @@ void encode_cell_pg_binary(const ResultColumn& col, int64_t row, std::vector<uin
         }
         case WarpType::DATE32: {
             int32_t d = reinterpret_cast<const int32_t*>(col.data.data())[row];
-            put_i32_be(dst, d - kPgEpochDateOffsetDays);
+            int64_t pg_d = static_cast<int64_t>(d) - static_cast<int64_t>(kPgEpochDateOffsetDays);
+            if (pg_d < std::numeric_limits<int32_t>::min() || pg_d > std::numeric_limits<int32_t>::max()) {
+                throw std::runtime_error("DATE value out of PostgreSQL binary int32 range");
+            }
+            put_i32_be(dst, static_cast<int32_t>(pg_d));
             break;
         }
         case WarpType::TIME:
@@ -314,7 +342,11 @@ void encode_cell_pg_binary(const ResultColumn& col, int64_t row, std::vector<uin
         case WarpType::TIMESTAMP:
         case WarpType::TIMESTAMPTZ: {
             int64_t us = reinterpret_cast<const int64_t*>(col.data.data())[row];
-            put_i64_be(dst, us - kPgEpochTimestampOffsetUs);
+            int64_t pg_us = 0;
+            if (__builtin_sub_overflow(us, kPgEpochTimestampOffsetUs, &pg_us)) {
+                throw std::runtime_error("TIMESTAMP value out of PostgreSQL binary int64 range");
+            }
+            put_i64_be(dst, pg_us);
             break;
         }
         default: {
@@ -346,11 +378,18 @@ void send_row_description(int fd, const ResultTable& tbl, const std::vector<int1
     send_msg(fd, 'T', b);
 }
 
-void send_data_rows(int fd, const ResultTable& tbl, const std::vector<int16_t>& col_fmts) {
+void send_data_rows(
+    int fd,
+    const ResultTable& tbl,
+    const std::vector<int16_t>& col_fmts,
+    int64_t start_row = 0,
+    int64_t end_row = -1) {
     size_t ncols = tbl.columns.size();
+    int64_t hi = (end_row < 0 || end_row > tbl.num_rows) ? tbl.num_rows : end_row;
+    int64_t lo = std::max<int64_t>(0, start_row);
     std::vector<uint8_t> b;
     std::vector<uint8_t> cell;
-    for (int64_t r = 0; r < tbl.num_rows; ++r) {
+    for (int64_t r = lo; r < hi; ++r) {
         b.clear();
         put_u16_be(b, static_cast<uint16_t>(ncols));
         for (size_t c = 0; c < ncols; ++c) {
@@ -536,7 +575,8 @@ uint64_t dir_total_bytes(const std::string& p) {
     return total;
 }
 
-std::vector<PgRelEntry> build_pg_relations(const Session& sess) {
+std::vector<PgRelEntry> build_pg_relations(Session& sess) {
+    sess.refresh_catalog_from_disk();
     std::vector<PgRelEntry> rels;
     std::unordered_set<int32_t> used_oids;
     std::vector<std::string> tkeys;
@@ -623,22 +663,6 @@ std::string strip_sql_literals_and_comments_lower(std::string_view s) {
     return out;
 }
 
-bool contains_sql_ident(std::string_view code_low, std::string_view ident) {
-    auto is_id = [](char ch) {
-        unsigned char u = static_cast<unsigned char>(ch);
-        return std::isalnum(u) || u == '_' || u == '.';
-    };
-    size_t pos = 0;
-    while ((pos = code_low.find(ident, pos)) != std::string_view::npos) {
-        bool left_ok = (pos == 0 || !is_id(code_low[pos - 1]) || code_low[pos - 1] == '.');
-        size_t end = pos + ident.size();
-        bool right_ok = (end == code_low.size() || !is_id(code_low[end]));
-        if (left_ok && right_ok) return true;
-        pos = end;
-    }
-    return false;
-}
-
 std::string normalize_sql_ws(std::string_view s) {
     std::string out;
     out.reserve(s.size());
@@ -669,16 +693,612 @@ std::optional<std::string> extract_pg_regex_pattern(const std::string& norm_sql,
     return norm_sql.substr(q1 + 1, q2 - q1 - 1);
 }
 
+// Bounded linear-time Thompson NFA matcher (case-insensitive POSIX ERE subset for psql patterns).
+// Strict O(states * len) time and O(states) memory (hard-capped at 512 NFA states) — immune to ReDoS/OOM.
+struct LinearNfaMatcher {
+    static constexpr size_t kMaxStates = 512;
+    static constexpr int kMaxParenDepth = 16;
+
+    enum class Op : uint8_t { Literal, Any, Class, Split, AnchorStart, AnchorEnd, Match };
+    struct State {
+        Op op = Op::Match;
+        unsigned char ch = 0;
+        int out1 = -1;
+        int out2 = -1;
+        std::array<uint64_t, 4> cls{};
+    };
+    struct OutRef {
+        int state = -1;
+        bool second = false;
+    };
+    struct NfaFrag {
+        int start = -1;
+        std::vector<OutRef> outs;
+    };
+
+    std::vector<State> states;
+    std::string_view pat;
+    size_t pos = 0;
+    int depth = 0;
+    bool overflowed = false;
+
+    int add_state(State s) {
+        if (states.size() >= kMaxStates) {
+            overflowed = true;
+            return -1;
+        }
+        int id = static_cast<int>(states.size());
+        states.push_back(s);
+        return id;
+    }
+
+    void patch(const std::vector<OutRef>& outs, int target) {
+        for (const auto& r : outs) {
+            if (r.state < 0 || static_cast<size_t>(r.state) >= states.size()) continue;
+            if (r.second) states[static_cast<size_t>(r.state)].out2 = target;
+            else states[static_cast<size_t>(r.state)].out1 = target;
+        }
+    }
+
+    static unsigned char lc(unsigned char c) {
+        return static_cast<unsigned char>(std::tolower(c));
+    }
+
+    NfaFrag make_empty() {
+        State s;
+        s.op = Op::Split;
+        int id = add_state(s);
+        if (id < 0) return {};
+        return NfaFrag{id, {OutRef{id, false}}};
+    }
+
+    NfaFrag concat(NfaFrag a, NfaFrag b) {
+        if (overflowed) return {};
+        if (a.start < 0) return b;
+        if (b.start < 0) return a;
+        patch(a.outs, b.start);
+        return NfaFrag{a.start, std::move(b.outs)};
+    }
+
+    NfaFrag alternate(NfaFrag a, NfaFrag b) {
+        if (overflowed) return {};
+        if (a.start < 0) a = make_empty();
+        if (b.start < 0) b = make_empty();
+        if (overflowed) return {};
+        State s;
+        s.op = Op::Split;
+        s.out1 = a.start;
+        s.out2 = b.start;
+        int id = add_state(s);
+        if (id < 0) return {};
+        std::vector<OutRef> outs = std::move(a.outs);
+        outs.insert(outs.end(), b.outs.begin(), b.outs.end());
+        return NfaFrag{id, std::move(outs)};
+    }
+
+    NfaFrag parse_char_class() {
+        ++pos; // consume '['
+        bool neg = false;
+        if (pos < pat.size() && pat[pos] == '^') { neg = true; ++pos; }
+        std::array<uint64_t, 4> bits{};
+        auto set_ci = [&](unsigned char c) {
+            unsigned char l = lc(c);
+            bits[l >> 6] |= (1ULL << (l & 63U));
+        };
+        bool first = true;
+        while (pos < pat.size() && (first || pat[pos] != ']')) {
+            first = false;
+            unsigned char c1 = static_cast<unsigned char>(pat[pos++]);
+            if (c1 == '\\' && pos < pat.size()) c1 = static_cast<unsigned char>(pat[pos++]);
+            if (pos + 1 < pat.size() && pat[pos] == '-' && pat[pos + 1] != ']') {
+                ++pos; // '-'
+                unsigned char c2 = static_cast<unsigned char>(pat[pos++]);
+                if (c2 == '\\' && pos < pat.size()) c2 = static_cast<unsigned char>(pat[pos++]);
+                unsigned char lo = std::min(c1, c2);
+                unsigned char hi = std::max(c1, c2);
+                for (unsigned int ch = lo; ch <= hi; ++ch) set_ci(static_cast<unsigned char>(ch));
+            } else {
+                set_ci(c1);
+            }
+        }
+        if (pos < pat.size() && pat[pos] == ']') ++pos;
+        if (neg) {
+            for (auto& w : bits) w = ~w;
+        }
+        State s;
+        s.op = Op::Class;
+        s.cls = bits;
+        int id = add_state(s);
+        if (id < 0) return {};
+        return NfaFrag{id, {OutRef{id, false}}};
+    }
+
+    NfaFrag parse_atom() {
+        if (overflowed || pos >= pat.size()) return {};
+        char c = pat[pos];
+        if (c == '(') {
+            if (++depth > kMaxParenDepth) { overflowed = true; return {}; }
+            ++pos;
+            NfaFrag f = parse_alt();
+            if (pos < pat.size() && pat[pos] == ')') ++pos;
+            --depth;
+            return f;
+        }
+        if (c == '[') return parse_char_class();
+        if (c == '^') {
+            ++pos;
+            State s; s.op = Op::AnchorStart;
+            int id = add_state(s);
+            if (id < 0) return {};
+            return NfaFrag{id, {OutRef{id, false}}};
+        }
+        if (c == '$') {
+            ++pos;
+            State s; s.op = Op::AnchorEnd;
+            int id = add_state(s);
+            if (id < 0) return {};
+            return NfaFrag{id, {OutRef{id, false}}};
+        }
+        if (c == '.') {
+            ++pos;
+            State s; s.op = Op::Any;
+            int id = add_state(s);
+            if (id < 0) return {};
+            return NfaFrag{id, {OutRef{id, false}}};
+        }
+        if (c == '\\' && pos + 1 < pat.size()) {
+            ++pos;
+            c = pat[pos++];
+        } else {
+            ++pos;
+        }
+        State s;
+        s.op = Op::Literal;
+        s.ch = lc(static_cast<unsigned char>(c));
+        int id = add_state(s);
+        if (id < 0) return {};
+        return NfaFrag{id, {OutRef{id, false}}};
+    }
+
+    NfaFrag parse_quant() {
+        size_t atom_start = pos;
+        NfaFrag f = parse_atom();
+        if (overflowed || f.start < 0) return f;
+        while (!overflowed && pos < pat.size()) {
+            char q = pat[pos];
+            if (q == '*') {
+                ++pos;
+                State s; s.op = Op::Split; s.out1 = f.start;
+                int id = add_state(s);
+                if (id < 0) return {};
+                patch(f.outs, id);
+                f = NfaFrag{id, {OutRef{id, true}}};
+            } else if (q == '+') {
+                ++pos;
+                State s; s.op = Op::Split; s.out1 = f.start;
+                int id = add_state(s);
+                if (id < 0) return {};
+                patch(f.outs, id);
+                f = NfaFrag{f.start, {OutRef{id, true}}};
+            } else if (q == '?') {
+                ++pos;
+                State s; s.op = Op::Split; s.out1 = f.start;
+                int id = add_state(s);
+                if (id < 0) return {};
+                f.outs.push_back(OutRef{id, true});
+                f = NfaFrag{id, std::move(f.outs)};
+            } else if (q == '{') {
+                // Bounded {m}, {m,}, or {m,n}: strictly gated by kMaxStates to prevent state explosion
+                size_t save = pos;
+                size_t p = pos + 1;
+                uint32_t m = 0, n = 0;
+                bool has_m = false, has_comma = false, has_n = false;
+                while (p < pat.size() && std::isdigit(static_cast<unsigned char>(pat[p]))) {
+                    has_m = true;
+                    m = std::min<uint32_t>(m * 10U + static_cast<uint32_t>(pat[p] - '0'), 1000U);
+                    ++p;
+                }
+                if (p < pat.size() && pat[p] == ',') {
+                    has_comma = true;
+                    ++p;
+                    while (p < pat.size() && std::isdigit(static_cast<unsigned char>(pat[p]))) {
+                        has_n = true;
+                        n = std::min<uint32_t>(n * 10U + static_cast<uint32_t>(pat[p] - '0'), 1000U);
+                        ++p;
+                    }
+                }
+                if (!has_m || p >= pat.size() || pat[p] != '}') break;
+                size_t after_brace = p + 1;
+                if (!has_comma) { n = m; has_n = true; }
+                if (has_n && n < m) { overflowed = true; return {}; }
+                if (m > 64 || (has_n && n > 64)) { overflowed = true; return {}; }
+
+                size_t atom_end = save;
+                auto reparse_atom = [&]() -> NfaFrag {
+                    size_t cur_p = pos;
+                    std::string_view cur_pat = pat;
+                    pat = cur_pat.substr(atom_start, atom_end - atom_start);
+                    pos = 0;
+                    NfaFrag copy = parse_atom();
+                    pat = cur_pat;
+                    pos = cur_p;
+                    return copy;
+                };
+
+                NfaFrag acc;
+                if (m == 0) {
+                    acc = make_empty();
+                } else {
+                    acc = std::move(f);
+                    for (uint32_t k = 1; k < m && !overflowed; ++k) {
+                        acc = concat(std::move(acc), reparse_atom());
+                    }
+                }
+                if (has_n) {
+                    uint32_t opt_cnt = (n > m) ? (n - m) : 0;
+                    for (uint32_t k = 0; k < opt_cnt && !overflowed; ++k) {
+                        NfaFrag opt = reparse_atom();
+                        if (overflowed || opt.start < 0) return {};
+                        State s; s.op = Op::Split; s.out1 = opt.start;
+                        int id = add_state(s);
+                        if (id < 0) return {};
+                        opt.outs.push_back(OutRef{id, true});
+                        acc = concat(std::move(acc), NfaFrag{id, std::move(opt.outs)});
+                    }
+                } else {
+                    NfaFrag tail = reparse_atom();
+                    if (overflowed || tail.start < 0) return {};
+                    State s; s.op = Op::Split; s.out1 = tail.start;
+                    int id = add_state(s);
+                    if (id < 0) return {};
+                    patch(tail.outs, id);
+                    acc = concat(std::move(acc), NfaFrag{id, {OutRef{id, true}}});
+                }
+                f = std::move(acc);
+                pos = after_brace;
+            } else {
+                break;
+            }
+        }
+        return f;
+    }
+
+    NfaFrag parse_seq() {
+        NfaFrag acc;
+        while (!overflowed && pos < pat.size() && pat[pos] != '|' && pat[pos] != ')') {
+            NfaFrag q = parse_quant();
+            if (overflowed) return {};
+            acc = concat(std::move(acc), std::move(q));
+        }
+        return acc;
+    }
+
+    NfaFrag parse_alt() {
+        NfaFrag left = parse_seq();
+        while (!overflowed && pos < pat.size() && pat[pos] == '|') {
+            ++pos;
+            NfaFrag right = parse_seq();
+            left = alternate(std::move(left), std::move(right));
+        }
+        return left;
+    }
+
+    bool compile_and_match(std::string_view pattern, std::string_view text) {
+        pat = pattern;
+        pos = 0;
+        depth = 0;
+        overflowed = false;
+        states.clear();
+        states.reserve(64);
+        NfaFrag root = parse_alt();
+        if (overflowed) return false;
+        State m; m.op = Op::Match;
+        int match_id = add_state(m);
+        if (overflowed || match_id < 0) return false;
+        if (root.start < 0) return true;
+        patch(root.outs, match_id);
+
+        const size_t ns = states.size();
+        std::vector<uint8_t> cur(ns, 0), nxt(ns, 0);
+        std::vector<int> stack;
+        stack.reserve(ns);
+
+        auto add_eps = [&](std::vector<uint8_t>& active, int st, size_t idx) {
+            if (st < 0 || static_cast<size_t>(st) >= ns) return;
+            stack.clear();
+            stack.push_back(st);
+            while (!stack.empty()) {
+                int s = stack.back();
+                stack.pop_back();
+                if (s < 0 || static_cast<size_t>(s) >= ns) continue;
+                if (active[static_cast<size_t>(s)]) continue;
+                active[static_cast<size_t>(s)] = 1;
+                const auto& node = states[static_cast<size_t>(s)];
+                if (node.op == Op::Split) {
+                    if (node.out1 >= 0) stack.push_back(node.out1);
+                    if (node.out2 >= 0) stack.push_back(node.out2);
+                } else if (node.op == Op::AnchorStart) {
+                    if (idx == 0 && node.out1 >= 0) stack.push_back(node.out1);
+                } else if (node.op == Op::AnchorEnd) {
+                    if (idx == text.size() && node.out1 >= 0) stack.push_back(node.out1);
+                }
+            }
+        };
+
+        for (size_t idx = 0; idx <= text.size(); ++idx) {
+            add_eps(cur, root.start, idx);
+            if (cur[static_cast<size_t>(match_id)]) return true;
+            if (idx == text.size()) break;
+            std::fill(nxt.begin(), nxt.end(), 0);
+            unsigned char ch = lc(static_cast<unsigned char>(text[idx]));
+            for (size_t s = 0; s < ns; ++s) {
+                if (!cur[s]) continue;
+                const auto& node = states[s];
+                bool ok = false;
+                if (node.op == Op::Literal) ok = (ch == node.ch);
+                else if (node.op == Op::Any) ok = true;
+                else if (node.op == Op::Class) ok = ((node.cls[ch >> 6] >> (ch & 63U)) & 1ULL) != 0ULL;
+                if (ok && node.out1 >= 0) {
+                    add_eps(nxt, node.out1, idx + 1);
+                }
+            }
+            cur.swap(nxt);
+        }
+        return false;
+    }
+};
+
 bool match_pg_pattern(const std::string& name, const std::optional<std::string>& pat) {
     if (!pat.has_value() || pat->empty()) return true;
     if (pat->size() > 256) return false;
-    regex_t rx;
-    if (::regcomp(&rx, pat->c_str(), REG_EXTENDED | REG_ICASE | REG_NOSUB) == 0) {
-        int rc = ::regexec(&rx, name.c_str(), 0, nullptr, 0);
-        ::regfree(&rx);
-        return rc == 0;
+    LinearNfaMatcher nfa;
+    return nfa.compile_and_match(*pat, name);
+}
+
+// Single-pass SQL tokenizer that extracts ONLY actual FROM / JOIN table-source identifiers
+// (excluding CTE names, column names, aliases, string literals, and comments).
+struct PgFromTablesInfo {
+    std::unordered_set<std::string> table_sources; // lowercased e.g. "pg_type", "pg_catalog.pg_class", "my_items"
+    bool has_from = false;
+    bool has_top_level_pg_get_viewdef = false;
+};
+
+PgFromTablesInfo extract_from_join_table_sources(std::string_view sql) {
+    PgFromTablesInfo info;
+    struct Tok {
+        enum Kind : uint8_t { Ident, Punct } kind = Ident;
+        std::string text;
+    };
+    std::vector<Tok> toks;
+    const size_t n = sql.size();
+    for (size_t i = 0; i < n; ) {
+        unsigned char c = static_cast<unsigned char>(sql[i]);
+        if (std::isspace(c)) { ++i; continue; }
+        if (c == '-' && i + 1 < n && sql[i + 1] == '-') {
+            i += 2;
+            while (i < n && sql[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && sql[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(sql[i] == '*' && sql[i + 1] == '/')) ++i;
+            i = (i + 1 < n) ? (i + 2) : n;
+            continue;
+        }
+        if (c == '$' && i + 1 < n && sql[i + 1] == '$') {
+            i += 2;
+            while (i + 1 < n && !(sql[i] == '$' && sql[i + 1] == '$')) ++i;
+            i = (i + 1 < n) ? (i + 2) : n;
+            toks.push_back({Tok::Punct, "''"});
+            continue;
+        }
+        if (c == '\'') {
+            ++i;
+            while (i < n) {
+                if (sql[i] == '\'') {
+                    if (i + 1 < n && sql[i + 1] == '\'') { i += 2; continue; }
+                    ++i;
+                    break;
+                }
+                ++i;
+            }
+            toks.push_back({Tok::Punct, "''"});
+            continue;
+        }
+        if (c == '"') {
+            ++i;
+            std::string id;
+            while (i < n) {
+                if (sql[i] == '"') {
+                    if (i + 1 < n && sql[i + 1] == '"') { id.push_back('"'); i += 2; continue; }
+                    ++i;
+                    break;
+                }
+                id.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(sql[i]))));
+                ++i;
+            }
+            toks.push_back({Tok::Ident, std::move(id)});
+            continue;
+        }
+        if (std::isalpha(c) || c == '_') {
+            size_t st = i;
+            while (i < n && (std::isalnum(static_cast<unsigned char>(sql[i])) || sql[i] == '_')) ++i;
+            toks.push_back({Tok::Ident, to_lower(sql.substr(st, i - st))});
+            continue;
+        }
+        if (std::isdigit(c)) {
+            while (i < n && (std::isalnum(static_cast<unsigned char>(sql[i])) || sql[i] == '.')) ++i;
+            toks.push_back({Tok::Punct, "0"});
+            continue;
+        }
+        toks.push_back({Tok::Punct, std::string(1, static_cast<char>(c))});
+        ++i;
     }
-    return to_lower(name) == to_lower(*pat);
+
+    // Collect CTE names declared by WITH [RECURSIVE] cte_name [(...)] AS (...)
+    std::unordered_set<std::string> cte_names;
+    int pdepth = 0;
+    if (!toks.empty() && toks[0].kind == Tok::Ident && toks[0].text == "with") {
+        size_t i = 1;
+        if (i < toks.size() && toks[i].kind == Tok::Ident && toks[i].text == "recursive") ++i;
+        while (i < toks.size()) {
+            if (toks[i].kind != Tok::Ident) break;
+            std::string cname = toks[i].text;
+            ++i;
+            if (i < toks.size() && toks[i].text == "(") {
+                int d = 1; ++i;
+                while (i < toks.size() && d > 0) {
+                    if (toks[i].text == "(") ++d;
+                    else if (toks[i].text == ")") --d;
+                    ++i;
+                }
+            }
+            if (i < toks.size() && toks[i].kind == Tok::Ident && toks[i].text == "as") {
+                cte_names.insert(std::move(cname));
+                ++i;
+                if (i < toks.size() && toks[i].kind == Tok::Ident &&
+                    (toks[i].text == "not" || toks[i].text == "materialized")) {
+                    if (toks[i].text == "not" && i + 1 < toks.size() && toks[i + 1].text == "materialized") i += 2;
+                    else ++i;
+                }
+                if (i < toks.size() && toks[i].text == "(") {
+                    int d = 1; ++i;
+                    while (i < toks.size() && d > 0) {
+                        if (toks[i].text == "(") ++d;
+                        else if (toks[i].text == ")") --d;
+                        ++i;
+                    }
+                }
+                if (i < toks.size() && toks[i].text == ",") { ++i; continue; }
+            }
+            break;
+        }
+    }
+
+    auto is_clause_end = [](const std::string& w) {
+        return w == "where" || w == "group" || w == "having" || w == "order" || w == "limit" ||
+               w == "offset" || w == "union" || w == "intersect" || w == "except" ||
+               w == "window" || w == "qualify" || w == "fetch" || w == "for" || w == "into";
+    };
+    auto is_join_kw = [](const std::string& w) {
+        return w == "join" || w == "inner" || w == "left" || w == "right" || w == "full" ||
+               w == "cross" || w == "outer" || w == "natural" || w == "semi" || w == "anti" || w == "asof";
+    };
+
+    auto read_table_ref = [&](size_t& idx) {
+        if (idx < toks.size() && toks[idx].kind == Tok::Ident &&
+            (toks[idx].text == "only" || toks[idx].text == "lateral")) {
+            ++idx;
+        }
+        if (idx >= toks.size() || toks[idx].kind != Tok::Ident) return;
+        std::string tname = toks[idx].text;
+        ++idx;
+        while (idx + 1 < toks.size() && toks[idx].text == "." && toks[idx + 1].kind == Tok::Ident) {
+            tname.push_back('.');
+            tname += toks[idx + 1].text;
+            idx += 2;
+        }
+        // Skip function-call table functions like unnest(...) / generate_series(...)
+        if (idx < toks.size() && toks[idx].text == "(") return;
+        if (!cte_names.contains(tname)) {
+            info.table_sources.insert(std::move(tname));
+        }
+    };
+
+    for (size_t i = 0; i < toks.size(); ++i) {
+        if (toks[i].text == "(") { ++pdepth; continue; }
+        if (toks[i].text == ")") { if (pdepth > 0) --pdepth; continue; }
+        if (pdepth == 0 && toks[i].kind == Tok::Ident && toks[i].text == "pg_get_viewdef" &&
+            i + 1 < toks.size() && toks[i + 1].text == "(") {
+            info.has_top_level_pg_get_viewdef = true;
+        }
+        if (pdepth == 0 && toks[i].kind == Tok::Ident && toks[i].text == "from") {
+            info.has_from = true;
+            ++i;
+            // Parse FROM clause table list + JOIN chain until top-level clause keyword / ';'
+            bool expect_table = true;
+            bool in_on_expr = false;
+            int sub_d = 0;
+            while (i < toks.size()) {
+                const auto& t = toks[i];
+                if (t.text == "(") { ++sub_d; expect_table = false; ++i; continue; }
+                if (t.text == ")") {
+                    if (sub_d == 0) { --i; break; }
+                    --sub_d;
+                    ++i;
+                    continue;
+                }
+                if (sub_d > 0) { ++i; continue; }
+                if (t.text == ";") { --i; break; }
+                if (t.kind == Tok::Ident && is_clause_end(t.text)) { --i; break; }
+                if (t.text == ",") {
+                    expect_table = true;
+                    in_on_expr = false;
+                    ++i;
+                    continue;
+                }
+                if (t.kind == Tok::Ident && t.text == "join") {
+                    expect_table = true;
+                    in_on_expr = false;
+                    ++i;
+                    continue;
+                }
+                if (t.kind == Tok::Ident && is_join_kw(t.text)) {
+                    in_on_expr = false;
+                    ++i;
+                    continue;
+                }
+                if (t.kind == Tok::Ident && (t.text == "on" || t.text == "using")) {
+                    expect_table = false;
+                    in_on_expr = true;
+                    ++i;
+                    continue;
+                }
+                if (expect_table && !in_on_expr) {
+                    read_table_ref(i);
+                    expect_table = false;
+                    continue;
+                }
+                ++i;
+            }
+        }
+    }
+    return info;
+}
+
+bool is_pg_catalog_table_name(std::string_view t) {
+    if (t.starts_with("pg_catalog.") || t.starts_with("information_schema.")) return true;
+    static const std::unordered_set<std::string_view> kCat = {
+        "pg_class", "pg_namespace", "pg_attribute", "pg_type", "pg_tables",
+        "pg_proc", "pg_database", "pg_publication", "pg_publication_rel",
+        "pg_publication_tables", "pg_publication_namespace", "pg_constraint", "pg_index", "pg_inherits",
+        "pg_policy", "pg_statistic_ext", "pg_rewrite", "pg_trigger", "pg_rules",
+        "pg_am", "pg_tablespace", "pg_roles", "pg_user", "pg_description",
+        "pg_shdescription", "pg_attrdef", "pg_collation", "pg_depend",
+        "pg_extension", "pg_stat_user_tables", "pg_range", "pg_enum",
+        "pg_catalog.pg_class", "pg_catalog.pg_namespace", "pg_catalog.pg_attribute",
+        "pg_catalog.pg_type", "pg_catalog.pg_tables", "pg_catalog.pg_proc",
+        "pg_catalog.pg_database", "pg_catalog.pg_publication", "pg_catalog.pg_publication_rel",
+        "pg_catalog.pg_publication_tables", "pg_catalog.pg_constraint", "pg_catalog.pg_index",
+        "pg_catalog.pg_inherits", "pg_catalog.pg_policy", "pg_catalog.pg_statistic_ext",
+        "pg_catalog.pg_rewrite", "pg_catalog.pg_trigger", "pg_catalog.pg_rules",
+        "pg_catalog.pg_am", "pg_catalog.pg_tablespace", "pg_catalog.pg_roles",
+        "pg_catalog.pg_user", "pg_catalog.pg_description", "pg_catalog.pg_shdescription",
+        "pg_catalog.pg_attrdef", "pg_catalog.pg_collation", "pg_catalog.pg_depend",
+        "pg_catalog.pg_extension", "pg_catalog.pg_stat_user_tables",
+        "pg_catalog.pg_range", "pg_catalog.pg_enum",
+        "information_schema.columns", "information_schema.tables",
+        "information_schema.schemata", "information_schema.views",
+    };
+    return kCat.contains(t);
+}
+
+bool has_from_source(const std::unordered_set<std::string>& sources, std::string_view name) {
+    if (sources.contains(std::string(name))) return true;
+    if (!name.contains('.')) {
+        if (sources.contains("pg_catalog." + std::string(name))) return true;
+    }
+    return false;
 }
 
 std::optional<int32_t> extract_pg_oid_filter(const std::string& norm_sql) {
@@ -730,14 +1350,50 @@ struct PortalState {
     std::vector<int16_t> res_formats;
     std::optional<ExecResult> cached_exec;
     std::optional<std::pair<ResultTable, std::string>> cached_builtin;
+    std::string completion_tag;
+    int64_t cursor_row = 0;
     bool executed = false;
     bool described = false;
+    bool completed = false;
+    bool is_row_returning = false;
 };
 
-// Handle Postgres catalog / psql backslash / BI introspection queries cleanly
+size_t estimate_result_col_bytes(const ResultColumn& rc) {
+    size_t b = rc.name.size() + rc.data.size() + rc.valid.size() + rc.blob.size() + 64;
+    for (const auto& dv : rc.dict_values) b += dv.size() + 16;
+    for (const auto& ch : rc.children) b += estimate_result_col_bytes(ch);
+    return b;
+}
+
+size_t estimate_result_table_bytes(const ResultTable& rt) {
+    size_t b = 64;
+    for (const auto& c : rt.columns) b += estimate_result_col_bytes(c);
+    return b;
+}
+
+size_t estimate_stmt_bytes(const std::string& name, const PreparedStmt& ps) {
+    return name.size() + ps.sql.size() + ps.param_oids.size() * sizeof(int32_t) + 64;
+}
+
+size_t estimate_portal_bytes(const std::string& name, const PortalState& ps) {
+    size_t b = name.size() + ps.stmt_name.size() + ps.sql.size() +
+               ps.res_formats.size() * sizeof(int16_t) + ps.completion_tag.size() + 128;
+    for (const auto& kv : ps.params) {
+        b += kv.second.sval.size() + 64;
+    }
+    if (ps.cached_exec.has_value()) b += estimate_result_table_bytes(ps.cached_exec->table);
+    if (ps.cached_builtin.has_value()) {
+        b += estimate_result_table_bytes(ps.cached_builtin->first) + ps.cached_builtin->second.size();
+    }
+    return b;
+}
+
+// Handle Postgres catalog / psql backslash / BI introspection queries cleanly.
+// Catalog views are matched STRICTLY on parsed FROM/JOIN table sources (never on column names,
+// aliases, CTE names, string literals, or comments).
 std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     const std::string& sql,
-    const Session& sess,
+    Session& sess,
     const std::string& db_name,
     std::unordered_map<std::string, PreparedStmt>& stmts,
     std::unordered_map<std::string, PortalState>& portals) {
@@ -802,13 +1458,34 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     }
 
     if (kw != "SELECT") return std::nullopt;
-    // Never hijack scalar queries without a FROM clause (e.g. SELECT 'pg_class')
-    if (!code_low.contains(" from ") && !contains_sql_ident(code_low, "pg_get_viewdef")) {
-        return std::nullopt;
+    PgFromTablesInfo from_info = extract_from_join_table_sources(sql);
+
+    // Top-level SELECT pg_catalog.pg_get_viewdef(...) without FROM clause
+    if (!from_info.has_from && from_info.has_top_level_pg_get_viewdef) {
+        auto oid_f = extract_pg_oid_filter(low);
+        auto rels = build_pg_relations(sess);
+        std::string vsql;
+        for (const auto& r : rels) {
+            if (r.relkind == 'v' && (!oid_f.has_value() || r.oid == *oid_f)) { vsql = r.view_sql; break; }
+        }
+        return std::make_pair(make_single_text_table("pg_get_viewdef", vsql), std::string("SELECT 1"));
     }
 
+    // Never hijack scalar queries without FROM or queries referencing any non-catalog user table
+    if (!from_info.has_from || from_info.table_sources.empty()) return std::nullopt;
+    for (const auto& src : from_info.table_sources) {
+        if (!is_pg_catalog_table_name(src)) return std::nullopt;
+    }
+
+    const auto& srcs = from_info.table_sources;
+    auto extract_proj_list = [&]() -> std::string {
+        size_t from_pos = code_low.find(" from ");
+        if (from_pos == std::string::npos || from_pos < 6) return "*";
+        return code_low.substr(6, from_pos - 6);
+    };
+
     // 1. information_schema.columns (DBeaver, DataGrip, SQLAlchemy, psycopg introspection)
-    if (contains_sql_ident(code_low, "information_schema.columns")) {
+    if (has_from_source(srcs, "information_schema.columns")) {
         std::optional<std::string> filter_tbl;
         size_t wp = low.find("table_name = '");
         if (wp != std::string::npos) {
@@ -840,8 +1517,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
                 ++rt.num_rows;
             }
         }
-        size_t from_pos = low.find(" from ");
-        std::string proj = (from_pos != std::string::npos) ? low.substr(6, from_pos - 6) : "*";
+        std::string proj = extract_proj_list();
         bool want_all = proj.contains('*');
         bool w_sch  = want_all || proj.contains("table_schema");
         bool w_tbl  = want_all || proj.contains("table_name");
@@ -863,10 +1539,9 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     }
 
     // 2. pg_tables & information_schema.tables catalog view
-    if (contains_sql_ident(code_low, "pg_tables") || contains_sql_ident(code_low, "information_schema.tables")) {
-        bool info_sch = contains_sql_ident(code_low, "information_schema.tables");
-        size_t from_pos = code_low.find(" from ");
-        std::string proj = (from_pos != std::string::npos) ? code_low.substr(6, from_pos - 6) : "*";
+    if (has_from_source(srcs, "pg_tables") || has_from_source(srcs, "information_schema.tables")) {
+        bool info_sch = has_from_source(srcs, "information_schema.tables");
+        std::string proj = extract_proj_list();
         bool want_all = proj.contains('*');
         bool want_sch = want_all || proj.contains("schemaname") || proj.contains("table_schema");
         bool want_nm  = want_all || proj.contains("tablename") || proj.contains("table_name");
@@ -892,7 +1567,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     }
 
     // 3. psql \l (pg_database)
-    if (contains_sql_ident(code_low, "pg_database")) {
+    if (has_from_source(srcs, "pg_database")) {
         ResultTable rt;
         rt.num_rows = 1;
         auto add_col = [&](const char* nm, const std::string& val) {
@@ -903,20 +1578,20 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
         add_col("Name", db_name.empty() ? "warpdb" : db_name);
         add_col("Owner", "warpdb");
         add_col("Encoding", "UTF8");
-        if (low.contains("datlocprovider")) add_col("Locale Provider", "libc");
+        if (code_low.contains("datlocprovider")) add_col("Locale Provider", "libc");
         add_col("Collate", "C");
         add_col("Ctype", "C");
-        if (low.contains("daticulocale")) add_col("Locale", "");
-        if (low.contains("daticurules")) add_col("ICU Rules", "");
+        if (code_low.contains("daticulocale")) add_col("Locale", "");
+        if (code_low.contains("daticurules")) add_col("ICU Rules", "");
         add_col("Access privileges", "");
-        if (low.contains("pg_database_size")) add_col("Size", "0 bytes");
-        if (low.contains("pg_tablespace")) add_col("Tablespace", "pg_default");
-        if (low.contains("shobj_description")) add_col("Description", "WarpDB compiled analytical engine");
+        if (code_low.contains("pg_database_size")) add_col("Size", "0 bytes");
+        if (code_low.contains("pg_tablespace")) add_col("Tablespace", "pg_default");
+        if (code_low.contains("shobj_description")) add_col("Description", "WarpDB compiled analytical engine");
         return std::make_pair(std::move(rt), std::string("SELECT 1"));
     }
 
     // 4. psql \df (pg_proc: lists live inline C++23 UDFs and UDAFs)
-    if (contains_sql_ident(code_low, "pg_proc")) {
+    if (has_from_source(srcs, "pg_proc")) {
         auto pat = extract_pg_regex_pattern(low, "p.proname");
         ResultTable rt;
         ResultColumn c_sch; c_sch.name = "Schema"; c_sch.dtype = WarpType::GERMAN_STRING;
@@ -947,28 +1622,28 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     }
 
     // 5. Auxiliary \d / \d+ catalog tables (check BEFORE pg_class / pg_attribute because they join them!)
-    if (contains_sql_ident(code_low, "pg_publication")) {
+    if (has_from_source(srcs, "pg_publication") || has_from_source(srcs, "pg_publication_rel")) {
         return std::make_pair(make_empty_text_cols({"pubname", "prqual", "prattrs"}), std::string("SELECT 0"));
     }
-    if (contains_sql_ident(code_low, "pg_constraint")) {
+    if (has_from_source(srcs, "pg_constraint")) {
         return std::make_pair(make_empty_text_cols({"conname", "ontable", "condef"}), std::string("SELECT 0"));
     }
-    if (contains_sql_ident(code_low, "pg_index") && !code_low.contains("relhasindex")) {
+    if (has_from_source(srcs, "pg_index") && !code_low.contains("relhasindex")) {
         return std::make_pair(make_empty_text_cols({"relname", "indisprimary", "indisunique", "indisclustered", "indisvalid", "pg_get_indexdef"}), std::string("SELECT 0"));
     }
-    if (contains_sql_ident(code_low, "pg_inherits")) {
+    if (has_from_source(srcs, "pg_inherits")) {
         return std::make_pair(make_empty_text_cols({"oid"}), std::string("SELECT 0"));
     }
-    if (contains_sql_ident(code_low, "pg_policy")) {
+    if (has_from_source(srcs, "pg_policy")) {
         return std::make_pair(make_empty_text_cols({"polname", "polpermissive", "roles", "qual", "withcheck", "cmd"}), std::string("SELECT 0"));
     }
-    if (contains_sql_ident(code_low, "pg_statistic_ext")) {
+    if (has_from_source(srcs, "pg_statistic_ext")) {
         return std::make_pair(make_empty_text_cols({"oid", "stxrelid", "nsp", "stxname", "columns"}), std::string("SELECT 0"));
     }
-    if (contains_sql_ident(code_low, "pg_rewrite") || contains_sql_ident(code_low, "pg_trigger") || contains_sql_ident(code_low, "pg_rules")) {
+    if (has_from_source(srcs, "pg_rewrite") || has_from_source(srcs, "pg_trigger") || has_from_source(srcs, "pg_rules")) {
         return std::make_pair(make_empty_text_cols({"name"}), std::string("SELECT 0"));
     }
-    if (contains_sql_ident(code_low, "pg_get_viewdef")) {
+    if (from_info.has_top_level_pg_get_viewdef) {
         auto oid_f = extract_pg_oid_filter(low);
         auto rels = build_pg_relations(sess);
         std::string vsql;
@@ -979,7 +1654,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     }
 
     // 6. psql \d <table> / \d+ <table> step 3: pg_attribute column listing
-    if (contains_sql_ident(code_low, "pg_attribute")) {
+    if (has_from_source(srcs, "pg_attribute")) {
         auto oid_f = extract_pg_oid_filter(low);
         auto rels = build_pg_relations(sess);
         const PgRelEntry* target = nullptr;
@@ -988,7 +1663,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
                 if (r.oid == *oid_f) { target = &r; break; }
             }
         }
-        bool verbose = low.contains("attstorage");
+        bool verbose = code_low.contains("attstorage");
         ResultTable rt;
         ResultColumn c_nm;   c_nm.name = "attname"; c_nm.dtype = WarpType::GERMAN_STRING;
         ResultColumn c_tp;   c_tp.name = "format_type"; c_tp.dtype = WarpType::GERMAN_STRING;
@@ -1033,7 +1708,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     }
 
     // 7. psql \d <table> step 2: pg_class metadata detail (SELECT c.relchecks, c.relkind, ...)
-    if (contains_sql_ident(code_low, "pg_class") && code_low.contains("c.relchecks")) {
+    if (has_from_source(srcs, "pg_class") && code_low.contains("c.relchecks")) {
         auto oid_f = extract_pg_oid_filter(low);
         auto rels = build_pg_relations(sess);
         const PgRelEntry* target = nullptr;
@@ -1071,7 +1746,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     }
 
     // 8. psql \d <table> step 1: relation OID lookup (SELECT c.oid, n.nspname, c.relname FROM pg_class ...)
-    if (contains_sql_ident(code_low, "pg_class") && code_low.contains("select c.oid")) {
+    if (has_from_source(srcs, "pg_class") && code_low.contains("select c.oid")) {
         auto pat = extract_pg_regex_pattern(low, "c.relname");
         auto rels = build_pg_relations(sess);
         ResultTable rt;
@@ -1091,7 +1766,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     }
 
     // 9. psql \dt, \dt+, \dv, \d (no arg) relation list from pg_class
-    if (contains_sql_ident(code_low, "pg_class")) {
+    if (has_from_source(srcs, "pg_class")) {
         bool want_tables = true;
         bool want_views = true;
         size_t in_pos = low.find("relkind in (");
@@ -1147,7 +1822,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     }
 
     // 10. psql \dn (pg_namespace)
-    if (contains_sql_ident(code_low, "pg_namespace")) {
+    if (has_from_source(srcs, "pg_namespace")) {
         ResultTable rt;
         rt.num_rows = 1;
         ResultColumn c_nm;  c_nm.name = "Name"; c_nm.dtype = WarpType::GERMAN_STRING;
@@ -1159,7 +1834,7 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
     }
 
     // 11. Minimal pg_type catalog view
-    if (contains_sql_ident(code_low, "pg_type")) {
+    if (has_from_source(srcs, "pg_type")) {
         struct PgTy { int32_t oid; const char* name; };
         static constexpr PgTy kTypes[] = {
             {kOidBool, "bool"}, {kOidInt8, "int8"}, {kOidInt2, "int2"}, {kOidInt4, "int4"},
@@ -1215,24 +1890,32 @@ ParamValue decode_pg_param(const uint8_t* data, int32_t len, int16_t fmt, int32_
         if (oid == kOidFloat4 && len == 4) {
             uint32_t u = static_cast<uint32_t>(get_i32_be(data));
             float f = 0.0f; std::memcpy(&f, &u, 4);
-            pv.dtype = WarpType::FLOAT64; pv.dval = static_cast<double>(f); pv.ival = static_cast<int64_t>(f);
+            pv.dtype = WarpType::FLOAT64; pv.dval = static_cast<double>(f); pv.ival = safe_double_to_i64(pv.dval);
             pv.sval = std::to_string(pv.dval);
             return pv;
         }
         if (oid == kOidFloat8 && len == 8) {
             uint64_t u = static_cast<uint64_t>(get_i64_be(data));
             double d = 0.0; std::memcpy(&d, &u, 8);
-            pv.dtype = WarpType::FLOAT64; pv.dval = d; pv.ival = static_cast<int64_t>(d);
+            pv.dtype = WarpType::FLOAT64; pv.dval = d; pv.ival = safe_double_to_i64(d);
             pv.sval = std::to_string(d);
             return pv;
         }
         if (oid == kOidDate && len == 4) {
-            int32_t d = get_i32_be(data) + kPgEpochDateOffsetDays;
+            int64_t d64 = static_cast<int64_t>(get_i32_be(data)) + static_cast<int64_t>(kPgEpochDateOffsetDays);
+            if (d64 < std::numeric_limits<int32_t>::min() || d64 > std::numeric_limits<int32_t>::max()) {
+                throw std::runtime_error("DATE parameter out of range");
+            }
+            int32_t d = static_cast<int32_t>(d64);
             pv.dtype = WarpType::DATE32; pv.ival = d; pv.dval = static_cast<double>(d); pv.sval = format_date_literal(d);
             return pv;
         }
         if ((oid == kOidTimestamp || oid == kOidTimestamptz) && len == 8) {
-            int64_t us = get_i64_be(data) + kPgEpochTimestampOffsetUs;
+            int64_t raw_us = get_i64_be(data);
+            int64_t us = 0;
+            if (__builtin_add_overflow(raw_us, kPgEpochTimestampOffsetUs, &us)) {
+                throw std::runtime_error("TIMESTAMP parameter out of range");
+            }
             pv.dtype = (oid == kOidTimestamptz) ? WarpType::TIMESTAMPTZ : WarpType::TIMESTAMP;
             pv.ival = us; pv.dval = static_cast<double>(us);
             pv.sval = format_timestamp_literal(us, oid == kOidTimestamptz);
@@ -1266,7 +1949,7 @@ ParamValue decode_pg_param(const uint8_t* data, int32_t len, int16_t fmt, int32_
     if (oid == kOidFloat4 || oid == kOidFloat8 || oid == kOidNumeric) {
         pv.dtype = WarpType::FLOAT64;
         pv.dval = std::strtod(txt.c_str(), nullptr);
-        pv.ival = static_cast<int64_t>(pv.dval);
+        pv.ival = safe_double_to_i64(pv.dval);
         return pv;
     }
     if (oid == kOidDate) {
@@ -1307,7 +1990,7 @@ ParamValue decode_pg_param(const uint8_t* data, int32_t len, int16_t fmt, int32_
         if (ep2 == txt.c_str() + txt.size()) {
             pv.dtype = WarpType::FLOAT64;
             pv.dval = dv;
-            pv.ival = static_cast<int64_t>(dv);
+            pv.ival = safe_double_to_i64(dv);
             return pv;
         }
     }
@@ -1315,7 +1998,7 @@ ParamValue decode_pg_param(const uint8_t* data, int32_t len, int16_t fmt, int32_
     return pv;
 }
 
-// Active backend registry for Postgres CancelRequest (code 80877102)
+// Active backend registry for Postgres CancelRequest (code 80877102) & graceful shutdown
 struct ActiveConnEntry {
     int32_t pid = 0;
     int32_t secret_key = 0;
@@ -1349,17 +2032,42 @@ void cancel_conn(int32_t pid, int32_t key) {
     }
 }
 
+void cancel_all_conns() {
+    std::lock_guard<std::mutex> lk(g_conns_mu);
+    for (const auto& e : g_active_conns) {
+        if (e.sess) e.sess->cancel();
+    }
+}
+
 bool is_loopback_bind_host(std::string_view h) {
     return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]";
 }
 
+// Constant-time password equality with zero length-leakage:
+// compares fixed 32-byte HMAC-SHA256 digests keyed with a per-process CSPRNG key.
 bool const_time_eq(std::string_view a, std::string_view b) {
-    if (a.size() != b.size()) return false;
-    unsigned char diff = 0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    static const std::string kAuthHmacKey = []() {
+        std::string key(32, '\0');
+        for (size_t i = 0; i < 32; i += 4) {
+            int32_t r = generate_csprng_key();
+            std::memcpy(key.data() + i, &r, 4);
+        }
+        return key;
+    }();
+    std::string da = hmac_sha256_raw(kAuthHmacKey, a);
+    std::string db = hmac_sha256_raw(kAuthHmacKey, b);
+    volatile unsigned char diff = 0;
+    for (size_t i = 0; i < 32; ++i) {
+        diff |= static_cast<unsigned char>(da[i]) ^ static_cast<unsigned char>(db[i]);
     }
     return diff == 0;
+}
+
+std::string resolve_server_password(const PgWireConfig& cfg) {
+    if (!cfg.password.empty()) return cfg.password;
+    if (const char* ep = std::getenv("WARPDB_SERVER_PASSWORD"); ep && *ep) return ep;
+    if (const char* ep = std::getenv("WARPDB_PASSWORD"); ep && *ep) return ep;
+    return "";
 }
 
 void handle_client(int cfd, PgWireConfig cfg) {
@@ -1370,6 +2078,9 @@ void handle_client(int cfd, PgWireConfig cfg) {
 
     int one = 1;
     ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+    ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     if (cfg.io_timeout_sec > 0) {
         struct timeval tv{};
         tv.tv_sec = cfg.io_timeout_sec;
@@ -1378,18 +2089,22 @@ void handle_client(int cfd, PgWireConfig cfg) {
         ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     }
 
-    // Startup handshake loop (handles SSLRequest / GSSENCRequest / CancelRequest / StartupMessage)
+    // Startup + auth handshake uses a single non-resetting overall deadline AND caps
+    // SSLRequest/GSSENCRequest retries at 2 to prevent unauthenticated connection pinning.
+    const int32_t auth_timeout_sec = (cfg.io_timeout_sec > 0) ? std::min<int32_t>(cfg.io_timeout_sec, 30) : 30;
+    const auto auth_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(auth_timeout_sec);
+    int ssl_req_attempts = 0;
     std::string db_name = "warpdb";
     for (;;) {
         uint8_t hdr[8];
-        if (!sock_read_exact(cfd, hdr, 8, cfg.io_timeout_sec)) return;
+        if (!sock_read_exact_deadline(cfd, hdr, 8, true, auth_deadline)) return;
         int32_t msg_len = get_i32_be(hdr);
         int32_t code = get_i32_be(hdr + 4);
         if (msg_len < 8 || msg_len > 65536) return;
 
         if (code == 80877103 || code == 80877104) {
-            // SSLRequest / GSSENCRequest -> reject cleanly ('N') so client proceeds in cleartext
-            if (msg_len != 8) return;
+            // SSLRequest / GSSENCRequest -> cap at 2 retries, then close unauthenticated socket
+            if (msg_len != 8 || ++ssl_req_attempts > 2) return;
             uint8_t no = 'N';
             if (!sock_write_all(cfd, &no, 1)) return;
             continue;
@@ -1398,7 +2113,7 @@ void handle_client(int cfd, PgWireConfig cfg) {
             // CancelRequest: exact 16-byte message (4 len + 4 code + 4 pid + 4 secret_key)
             if (msg_len == 16) {
                 uint8_t cbuf[8];
-                if (sock_read_exact(cfd, cbuf, 8, cfg.io_timeout_sec)) {
+                if (sock_read_exact_deadline(cfd, cbuf, 8, true, auth_deadline)) {
                     cancel_conn(get_i32_be(cbuf), get_i32_be(cbuf + 4));
                 }
             }
@@ -1408,7 +2123,7 @@ void handle_client(int cfd, PgWireConfig cfg) {
             // Protocol v3.0 StartupMessage
             size_t rem = static_cast<size_t>(msg_len - 8);
             std::vector<uint8_t> body(rem);
-            if (rem > 0 && !sock_read_exact(cfd, body.data(), rem, cfg.io_timeout_sec)) return;
+            if (rem > 0 && !sock_read_exact_deadline(cfd, body.data(), rem, true, auth_deadline)) return;
             size_t pos = 0;
             while (pos < rem && body[pos] != 0) {
                 std::string k, v;
@@ -1421,32 +2136,32 @@ void handle_client(int cfd, PgWireConfig cfg) {
         return;
     }
 
-    std::string req_pw = cfg.password;
-    if (req_pw.empty()) {
-        if (const char* ep = std::getenv("WARPDB_PASSWORD"); ep && *ep) req_pw = ep;
-    }
+    std::string req_pw = resolve_server_password(cfg);
     if (!req_pw.empty()) {
         // AuthenticationCleartextPassword (auth code 3)
         std::vector<uint8_t> auth_req;
         put_i32_be(auth_req, 3);
         if (!send_msg(cfd, 'R', auth_req)) return;
         uint8_t phdr[5];
-        if (!sock_read_exact(cfd, phdr, 5, cfg.io_timeout_sec)) return;
+        if (!sock_read_exact_deadline(cfd, phdr, 5, true, auth_deadline)) return;
         if (static_cast<char>(phdr[0]) != 'p') {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
             send_error(cfd, "28P01", "password authentication failed");
             return;
         }
         int32_t plen = get_i32_be(phdr + 1);
         if (plen < 4 || plen > 4096) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
             send_error(cfd, "28P01", "password authentication failed");
             return;
         }
         size_t pbody_len = static_cast<size_t>(plen - 4);
         std::vector<uint8_t> pbody(pbody_len);
-        if (pbody_len > 0 && !sock_read_exact(cfd, pbody.data(), pbody_len, cfg.io_timeout_sec)) return;
+        if (pbody_len > 0 && !sock_read_exact_deadline(cfd, pbody.data(), pbody_len, true, auth_deadline)) return;
         std::string got_pw;
         size_t ppos = 0;
         if (!read_cstr_bounded(pbody.data(), pbody_len, ppos, got_pw) || !const_time_eq(got_pw, req_pw)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
             send_error(cfd, "28P01", "password authentication failed");
             return;
         }
@@ -1502,21 +2217,38 @@ void handle_client(int cfd, PgWireConfig cfg) {
     std::unordered_map<std::string, PreparedStmt> stmts;
     std::unordered_map<std::string, PortalState> portals;
 
+    constexpr size_t kMaxStmtsPerConn = 64;
+    constexpr size_t kMaxPortalsPerConn = 32;
+    constexpr size_t kMaxConnBufferBytes = 8ULL * 1024ULL * 1024ULL;
+
+    auto total_conn_buffer_bytes = [&](const std::string* skip_stmt = nullptr, const std::string* skip_portal = nullptr) -> size_t {
+        size_t tot = 0;
+        for (const auto& kv : stmts) {
+            if (skip_stmt && kv.first == *skip_stmt) continue;
+            tot += estimate_stmt_bytes(kv.first, kv.second);
+        }
+        for (const auto& kv : portals) {
+            if (skip_portal && kv.first == *skip_portal) continue;
+            tot += estimate_portal_bytes(kv.first, kv.second);
+        }
+        return tot;
+    };
+
     auto refresh_tx_state = [&]() {
         if (!sess->in_transaction()) tx_aborted = false;
         tx_state = tx_aborted ? 'E' : (sess->in_transaction() ? 'T' : 'I');
     };
     auto check_tx_aborted_for_sql = [&](const std::string& qsql) -> bool {
         if (!tx_aborted) return false;
-        std::string kw = first_sql_keyword(qsql);
+        auto sp = split_sql_statements(qsql);
+        if (sp.size() != 1) return true;
+        std::string kw = first_sql_keyword(sp[0]);
         if (kw == "ROLLBACK" || kw == "ABORT" || kw == "END") {
             return false;
         }
         return true;
     };
 
-    constexpr size_t kMaxStmtsPerConn = 1024;
-    constexpr size_t kMaxPortalsPerConn = 1024;
     auto exec_portal = [&](PortalState& portal) {
         if (portal.executed) return;
         const std::string& qsql = portal.sql;
@@ -1528,11 +2260,17 @@ void handle_client(int cfd, PgWireConfig cfg) {
             tx_aborted = false;
             tx_state = 'I';
             portal.cached_builtin = std::make_pair(ResultTable{}, std::string("ROLLBACK"));
+            portal.is_row_returning = false;
+            portal.completion_tag = "ROLLBACK";
+            portal.cursor_row = 0;
             portal.executed = true;
             return;
         }
         if (auto bi = try_handle_pg_builtin(qsql, *sess, db_name, stmts, portals)) {
+            portal.is_row_returning = !bi->first.columns.empty();
+            portal.completion_tag = bi->second;
             portal.cached_builtin = std::move(*bi);
+            portal.cursor_row = 0;
             portal.executed = true;
             return;
         }
@@ -1540,6 +2278,9 @@ void handle_client(int cfd, PgWireConfig cfg) {
         eopts.params = portal.params;
         portal.cached_exec = sess->execute(qsql, eopts);
         refresh_tx_state();
+        portal.is_row_returning = is_row_returning_sql(qsql) && !portal.cached_exec->table.columns.empty();
+        portal.completion_tag = make_command_tag(qsql, portal.cached_exec->table);
+        portal.cursor_row = 0;
         portal.executed = true;
     };
 
@@ -1625,18 +2366,23 @@ void handle_client(int cfd, PgWireConfig cfg) {
                 size_t pos = 0;
                 std::string sname, qsql;
                 if (!read_cstr_bounded(body.data(), body_len, pos, sname)) {
-                    throw std::runtime_error("Malformed Parse message (statement name)");
+                    throw std::runtime_error("08P01: Malformed Parse message (statement name)");
                 }
                 if (!read_cstr_bounded(body.data(), body_len, pos, qsql)) {
-                    throw std::runtime_error("Malformed Parse message (query string)");
+                    throw std::runtime_error("08P01: Malformed Parse message (query string)");
+                }
+                std::string trimmed_q = trim_sql(qsql);
+                auto parts = split_sql_statements(trimmed_q);
+                if (parts.size() > 1) {
+                    throw std::runtime_error("42601: cannot insert multiple commands into a prepared statement");
                 }
                 PreparedStmt ps;
-                ps.sql = trim_sql(qsql);
+                ps.sql = parts.empty() ? std::string() : parts[0];
                 if (pos + 2 <= body_len) {
                     uint16_t n_oids = get_u16_be(body.data() + pos);
                     pos += 2;
                     if (static_cast<size_t>(n_oids) * 4 > body_len - pos) {
-                        throw std::runtime_error("Malformed Parse message (param OIDs truncated)");
+                        throw std::runtime_error("08P01: Malformed Parse message (param OIDs truncated)");
                     }
                     ps.param_oids.reserve(n_oids);
                     for (uint16_t k = 0; k < n_oids; ++k) {
@@ -1645,12 +2391,24 @@ void handle_client(int cfd, PgWireConfig cfg) {
                     }
                 }
                 if (!stmts.contains(sname) && stmts.size() >= kMaxStmtsPerConn) {
-                    throw std::runtime_error("Too many prepared statements on connection (limit 1024)");
+                    throw std::runtime_error("53200: Too many prepared statements on connection (limit 64)");
+                }
+                size_t next_bytes = total_conn_buffer_bytes(&sname, nullptr) + estimate_stmt_bytes(sname, ps);
+                if (next_bytes > kMaxConnBufferBytes) {
+                    throw std::runtime_error("53200: Prepared statement/portal memory budget exceeded (limit 8 MiB)");
                 }
                 stmts[sname] = std::move(ps);
                 send_msg(cfd, '1', {}); // ParseComplete
             } catch (const std::exception& ex) {
-                send_error(cfd, "08P01", ex.what());
+                std::string em = ex.what();
+                if (sess->in_transaction()) tx_aborted = true;
+                refresh_tx_state();
+                std::string code = "08P01";
+                if (em.starts_with("42601: ")) { code = "42601"; em = em.substr(7); }
+                else if (em.starts_with("53200: ")) { code = "53200"; em = em.substr(7); }
+                else if (em.starts_with("08P01: ")) { code = "08P01"; em = em.substr(7); }
+                else { code = sqlstate_for_error(em); }
+                send_error(cfd, code, em);
                 skip_until_sync = true;
             }
             continue;
@@ -1711,12 +2469,21 @@ void handle_client(int cfd, PgWireConfig cfg) {
                     }
                 }
                 if (!portals.contains(pname) && portals.size() >= kMaxPortalsPerConn) {
-                    throw std::runtime_error("Too many active portals on connection (limit 1024)");
+                    throw std::runtime_error("53200: Too many active portals on connection (limit 32)");
+                }
+                size_t next_bytes = total_conn_buffer_bytes(nullptr, &pname) + estimate_portal_bytes(pname, ps);
+                if (next_bytes > kMaxConnBufferBytes) {
+                    throw std::runtime_error("53200: Prepared statement/portal memory budget exceeded (limit 8 MiB)");
                 }
                 portals[pname] = std::move(ps);
                 send_msg(cfd, '2', {}); // BindComplete
             } catch (const std::exception& ex) {
-                send_error(cfd, "08P01", ex.what());
+                std::string em = ex.what();
+                if (sess->in_transaction()) tx_aborted = true;
+                refresh_tx_state();
+                std::string code = "08P01";
+                if (em.starts_with("53200: ")) { code = "53200"; em = em.substr(7); }
+                send_error(cfd, code, em);
                 skip_until_sync = true;
             }
             continue;
@@ -1724,6 +2491,7 @@ void handle_client(int cfd, PgWireConfig cfg) {
 
         if (mtype == 'D') {
             // Describe: 'S' or 'P' + name\0
+            // NEVER executes DML/DDL mutations! Uses planner-only schema inference for SELECT/DML/DDL.
             try {
                 if (body_len < 2) throw std::runtime_error("Malformed Describe");
                 char dkind = static_cast<char>(body[0]);
@@ -1745,19 +2513,46 @@ void handle_client(int cfd, PgWireConfig cfg) {
                     auto pit = portals.find(dname);
                     if (pit == portals.end()) throw std::runtime_error("Unknown portal: " + dname);
                     PortalState& ps = pit->second;
-                    exec_portal(ps);
-                    ps.described = true;
                     const std::string& qsql = ps.sql;
-                    if (ps.cached_builtin.has_value()) {
-                        if (!ps.cached_builtin->first.columns.empty()) {
-                            send_row_description(cfd, ps.cached_builtin->first, ps.res_formats);
-                        } else {
-                            send_msg(cfd, 'n', {});
-                        }
-                    } else if (ps.cached_exec.has_value() && is_row_returning_sql(qsql) && !ps.cached_exec->table.columns.empty()) {
-                        send_row_description(cfd, ps.cached_exec->table, ps.res_formats);
-                    } else {
+                    if (check_tx_aborted_for_sql(qsql)) {
+                        throw std::runtime_error("25P02: current transaction is aborted, commands ignored until end of transaction block");
+                    }
+                    if (qsql.empty()) {
+                        ps.described = true;
                         send_msg(cfd, 'n', {});
+                    } else {
+                        std::string dkw = first_sql_keyword(qsql);
+                        if (dkw == "DEALLOCATE" || dkw == "DISCARD" || dkw == "RESET") {
+                            ps.described = true;
+                            send_msg(cfd, 'n', {});
+                        } else if (auto bi = try_handle_pg_builtin(qsql, *sess, db_name, stmts, portals)) {
+                            ps.is_row_returning = !bi->first.columns.empty();
+                            ps.completion_tag = bi->second;
+                            ps.cached_builtin = std::move(*bi);
+                            ps.executed = true;
+                            ps.described = true;
+                            if (!ps.cached_builtin->first.columns.empty()) {
+                                send_row_description(cfd, ps.cached_builtin->first, ps.res_formats);
+                            } else {
+                                send_msg(cfd, 'n', {});
+                            }
+                        } else if (auto schema_opt = sess->describe_query_schema(qsql, ps.params)) {
+                            ps.described = true;
+                            if (!schema_opt->columns.empty()) {
+                                send_row_description(cfd, *schema_opt, ps.res_formats);
+                            } else {
+                                send_msg(cfd, 'n', {});
+                            }
+                        } else {
+                            // Strictly read-only complex SELECT / SUMMARIZE / read-only PRAGMA fallback
+                            exec_portal(ps);
+                            ps.described = true;
+                            if (ps.cached_exec.has_value() && ps.is_row_returning && !ps.cached_exec->table.columns.empty()) {
+                                send_row_description(cfd, ps.cached_exec->table, ps.res_formats);
+                            } else {
+                                send_msg(cfd, 'n', {});
+                            }
+                        }
                     }
                 }
             } catch (const std::exception& ex) {
@@ -1778,33 +2573,71 @@ void handle_client(int cfd, PgWireConfig cfg) {
                 if (!read_cstr_bounded(body.data(), body_len, pos, pname) || pos + 4 > body_len) {
                     throw std::runtime_error("Malformed Execute message");
                 }
+                int32_t max_rows = get_i32_be(body.data() + pos);
                 auto pit = portals.find(pname);
                 if (pit == portals.end()) throw std::runtime_error("Unknown portal: " + pname);
                 PortalState& ps = pit->second;
-                const std::string& qsql = ps.sql;
-                if (qsql.empty()) {
+                if (ps.sql.empty()) {
                     send_msg(cfd, 'I', {});
                     continue;
                 }
+                if (ps.completed) {
+                    // Portal already exhausted: do NOT re-execute or re-send RowDescription
+                    send_command_complete(cfd, ps.is_row_returning ? "SELECT 0" : ps.completion_tag);
+                    continue;
+                }
                 exec_portal(ps);
-                if (ps.cached_builtin.has_value()) {
-                    if (!ps.cached_builtin->first.columns.empty()) {
-                        if (!ps.described) send_row_description(cfd, ps.cached_builtin->first, ps.res_formats);
-                        send_data_rows(cfd, ps.cached_builtin->first, ps.res_formats);
+                const ResultTable* tbl_ptr = nullptr;
+                if (ps.cached_builtin.has_value()) tbl_ptr = &ps.cached_builtin->first;
+                else if (ps.cached_exec.has_value()) tbl_ptr = &ps.cached_exec->table;
+
+                if (tbl_ptr && ps.is_row_returning && !tbl_ptr->columns.empty()) {
+                    if (!ps.described) {
+                        send_row_description(cfd, *tbl_ptr, ps.res_formats);
+                        ps.described = true;
                     }
-                    send_command_complete(cfd, ps.cached_builtin->second);
-                } else if (ps.cached_exec.has_value()) {
-                    if (is_row_returning_sql(qsql) && !ps.cached_exec->table.columns.empty()) {
-                        if (!ps.described) send_row_description(cfd, ps.cached_exec->table, ps.res_formats);
-                        send_data_rows(cfd, ps.cached_exec->table, ps.res_formats);
+                    int64_t start_row = ps.cursor_row;
+                    int64_t end_row = (max_rows > 0)
+                                          ? std::min<int64_t>(tbl_ptr->num_rows, start_row + static_cast<int64_t>(max_rows))
+                                          : tbl_ptr->num_rows;
+                    if (end_row > start_row) {
+                        send_data_rows(cfd, *tbl_ptr, ps.res_formats, start_row, end_row);
                     }
-                    send_command_complete(cfd, make_command_tag(qsql, ps.cached_exec->table));
+                    ps.cursor_row = end_row;
+                    if (ps.cursor_row < tbl_ptr->num_rows) {
+                        // Portal remains suspended; enforce per-connection buffered byte cap across suspended portals
+                        if (total_conn_buffer_bytes() > kMaxConnBufferBytes) {
+                            ps.cached_exec.reset();
+                            ps.cached_builtin.reset();
+                            ps.completed = true;
+                            throw std::runtime_error("53200: Suspended portal result exceeds per-connection 8 MiB memory budget");
+                        }
+                        send_msg(cfd, 's', {}); // PortalSuspended
+                    } else {
+                        int64_t emitted = end_row - start_row;
+                        std::string tag = (start_row == 0 && ps.cached_builtin.has_value())
+                                              ? ps.cached_builtin->second
+                                              : ("SELECT " + std::to_string(emitted));
+                        ps.completed = true;
+                        ps.cached_exec.reset();
+                        ps.cached_builtin.reset();
+                        send_command_complete(cfd, tag);
+                    }
+                } else {
+                    std::string tag = ps.completion_tag;
+                    ps.completed = true;
+                    ps.cached_exec.reset();
+                    ps.cached_builtin.reset();
+                    send_command_complete(cfd, tag);
                 }
             } catch (const std::exception& ex) {
                 std::string em = ex.what();
                 if (sess->in_transaction()) tx_aborted = true;
                 refresh_tx_state();
-                send_error(cfd, em.starts_with("25P02:") ? "25P02" : sqlstate_for_error(em), em);
+                std::string code = em.starts_with("25P02:") ? "25P02"
+                                 : (em.starts_with("53200: ") ? "53200" : sqlstate_for_error(em));
+                if (em.starts_with("53200: ")) em = em.substr(7);
+                send_error(cfd, code, em);
                 skip_until_sync = true;
             }
             continue;
@@ -1813,6 +2646,8 @@ void handle_client(int cfd, PgWireConfig cfg) {
         if (mtype == 'C') {
             // Close: 'S' or 'P' + name\0
             if (body_len < 2) {
+                if (sess->in_transaction()) tx_aborted = true;
+                refresh_tx_state();
                 send_error(cfd, "08P01", "Malformed Close message");
                 skip_until_sync = true;
                 continue;
@@ -1821,6 +2656,8 @@ void handle_client(int cfd, PgWireConfig cfg) {
             size_t pos = 1;
             std::string cname;
             if ((ckind != 'S' && ckind != 'P') || !read_cstr_bounded(body.data(), body_len, pos, cname)) {
+                if (sess->in_transaction()) tx_aborted = true;
+                refresh_tx_state();
                 send_error(cfd, "08P01", "Malformed Close message");
                 skip_until_sync = true;
                 continue;
@@ -1842,6 +2679,8 @@ void handle_client(int cfd, PgWireConfig cfg) {
             continue;
         }
 
+        if (sess->in_transaction()) tx_aborted = true;
+        refresh_tx_state();
         send_error(cfd, "08P01", "Unsupported pgwire message type");
         skip_until_sync = true;
     }
@@ -1893,10 +2732,9 @@ int run_pgwire_server(const PgWireConfig& cfg) {
                     WARPDB_VERSION, cfg.host.c_str(), cfg.port, cfg.db_dir.empty() ? ":memory:" : cfg.db_dir.c_str());
         std::fflush(stdout);
     }
-    const char* env_pw = std::getenv("WARPDB_PASSWORD");
-    bool has_pw = !cfg.password.empty() || (env_pw && *env_pw);
+    bool has_pw = !resolve_server_password(cfg).empty();
     if (!is_loopback_bind_host(cfg.host) && !has_pw) {
-        std::fprintf(stderr, "warpdb serve WARNING: binding non-loopback address %s without --password/WARPDB_PASSWORD (local file I/O is disabled by default)\n",
+        std::fprintf(stderr, "warpdb serve WARNING: binding non-loopback address %s without --password-env/--password-fd/WARPDB_SERVER_PASSWORD (local file I/O is disabled by default)\n",
                      cfg.host.c_str());
     }
 
@@ -1929,21 +2767,33 @@ int run_pgwire_server(const PgWireConfig& cfg) {
                     ::close(cfd);
                     continue;
                 }
-                std::thread([cfd, cfg, &active_mu, &active_cv, &active_workers]() {
-                    try {
-                        handle_client(cfd, cfg);
-                    } catch (...) {}
+                try {
+                    std::thread([cfd, cfg, &active_mu, &active_cv, &active_workers]() {
+                        try {
+                            handle_client(cfd, cfg);
+                        } catch (...) {}
+                        {
+                            std::lock_guard<std::mutex> lk(active_mu);
+                            --active_workers;
+                            active_cv.notify_all();
+                        }
+                    }).detach();
+                } catch (...) {
                     {
                         std::lock_guard<std::mutex> lk(active_mu);
                         --active_workers;
                         active_cv.notify_all();
                     }
-                }).detach();
+                    send_error(cfd, "53200", "failed to spawn connection worker");
+                    ::close(cfd);
+                }
             }
         }
     }
 
     ::close(lfd);
+    // Cancel all in-flight queries so graceful shutdown never hangs on long-running queries
+    cancel_all_conns();
     {
         std::unique_lock<std::mutex> lk(active_mu);
         active_cv.wait(lk, [&]() { return active_workers == 0; });

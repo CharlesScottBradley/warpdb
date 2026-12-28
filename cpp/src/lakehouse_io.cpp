@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -27,8 +28,23 @@ std::string trim_slash(std::string s) {
     return s;
 }
 
+std::string extract_uri_scheme(std::string_view uri) {
+    size_t sc = uri.find("://");
+    if (sc == std::string_view::npos || sc == 0) return "";
+    if (!std::isalpha(static_cast<unsigned char>(uri[0]))) return "";
+    for (size_t i = 1; i < sc; ++i) {
+        unsigned char ch = static_cast<unsigned char>(uri[i]);
+        if (!(std::isalnum(ch) || ch == '+' || ch == '-' || ch == '.')) return "";
+    }
+    return to_lower(uri.substr(0, sc));
+}
+
+bool has_file_scheme(std::string_view p) {
+    return extract_uri_scheme(p) == "file";
+}
+
 std::string strip_file_scheme(const std::string& p) {
-    if (p.rfind("file://", 0) == 0) return p.substr(7);
+    if (has_file_scheme(p)) return p.substr(7);
     return p;
 }
 
@@ -46,10 +62,17 @@ std::string url_decode(std::string_view s) {
             int h1 = hex(s[i + 1]);
             int h2 = hex(s[i + 2]);
             if (h1 >= 0 && h2 >= 0) {
-                out.push_back(static_cast<char>((h1 << 4) | h2));
+                char decoded = static_cast<char>((h1 << 4) | h2);
+                if (decoded == '\0') {
+                    throw std::runtime_error("Lakehouse manifest path contains percent-encoded NUL byte");
+                }
+                out.push_back(decoded);
                 i += 2;
                 continue;
             }
+        }
+        if (s[i] == '\0') {
+            throw std::runtime_error("Lakehouse manifest path contains NUL byte");
         }
         out.push_back(s[i]);
     }
@@ -57,12 +80,21 @@ std::string url_decode(std::string_view s) {
 }
 
 std::string validate_contained_local_path(const std::string& root, const std::string& resolved) {
+    if (resolved.contains('\0')) {
+        throw std::runtime_error("Lakehouse manifest path contains NUL byte");
+    }
+    std::string scheme = extract_uri_scheme(resolved);
+    if (!scheme.empty() && scheme != "file") {
+        throw std::runtime_error("Lakehouse manifest entry '" + resolved + "' cannot redirect a local table to a remote URI");
+    }
     if (is_remote_url(resolved)) {
         throw std::runtime_error("Lakehouse manifest entry '" + resolved + "' cannot redirect a local table to a remote URL");
     }
     std::string local_root = strip_file_scheme(root);
     std::string local_res = strip_file_scheme(resolved);
-    if (local_res.contains('\0')) {
+    // Reject percent-encoded traversal tricks even if passed raw to local containment check
+    std::string dec_check = url_decode(local_res);
+    if (dec_check.contains('\0')) {
         throw std::runtime_error("Lakehouse manifest path contains NUL byte");
     }
     std::error_code ec1, ec2;
@@ -74,7 +106,8 @@ std::string validate_contained_local_path(const std::string& root, const std::st
     std::string rs = croot.string();
     std::string ts = cres.string();
     while (rs.size() > 1 && rs.back() == '/') rs.pop_back();
-    if (ts != rs && ts.rfind(rs + "/", 0) != 0) {
+    bool contained = (ts == rs) || (rs == "/" ? (!ts.empty() && ts[0] == '/') : (ts.rfind(rs + "/", 0) == 0));
+    if (!contained) {
         throw std::runtime_error("Lakehouse path traversal blocked: '" + resolved + "' escapes table root");
     }
     return local_res;
@@ -90,20 +123,63 @@ std::pair<std::string, std::string> extract_remote_origin(std::string_view uri) 
     return {std::move(scheme), std::move(auth)};
 }
 
-void reject_remote_dotdot(std::string_view path_part, std::string_view full_label) {
+std::string_view extract_remote_path_part(std::string_view uri) {
+    size_t sc = uri.find("://");
+    if (sc == std::string_view::npos) return {};
+    size_t path_start = uri.find('/', sc + 3);
+    if (path_start == std::string_view::npos) return {};
+    size_t qm = uri.find_first_of("?#", path_start);
+    return (qm == std::string_view::npos) ? uri.substr(path_start) : uri.substr(path_start, qm - path_start);
+}
+
+std::vector<std::string> canonicalize_remote_path_segments(std::string_view path_part, std::string_view full_label) {
+    if (path_part.contains('\0') || path_part.contains('\\')) {
+        throw std::runtime_error("Remote lakehouse path contains forbidden byte/backslash: " + std::string(full_label));
+    }
+    std::vector<std::string> segs;
     size_t pos = 0;
     while (pos < path_part.size()) {
         size_t sl = path_part.find('/', pos);
-        std::string_view seg = (sl == std::string_view::npos) ? path_part.substr(pos) : path_part.substr(pos, sl - pos);
-        if (seg == "..") {
-            throw std::runtime_error("Remote lakehouse path traversal blocked: " + std::string(full_label));
+        std::string_view raw_seg = (sl == std::string_view::npos)
+                                       ? path_part.substr(pos)
+                                       : path_part.substr(pos, sl - pos);
+        if (!raw_seg.empty()) {
+            // Iteratively URL-decode segment (catches %2e%2e, %252e%252e, %2f, %5c, %00)
+            std::string cur(raw_seg);
+            for (int round = 0; round < 4; ++round) {
+                if (cur == "..") {
+                    throw std::runtime_error("Remote lakehouse path traversal blocked: " + std::string(full_label));
+                }
+                if (cur.contains('/') || cur.contains('\\') || cur.contains('\0')) {
+                    throw std::runtime_error("Remote lakehouse path separator smuggling blocked: " + std::string(full_label));
+                }
+                std::string next = url_decode(cur);
+                if (next == cur) break;
+                cur = std::move(next);
+            }
+            if (cur == "..") {
+                throw std::runtime_error("Remote lakehouse path traversal blocked: " + std::string(full_label));
+            }
+            if (cur.contains('/') || cur.contains('\\') || cur.contains('\0')) {
+                throw std::runtime_error("Remote lakehouse path separator smuggling blocked: " + std::string(full_label));
+            }
+            if (cur != ".") {
+                segs.push_back(std::move(cur));
+            }
         }
         if (sl == std::string_view::npos) break;
         pos = sl + 1;
     }
+    return segs;
 }
 
 std::string validate_contained_remote_url(const std::string& root, const std::string& target) {
+    if (target.contains('\0')) {
+        throw std::runtime_error("Remote lakehouse URL contains NUL byte");
+    }
+    if (has_file_scheme(target)) {
+        throw std::runtime_error("Remote lakehouse manifest cannot reference file:// URI: " + target);
+    }
     auto ro = extract_remote_origin(root);
     auto to = extract_remote_origin(target);
     if (ro.first.empty() || ro.second.empty() || ro.first != to.first || ro.second != to.second) {
@@ -111,14 +187,15 @@ std::string validate_contained_remote_url(const std::string& root, const std::st
             "Remote lakehouse manifest cross-origin redirect blocked (expected " +
             ro.first + "://" + ro.second + ", got " + to.first + "://" + to.second + ")");
     }
-    size_t sc = target.find("://");
-    size_t path_start = target.find('/', sc + 3);
-    if (path_start != std::string::npos) {
-        size_t qm = target.find_first_of("?#", path_start);
-        std::string_view pp = (qm == std::string::npos)
-                                  ? std::string_view(target).substr(path_start)
-                                  : std::string_view(target).substr(path_start, qm - path_start);
-        reject_remote_dotdot(pp, target);
+    auto root_segs = canonicalize_remote_path_segments(extract_remote_path_part(root), root);
+    auto tgt_segs = canonicalize_remote_path_segments(extract_remote_path_part(target), target);
+    if (tgt_segs.size() < root_segs.size()) {
+        throw std::runtime_error("Remote lakehouse path escapes table root prefix: " + target);
+    }
+    for (size_t i = 0; i < root_segs.size(); ++i) {
+        if (tgt_segs[i] != root_segs[i]) {
+            throw std::runtime_error("Remote lakehouse path escapes table root prefix: " + target);
+        }
     }
     return target;
 }
@@ -130,14 +207,19 @@ std::string join_uri(const std::string& root, const std::string& rel) {
     }
     if (is_remote_url(root)) {
         if (is_remote_url(rel)) return validate_contained_remote_url(root, rel);
-        if (rel.rfind("file://", 0) == 0 || rel[0] == '/') {
-            throw std::runtime_error("Remote lakehouse manifest cannot reference local path: " + rel);
+        std::string scheme = extract_uri_scheme(rel);
+        if (!scheme.empty() || rel[0] == '/' || rel.contains('\\')) {
+            throw std::runtime_error("Remote lakehouse manifest cannot reference local/external path: " + rel);
         }
-        reject_remote_dotdot(rel, rel);
-        return trim_slash(root) + "/" + rel;
+        std::string joined = trim_slash(root) + "/" + rel;
+        return validate_contained_remote_url(root, joined);
+    }
+    std::string scheme = extract_uri_scheme(rel);
+    if (!scheme.empty() && scheme != "file") {
+        throw std::runtime_error("Local lakehouse manifest cannot reference external URI: " + rel);
     }
     std::string cand;
-    if (rel.rfind("file://", 0) == 0) cand = strip_file_scheme(rel);
+    if (has_file_scheme(rel)) cand = strip_file_scheme(rel);
     else if (is_remote_url(rel) || rel[0] == '/') cand = rel;
     else cand = trim_slash(strip_file_scheme(root)) + "/" + rel;
     return validate_contained_local_path(root, cand);
@@ -150,7 +232,7 @@ std::string resolve_iceberg_uri(const std::string& root, const std::string& p) {
     }
     if (is_remote_url(root)) {
         if (is_remote_url(p)) return validate_contained_remote_url(root, p);
-        if (p.rfind("file://", 0) == 0 || p[0] == '/') {
+        if (has_file_scheme(p) || p[0] == '/') {
             std::string local_p = strip_file_scheme(p);
             size_t pos_m = local_p.find("/metadata/");
             if (pos_m != std::string::npos) return join_uri(root, local_p.substr(pos_m + 1));
@@ -160,8 +242,12 @@ std::string resolve_iceberg_uri(const std::string& root, const std::string& p) {
         }
         return join_uri(root, p);
     }
+    std::string scheme = extract_uri_scheme(p);
+    if (!scheme.empty() && scheme != "file") {
+        throw std::runtime_error("Local Iceberg manifest cannot reference external URI: " + p);
+    }
     std::string cand;
-    if (p.rfind("file://", 0) == 0) cand = strip_file_scheme(p);
+    if (has_file_scheme(p)) cand = strip_file_scheme(p);
     else if (is_remote_url(p) || p[0] == '/') cand = p;
     else cand = trim_slash(strip_file_scheme(root)) + "/" + p;
     return validate_contained_local_path(root, cand);
@@ -177,18 +263,39 @@ bool fetch_bytes_optional(
             HttpSessionContext def_ctx;
             out = http_fetch_all(uri, http_ctx ? *http_ctx : def_ctx);
             return true;
-        } catch (...) {
-            return false;
+        } catch (const std::exception& ex) {
+            // Only HTTP 404 denotes a missing file / end of Delta commit log; propagate 5xx/403/TLS/transport errors!
+            std::string_view msg(ex.what());
+            if (msg.contains("(HTTP 404)")) {
+                return false;
+            }
+            throw;
         }
     }
     std::string lp = strip_file_scheme(uri);
+    std::error_code ec;
+    if (!std::filesystem::exists(lp, ec)) {
+        if (ec) {
+            throw std::runtime_error("Failed checking lakehouse file '" + lp + "': " + ec.message());
+        }
+        return false;
+    }
     std::ifstream ifs(lp, std::ios::binary | std::ios::ate);
-    if (!ifs) return false;
+    if (!ifs) {
+        throw std::runtime_error("Failed opening lakehouse file: " + lp);
+    }
     std::streamsize sz = ifs.tellg();
-    if (sz < 0) return false;
+    if (sz < 0) {
+        throw std::runtime_error("Failed sizing lakehouse file: " + lp);
+    }
     out.resize(static_cast<size_t>(sz));
     ifs.seekg(0, std::ios::beg);
-    if (sz > 0) ifs.read(reinterpret_cast<char*>(out.data()), sz);
+    if (sz > 0) {
+        ifs.read(reinterpret_cast<char*>(out.data()), sz);
+        if (!ifs) {
+            throw std::runtime_error("Failed reading lakehouse file: " + lp);
+        }
+    }
     return true;
 }
 
@@ -202,20 +309,39 @@ std::vector<uint8_t> fetch_bytes_required(
     return out;
 }
 
-bool str_to_i64(const std::string& s, int64_t& out) {
+bool str_to_i64(std::string_view s, int64_t& out) {
     if (s.empty()) return false;
-    char* ep = nullptr;
-    long long v = std::strtoll(s.c_str(), &ep, 10);
-    if (ep == s.c_str() || *ep != '\0') return false;
-    out = static_cast<int64_t>(v);
+    size_t i = 0;
+    bool neg = false;
+    if (s[0] == '-') { neg = true; i = 1; }
+    else if (s[0] == '+') { i = 1; }
+    if (i >= s.size()) return false;
+    constexpr uint64_t kAbsMin = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL;
+    const uint64_t limit = neg ? kAbsMin : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    uint64_t acc = 0;
+    for (; i < s.size(); ++i) {
+        char c = s[i];
+        if (c < '0' || c > '9') return false;
+        uint64_t d = static_cast<uint64_t>(c - '0');
+        if (acc > (limit - d) / 10ULL) return false;
+        acc = acc * 10ULL + d;
+    }
+    if (neg) {
+        out = (acc == kAbsMin) ? std::numeric_limits<int64_t>::min() : -static_cast<int64_t>(acc);
+    } else {
+        out = static_cast<int64_t>(acc);
+    }
     return true;
 }
 
 bool str_to_f64(const std::string& s, double& out) {
     if (s.empty()) return false;
+    if (std::isspace(static_cast<unsigned char>(s.front())) || std::isspace(static_cast<unsigned char>(s.back()))) {
+        return false;
+    }
     char* ep = nullptr;
     double v = std::strtod(s.c_str(), &ep);
-    if (ep == s.c_str() || *ep != '\0') return false;
+    if (ep == s.c_str() || *ep != '\0' || !std::isfinite(v)) return false;
     out = v;
     return true;
 }
@@ -224,6 +350,7 @@ bool lh_range_match_i64(int64_t lo, int64_t hi, const PqFilterPred& pr) {
     if (pr.is_string) return true;
     double dlo = static_cast<double>(lo), dhi = static_cast<double>(hi);
     if (pr.is_float) {
+        if (!std::isfinite(pr.dval)) return true;
         if (pr.op == "=") return pr.dval >= dlo && pr.dval <= dhi;
         if (pr.op == "!=") return !(lo == hi && dlo == pr.dval);
         if (pr.op == "<") return dlo < pr.dval;
@@ -248,8 +375,10 @@ bool lh_range_match_i64(int64_t lo, int64_t hi, const PqFilterPred& pr) {
 }
 
 bool lh_range_match_f64(double lo, double hi, const PqFilterPred& pr) {
-    if (pr.is_string) return true;
+    // NaN / Inf stats bounds must NEVER prune data files
+    if (!std::isfinite(lo) || !std::isfinite(hi) || pr.is_string) return true;
     double v = pr.is_float ? pr.dval : static_cast<double>(pr.ival);
+    if (!std::isfinite(v)) return true;
     if (pr.op == "=") return v >= lo && v <= hi;
     if (pr.op == "!=") return !(lo == hi && lo == v);
     if (pr.op == "<") return lo < v;
@@ -404,27 +533,45 @@ const ResultColumn* find_struct_child(const ResultColumn& st, const std::string&
     return nullptr;
 }
 
+void validate_delta_min_reader_version(int64_t mrv, const char* source) {
+    if (mrv > 3) {
+        throw std::runtime_error(
+            std::string("Unsupported Delta Lake ") + source + " protocol minReaderVersion=" + std::to_string(mrv) +
+            " (WarpDB supports reader versions 1..3 without columnMapping/deletionVectors)");
+    }
+}
+
+void validate_delta_reader_feature(std::string_view feat, const char* source) {
+    std::string f = to_lower(feat);
+    // Delta protocol v3 readerFeatures is an allowlist: reject any unsupported reader feature.
+    if (f != "deletionvectors" && f != "timestampntz" && f != "invariants" && f != "checkconstraints") {
+        throw std::runtime_error(
+            std::string("Unsupported Delta Lake ") + source + " readerFeature '" + std::string(feat) +
+            "'. WarpDB supports Delta reader versions 1..3 without columnMapping/v2Checkpoint/typeWidening/rowTracking.");
+    }
+}
+
+void validate_delta_column_mapping_mode(std::string_view mode_raw, const char* source) {
+    std::string mode = to_lower(mode_raw);
+    if (!mode.empty() && mode != "none") {
+        throw std::runtime_error(
+            std::string("Unsupported Delta Lake delta.columnMapping.mode='") + mode +
+            "' in " + source + ". Rewrite the table with columnMapping disabled.");
+    }
+}
+
 void check_delta_protocol_and_metadata(const JsonValue& j) {
     if (j.has("protocol") && j.at("protocol").is_object()) {
         const auto& pj = j.at("protocol");
         if (pj.has("minReaderVersion") && pj.at("minReaderVersion").is_number()) {
-            int64_t mrv = pj.at("minReaderVersion").as_int();
-            if (mrv > 3) {
-                throw std::runtime_error(
-                    "Unsupported Delta Lake protocol minReaderVersion=" + std::to_string(mrv) +
-                    " (WarpDB supports reader versions 1..3 without columnMapping/deletionVectors)");
-            }
+            validate_delta_min_reader_version(pj.at("minReaderVersion").as_int(), "commit");
         }
         if (pj.has("readerFeatures") && pj.at("readerFeatures").is_array()) {
             for (const auto& rf : pj.at("readerFeatures").arr) {
-                if (!rf.is_string()) continue;
-                std::string f = to_lower(rf.sval);
-                // Delta protocol v3 readerFeatures is an allowlist: reject any unsupported reader feature.
-                if (f != "deletionvectors" && f != "timestampntz" && f != "invariants" && f != "checkconstraints") {
-                    throw std::runtime_error(
-                        "Unsupported Delta Lake readerFeature '" + rf.sval +
-                        "'. WarpDB supports Delta reader versions 1..3 without columnMapping/v2Checkpoint/typeWidening/rowTracking.");
+                if (!rf.is_string()) {
+                    throw std::runtime_error("Invalid non-string Delta Lake readerFeature entry");
                 }
+                validate_delta_reader_feature(rf.sval, "commit");
             }
         }
     }
@@ -433,12 +580,7 @@ void check_delta_protocol_and_metadata(const JsonValue& j) {
         if (mj.has("configuration") && mj.at("configuration").is_object()) {
             const auto& cfg = mj.at("configuration");
             if (cfg.has("delta.columnMapping.mode") && cfg.at("delta.columnMapping.mode").is_string()) {
-                std::string mode = to_lower(cfg.at("delta.columnMapping.mode").sval);
-                if (!mode.empty() && mode != "none") {
-                    throw std::runtime_error(
-                        "Unsupported Delta Lake delta.columnMapping.mode='" + mode +
-                        "'. Rewrite the table with columnMapping disabled.");
-                }
+                validate_delta_column_mapping_mode(cfg.at("delta.columnMapping.mode").sval, "commit");
             }
         }
     }
@@ -461,14 +603,29 @@ void apply_delta_checkpoint_parquet(
     }
     if (proto_col) {
         const ResultColumn* mrv_c = find_struct_child(*proto_col, "minreaderversion");
+        const ResultColumn* rf_c = find_struct_child(*proto_col, "readerfeatures");
         for (int64_t r = 0; r < rt.num_rows; ++r) {
-            if (!col_row_is_valid(*proto_col, r) || !mrv_c || !col_row_is_valid(*mrv_c, r)) continue;
-            int64_t mrv = 0;
-            if (mrv_c->dtype == WarpType::INT32) mrv = reinterpret_cast<const int32_t*>(mrv_c->data.data())[r];
-            else if (mrv_c->dtype == WarpType::INT64) mrv = reinterpret_cast<const int64_t*>(mrv_c->data.data())[r];
-            if (mrv > 3) {
-                throw std::runtime_error(
-                    "Unsupported Delta Lake checkpoint protocol minReaderVersion=" + std::to_string(mrv));
+            if (!col_row_is_valid(*proto_col, r)) continue;
+            if (mrv_c && col_row_is_valid(*mrv_c, r)) {
+                int64_t mrv = 0;
+                if (mrv_c->dtype == WarpType::INT32) mrv = reinterpret_cast<const int32_t*>(mrv_c->data.data())[r];
+                else if (mrv_c->dtype == WarpType::INT64) mrv = reinterpret_cast<const int64_t*>(mrv_c->data.data())[r];
+                validate_delta_min_reader_version(mrv, "checkpoint");
+            }
+            if (rf_c && col_row_is_valid(*rf_c, r)) {
+                if (rf_c->dtype != WarpType::LIST || rf_c->children.empty()) {
+                    throw std::runtime_error("Unsupported Delta Lake checkpoint protocol readerFeatures encoding");
+                }
+                const auto* offs = reinterpret_cast<const int32_t*>(rf_c->data.data());
+                const auto& elem_c = rf_c->children[0];
+                if (static_cast<size_t>(r + 1) * sizeof(int32_t) > rf_c->data.size()) {
+                    throw std::runtime_error("Corrupt Delta Lake checkpoint readerFeatures offsets");
+                }
+                for (int32_t k = offs[r]; k < offs[r + 1]; ++k) {
+                    if (col_row_is_valid(elem_c, k)) {
+                        validate_delta_reader_feature(col_row_str(elem_c, k), "checkpoint");
+                    }
+                }
             }
         }
     }
@@ -482,10 +639,7 @@ void apply_delta_checkpoint_parquet(
                 if (!col_row_is_valid(*meta_col, r) || !col_row_is_valid(*cfg_c, r)) continue;
                 for (int32_t k = offs[r]; k < offs[r + 1]; ++k) {
                     if (to_lower(col_row_str(kc, k)) == "delta.columnmapping.mode" && col_row_is_valid(vc, k)) {
-                        std::string mode = to_lower(col_row_str(vc, k));
-                        if (!mode.empty() && mode != "none") {
-                            throw std::runtime_error("Unsupported Delta Lake delta.columnMapping.mode='" + mode + "' in checkpoint");
-                        }
+                        validate_delta_column_mapping_mode(col_row_str(vc, k), "checkpoint");
                     }
                 }
             }

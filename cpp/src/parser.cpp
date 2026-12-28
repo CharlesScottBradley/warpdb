@@ -1,7 +1,9 @@
 #include "warpdb/parser.hpp"
 
 #include <cctype>
+#include <cerrno>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -189,7 +191,12 @@ public:
                     is_flt = true;
                     num.push_back(adv());
                     if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) num.push_back(adv());
-                    while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) num.push_back(adv());
+                    bool has_exp_digits = false;
+                    while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+                        has_exp_digits = true;
+                        num.push_back(adv());
+                    }
+                    if (!has_exp_digits) err(ln, cl, "Expected exponent digits in numeric literal");
                 }
                 push_tok(is_flt ? TokKind::FloatLit : TokKind::IntLit, num, num);
                 continue;
@@ -702,6 +709,20 @@ private:
     }
 
     std::string parse_type_name(int32_t* out_prec = nullptr, int32_t* out_scale = nullptr, TypeDesc* out_td = nullptr) {
+        DepthGuard dg(depth_, cur());
+        auto parse_array_brackets = [&](TypeDesc& cur_td) -> bool {
+            bool became = false;
+            int bdepth = 0;
+            while (match(TokKind::LBracket)) {
+                if (depth_ + (++bdepth) > kMaxSqlDepth) {
+                    err("maximum SQL nesting depth (256) exceeded");
+                }
+                expect(TokKind::RBracket, "']'");
+                cur_td = TypeDesc::list_of(std::move(cur_td));
+                became = true;
+            }
+            return became;
+        };
         std::string t = parse_ident_name();
         std::string u = to_upper(t);
         TypeDesc td;
@@ -717,10 +738,7 @@ private:
                 expect(TokKind::RParen, "')'");
             }
             td = TypeDesc::list_of(std::move(elem));
-            while (match(TokKind::LBracket)) {
-                expect(TokKind::RBracket, "']'");
-                td = TypeDesc::list_of(std::move(td));
-            }
+            (void)parse_array_brackets(td);
             if (out_td) *out_td = std::move(td);
             return "LIST";
         }
@@ -745,10 +763,7 @@ private:
                 expect(end_k, angle ? "'>'" : "')'");
             }
             td = TypeDesc::struct_of(std::move(fields));
-            while (match(TokKind::LBracket)) {
-                expect(TokKind::RBracket, "']'");
-                td = TypeDesc::list_of(std::move(td));
-            }
+            (void)parse_array_brackets(td);
             if (out_td) *out_td = std::move(td);
             return td.dtype == WarpType::LIST ? "LIST" : "STRUCT";
         }
@@ -766,10 +781,7 @@ private:
                 expect(end_k, angle ? "'>'" : "')'");
             }
             td = TypeDesc::map_of(std::move(kt), std::move(vt));
-            while (match(TokKind::LBracket)) {
-                expect(TokKind::RBracket, "']'");
-                td = TypeDesc::list_of(std::move(td));
-            }
+            (void)parse_array_brackets(td);
             if (out_td) *out_td = std::move(td);
             return td.dtype == WarpType::LIST ? "LIST" : "MAP";
         }
@@ -806,12 +818,7 @@ private:
         WarpType base_wt = sql_type_to_warp(res);
         if (base_wt == WarpType::DECIMAL64 && loc_prec > 18) base_wt = WarpType::DECIMAL128;
         td = TypeDesc::scalar(base_wt, loc_prec, loc_scale);
-        bool became_list = false;
-        while (match(TokKind::LBracket)) {
-            expect(TokKind::RBracket, "']'");
-            td = TypeDesc::list_of(std::move(td));
-            became_list = true;
-        }
+        bool became_list = parse_array_brackets(td);
         if (out_td) *out_td = std::move(td);
         return became_list ? "LIST" : res;
     }
@@ -902,6 +909,86 @@ private:
             expect(TokKind::RParen, "')'");
         }
         return c;
+    }
+
+    static SelectStmtPtr wrap_query_as_select(QueryStmtPtr subq) {
+        auto s = std::make_shared<SelectStmt>();
+        auto star = std::make_shared<ExprAst>();
+        star->kind = ExprAst::Kind::Star;
+        s->items.push_back({star, ""});
+        s->has_from = true;
+        s->from.subquery = std::move(subq);
+        s->from.alias = "_setop";
+        return s;
+    }
+
+    struct SetOpNode {
+        QueryStmtPtr q;
+        bool last_paren = false;
+    };
+
+    SetOpNode parse_setop_term() {
+        DepthGuard dg(depth_, cur());
+        if (match(TokKind::LParen)) {
+            QueryStmtPtr subq = parse_query();
+            expect(TokKind::RParen, "')'");
+            return {std::move(subq), true};
+        }
+        auto single = std::make_shared<QueryStmt>();
+        single->branches.push_back(parse_select());
+        return {std::move(single), false};
+    }
+
+    static SelectStmtPtr materialize_setop_branch(SetOpNode&& node) {
+        QueryStmtPtr subq = std::move(node.q);
+        if (subq->ctes.empty() && subq->branches.size() == 1 &&
+            !subq->pivot.has_value() && !subq->unpivot.has_value() &&
+            subq->outer_order_by.empty() && !subq->outer_limit.has_value() && subq->outer_offset == 0) {
+            return std::move(subq->branches[0]);
+        }
+        // Pull trailing unparenthesized ORDER BY / LIMIT / OFFSET off an INTERSECT sub-query
+        // onto the wrapper SelectStmt so parse_query attaches them to the outermost set operation.
+        std::vector<OrderAst> trail_ord;
+        bool trail_ord_all = false;
+        bool trail_ord_all_desc = false;
+        std::optional<int64_t> trail_lim;
+        int64_t trail_off = 0;
+        if (!node.last_paren && !subq->branches.empty()) {
+            auto& last = subq->branches.back();
+            trail_ord = std::move(last->order_by);
+            last->order_by.clear();
+            trail_ord_all = last->order_by_all;
+            trail_ord_all_desc = last->order_by_all_desc;
+            last->order_by_all = false;
+            last->order_by_all_desc = false;
+            trail_lim = last->limit;
+            last->limit.reset();
+            trail_off = last->offset;
+            last->offset = 0;
+        }
+        SelectStmtPtr wrapped = wrap_query_as_select(std::move(subq));
+        wrapped->order_by = std::move(trail_ord);
+        wrapped->order_by_all = trail_ord_all;
+        wrapped->order_by_all_desc = trail_ord_all_desc;
+        wrapped->limit = trail_lim;
+        wrapped->offset = trail_off;
+        return wrapped;
+    }
+
+    SetOpNode parse_setop_intersect() {
+        SetOpNode lhs = parse_setop_term();
+        if (!check_kw("INTERSECT")) return lhs;
+        auto iq = std::make_shared<QueryStmt>();
+        iq->branches.push_back(materialize_setop_branch(std::move(lhs)));
+        bool last_paren = false;
+        while (match_kw("INTERSECT")) {
+            bool is_all = match_kw("ALL");
+            iq->set_ops.push_back(is_all ? "INTERSECT_ALL" : "INTERSECT");
+            SetOpNode rhs = parse_setop_term();
+            last_paren = rhs.last_paren;
+            iq->branches.push_back(materialize_setop_branch(std::move(rhs)));
+        }
+        return {std::move(iq), last_paren};
     }
 
     QueryStmtPtr parse_query() {
@@ -995,26 +1082,43 @@ private:
             q->unpivot = std::move(up);
             return q;
         }
-        q->branches.push_back(parse_select());
-        for (;;) {
-            if (match_kw("UNION")) {
-                bool is_all = match_kw("ALL");
-                q->set_ops.push_back(is_all ? "UNION_ALL" : "UNION");
-                q->branches.push_back(parse_select());
-            } else if (match_kw("INTERSECT")) {
-                bool is_all = match_kw("ALL");
-                q->set_ops.push_back(is_all ? "INTERSECT_ALL" : "INTERSECT");
-                q->branches.push_back(parse_select());
-            } else if (match_kw("EXCEPT")) {
-                bool is_all = match_kw("ALL");
-                q->set_ops.push_back(is_all ? "EXCEPT_ALL" : "EXCEPT");
-                q->branches.push_back(parse_select());
+        // Standard SQL set-op precedence: INTERSECT binds tighter than UNION / EXCEPT.
+        SetOpNode first = parse_setop_intersect();
+        bool last_was_paren = first.last_paren;
+        if (!check_kw("UNION") && !check_kw("EXCEPT")) {
+            // Single term or pure INTERSECT chain: absorb directly without redundant wrapping
+            if (first.q->ctes.empty() && !first.q->pivot.has_value() && !first.q->unpivot.has_value()) {
+                q->branches = std::move(first.q->branches);
+                q->set_ops = std::move(first.q->set_ops);
+                q->outer_order_by = std::move(first.q->outer_order_by);
+                q->outer_limit = first.q->outer_limit;
+                q->outer_offset = first.q->outer_offset;
             } else {
-                break;
+                q->branches.push_back(wrap_query_as_select(std::move(first.q)));
+                last_was_paren = true;
+            }
+        } else {
+            q->branches.push_back(materialize_setop_branch(std::move(first)));
+            for (;;) {
+                if (match_kw("UNION")) {
+                    bool is_all = match_kw("ALL");
+                    q->set_ops.push_back(is_all ? "UNION_ALL" : "UNION");
+                    SetOpNode rhs = parse_setop_intersect();
+                    last_was_paren = rhs.last_paren;
+                    q->branches.push_back(materialize_setop_branch(std::move(rhs)));
+                } else if (match_kw("EXCEPT")) {
+                    bool is_all = match_kw("ALL");
+                    q->set_ops.push_back(is_all ? "EXCEPT_ALL" : "EXCEPT");
+                    SetOpNode rhs = parse_setop_intersect();
+                    last_was_paren = rhs.last_paren;
+                    q->branches.push_back(materialize_setop_branch(std::move(rhs)));
+                } else {
+                    break;
+                }
             }
         }
-        // If set op present, move trailing ORDER BY / LIMIT / OFFSET from last branch to outer query
-        if (q->branches.size() > 1) {
+        // If set op present and last branch was unparenthesized, move trailing ORDER BY / LIMIT / OFFSET to outer query
+        if (q->branches.size() > 1 && !last_was_paren) {
             auto& last = q->branches.back();
             q->outer_order_by = std::move(last->order_by);
             last->order_by.clear();
@@ -1022,6 +1126,65 @@ private:
             last->limit.reset();
             q->outer_offset = last->offset;
             last->offset = 0;
+        }
+        // Handle trailing ORDER BY / LIMIT / OFFSET following a parenthesized branch, e.g. (SELECT 1) UNION (SELECT 2) ORDER BY 1 LIMIT 1
+        if (check_kw("ORDER") || check_kw("LIMIT") || check_kw("OFFSET")) {
+            std::vector<OrderAst> trail_ord;
+            bool trail_ord_all = false;
+            bool trail_ord_all_desc = false;
+            std::optional<int64_t> trail_lim;
+            int64_t trail_off = 0;
+            bool has_trail_off = false;
+            if (match_kw("ORDER")) {
+                expect_kw("BY");
+                if (match_kw("ALL")) {
+                    trail_ord_all = true;
+                    if (match_kw("DESC")) trail_ord_all_desc = true;
+                    else match_kw("ASC");
+                } else {
+                    trail_ord = parse_order_list();
+                }
+            }
+            if (match_kw("LIMIT")) {
+                if (!check(TokKind::IntLit)) err("Expected integer after LIMIT");
+                trail_lim = std::strtoll(next().text.c_str(), nullptr, 10);
+            }
+            if (match_kw("OFFSET")) {
+                if (!check(TokKind::IntLit)) err("Expected integer after OFFSET");
+                trail_off = std::strtoll(next().text.c_str(), nullptr, 10);
+                has_trail_off = true;
+            }
+            if (!trail_lim.has_value() && match_kw("LIMIT")) {
+                if (!check(TokKind::IntLit)) err("Expected integer after LIMIT");
+                trail_lim = std::strtoll(next().text.c_str(), nullptr, 10);
+            }
+            bool outer_already_has_clauses = !q->outer_order_by.empty() || q->outer_limit.has_value() || q->outer_offset > 0;
+            if (q->branches.size() > 1 && outer_already_has_clauses) {
+                auto inner_q = std::make_shared<QueryStmt>(*q);
+                inner_q->ctes.clear();
+                q->branches = {wrap_query_as_select(std::move(inner_q))};
+                q->set_ops.clear();
+                q->outer_order_by.clear();
+                q->outer_limit.reset();
+                q->outer_offset = 0;
+            }
+            if (q->branches.size() == 1) {
+                auto& b0 = q->branches[0];
+                bool inner_has_clauses = !b0->order_by.empty() || b0->order_by_all || b0->limit.has_value() || b0->offset > 0;
+                if (inner_has_clauses) {
+                    auto inner_q = std::make_shared<QueryStmt>();
+                    inner_q->branches.push_back(std::move(b0));
+                    b0 = wrap_query_as_select(std::move(inner_q));
+                }
+                if (!trail_ord.empty()) b0->order_by = std::move(trail_ord);
+                if (trail_ord_all) { b0->order_by_all = true; b0->order_by_all_desc = trail_ord_all_desc; }
+                if (trail_lim.has_value()) b0->limit = trail_lim;
+                if (has_trail_off) b0->offset = trail_off;
+            } else {
+                if (!trail_ord.empty()) q->outer_order_by = std::move(trail_ord);
+                if (trail_lim.has_value()) q->outer_limit = trail_lim;
+                if (has_trail_off) q->outer_offset = trail_off;
+            }
         }
         return q;
     }
@@ -1293,6 +1456,8 @@ private:
             if (match_kw("ALL")) {
                 s->group_by_all = true;
             } else {
+                static constexpr size_t kMaxGroupingSets = 1024;
+                static constexpr size_t kMaxCubeCols = 10;
                 std::vector<std::vector<ExprAstPtr>> gsets = {{}};
                 bool used_sets = false;
                 for (;;) {
@@ -1301,10 +1466,21 @@ private:
                         expect(TokKind::LParen, "'('");
                         std::vector<ExprAstPtr> cols;
                         if (!check(TokKind::RParen)) {
-                            for (;;) { cols.push_back(parse_expr()); if (!match(TokKind::Comma)) break; }
+                            for (;;) {
+                                cols.push_back(parse_expr());
+                                if (cols.size() >= kMaxGroupingSets) {
+                                    err("GROUP BY ROLLUP exceeds maximum grouping sets limit (1024)");
+                                }
+                                if (!match(TokKind::Comma)) break;
+                            }
                         }
                         expect(TokKind::RParen, "')'");
+                        size_t factor = cols.size() + 1;
+                        if (factor > kMaxGroupingSets || gsets.size() > kMaxGroupingSets / factor) {
+                            err("GROUP BY grouping sets expansion exceeds maximum limit (1024)");
+                        }
                         std::vector<std::vector<ExprAstPtr>> next_gs;
+                        next_gs.reserve(gsets.size() * factor);
                         for (const auto& base : gsets) {
                             for (size_t k = cols.size() + 1; k-- > 0;) {
                                 auto cur_s = base;
@@ -1318,11 +1494,21 @@ private:
                         expect(TokKind::LParen, "'('");
                         std::vector<ExprAstPtr> cols;
                         if (!check(TokKind::RParen)) {
-                            for (;;) { cols.push_back(parse_expr()); if (!match(TokKind::Comma)) break; }
+                            for (;;) {
+                                cols.push_back(parse_expr());
+                                if (cols.size() > kMaxCubeCols) {
+                                    err("GROUP BY CUBE supports at most 10 columns (maximum 1024 grouping sets)");
+                                }
+                                if (!match(TokKind::Comma)) break;
+                            }
                         }
                         expect(TokKind::RParen, "')'");
-                        size_t n_masks = 1ULL << std::min<size_t>(cols.size(), 10);
+                        size_t n_masks = 1ULL << cols.size();
+                        if (gsets.size() > kMaxGroupingSets / n_masks) {
+                            err("GROUP BY grouping sets expansion exceeds maximum limit (1024)");
+                        }
                         std::vector<std::vector<ExprAstPtr>> next_gs;
+                        next_gs.reserve(gsets.size() * n_masks);
                         for (const auto& base : gsets) {
                             for (size_t mask = n_masks; mask-- > 0;) {
                                 auto cur_s = base;
@@ -1339,6 +1525,9 @@ private:
                         expect(TokKind::LParen, "'('");
                         std::vector<std::vector<ExprAstPtr>> local_sets;
                         for (;;) {
+                            if (local_sets.size() >= kMaxGroupingSets) {
+                                err("GROUP BY GROUPING SETS exceeds maximum limit (1024)");
+                            }
                             std::vector<ExprAstPtr> ls;
                             if (match(TokKind::LParen)) {
                                 if (!check(TokKind::RParen)) {
@@ -1352,7 +1541,11 @@ private:
                             if (!match(TokKind::Comma)) break;
                         }
                         expect(TokKind::RParen, "')'");
+                        if (gsets.size() > kMaxGroupingSets / local_sets.size()) {
+                            err("GROUP BY grouping sets expansion exceeds maximum limit (1024)");
+                        }
                         std::vector<std::vector<ExprAstPtr>> next_gs;
+                        next_gs.reserve(gsets.size() * local_sets.size());
                         for (const auto& base : gsets) {
                             for (const auto& ls : local_sets) {
                                 auto cur_s = base;
@@ -1454,6 +1647,7 @@ private:
 
     ExprAstPtr parse_not() {
         if (match_kw("NOT")) {
+            DepthGuard dg(depth_, cur());
             if (check_kw("EXISTS")) return parse_exists(true);
             auto n = std::make_shared<ExprAst>();
             n->kind = ExprAst::Kind::Unary;
@@ -1622,11 +1816,58 @@ private:
         return lhs;
     }
 
+    static ExprAstPtr make_int_or_float_lit(const std::string& raw, bool negated) {
+        errno = 0;
+        char* endp = nullptr;
+        unsigned long long uv = std::strtoull(raw.c_str(), &endp, 10);
+        bool u64_ok = (errno == 0 && endp && *endp == '\0');
+        constexpr unsigned long long kI64Max = static_cast<unsigned long long>(std::numeric_limits<int64_t>::max());
+        constexpr unsigned long long kI64MinMag = kI64Max + 1ULL; // 9223372036854775808ULL
+        if (u64_ok) {
+            if (!negated && uv <= kI64Max) {
+                auto n = std::make_shared<ExprAst>();
+                n->kind = ExprAst::Kind::LitInt;
+                n->ival = static_cast<int64_t>(uv);
+                return n;
+            }
+            if (negated && uv <= kI64MinMag) {
+                auto n = std::make_shared<ExprAst>();
+                n->kind = ExprAst::Kind::LitInt;
+                n->ival = (uv == kI64MinMag)
+                              ? std::numeric_limits<int64_t>::min()
+                              : -static_cast<int64_t>(uv);
+                return n;
+            }
+        }
+        auto n = std::make_shared<ExprAst>();
+        n->kind = ExprAst::Kind::LitFloat;
+        n->sval = negated ? ("-" + raw) : raw;
+        double dv = std::strtod(raw.c_str(), nullptr);
+        n->dval = negated ? -dv : dv;
+        return n;
+    }
+
     ExprAstPtr parse_unary() {
         DepthGuard dg(depth_, cur());
         if (match(TokKind::Minus)) {
+            if (check(TokKind::IntLit) &&
+                cur(1).kind != TokKind::DoubleColon && cur(1).kind != TokKind::LBracket &&
+                cur(1).kind != TokKind::Dot && cur(1).kind != TokKind::Arrow &&
+                cur(1).kind != TokKind::DoubleArrow) {
+                return make_int_or_float_lit(next().text, true);
+            }
             auto inner = parse_unary();
-            if (inner->kind == ExprAst::Kind::LitInt) { inner->ival = -inner->ival; return inner; }
+            if (inner->kind == ExprAst::Kind::LitInt) {
+                if (inner->ival == std::numeric_limits<int64_t>::min()) {
+                    auto n = std::make_shared<ExprAst>();
+                    n->kind = ExprAst::Kind::LitFloat;
+                    n->sval = "9223372036854775808";
+                    n->dval = 9223372036854775808.0;
+                    return n;
+                }
+                inner->ival = -inner->ival;
+                return inner;
+            }
             if (inner->kind == ExprAst::Kind::LitFloat) {
                 inner->dval = -inner->dval;
                 if (!inner->sval.empty()) inner->sval = (inner->sval[0] == '-') ? inner->sval.substr(1) : ("-" + inner->sval);
@@ -1695,8 +1936,11 @@ private:
             expect_kw("BY");
             ws.order_by = parse_order_list();
         }
-        if (match_kw("ROWS") || match_kw("RANGE")) {
+        bool is_rows = match_kw("ROWS");
+        bool is_range = !is_rows && match_kw("RANGE");
+        if (is_rows || is_range) {
             ws.has_frame = true;
+            ws.is_range = is_range;
             if (match_kw("BETWEEN")) {
                 ws.start = parse_frame_bound();
                 expect_kw("AND");
@@ -1825,10 +2069,7 @@ private:
             return n;
         }
         if (check(TokKind::IntLit)) {
-            auto n = std::make_shared<ExprAst>();
-            n->kind = ExprAst::Kind::LitInt;
-            n->ival = std::strtoll(next().text.c_str(), nullptr, 10);
-            return n;
+            return make_int_or_float_lit(next().text, false);
         }
         if (check(TokKind::FloatLit)) {
             auto n = std::make_shared<ExprAst>();
@@ -2130,14 +2371,15 @@ private:
                     }
                 }
                 expect(TokKind::RParen, "')'");
-                // Ordered-set aggregate: PERCENTILE_CONT(p) WITHIN GROUP (ORDER BY x)
+                // Ordered-set aggregate: PERCENTILE_CONT(p) WITHIN GROUP (ORDER BY x [ASC|DESC])
                 if (check_kw("WITHIN") && check_kw("GROUP", 1)) {
                     next(); next();
                     expect(TokKind::LParen, "'('");
                     expect_kw("ORDER");
                     expect_kw("BY");
                     auto oe = parse_expr();
-                    match_kw("ASC") || match_kw("DESC");
+                    if (match_kw("DESC")) fn->within_group_desc = true;
+                    else match_kw("ASC");
                     expect(TokKind::RParen, "')'");
                     fn->args.push_back(oe);
                 }

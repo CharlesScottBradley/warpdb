@@ -1,9 +1,12 @@
 #pragma once
 
 #include <cctype>
+#include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -32,7 +35,16 @@ struct JsonValue {
     bool is_object() const { return kind == Kind::Object; }
 
     double as_double() const { return kind == Kind::Int ? static_cast<double>(ival) : dval; }
-    int64_t as_int() const { return kind == Kind::Int ? ival : static_cast<int64_t>(dval); }
+    int64_t as_int() const {
+        if (kind == Kind::Int) return ival;
+        if (kind == Kind::Double) {
+            if (!std::isfinite(dval) || dval < -9223372036854775808.0 || dval >= 9223372036854775808.0) {
+                throw std::runtime_error("JSON number out of int64 range");
+            }
+            return static_cast<int64_t>(dval);
+        }
+        return 0;
+    }
 
     bool has(const std::string& k) const { return kind == Kind::Object && obj.contains(k); }
     const JsonValue& at(const std::string& k) const {
@@ -47,9 +59,19 @@ public:
     explicit JsonParser(std::string_view src) : s_(src), pos_(0) {}
 
     JsonValue parse() {
+        // Strip optional UTF-8 BOM
+        if (s_.size() >= 3 &&
+            static_cast<uint8_t>(s_[0]) == 0xEF &&
+            static_cast<uint8_t>(s_[1]) == 0xBB &&
+            static_cast<uint8_t>(s_[2]) == 0xBF) {
+            pos_ = 3;
+        }
         skip_ws();
         JsonValue v = parse_val();
         skip_ws();
+        if (pos_ != s_.size()) {
+            throw std::runtime_error("Unexpected trailing characters in JSON");
+        }
         return v;
     }
 
@@ -159,8 +181,11 @@ private:
                         }
                         break;
                     }
-                    default: out.push_back(e); break;
+                    default:
+                        throw std::runtime_error(std::string("Invalid JSON escape sequence: \\") + e);
                 }
+            } else if (static_cast<unsigned char>(c) < 0x20U) {
+                throw std::runtime_error("Unescaped control character in JSON string");
             } else {
                 out.push_back(c);
             }
@@ -178,28 +203,71 @@ private:
     JsonValue parse_num() {
         size_t start = pos_;
         bool is_flt = false;
-        if (peek() == '-') ++pos_;
+        bool neg = false;
+        if (peek() == '-') {
+            neg = true;
+            ++pos_;
+        }
+        size_t int_start = pos_;
         while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        if (pos_ == int_start) {
+            throw std::runtime_error("Invalid JSON number (missing digits)");
+        }
         if (peek() == '.') {
             is_flt = true;
             ++pos_;
+            size_t frac_start = pos_;
             while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+            if (pos_ == frac_start) {
+                throw std::runtime_error("Invalid JSON number (missing fractional digits)");
+            }
         }
         if (peek() == 'e' || peek() == 'E') {
             is_flt = true;
             ++pos_;
             if (peek() == '+' || peek() == '-') ++pos_;
+            size_t exp_start = pos_;
             while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+            if (pos_ == exp_start) {
+                throw std::runtime_error("Invalid JSON number (missing exponent digits)");
+            }
         }
-        std::string tok(s_.substr(start, pos_ - start));
+        std::string_view sv = s_.substr(start, pos_ - start);
         JsonValue v;
-        if (is_flt) {
-            v.kind = JsonValue::Kind::Double;
-            v.dval = std::strtod(tok.c_str(), nullptr);
-        } else {
-            v.kind = JsonValue::Kind::Int;
-            v.ival = std::strtoll(tok.c_str(), nullptr, 10);
+        if (!is_flt) {
+            // Exact overflow-safe unsigned accumulation into int64_t; widen to double on overflow.
+            uint64_t acc = 0;
+            bool overflow = false;
+            constexpr uint64_t kAbsMin = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL;
+            const uint64_t limit = neg ? kAbsMin : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+            for (size_t i = int_start; i < pos_; ++i) {
+                uint64_t d = static_cast<uint64_t>(s_[i] - '0');
+                if (acc > (limit - d) / 10ULL) {
+                    overflow = true;
+                    break;
+                }
+                acc = acc * 10ULL + d;
+            }
+            if (!overflow) {
+                v.kind = JsonValue::Kind::Int;
+                if (neg) {
+                    v.ival = (acc == kAbsMin) ? std::numeric_limits<int64_t>::min()
+                                              : -static_cast<int64_t>(acc);
+                } else {
+                    v.ival = static_cast<int64_t>(acc);
+                }
+                return v;
+            }
         }
+        std::string tok(sv);
+        errno = 0;
+        char* endp = nullptr;
+        double dv = std::strtod(tok.c_str(), &endp);
+        if (endp != tok.c_str() + tok.size() || !std::isfinite(dv)) {
+            throw std::runtime_error("Invalid or out-of-range JSON number: " + tok);
+        }
+        v.kind = JsonValue::Kind::Double;
+        v.dval = dv;
         return v;
     }
 

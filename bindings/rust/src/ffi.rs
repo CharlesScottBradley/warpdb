@@ -102,6 +102,8 @@ extern "C" {
     pub fn warpdb_close(sess: *mut warpdb_session_t);
     pub fn warpdb_cancel(sess: *mut warpdb_session_t) -> i32;
     pub fn warpdb_set_udf_policy(sess: *mut warpdb_session_t, policy: *const c_char) -> i32;
+    pub fn warpdb_set_allow_local_io(sess: *mut warpdb_session_t, allow: i32) -> i32;
+    pub fn warpdb_get_allow_local_io(sess: *mut warpdb_session_t) -> i32;
     pub fn warpdb_default_backend(sess: *mut warpdb_session_t) -> *const c_char;
 
     pub fn warpdb_register_table(

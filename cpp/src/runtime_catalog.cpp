@@ -1,10 +1,14 @@
 #include "warpdb/runtime_internal.hpp"
+#include "warpdb/exec_backend.hpp"
 #include "warpdb/lakehouse_io.hpp"
+#include "warpdb/mmap_cache.hpp"
 
 #include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <sys/file.h>
 #include <sys/mman.h>
 
@@ -18,11 +22,146 @@ using runtime_detail::remove_dir_quiet;
 namespace {
 
 std::atomic<uint64_t> g_shm_table_seq{1};
+std::atomic<uint64_t> g_session_seq{1};
+std::mutex g_file_cache_lru_mu;
+std::unordered_map<const Session*, std::list<std::string>> g_file_cache_lru;
+
+bool is_executable_file(const std::string& path) {
+    if (path.empty()) return false;
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    return ::access(path.c_str(), X_OK) == 0;
+}
+
+void touch_file_cache_lru(const Session* sess, const std::string& key) {
+    std::lock_guard<std::mutex> lk(g_file_cache_lru_mu);
+    auto& lst = g_file_cache_lru[sess];
+    for (auto it = lst.begin(); it != lst.end(); ++it) {
+        if (*it == key) {
+            lst.splice(lst.end(), lst, it);
+            return;
+        }
+    }
+    lst.push_back(key);
+}
+
+void clear_session_file_cache_lru(const Session* sess) {
+    std::lock_guard<std::mutex> lk(g_file_cache_lru_mu);
+    g_file_cache_lru.erase(sess);
+}
+
+struct FlockGuard {
+    int fd = -1;
+    explicit FlockGuard(int f) : fd(f) {}
+    ~FlockGuard() {
+        if (fd >= 0) {
+            while (::flock(fd, LOCK_UN) != 0 && errno == EINTR) {}
+            ::close(fd);
+        }
+    }
+    FlockGuard(const FlockGuard&) = delete;
+    FlockGuard& operator=(const FlockGuard&) = delete;
+};
+
+struct TempFileUnlinkGuard {
+    std::string path;
+    ~TempFileUnlinkGuard() {
+        if (!path.empty()) std::remove(path.c_str());
+    }
+};
+
+struct TempDirCleanupGuard {
+    std::string dir;
+    bool active = true;
+    ~TempDirCleanupGuard() {
+        if (active && !dir.empty()) remove_dir_quiet(dir);
+    }
+};
+
+std::unordered_map<std::string, std::string> read_views_json_map(const std::string& vpath) {
+    std::unordered_map<std::string, std::string> out;
+    struct stat st{};
+    if (::stat(vpath.c_str(), &st) != 0) return out;
+    try {
+        JsonValue j = parse_json(read_file_text(vpath));
+        if (j.is_object()) {
+            for (const auto& kv : j.obj) {
+                if (kv.second.is_string()) out[to_lower(kv.first)] = kv.second.sval;
+            }
+        }
+    } catch (...) {}
+    return out;
+}
+
+void write_bytes_checked(const std::string& path, const std::vector<uint8_t>& bytes) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+        throw std::runtime_error("Failed to open temporary file for remote download: " + std::string(std::strerror(errno)));
+    }
+    ::fcntl(::fileno(f), F_SETFD, FD_CLOEXEC);
+    if (!bytes.empty()) {
+        size_t nw = std::fwrite(bytes.data(), 1, bytes.size(), f);
+        if (nw != bytes.size()) {
+            int e = errno;
+            std::fclose(f);
+            std::remove(path.c_str());
+            throw std::runtime_error("Failed to write temporary remote file: " + std::string(std::strerror(e)));
+        }
+    }
+    if (std::fclose(f) != 0) {
+        int e = errno;
+        std::remove(path.c_str());
+        throw std::runtime_error("Failed to close temporary remote file: " + std::string(std::strerror(e)));
+    }
+}
 
 constexpr uint64_t kWarpShmMagic = 0x5741525053484D31ULL;
 
 inline size_t align64(size_t n) {
     return (n == 0) ? 64U : ((n + 63U) & ~size_t(63U));
+}
+
+int64_t stat_mtime_ns(const struct stat& st) {
+#if defined(__APPLE__)
+    return static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL +
+           static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#else
+    return static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+           static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+}
+
+struct V4DiskFingerprint {
+    uint64_t manifest_ino = 0;
+    int64_t manifest_mtime_ns = 0;
+    uint64_t wal_size = 0;
+    int64_t wal_mtime_ns = 0;
+    bool valid = false;
+
+    bool operator==(const V4DiskFingerprint& o) const {
+        return valid && o.valid &&
+               manifest_ino == o.manifest_ino &&
+               manifest_mtime_ns == o.manifest_mtime_ns &&
+               wal_size == o.wal_size &&
+               wal_mtime_ns == o.wal_mtime_ns;
+    }
+};
+
+V4DiskFingerprint stat_v4_disk_fingerprint(const std::string& v4_root_dir) {
+    V4DiskFingerprint fp;
+    struct stat mst{};
+    std::string mpath = v4_root_dir + "/manifest.json";
+    if (::stat(mpath.c_str(), &mst) != 0) return fp;
+    fp.manifest_ino = static_cast<uint64_t>(mst.st_ino);
+    fp.manifest_mtime_ns = stat_mtime_ns(mst);
+    struct stat wst{};
+    std::string wpath = v4_root_dir + "/wal.bin";
+    if (::stat(wpath.c_str(), &wst) == 0 && wst.st_size >= 0) {
+        fp.wal_size = static_cast<uint64_t>(wst.st_size);
+        fp.wal_mtime_ns = stat_mtime_ns(wst);
+    }
+    fp.valid = true;
+    return fp;
 }
 
 [[maybe_unused]] int create_packed_shm_fd(size_t total_bytes, void** out_base) {
@@ -35,6 +174,7 @@ inline size_t align64(size_t n) {
     if (fd < 0) {
         throw std::runtime_error(std::string("shm_open failed for ") + sname + ": " + std::strerror(errno));
     }
+    ::fcntl(fd, F_SETFD, FD_CLOEXEC); // closed on exec unless explicitly inherited for a specific worker/child
     ::shm_unlink(sname); // unlink immediately so kernel reclaims RAM automatically on fd close
     size_t alloc_b = align64(total_bytes);
     if (::ftruncate(fd, static_cast<off_t>(alloc_b)) != 0) {
@@ -48,7 +188,6 @@ inline size_t align64(size_t n) {
         ::close(fd);
         throw std::runtime_error(std::string("mmap failed for SHM: ") + std::strerror(e));
     }
-    ::fcntl(fd, F_SETFD, 0); // keep inheritable across posix_spawn
     *out_base = ptr;
     return fd;
 }
@@ -122,7 +261,9 @@ Session::Session(
     }
     cache_dir_ = cache_dir.empty() ? (db_dir_ + "/_cache") : cache_dir;
     ensure_dir(cache_dir_);
+    mmap_cache_ = std::make_unique<MmapCache>(512);
     backend_ = backend.empty() ? pick_default_backend() : to_lower(backend);
+    if (backend_ == "jit") backend_ = "warpcc-jit";
 
     // Allocate 64-byte immediately-unlinked kernel SHM cancel flag inherited by workers/children
     {
@@ -132,59 +273,182 @@ Session::Session(
         *cancel_flag_ptr_ = 0U;
     }
     // Allocate 16 MB immediately-unlinked kernel SHM output slab for zero-disk --serve worker IPC
+    // and give each Session an isolated private fallback dir cleaned up in ~Session().
     {
         constexpr size_t kDefaultOutShmBytes = 16ULL * 1024ULL * 1024ULL;
         void* optr = nullptr;
         out_shm_fd_ = create_packed_shm_fd(kDefaultOutShmBytes, &optr);
         out_shm_ptr_ = static_cast<uint8_t*>(optr);
         out_shm_bytes_ = kDefaultOutShmBytes;
-        shm_fallback_dir_ = db_dir_ + "/_out_fb";
+        uint64_t sess_seq = g_session_seq.fetch_add(1, std::memory_order_relaxed);
+        std::string sess_tag = std::to_string(static_cast<unsigned long long>(::getpid())) + "_" +
+                               std::to_string(static_cast<unsigned long long>(sess_seq));
+        session_http_scope_ = "sess_" + sess_tag;
+        shm_fallback_dir_ = db_dir_ + "/.tmp_sess_" + sess_tag;
         ensure_dir(shm_fallback_dir_);
     }
 
-    // Auto-discover existing tables and views inside db_dir
+    // Auto-discover existing tables and views inside db_dir (keyed canonically by directory name)
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(db_dir_, ec)) {
         if (!entry.is_directory()) continue;
         std::string nm = entry.path().filename().string();
-        if (nm.empty() || nm[0] == '_') continue;
+        if (nm.empty() || nm[0] == '_' || nm[0] == '.') continue;
+        try {
+            runtime_detail::validate_safe_table_name(nm);
+        } catch (...) {
+            continue;
+        }
         std::string mpath = entry.path().string() + "/table.meta.json";
         std::string v4path = entry.path().string() + "/manifest.json";
         if (std::filesystem::exists(v4path, ec) || std::filesystem::exists(mpath, ec)) {
-            auto tm = open_table_meta(entry.path().string());
-            tables_[to_lower(tm->name)] = tm;
+            std::string lname = to_lower(nm);
+            auto tm = open_table_meta(entry.path().string(), nm);
+            tables_[lname] = tm;
         }
     }
     load_views_catalog();
 }
 
+void Session::authorize_io_path(const std::string& path, bool is_write) const {
+    if (is_write) {
+        if (!allow_local_io_) {
+            throw std::runtime_error(
+                "insufficient_privilege: local filesystem I/O is disabled on this server (--no-local-io)");
+        }
+        return;
+    }
+    if (!is_remote_url(path) && !allow_local_io_) {
+        throw std::runtime_error(
+            "insufficient_privilege: local filesystem I/O is disabled on this server (--no-local-io)");
+    }
+}
+
 void Session::save_views_catalog() const {
+    ensure_dir(db_dir_);
+    std::string lpath = db_dir_ + "/.views.lock";
+    FlockGuard lk(v4_acquire_flock(lpath, /*shared=*/false));
     std::string vpath = db_dir_ + "/_views.json";
+    auto disk_views = read_views_json_map(vpath);
+
+    // Apply only this session's delta relative to views_disk_baseline_ so concurrent
+    // CREATE/DROP VIEW across sibling sessions never clobbers another session's views.
+    for (const auto& kv : views_) {
+        auto bit = views_disk_baseline_.find(kv.first);
+        if (bit == views_disk_baseline_.end() || bit->second != kv.second) {
+            disk_views[kv.first] = kv.second;
+        }
+    }
+    for (const auto& kv : views_disk_baseline_) {
+        if (!views_.contains(kv.first)) {
+            disk_views.erase(kv.first);
+        }
+    }
+
+    std::vector<std::string> sorted_keys;
+    sorted_keys.reserve(disk_views.size());
+    for (const auto& kv : disk_views) sorted_keys.push_back(kv.first);
+    std::sort(sorted_keys.begin(), sorted_keys.end());
+
     std::ostringstream oss;
     oss << "{\n";
-    bool first = true;
-    for (const auto& kv : views_) {
-        if (!first) oss << ",\n";
-        first = false;
-        oss << "  " << json_escape(kv.first) << ": " << json_escape(kv.second);
+    for (size_t i = 0; i < sorted_keys.size(); ++i) {
+        if (i > 0) oss << ",\n";
+        const auto& k = sorted_keys[i];
+        oss << "  " << json_escape(k) << ": " << json_escape(disk_views.at(k));
     }
     oss << "\n}\n";
-    std::ofstream ofs(vpath, std::ios::binary);
-    ofs << oss.str();
+    atomic_write_text_durable(vpath, oss.str(), false);
+    views_disk_baseline_ = views_;
 }
 
 void Session::load_views_catalog() {
     std::string vpath = db_dir_ + "/_views.json";
     struct stat st{};
-    if (::stat(vpath.c_str(), &st) != 0) return;
-    try {
-        JsonValue j = parse_json(read_file_text(vpath));
-        if (j.is_object()) {
-            for (const auto& kv : j.obj) {
-                if (kv.second.is_string()) views_[to_lower(kv.first)] = kv.second.sval;
-            }
+    if (::stat(vpath.c_str(), &st) != 0) {
+        views_disk_baseline_.clear();
+        return;
+    }
+    std::string lpath = db_dir_ + "/.views.lock";
+    FlockGuard lk(v4_acquire_flock(lpath, /*shared=*/true));
+    auto disk_views = read_views_json_map(vpath);
+    views_ = disk_views;
+    views_disk_baseline_ = std::move(disk_views);
+}
+
+void Session::refresh_catalog_from_disk() {
+    if (db_dir_.empty()) return;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(db_dir_, ec)) return;
+
+    std::unordered_set<std::string> on_disk_tables;
+    for (const auto& entry : std::filesystem::directory_iterator(db_dir_, ec)) {
+        if (ec) break;
+        if (!entry.is_directory()) continue;
+        std::string nm = entry.path().filename().string();
+        if (nm.empty() || nm[0] == '_' || nm[0] == '.') continue;
+        try {
+            runtime_detail::validate_safe_table_name(nm);
+        } catch (...) {
+            continue;
         }
-    } catch (...) {}
+        std::string mpath = entry.path().string() + "/table.meta.json";
+        std::string v4path = entry.path().string() + "/manifest.json";
+        std::error_code fec;
+        if (!std::filesystem::exists(v4path, fec) && !std::filesystem::exists(mpath, fec)) continue;
+        std::string lname = to_lower(nm);
+        on_disk_tables.insert(lname);
+        if (!tables_.contains(lname)) {
+            if (in_tx_ && tx_undo_.contains(tx_resolve_orig_name(lname))) continue;
+            try {
+                tables_[lname] = open_table_meta(entry.path().string(), nm);
+            } catch (...) {}
+        }
+    }
+
+    if (!in_tx_) {
+        for (auto it = tables_.begin(); it != tables_.end(); ) {
+            const auto& tm = it->second;
+            if (tm && !tm->is_inmem_shm && !tm->is_virtual) {
+                std::string root = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
+                if (runtime_detail::safe_dir_inside_db(db_dir_, root) && !on_disk_tables.contains(it->first)) {
+                    if (!tm->v4_root_dir.empty()) invalidate_v4_cache(tm->v4_root_dir);
+                    it = tables_.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+    }
+
+    // Refresh views catalog from disk under shared flock
+    std::string vpath = db_dir_ + "/_views.json";
+    struct stat vst{};
+    if (::stat(vpath.c_str(), &vst) == 0) {
+        try {
+            std::string lpath = db_dir_ + "/.views.lock";
+            FlockGuard lk(v4_acquire_flock(lpath, /*shared=*/true));
+            auto disk_views = read_views_json_map(vpath);
+            if (!in_tx_) {
+                for (const auto& kv : views_disk_baseline_) {
+                    if (!disk_views.contains(kv.first)) {
+                        views_.erase(kv.first);
+                    }
+                }
+                for (const auto& kv : disk_views) {
+                    views_[kv.first] = kv.second;
+                }
+                views_disk_baseline_ = std::move(disk_views);
+            } else {
+                for (const auto& kv : disk_views) {
+                    if (!views_.contains(kv.first) && !tx_saved_views_.contains(kv.first)) {
+                        views_[kv.first] = kv.second;
+                        views_disk_baseline_[kv.first] = kv.second;
+                    }
+                }
+            }
+        } catch (...) {}
+    }
 }
 
 HttpSessionContext Session::make_http_ctx(HttpStats* stats_out) const {
@@ -192,13 +456,16 @@ HttpSessionContext Session::make_http_ctx(HttpStats* stats_out) const {
     ctx.secrets.reserve(secrets_.size());
     for (const auto& kv : secrets_) ctx.secrets.push_back(kv.second);
     ctx.ca_bundle = http_ca_bundle_;
+    ctx.cache_scope = session_http_scope_;
     ctx.verify_ssl = http_verify_ssl_;
     ctx.enable_cache = http_cache_;
+    ctx.block_private_ips = !allow_local_io_;
     ctx.stats = stats_out;
     return ctx;
 }
 
 void Session::import_file_as_table(const std::string& file_path, const std::string& table_name, const std::string& format) {
+    authorize_io_path(file_path, false);
     std::string fmt = to_lower(format);
     if (fmt.empty()) {
         size_t qm = file_path.find_first_of("?#");
@@ -225,22 +492,20 @@ void Session::import_file_as_table(const std::string& file_path, const std::stri
     } else if (fmt == "json" || fmt == "ndjson" || fmt == "jsonl") {
         if (is_remote_url(file_path)) {
             auto bytes = http_fetch_all(file_path, hctx);
-            std::string tmp_f = db_dir_ + "/_remote_" + hash_hex_128(file_path) + ".json";
-            FILE* f = std::fopen(tmp_f.c_str(), "wb");
-            if (f) { if (!bytes.empty()) std::fwrite(bytes.data(), 1, bytes.size(), f); std::fclose(f); }
-            tables_[lname] = import_json_to_warpdb(tmp_f, dest, lname);
-            std::remove(tmp_f.c_str());
+            ensure_dir(shm_fallback_dir_);
+            TempFileUnlinkGuard tf{shm_fallback_dir_ + "/_remote_imp_" + std::to_string(++tmp_seq_) + ".json"};
+            write_bytes_checked(tf.path, bytes);
+            tables_[lname] = import_json_to_warpdb(tf.path, dest, lname);
         } else {
             tables_[lname] = import_json_to_warpdb(file_path, dest, lname);
         }
     } else if (fmt == "csv") {
         if (is_remote_url(file_path)) {
             auto bytes = http_fetch_all(file_path, hctx);
-            std::string tmp_f = db_dir_ + "/_remote_" + hash_hex_128(file_path) + ".csv";
-            FILE* f = std::fopen(tmp_f.c_str(), "wb");
-            if (f) { if (!bytes.empty()) std::fwrite(bytes.data(), 1, bytes.size(), f); std::fclose(f); }
-            tables_[lname] = import_csv_to_warpdb(tmp_f, dest, lname);
-            std::remove(tmp_f.c_str());
+            ensure_dir(shm_fallback_dir_);
+            TempFileUnlinkGuard tf{shm_fallback_dir_ + "/_remote_imp_" + std::to_string(++tmp_seq_) + ".csv"};
+            write_bytes_checked(tf.path, bytes);
+            tables_[lname] = import_csv_to_warpdb(tf.path, dest, lname);
         } else {
             tables_[lname] = import_csv_to_warpdb(file_path, dest, lname);
         }
@@ -252,13 +517,12 @@ void Session::import_file_as_table(const std::string& file_path, const std::stri
 void Session::materialize_file_source(
     TableSourceAst& ts,
     std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
-    std::vector<std::string>&,
+    std::vector<std::string>& temp_dirs,
     const SelectStmt* ctx_stmt,
     const std::map<int32_t, ParamValue>* params) {
+    authorize_io_path(ts.file_path, false);
     bool remote = is_remote_url(ts.file_path);
-    if (!remote && !allow_local_io_) {
-        throw std::runtime_error("insufficient_privilege: local file scan is disabled on this network server (start with --allow-local-io to enable)");
-    }
+    HttpSessionContext hctx = make_http_ctx(&last_http_stats_);
     bool is_lakehouse = (ts.file_format == "delta" || ts.file_format == "iceberg");
     std::vector<std::string> matched = is_lakehouse ? std::vector<std::string>{ts.file_path} : expand_file_glob(ts.file_path);
     std::ostringstream key_ss;
@@ -287,7 +551,8 @@ void Session::materialize_file_source(
             key_ss << lp << ":" << st.st_mtime << ":" << st.st_size << ";";
         }
     } else {
-        key_ss << "REMOTE;";
+        // Scope remote materialization by session + credential/TLS/egress fingerprint
+        key_ss << "REMOTE|HCTX:" << http_context_fingerprint(hctx) << ";";
     }
 
     std::set<std::string> proj_cols;
@@ -323,65 +588,166 @@ void Session::materialize_file_source(
     std::string tname = "_file_" + hash_hex_128(ckey);
     bool allow_file_cache = !remote || http_cache_;
     auto it = allow_file_cache ? file_cache_.find(ckey) : file_cache_.end();
+    if (it != file_cache_.end()) {
+        struct stat mst{};
+        if (!it->second || ::stat((it->second->path + "/table.meta.json").c_str(), &mst) != 0) {
+            file_cache_.erase(it);
+            it = file_cache_.end();
+        }
+    }
     if (it == file_cache_.end()) {
-        std::string tdir = db_dir_ + "/" + tname;
-        if (remote && !http_cache_) {
-            close_workers();
-            remove_dir_quiet(tdir);
-        }
-        HttpSessionContext hctx = make_http_ctx(&last_http_stats_);
         std::shared_ptr<TableMeta> tm;
-        if (ts.file_format == "parquet") {
-            tm = import_parquet_to_warpdb(ts.file_path, tdir, tname, proj_cols, preds, nullptr, &hctx);
-        } else if (ts.file_format == "delta") {
-            tm = import_delta_to_warpdb(ts.file_path, tdir, tname, ts.time_travel_version, proj_cols, preds, nullptr, &hctx);
-        } else if (ts.file_format == "iceberg") {
-            tm = import_iceberg_to_warpdb(ts.file_path, tdir, tname, ts.time_travel_snapshot, proj_cols, preds, nullptr, &hctx);
-        } else if (ts.file_format == "json") {
-            if (remote) {
-                auto bytes = http_fetch_all(ts.file_path, hctx);
-                std::string tmp_f = db_dir_ + "/_remote_" + tname + ".json";
-                FILE* f = std::fopen(tmp_f.c_str(), "wb");
-                if (f) { if (!bytes.empty()) std::fwrite(bytes.data(), 1, bytes.size(), f); std::fclose(f); }
-                tm = import_json_to_warpdb(tmp_f, tdir, tname, proj_cols);
-                std::remove(tmp_f.c_str());
-            } else {
-                tm = import_json_to_warpdb(ts.file_path, tdir, tname, proj_cols);
-            }
+        // Materialize all transient _file_* snapshots inside this session's private temp directory
+        // (isolated across concurrent sessions, bounded by LRU disk eviction, and removed in ~Session()).
+        ensure_dir(shm_fallback_dir_);
+        std::string tdir = shm_fallback_dir_ + "/" + tname;
+        if (!allow_file_cache) {
+            tdir += "_" + std::to_string(++tmp_seq_);
         } else {
-            if (remote) {
-                auto bytes = http_fetch_all(ts.file_path, hctx);
-                std::string tmp_f = db_dir_ + "/_remote_" + tname + ".csv";
-                FILE* f = std::fopen(tmp_f.c_str(), "wb");
-                if (f) { if (!bytes.empty()) std::fwrite(bytes.data(), 1, bytes.size(), f); std::fclose(f); }
-                tm = import_csv_to_warpdb(tmp_f, tdir, tname);
-                std::remove(tmp_f.c_str());
-            } else if (matched.size() == 1) {
-                tm = import_csv_to_warpdb(matched[0], tdir, tname);
-            } else {
-                // Multi-file CSV glob: import each matched file cleanly and concatenate into one table.
-                std::vector<ResultTable> parts;
-                parts.reserve(matched.size());
-                std::vector<std::string> part_dirs;
-                runtime_detail::TempDirGuard guard{part_dirs};
-                for (size_t mi = 0; mi < matched.size(); ++mi) {
-                    std::string pdir = db_dir_ + "/_csvpart_" + std::to_string(++tmp_seq_) + "_" + std::to_string(mi);
-                    part_dirs.push_back(pdir);
-                    auto ptm = import_csv_to_warpdb(matched[mi], pdir, tname);
-                    parts.push_back(read_segment_as_result(*ptm));
+            struct stat mst{};
+            if (::stat((tdir + "/table.meta.json").c_str(), &mst) == 0) {
+                try {
+                    tm = open_table_meta(tdir, tname);
+                } catch (...) {
+                    tm.reset();
+                    remove_dir_quiet(tdir);
                 }
-                ResultTable combined = runtime_detail::concat_results(parts);
-                tm = write_result_as_table(combined, tdir, tname);
             }
         }
+
+        if (!tm) {
+            std::string stage_dir =
+                shm_fallback_dir_ + "/" + tname + ".tmp." +
+                std::to_string(static_cast<unsigned long long>(::getpid())) + "." +
+                std::to_string(static_cast<unsigned long long>(++tmp_seq_));
+            TempDirCleanupGuard stage_guard{stage_dir, true};
+
+            if (ts.file_format == "parquet") {
+                tm = import_parquet_to_warpdb(ts.file_path, stage_dir, tname, proj_cols, preds, nullptr, &hctx);
+            } else if (ts.file_format == "delta") {
+                tm = import_delta_to_warpdb(ts.file_path, stage_dir, tname, ts.time_travel_version, proj_cols, preds, nullptr, &hctx);
+            } else if (ts.file_format == "iceberg") {
+                tm = import_iceberg_to_warpdb(ts.file_path, stage_dir, tname, ts.time_travel_snapshot, proj_cols, preds, nullptr, &hctx);
+            } else if (ts.file_format == "json") {
+                if (remote) {
+                    auto bytes = http_fetch_all(ts.file_path, hctx);
+                    ensure_dir(shm_fallback_dir_);
+                    TempFileUnlinkGuard tf{shm_fallback_dir_ + "/_remote_" + std::to_string(++tmp_seq_) + ".json"};
+                    write_bytes_checked(tf.path, bytes);
+                    tm = import_json_to_warpdb(tf.path, stage_dir, tname, proj_cols);
+                } else {
+                    tm = import_json_to_warpdb(ts.file_path, stage_dir, tname, proj_cols);
+                }
+            } else {
+                if (remote) {
+                    auto bytes = http_fetch_all(ts.file_path, hctx);
+                    ensure_dir(shm_fallback_dir_);
+                    TempFileUnlinkGuard tf{shm_fallback_dir_ + "/_remote_" + std::to_string(++tmp_seq_) + ".csv"};
+                    write_bytes_checked(tf.path, bytes);
+                    tm = import_csv_to_warpdb(tf.path, stage_dir, tname);
+                } else if (matched.size() == 1) {
+                    tm = import_csv_to_warpdb(matched[0], stage_dir, tname);
+                } else {
+                    // Multi-file CSV glob: import each matched file into session-private temp dir and concatenate.
+                    std::vector<ResultTable> parts;
+                    parts.reserve(matched.size());
+                    std::vector<std::string> part_dirs;
+                    runtime_detail::TempDirGuard guard{part_dirs};
+                    ensure_dir(shm_fallback_dir_);
+                    for (size_t mi = 0; mi < matched.size(); ++mi) {
+                        std::string pdir = shm_fallback_dir_ + "/_csvpart_" + std::to_string(++tmp_seq_) + "_" + std::to_string(mi);
+                        part_dirs.push_back(pdir);
+                        auto ptm = import_csv_to_warpdb(matched[mi], pdir, tname);
+                        parts.push_back(read_segment_as_result(*ptm));
+                    }
+                    ResultTable combined = runtime_detail::concat_results(parts);
+                    tm = write_result_as_table(combined, stage_dir, tname);
+                }
+            }
+
+            if (::rename(stage_dir.c_str(), tdir.c_str()) == 0) {
+                stage_guard.active = false;
+                tm = open_table_meta(tdir, tname);
+            } else if (errno == EEXIST || errno == ENOTEMPTY) {
+                remove_dir_quiet(stage_dir);
+                stage_guard.active = false;
+                tm = open_table_meta(tdir, tname);
+            } else {
+                int e = errno;
+                throw std::runtime_error("Failed to publish materialized file table: " + std::string(std::strerror(e)));
+            }
+        }
+
         if (allow_file_cache) {
+            constexpr size_t kMaxFileCacheEntries = 32;
             file_cache_[ckey] = tm;
+            touch_file_cache_lru(this, ckey);
+
+            // LRU eviction: keep at most kMaxFileCacheEntries cached _file_* dirs on RAM & disk
+            while (file_cache_.size() > kMaxFileCacheEntries) {
+                std::string evict_key;
+                {
+                    std::lock_guard<std::mutex> lk(g_file_cache_lru_mu);
+                    auto lit = g_file_cache_lru.find(this);
+                    if (lit == g_file_cache_lru.end() || lit->second.empty()) break;
+                    for (auto kit = lit->second.begin(); kit != lit->second.end(); ) {
+                        auto fit = file_cache_.find(*kit);
+                        if (fit == file_cache_.end()) {
+                            kit = lit->second.erase(kit);
+                            continue;
+                        }
+                        if (*kit == ckey) {
+                            ++kit;
+                            continue;
+                        }
+                        // Never evict a temp table currently bound in the active query's scope_tables
+                        bool in_scope = false;
+                        if (fit->second) {
+                            auto sit = scope_tables.find(fit->second->name);
+                            if (sit != scope_tables.end() && sit->second && sit->second->path == fit->second->path) {
+                                in_scope = true;
+                            }
+                        }
+                        if (in_scope) {
+                            ++kit;
+                            continue;
+                        }
+                        evict_key = *kit;
+                        lit->second.erase(kit);
+                        break;
+                    }
+                }
+                if (evict_key.empty()) break;
+                auto eit = file_cache_.find(evict_key);
+                if (eit != file_cache_.end()) {
+                    std::shared_ptr<TableMeta> old_tm = eit->second;
+                    file_cache_.erase(eit);
+                    if (old_tm && !old_tm->path.empty()) {
+                        if (mmap_cache_) mmap_cache_->invalidate_prefix(old_tm->path);
+                        std::string needle = "|" + old_tm->path + "|";
+                        for (auto wit = workers_.begin(); wit != workers_.end(); ) {
+                            if (wit->key.contains(needle)) {
+                                wit = workers_.erase(wit);
+                            } else {
+                                ++wit;
+                            }
+                        }
+                        if (!shm_fallback_dir_.empty() &&
+                            old_tm->path.rfind(shm_fallback_dir_ + "/", 0) == 0) {
+                            remove_dir_quiet(old_tm->path);
+                        }
+                    }
+                }
+            }
+
             it = file_cache_.find(ckey);
             scope_tables[tname] = it->second;
         } else {
+            temp_dirs.push_back(tdir);
             scope_tables[tname] = tm;
         }
     } else {
+        touch_file_cache_lru(this, ckey);
         scope_tables[tname] = it->second;
     }
     ts.table_name = tname;
@@ -401,12 +767,17 @@ Session::~Session() {
     }
     tx_read_locks_.clear();
     close_workers();
+    jit_backend_.reset();
+    http_clear_cache_scope(session_http_scope_);
+    clear_session_file_cache_lru(this);
+    file_cache_.clear();
     for (const auto& kv : tables_) {
         if (kv.second && kv.second->is_inmem_shm) unlink_table_shm(*kv.second);
     }
     for (const auto& kv : v4_shm_cache_) {
-        if (kv.second.second && kv.second.second->is_inmem_shm) unlink_table_shm(*kv.second.second);
+        if (kv.second.meta && kv.second.meta->is_inmem_shm) unlink_table_shm(*kv.second.meta);
     }
+    mmap_cache_.reset();
     if (cancel_flag_ptr_) {
         ::munmap(const_cast<uint32_t*>(cancel_flag_ptr_), 64);
         cancel_flag_ptr_ = nullptr;
@@ -422,6 +793,9 @@ Session::~Session() {
     if (out_shm_fd_ >= 0) {
         ::close(out_shm_fd_);
         out_shm_fd_ = -1;
+    }
+    if (!shm_fallback_dir_.empty()) {
+        remove_dir_quiet(shm_fallback_dir_);
     }
     if (owns_tmp_db_) remove_dir_quiet(db_dir_);
 }
@@ -444,10 +818,11 @@ bool Session::is_cancelled() const {
 }
 
 void Session::invalidate_v4_cache(const std::string& v4_root_dir) {
+    if (mmap_cache_) mmap_cache_->invalidate_prefix(v4_root_dir);
     auto it = v4_shm_cache_.find(v4_root_dir);
     if (it != v4_shm_cache_.end()) {
-        if (it->second.second && it->second.second->is_inmem_shm) {
-            unlink_table_shm(*it->second.second);
+        if (it->second.meta && it->second.meta->is_inmem_shm) {
+            unlink_table_shm(*it->second.meta);
         }
         v4_shm_cache_.erase(it);
     }
@@ -457,17 +832,48 @@ void Session::tx_lock_table_ex(const std::string& dir_path) {
     if (dir_path.empty() || tx_table_locks_.contains(dir_path)) return;
     ensure_dir(dir_path);
     std::string lpath = dir_path + "/.tx.lock";
-    int fd = ::open(lpath.c_str(), O_CREAT | O_RDWR, 0600);
-    if (fd >= 0) {
-        while (::flock(fd, LOCK_EX) != 0 && errno == EINTR) {}
-        tx_table_locks_[dir_path] = fd;
+    int fd = v4_acquire_flock(lpath, /*shared=*/false);
+    tx_table_locks_[dir_path] = fd;
+}
+
+bool Session::tx_acquire_autocommit_ex(const std::string& dir_path) {
+    if (dir_path.empty() || tx_table_locks_.contains(dir_path)) return false;
+    tx_lock_table_ex(dir_path);
+    return true;
+}
+
+void Session::tx_release_autocommit_ex(const std::string& dir_path) {
+    auto it = tx_table_locks_.find(dir_path);
+    if (it == tx_table_locks_.end()) return;
+    if (it->second >= 0) {
+        while (::flock(it->second, LOCK_UN) != 0 && errno == EINTR) {}
+        ::close(it->second);
+    }
+    tx_table_locks_.erase(it);
+}
+
+void Session::tx_move_table_lock_key(const std::string& old_dir, const std::string& new_dir) {
+    if (old_dir.empty() || new_dir.empty() || old_dir == new_dir) return;
+    auto it = tx_table_locks_.find(old_dir);
+    if (it == tx_table_locks_.end()) return;
+    int fd = it->second;
+    tx_table_locks_.erase(it);
+    auto nit = tx_table_locks_.find(new_dir);
+    if (nit != tx_table_locks_.end()) {
+        if (nit->second >= 0 && nit->second != fd) {
+            while (::flock(nit->second, LOCK_UN) != 0 && errno == EINTR) {}
+            ::close(nit->second);
+        }
+        nit->second = fd;
+    } else {
+        tx_table_locks_[new_dir] = fd;
     }
 }
 
 void Session::tx_release_all_table_locks() {
     for (auto& kv : tx_table_locks_) {
         if (kv.second >= 0) {
-            ::flock(kv.second, LOCK_UN);
+            while (::flock(kv.second, LOCK_UN) != 0 && errno == EINTR) {}
             ::close(kv.second);
         }
     }
@@ -478,21 +884,25 @@ std::vector<std::string> Session::tx_lock_tables_shared(std::vector<std::string>
     std::sort(dirs.begin(), dirs.end());
     dirs.erase(std::unique(dirs.begin(), dirs.end()), dirs.end());
     std::vector<std::string> held;
-    for (const auto& d : dirs) {
-        if (d.empty() || tx_table_locks_.contains(d)) continue;
-        auto it = tx_read_locks_.find(d);
-        if (it != tx_read_locks_.end()) {
-            ++it->second.second;
-            held.push_back(d);
-            continue;
-        }
-        std::string lpath = d + "/.tx.lock";
-        int fd = ::open(lpath.c_str(), O_RDONLY);
-        if (fd >= 0) {
-            while (::flock(fd, LOCK_SH) != 0 && errno == EINTR) {}
+    try {
+        for (const auto& d : dirs) {
+            if (d.empty() || tx_table_locks_.contains(d)) continue;
+            auto it = tx_read_locks_.find(d);
+            if (it != tx_read_locks_.end()) {
+                ++it->second.second;
+                held.push_back(d);
+                continue;
+            }
+            std::error_code ec;
+            if (!std::filesystem::is_directory(d, ec)) continue;
+            std::string lpath = d + "/.tx.lock";
+            int fd = v4_acquire_flock(lpath, /*shared=*/true);
             tx_read_locks_[d] = {fd, 1};
             held.push_back(d);
         }
+    } catch (...) {
+        tx_unlock_tables_shared(held);
+        throw;
     }
     return held;
 }
@@ -504,7 +914,7 @@ void Session::tx_unlock_tables_shared(const std::vector<std::string>& dirs) {
         --it->second.second;
         if (it->second.second <= 0) {
             if (it->second.first >= 0) {
-                ::flock(it->second.first, LOCK_UN);
+                while (::flock(it->second.first, LOCK_UN) != 0 && errno == EINTR) {}
                 ::close(it->second.first);
             }
             tx_read_locks_.erase(it);
@@ -542,13 +952,13 @@ void Session::tx_snapshot_table_before_write(const std::string& lower_name) {
     std::string root_dir = it->second->v4_root_dir.empty() ? it->second->path : it->second->v4_root_dir;
     tx_lock_table_ex(root_dir);
     TxTableUndo u;
-    u.lower_name = lower_name;
+    u.lower_name = orig;
     u.orig_name = it->second->name;
     u.dir_path = root_dir;
     u.existed = true;
     u.snap = v4_capture_snapshot(root_dir);
     u.has_v4_snap = true;
-    tx_undo_[lower_name] = std::move(u);
+    tx_undo_[orig] = std::move(u);
 }
 
 void Session::tx_record_new_table(const std::string& lower_name, const std::string& dir_path) {
@@ -574,6 +984,7 @@ void Session::tx_stash_dropped_table(const std::string& lower_name, const std::s
         remove_dir_quiet(trash);
         if (::rename(dir_path.c_str(), trash.c_str()) == 0) {
             it->second.trash_dir = trash;
+            tx_move_table_lock_key(dir_path, trash);
         }
     } else if (runtime_detail::safe_dir_inside_db(db_dir_, dir_path)) {
         remove_dir_quiet(dir_path);
@@ -584,10 +995,17 @@ void Session::tx_record_rename(
     const std::string& old_lower,
     const std::string& new_lower,
     const std::string& old_dir,
-    const std::string& new_dir) {
+    const std::string& new_dir,
+    const std::string& old_orig_name) {
     if (!in_tx_) return;
-    tx_lock_table_ex(old_dir);
-    tx_renames_.push_back(TxRenameRecord{old_lower, new_lower, old_dir, new_dir});
+    if (tx_table_locks_.contains(old_dir)) {
+        tx_move_table_lock_key(old_dir, new_dir);
+    } else {
+        tx_lock_table_ex(new_dir);
+    }
+    tx_renames_.push_back(TxRenameRecord{
+        old_lower, new_lower, old_dir, new_dir,
+        old_orig_name.empty() ? old_lower : old_orig_name});
 }
 
 void Session::commit_transaction() {
@@ -607,61 +1025,98 @@ void Session::commit_transaction() {
 
 void Session::rollback_transaction() {
     if (!in_tx_) return;
-    close_workers();
-
-    // 1. Undo table renames in reverse LIFO order
-    for (auto rit = tx_renames_.rbegin(); rit != tx_renames_.rend(); ++rit) {
-        invalidate_v4_cache(rit->new_dir);
-        invalidate_v4_cache(rit->old_dir);
-        std::error_code ec;
-        if (std::filesystem::exists(rit->new_dir, ec)) {
-            remove_dir_quiet(rit->old_dir);
-            ::rename(rit->new_dir.c_str(), rit->old_dir.c_str());
+    struct RollbackFinalizer {
+        Session* s;
+        ~RollbackFinalizer() {
+            s->tx_renames_.clear();
+            s->tx_undo_.clear();
+            s->tx_saved_views_.clear();
+            s->tx_views_modified_ = false;
+            s->in_tx_ = false;
+            s->tx_release_all_table_locks();
         }
-        tables_.erase(rit->new_lower);
+    } finalizer{this};
+
+    close_workers();
+    std::exception_ptr first_err;
+
+    // 1. Undo table renames in reverse LIFO order (restoring manifest.json "name" + directory)
+    for (auto rit = tx_renames_.rbegin(); rit != tx_renames_.rend(); ++rit) {
+        try {
+            invalidate_v4_cache(rit->new_dir);
+            invalidate_v4_cache(rit->old_dir);
+            std::error_code ec;
+            if (std::filesystem::exists(rit->new_dir, ec)) {
+                if (std::filesystem::exists(rit->old_dir, ec) &&
+                    runtime_detail::safe_dir_inside_db(db_dir_, rit->old_dir)) {
+                    remove_dir_quiet(rit->old_dir);
+                }
+                std::string restore_name = rit->old_orig_name.empty() ? rit->old_lower : rit->old_orig_name;
+                v4_rename_table(rit->new_dir, rit->old_dir, restore_name, /*caller_holds_tx_lock=*/true);
+                tx_move_table_lock_key(rit->new_dir, rit->old_dir);
+            }
+            tables_.erase(rit->new_lower);
+        } catch (...) {
+            if (!first_err) first_err = std::current_exception();
+        }
     }
-    tx_renames_.clear();
 
     // 2. Restore modified/dropped tables and remove newly created tables
     for (const auto& kv : tx_undo_) {
         const auto& u = kv.second;
-        invalidate_v4_cache(u.dir_path);
-        if (!u.existed) {
-            tables_.erase(u.lower_name);
-            if (!u.dir_path.empty() && runtime_detail::safe_dir_inside_db(db_dir_, u.dir_path)) {
-                remove_dir_quiet(u.dir_path);
-            }
-        } else {
-            if (!u.trash_dir.empty()) {
-                // Remove any replacement table created under the same name, then move original back
-                if (runtime_detail::safe_dir_inside_db(db_dir_, u.dir_path)) {
+        try {
+            invalidate_v4_cache(u.dir_path);
+            if (!u.existed) {
+                tables_.erase(u.lower_name);
+                if (!u.dir_path.empty() && runtime_detail::safe_dir_inside_db(db_dir_, u.dir_path)) {
                     remove_dir_quiet(u.dir_path);
                 }
-                ::rename(u.trash_dir.c_str(), u.dir_path.c_str());
+            } else {
+                if (!u.trash_dir.empty()) {
+                    // Remove any replacement table created under the same name, then move original back
+                    if (runtime_detail::safe_dir_inside_db(db_dir_, u.dir_path)) {
+                        remove_dir_quiet(u.dir_path);
+                    }
+                    if (::rename(u.trash_dir.c_str(), u.dir_path.c_str()) != 0) {
+                        int e = errno;
+                        throw std::runtime_error("Failed to restore dropped table directory '" + u.dir_path + "': " + std::strerror(e));
+                    }
+                    tx_move_table_lock_key(u.trash_dir, u.dir_path);
+                }
+                if (u.has_v4_snap) {
+                    v4_restore_snapshot(u.dir_path, u.snap);
+                }
+                tables_[u.lower_name] = open_table_meta(u.dir_path, u.orig_name);
             }
-            if (u.has_v4_snap) {
-                v4_restore_snapshot(u.dir_path, u.snap);
-            }
-            tables_[u.lower_name] = open_table_meta(u.dir_path, u.orig_name);
+        } catch (...) {
+            if (!first_err) first_err = std::current_exception();
         }
     }
-    tx_undo_.clear();
 
     // 3. Restore views catalog if modified inside tx
     if (tx_views_modified_) {
-        views_ = tx_saved_views_;
-        save_views_catalog();
+        try {
+            views_ = tx_saved_views_;
+            save_views_catalog();
+        } catch (...) {
+            if (!first_err) first_err = std::current_exception();
+        }
     }
-    tx_saved_views_.clear();
-    tx_views_modified_ = false;
-    in_tx_ = false;
-    tx_release_all_table_locks();
+
+    if (first_err) std::rethrow_exception(first_err);
 }
 
 void Session::prepare_v4_scope_tables(
     std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
-    bool force_materialize_tombstones) {
+    bool force_materialize_tombstones,
+    const std::unordered_set<std::string>* referenced_tables) {
+    constexpr size_t kMaxV4ShmCacheEntries = 64;
     for (auto& kv : scope_tables) {
+        if (referenced_tables != nullptr &&
+            !referenced_tables->contains(kv.first) &&
+            !referenced_tables->contains(to_lower(kv.first))) {
+            continue;
+        }
         auto& tm = kv.second;
         if (!tm || tm->format_version < 4 || tm->v4_root_dir.empty()) continue;
         // Refresh metadata from manifest.json in case another writer advanced the epoch
@@ -674,22 +1129,48 @@ void Session::prepare_v4_scope_tables(
         bool need_mat = fresh->needs_v4_materialize() || (force_materialize_tombstones && fresh->deleted_count > 0);
         if (!need_mat) continue;
 
+        V4DiskFingerprint fp_before = stat_v4_disk_fingerprint(fresh->v4_root_dir);
         auto cit = v4_shm_cache_.find(fresh->v4_root_dir);
-        if (cit != v4_shm_cache_.end() && cit->second.first == fresh->epoch && cit->second.second &&
-            fresh->wal_rows == 0) {
-            tm = cit->second.second;
+        if (cit != v4_shm_cache_.end() && fp_before.valid &&
+            cit->second.meta &&
+            cit->second.epoch == fresh->epoch &&
+            cit->second.wal_rows == fresh->wal_rows &&
+            cit->second.manifest_ino == fp_before.manifest_ino &&
+            cit->second.manifest_mtime_ns == fp_before.manifest_mtime_ns &&
+            cit->second.wal_size == fp_before.wal_size &&
+            cit->second.wal_mtime_ns == fp_before.wal_mtime_ns) {
+            tm = cit->second.meta;
             continue;
         }
         if (cit != v4_shm_cache_.end()) {
-            if (cit->second.second && cit->second.second->is_inmem_shm) unlink_table_shm(*cit->second.second);
+            if (cit->second.meta && cit->second.meta->is_inmem_shm) unlink_table_shm(*cit->second.meta);
             v4_shm_cache_.erase(cit);
+        }
+        if (v4_shm_cache_.size() >= kMaxV4ShmCacheEntries) {
+            for (auto& ev : v4_shm_cache_) {
+                if (ev.second.meta && ev.second.meta->is_inmem_shm) unlink_table_shm(*ev.second.meta);
+            }
+            v4_shm_cache_.clear();
         }
         uint64_t snap_epoch = 0;
         ResultTable live = v4_read_live_table(fresh->v4_root_dir, false, &snap_epoch);
         auto shm_tm = pack_result_to_shm(fresh->name, live);
         shm_tm->v4_root_dir = fresh->v4_root_dir;
         shm_tm->epoch = snap_epoch;
-        v4_shm_cache_[fresh->v4_root_dir] = {snap_epoch, shm_tm};
+        V4DiskFingerprint fp_after = stat_v4_disk_fingerprint(fresh->v4_root_dir);
+        V4ShmCacheEntry entry;
+        entry.meta = shm_tm;
+        if (fp_before.valid && fp_before == fp_after && snap_epoch == fresh->epoch) {
+            entry.epoch = snap_epoch;
+            entry.wal_size = fp_after.wal_size;
+            entry.manifest_ino = fp_after.manifest_ino;
+            entry.manifest_mtime_ns = fp_after.manifest_mtime_ns;
+            entry.wal_mtime_ns = fp_after.wal_mtime_ns;
+            entry.wal_rows = fresh->wal_rows;
+        }
+        // Always store in v4_shm_cache_ so shm_tm's SHM FD is cleanly unlinked on eviction/close;
+        // if disk fingerprint drifted mid-read, epoch=0/ino=0 guarantees immediate miss on next query.
+        v4_shm_cache_[fresh->v4_root_dir] = std::move(entry);
         tm = shm_tm;
     }
 }
@@ -697,56 +1178,67 @@ void Session::prepare_v4_scope_tables(
 void Session::unlink_table_shm(TableMeta& tm) {
     if (!tm.is_inmem_shm) return;
     if (tm.shm_fd >= 0) {
+        if (mmap_cache_) mmap_cache_->invalidate_shm_fd(tm.shm_fd, tm.shm_gen_id);
+        std::string needle = "|" + tm.path + "|";
+        for (auto it = workers_.begin(); it != workers_.end(); ) {
+            if (it->key.contains(needle)) {
+                it = workers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
         ::close(tm.shm_fd);
         tm.shm_fd = -1;
+        tm.shm_gen_id = 0;
     }
 }
 
 void Session::close_workers() {
     workers_.clear();
+    if (mmap_cache_) mmap_cache_->clear();
 }
 
 std::string Session::resolve_compiler(const std::string& backend) const {
     std::string b = to_lower(backend);
     if (b == "ftlc") {
-        if (const char* e = std::getenv("WARPDB_FTLC_BIN")) {
-            if (*e != '\0' && ::access(e, X_OK) == 0) return e;
-            throw std::runtime_error("Configured WARPDB_FTLC_BIN is not executable");
-        }
-        if (const char* e = std::getenv("FTLC")) {
-            if (*e != '\0' && ::access(e, X_OK) == 0) return e;
-            throw std::runtime_error("Configured FTLC is not executable");
+        for (const char* var : {"WARPDB_FTLC_BIN", "FTLC"}) {
+            if (const char* e = std::getenv(var)) {
+                if (*e != '\0' && is_executable_file(e)) return e;
+                throw std::runtime_error(std::string("Configured ") + var + " is not executable");
+            }
         }
         if (const char* h = std::getenv("HOME")) {
             std::string hb = std::string(h) + "/.ftlc/bin/ftlc";
-            if (::access(hb.c_str(), X_OK) == 0) return hb;
+            if (is_executable_file(hb)) return hb;
         }
         std::string f = find_in_path("ftlc");
         if (!f.empty()) return f;
-        throw std::runtime_error("FTLC binary not found in $WARPDB_FTLC_BIN, ~/.ftlc/bin/ftlc, or PATH");
+        if (const char* h = std::getenv("HOME")) {
+            std::string lb = std::string(h) + "/.local/bin/ftlc";
+            if (is_executable_file(lb)) return lb;
+        }
+        throw std::runtime_error("FTLC binary not found in $WARPDB_FTLC_BIN, $FTLC, ~/.ftlc/bin/ftlc, PATH, or ~/.local/bin/ftlc");
     }
-    if (b == "warpcc") {
-        if (const char* e = std::getenv("WARPDB_WARPCC_BIN")) {
-            if (*e != '\0' && ::access(e, X_OK) == 0) return e;
-            throw std::runtime_error("Configured WARPDB_WARPCC_BIN is not executable");
+    if (b == "warpcc" || b == "warpcc-jit" || b == "jit") {
+        for (const char* var : {"WARPDB_WARPCC_BIN", "WARPCC_BIN", "WARPCC"}) {
+            if (const char* e = std::getenv(var)) {
+                if (*e != '\0' && is_executable_file(e)) return e;
+                throw std::runtime_error(std::string("Configured ") + var + " is not executable");
+            }
         }
-        if (const char* e = std::getenv("WARPCC_BIN")) {
-            if (*e != '\0' && ::access(e, X_OK) == 0) return e;
-            throw std::runtime_error("Configured WARPCC_BIN is not executable");
-        }
-        if (const char* e = std::getenv("WARPCC")) {
-            if (*e != '\0' && ::access(e, X_OK) == 0) return e;
-            throw std::runtime_error("Configured WARPCC is not executable");
+        if (const char* h = std::getenv("HOME")) {
+            std::string hb = std::string(h) + "/.ftlc/bin/warpcc";
+            if (is_executable_file(hb)) return hb;
         }
         std::string f = find_in_path("warpcc");
         if (!f.empty()) return f;
         if (const char* h = std::getenv("HOME")) {
-            for (const char* rel : {"/.ftlc/bin/warpcc", "/.local/bin/warpcc", "/warpcc/warpcc"}) {
+            for (const char* rel : {"/.local/bin/warpcc", "/warpcc/warpcc"}) {
                 std::string hb = std::string(h) + rel;
-                if (::access(hb.c_str(), X_OK) == 0) return hb;
+                if (is_executable_file(hb)) return hb;
             }
         }
-        throw std::runtime_error("warpcc binary not found in $WARPCC_BIN, PATH, ~/.ftlc/bin/warpcc, or ~/.local/bin/warpcc");
+        throw std::runtime_error("warpcc binary not found in $WARPDB_WARPCC_BIN, $WARPCC_BIN, $WARPCC, ~/.ftlc/bin/warpcc, PATH, or ~/.local/bin/warpcc");
     }
     if (b == "clang" || b == "clang++") {
         std::string f = find_in_path("clang++");
@@ -762,13 +1254,20 @@ std::string Session::resolve_compiler(const std::string& backend) const {
 }
 
 std::string Session::pick_default_backend() const {
+    try {
+        std::string wbin = resolve_compiler("warpcc");
+        if (InProcJitBackend::is_available(wbin)) return "warpcc-jit";
+    } catch (...) {}
     for (const char* b : {"ftlc", "warpcc", "clang", "gcc"}) {
         try { resolve_compiler(b); return b; } catch (...) {}
     }
-    throw std::runtime_error("No supported C++ compiler found (ftlc, warpcc, clang++, g++)");
+    throw std::runtime_error("No supported C++ compiler found (warpcc-jit, ftlc, warpcc, clang++, g++)");
 }
 
 void Session::register_table_dir(const std::string& name, const std::string& dir_path) {
+    if (!runtime_detail::safe_dir_inside_db(db_dir_, dir_path)) {
+        authorize_io_path(dir_path, false);
+    }
     std::string lname = to_lower(name);
     auto it = tables_.find(lname);
     if (it != tables_.end() && it->second && it->second->is_inmem_shm) {
@@ -861,9 +1360,11 @@ std::shared_ptr<TableMeta> Session::pack_result_to_shm(const std::string& name, 
     }
     ::munmap(base_raw, total_bytes);
 
+    static std::atomic<uint64_t> g_shm_gen_seq{1};
     auto tm = std::make_shared<TableMeta>();
     tm->name = name;
     tm->shm_fd = fd;
+    tm->shm_gen_id = g_shm_gen_seq.fetch_add(1, std::memory_order_relaxed);
     tm->path = "@shmfd:" + std::to_string(fd);
     tm->num_rows = rt.num_rows;
     tm->row_group_size = kDefaultRowGroupSize;
@@ -1013,9 +1514,9 @@ void Session::register_cpp_udf(
         runtime_detail::validate_cpp_identifier(a.first, "UDF parameter name");
     }
     if (udf_policy_ == UdfPolicy::Checked) {
-        runtime_detail::validate_checked_udf_source(body, false, "UDF body", false);
+        runtime_detail::validate_checked_udf_source(body, false, "UDF body", true);
         if (!helpers.empty()) {
-            runtime_detail::validate_checked_udf_source(helpers, true, "UDF helpers", false);
+            runtime_detail::validate_checked_udf_source(helpers, true, "UDF helpers", true);
         }
     }
     auto spec = std::make_shared<UdfSpec>();
@@ -1047,9 +1548,9 @@ void Session::register_cpp_udaf(
         runtime_detail::validate_cpp_identifier(a.first, "UDAF parameter name");
     }
     if (udf_policy_ == UdfPolicy::Checked) {
-        runtime_detail::validate_checked_udf_source(body, true, "UDAF body", false);
+        runtime_detail::validate_checked_udf_source(body, true, "UDAF body", true);
         if (!helpers.empty()) {
-            runtime_detail::validate_checked_udf_source(helpers, true, "UDAF helpers", false);
+            runtime_detail::validate_checked_udf_source(helpers, true, "UDAF helpers", true);
         }
     }
     auto spec = std::make_shared<UdfSpec>();
@@ -1172,6 +1673,7 @@ void validate_checked_udf_source(std::string_view src, bool is_aggregate, const 
     }
 
     int brace_depth = 0;
+    int paren_depth = 0;
     bool at_line_start = true;
     bool in_struct_state = false;
     int struct_state_depth = -1;
@@ -1179,6 +1681,7 @@ void validate_checked_udf_source(std::string_view src, bool is_aggregate, const 
     std::string cur_stmt_head;
     bool cur_stmt_is_constexpr = false;
     bool cur_stmt_is_func_or_type = false;
+    bool cur_stmt_saw_paren_close = false;
 
     size_t i = 0;
     const size_t n = src.size();
@@ -1270,6 +1773,13 @@ void validate_checked_udf_source(std::string_view src, bool is_aggregate, const 
             prev_tok = "\"\"";
             continue;
         }
+        // C++ digraphs (<%, %>, <:, :>, %:) outside comments/strings are forbidden
+        if ((c == '<' && i + 1 < n && src[i + 1] == '%') ||
+            (c == '%' && i + 1 < n && (src[i + 1] == '>' || src[i + 1] == ':')) ||
+            (c == ':' && i + 1 < n && src[i + 1] == '>') ||
+            (c == '<' && i + 1 < n && src[i + 1] == ':' && !(i + 2 < n && src[i + 2] == ':'))) {
+            reject("C++ digraphs (<%, %>, <:, :>, %:) are forbidden");
+        }
         // C++ attribute [[ ... ]] check
         if (c == '[' && i + 1 < n && src[i + 1] == '[') {
             size_t end_a = src.find("]]", i + 2);
@@ -1280,7 +1790,8 @@ void validate_checked_udf_source(std::string_view src, bool is_aggregate, const 
                 attr_body.contains("constructor") ||
                 attr_body.contains("destructor") ||
                 attr_body.contains("init_priority") ||
-                attr_body.contains("section")) {
+                attr_body.contains("section") ||
+                attr_body.contains("arena")) {
                 reject("compiler attribute '[[" + std::string(attr_body) + "]]' is forbidden");
             }
             i = end_a + 2;
@@ -1288,6 +1799,10 @@ void validate_checked_udf_source(std::string_view src, bool is_aggregate, const 
         }
         // Braces (with strict depth tracking against breakout)
         if (c == '{') {
+            if (is_aggregate && brace_depth == 0 && !cur_stmt_is_func_or_type &&
+                !cur_stmt_is_constexpr && !cur_stmt_saw_paren_close) {
+                reject("namespace-scope non-constexpr brace-initialized variable is forbidden in checked UDF/UDAF");
+            }
             ++brace_depth;
             if (is_aggregate && prev_tok == "State" && brace_depth == 1) {
                 in_struct_state = true;
@@ -1310,6 +1825,7 @@ void validate_checked_udf_source(std::string_view src, bool is_aggregate, const 
                 cur_stmt_head.clear();
                 cur_stmt_is_constexpr = false;
                 cur_stmt_is_func_or_type = false;
+                cur_stmt_saw_paren_close = false;
             }
             prev_tok = "}";
             ++i;
@@ -1324,6 +1840,7 @@ void validate_checked_udf_source(std::string_view src, bool is_aggregate, const 
             cur_stmt_head.clear();
             cur_stmt_is_constexpr = false;
             cur_stmt_is_func_or_type = false;
+            cur_stmt_saw_paren_close = false;
             prev_tok = ";";
             ++i;
             continue;
@@ -1345,7 +1862,7 @@ void validate_checked_udf_source(std::string_view src, bool is_aggregate, const 
             }
             if (is_aggregate && brace_depth == 0) {
                 if (cur_stmt_head.empty()) cur_stmt_head = std::string(tok);
-                if (tok == "constexpr" || tok == "consteval") cur_stmt_is_constexpr = true;
+                if (tok == "constexpr" || tok == "consteval" || tok == "static_assert") cur_stmt_is_constexpr = true;
                 if (tok == "struct" || tok == "class" || tok == "using" || tok == "typedef" || tok == "enum") {
                     cur_stmt_is_func_or_type = true;
                 }
@@ -1360,16 +1877,16 @@ void validate_checked_udf_source(std::string_view src, bool is_aggregate, const 
             prev_tok = std::string(tok);
             continue;
         }
-        if (c == '(' && is_aggregate && brace_depth == 0) {
-            // Function declaration/definition if '(' appears before '=' at namespace scope
-            if (prev_tok != "=" && !cur_stmt_head.empty()) {
-                // Only mark as function if no '=' was seen in this top-level decl yet
-                if (prev_tok != "(" && prev_tok != ",") {
-                    cur_stmt_is_func_or_type = true;
-                }
+        if (c == '(') {
+            ++paren_depth;
+        }
+        if (c == ')') {
+            if (paren_depth > 0) --paren_depth;
+            if (is_aggregate && brace_depth == 0 && paren_depth == 0 && !cur_stmt_head.empty()) {
+                cur_stmt_saw_paren_close = true;
             }
         }
-        if (c == '=' && is_aggregate && brace_depth == 0 && !cur_stmt_is_constexpr && !cur_stmt_is_func_or_type) {
+        if (c == '=' && is_aggregate && brace_depth == 0 && paren_depth == 0 && !cur_stmt_is_constexpr && !cur_stmt_is_func_or_type) {
             reject("namespace-scope non-constexpr variable initializer is forbidden in checked UDAF");
         }
         prev_tok.assign(1, c);

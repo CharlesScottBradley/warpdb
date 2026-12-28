@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime
-import re
 import time
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -116,165 +115,236 @@ def Binary(string: Union[bytes, bytearray, str]) -> bytes:
 
 _ROW_RETURNING_KW = frozenset({"SELECT", "WITH", "SHOW", "PRAGMA", "DESCRIBE", "DESC", "EXPLAIN", "SUMMARIZE", "VALUES"})
 _DML_COUNT_KW = frozenset({"INSERT", "UPDATE", "DELETE"})
-_FIRST_KW_RE = re.compile(r"^\s*(?:--[^\n]*\n\s*|/\*.*?\*/\s*|\(\s*)*([A-Za-z_]+)", re.DOTALL)
+
+# SQL keywords after which `%s` begins an expression/placeholder rather than binary modulo `%`.
+_EXPR_PREFIX_KEYWORDS = frozenset({
+    "SELECT", "ALL", "DISTINCT", "WHERE", "AND", "OR", "NOT", "XOR",
+    "IN", "LIKE", "ILIKE", "SIMILAR", "TO", "BETWEEN", "IS", "OF",
+    "HAVING", "QUALIFY", "ON", "USING", "WHEN", "THEN", "ELSE", "CASE",
+    "VALUES", "SET", "LIMIT", "OFFSET", "FETCH", "FIRST", "NEXT", "ONLY",
+    "RETURN", "RETURNING", "AS", "BY", "ORDER", "GROUP", "PARTITION",
+    "FROM", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER",
+    "ANY", "SOME", "EXISTS", "OVER", "FILTER", "DEFAULT", "COLLATE",
+    "ESCAPE", "AT", "INTERVAL", "CAST", "TRY_CAST", "GLOB", "REGEXP", "RLIKE",
+})
+
+
+def _try_dollar_tag(sql: str, pos: int) -> Optional[str]:
+    """Match PostgreSQL dollar-quote delimiter (`$$` or `$tag$` with alpha/_ start, never `$1`)."""
+    n = len(sql)
+    if pos >= n or sql[pos] != "$":
+        return None
+    if pos + 1 < n and sql[pos + 1] == "$":
+        return "$$"
+    if pos + 1 < n and (sql[pos + 1].isalpha() or sql[pos + 1] == "_"):
+        j = pos + 2
+        while j < n and (sql[j].isalnum() or sql[j] == "_"):
+            j += 1
+        if j < n and sql[j] == "$":
+            return sql[pos : j + 1]
+    return None
+
+
+def _lex_sql_tokens(sql: str) -> List[Tuple[str, str]]:
+    """Canonical SQL lexer preserving all text verbatim (handles quotes, tagged dollar-quotes, nested comments)."""
+    tokens: List[Tuple[str, str]] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            j = i + 1
+            while j < n and sql[j].isspace():
+                j += 1
+            tokens.append(("ws", sql[i:j]))
+            i = j
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            j = sql.find("\n", i + 2)
+            end = n if j == -1 else (j + 1)
+            tokens.append(("comment", sql[i:end]))
+            i = end
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if sql[j] == "/" and j + 1 < n and sql[j + 1] == "*":
+                    depth += 1
+                    j += 2
+                elif sql[j] == "*" and j + 1 < n and sql[j + 1] == "/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            tokens.append(("comment", sql[i:j]))
+            i = j
+            continue
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if sql[j] == "'":
+                    if j + 1 < n and sql[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            tokens.append(("sq", sql[i:j]))
+            i = j
+            continue
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if sql[j] == '"':
+                    if j + 1 < n and sql[j + 1] == '"':
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            tokens.append(("dq", sql[i:j]))
+            i = j
+            continue
+        if ch == "$":
+            tag = _try_dollar_tag(sql, i)
+            if tag is not None:
+                end_pos = sql.find(tag, i + len(tag))
+                end = n if end_pos == -1 else (end_pos + len(tag))
+                tokens.append(("dollar", sql[i:end]))
+                i = end
+                continue
+            if i + 1 < n and sql[i + 1].isdigit():
+                j = i + 1
+                while j < n and sql[j].isdigit():
+                    j += 1
+                tokens.append(("param", sql[i:j]))
+                i = j
+                continue
+            tokens.append(("punct", ch))
+            i += 1
+            continue
+        if ch == "?":
+            tokens.append(("qmark", ch))
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (sql[j].isalnum() or sql[j] == "_"):
+                j += 1
+            tokens.append(("word", sql[i:j]))
+            i = j
+            continue
+        if ch.isdigit() or (ch == "." and i + 1 < n and sql[i + 1].isdigit()):
+            j = i + 1
+            while j < n and (sql[j].isdigit() or sql[j] == "."):
+                j += 1
+            if j < n and sql[j] in ("e", "E"):
+                k = j + 1
+                if k < n and sql[k] in ("+", "-"):
+                    k += 1
+                if k < n and sql[k].isdigit():
+                    j = k + 1
+                    while j < n and sql[j].isdigit():
+                        j += 1
+            tokens.append(("number", sql[i:j]))
+            i = j
+            continue
+        tokens.append(("punct", ch))
+        i += 1
+    return tokens
+
+
+def _first_keyword_from_tokens(tokens: Sequence[Tuple[str, str]]) -> str:
+    for kind, text in tokens:
+        if kind in ("ws", "comment"):
+            continue
+        if kind == "punct" and text == "(":
+            continue
+        if kind == "word":
+            return text.upper()
+        return ""
+    return ""
 
 
 def _first_keyword(sql: str) -> str:
-    m = _FIRST_KW_RE.match(sql)
-    return m.group(1).upper() if m else ""
+    return _first_keyword_from_tokens(_lex_sql_tokens(sql))
 
 
 def _last_statement_keyword(sql: str) -> str:
     """Return the leading SQL keyword of the last non-empty statement in a `;`-separated script."""
-    parts: List[str] = []
-    start = 0
-    i = 0
-    n = len(sql)
-    in_sq = False
-    in_dq = False
-    in_dollar = False
-    while i < n:
-        ch = sql[i]
-        if in_dollar:
-            if ch == "$" and i + 1 < n and sql[i + 1] == "$":
-                in_dollar = False
-                i += 2
-                continue
-            i += 1
+    tokens = _lex_sql_tokens(sql)
+    stmts: List[List[Tuple[str, str]]] = []
+    cur: List[Tuple[str, str]] = []
+    has_sig = False
+    for tok in tokens:
+        if tok == ("punct", ";"):
+            if has_sig:
+                stmts.append(cur)
+            cur = []
+            has_sig = False
             continue
-        if in_sq:
-            if ch == "'" and i + 1 < n and sql[i + 1] == "'":
-                i += 2
-                continue
-            if ch == "'":
-                in_sq = False
-            i += 1
-            continue
-        if in_dq:
-            if ch == '"':
-                in_dq = False
-            i += 1
-            continue
-        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
-            j = sql.find("\n", i)
-            if j == -1:
-                break
-            i = j + 1
-            continue
-        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
-            j = sql.find("*/", i + 2)
-            if j == -1:
-                break
-            i = j + 2
-            continue
-        if ch == "$" and i + 1 < n and sql[i + 1] == "$":
-            in_dollar = True
-            i += 2
-            continue
-        if ch == "'":
-            in_sq = True
-            i += 1
-            continue
-        if ch == '"':
-            in_dq = True
-            i += 1
-            continue
-        if ch == ";":
-            seg = sql[start:i].strip()
-            if seg:
-                parts.append(seg)
-            start = i + 1
-        i += 1
-    tail = sql[start:].strip()
-    if tail:
-        parts.append(tail)
-    if not parts:
-        return _first_keyword(sql)
-    return _first_keyword(parts[-1])
+        cur.append(tok)
+        if tok[0] not in ("ws", "comment"):
+            has_sig = True
+    if has_sig:
+        stmts.append(cur)
+    if not stmts:
+        return ""
+    return _first_keyword_from_tokens(stmts[-1])
+
+
+def _prev_token_is_value(prev_sig: Optional[Tuple[str, str]]) -> bool:
+    """Return True if prev_sig ends a SQL value expression (so a following `%` is binary modulo)."""
+    if prev_sig is None:
+        return False
+    kind, text = prev_sig
+    if kind in ("number", "dq", "sq", "dollar", "param"):
+        return True
+    if kind == "punct" and text in (")", "]"):
+        return True
+    if kind == "word":
+        return text.upper() not in _EXPR_PREFIX_KEYWORDS
+    return False
 
 
 def _rewrite_param_placeholders(sql: str) -> str:
     """Rewrite PEP 249 `?` and psycopg `%s` placeholders outside quotes/comments to `$1`, `$2`, ..."""
+    tokens = _lex_sql_tokens(sql)
     out: List[str] = []
-    i = 0
-    n = len(sql)
     idx = 0
-    in_sq = False
-    in_dq = False
-    in_dollar = False
-    while i < n:
-        ch = sql[i]
-        if in_dollar:
-            if ch == "$" and i + 1 < n and sql[i + 1] == "$":
-                out.append("$$")
-                in_dollar = False
-                i += 2
-                continue
-            out.append(ch)
-            i += 1
+    prev_sig: Optional[Tuple[str, str]] = None
+    k = 0
+    nt = len(tokens)
+    while k < nt:
+        kind, text = tokens[k]
+        if kind in ("ws", "comment"):
+            out.append(text)
+            k += 1
             continue
-        if in_sq:
-            out.append(ch)
-            if ch == "'" and i + 1 < n and sql[i + 1] == "'":
-                out.append("'")
-                i += 2
-                continue
-            if ch == "'":
-                in_sq = False
-            i += 1
-            continue
-        if in_dq:
-            out.append(ch)
-            if ch == '"':
-                in_dq = False
-            i += 1
-            continue
-        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
-            j = sql.find("\n", i)
-            if j == -1:
-                out.append(sql[i:])
-                break
-            out.append(sql[i : j + 1])
-            i = j + 1
-            continue
-        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
-            j = sql.find("*/", i + 2)
-            if j == -1:
-                out.append(sql[i:])
-                break
-            out.append(sql[i : j + 2])
-            i = j + 2
-            continue
-        if ch == "'":
-            in_sq = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == '"':
-            in_dq = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "$" and i + 1 < n and sql[i + 1] == "$":
-            in_dollar = True
-            out.append("$$")
-            i += 2
-            continue
-        if ch == "?":
+        if kind == "qmark":
             idx += 1
-            out.append(f"${idx}")
-            i += 1
+            p = f"${idx}"
+            out.append(p)
+            prev_sig = ("param", p)
+            k += 1
             continue
-        if ch == "%" and i + 1 < n and sql[i + 1] == "s":
-            prev_ch = sql[i - 1] if i > 0 else " "
-            next_ch = sql[i + 2] if i + 2 < n else " "
-            if not (prev_ch.isalnum() or prev_ch == "_") and not (next_ch.isalnum() or next_ch == "_"):
-                idx += 1
-                out.append(f"${idx}")
-                i += 2
-                continue
-        out.append(ch)
-        i += 1
+        if (
+            kind == "punct"
+            and text == "%"
+            and k + 1 < nt
+            and tokens[k + 1] == ("word", "s")
+            and not _prev_token_is_value(prev_sig)
+        ):
+            idx += 1
+            p = f"${idx}"
+            out.append(p)
+            prev_sig = ("param", p)
+            k += 2
+            continue
+        out.append(text)
+        prev_sig = (kind, text)
+        k += 1
     return "".join(out)
 
 

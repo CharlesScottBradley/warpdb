@@ -2,12 +2,37 @@
 
 pub mod ffi;
 
-use std::ffi::{CStr, CString};
+use std::ffi::{c_void, CStr, CString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ffi::{ArrowArray, ArrowSchema};
+
+const MAX_ARROW_DEPTH: usize = 64;
+
+struct SessionGuard(*mut ffi::warpdb_session_t);
+
+impl SessionGuard {
+    fn as_ptr(&self) -> *mut ffi::warpdb_session_t {
+        self.0
+    }
+
+    fn into_raw(mut self) -> *mut ffi::warpdb_session_t {
+        let p = self.0;
+        self.0 = std::ptr::null_mut();
+        p
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ffi::warpdb_close(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
 
 fn json_escape_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -141,7 +166,7 @@ impl Connection {
             .map_err(|e| WarpError(e.to_string()))?;
         let c_cache = CString::new(cache_str).map_err(|e| WarpError(e.to_string()))?;
 
-        let sess = unsafe {
+        let raw_sess = unsafe {
             ffi::warpdb_open(
                 c_db.as_ptr(),
                 c_backend.as_ptr(),
@@ -150,21 +175,49 @@ impl Connection {
                 if opts.persistent_workers { 1 } else { 0 },
             )
         };
-        if sess.is_null() {
+        if raw_sess.is_null() {
             return Err(WarpError(last_error_str()));
         }
+        // Immediately wrap in RAII guard so any subsequent error (e.g. interior NUL in udf_policy)
+        // cleanly invokes warpdb_close without leaking the session handle.
+        let guard = SessionGuard(raw_sess);
         if let Some(pol) = opts.udf_policy {
             let c_pol = CString::new(pol).map_err(|e| WarpError(e.to_string()))?;
-            let rc = unsafe { ffi::warpdb_set_udf_policy(sess, c_pol.as_ptr()) };
+            let rc = unsafe { ffi::warpdb_set_udf_policy(guard.as_ptr(), c_pol.as_ptr()) };
             if rc != 0 {
-                unsafe { ffi::warpdb_close(sess) };
                 return Err(WarpError(last_error_str()));
             }
         }
+        let sess = guard.into_raw();
         Ok(Self {
             sess,
             cancel_slot: Arc::new(Mutex::new(sess)),
         })
+    }
+
+    pub fn set_udf_policy(&self, policy: &str) -> Result<(), WarpError> {
+        let c_pol = CString::new(policy).map_err(|e| WarpError(e.to_string()))?;
+        let rc = unsafe { ffi::warpdb_set_udf_policy(self.sess, c_pol.as_ptr()) };
+        if rc != 0 {
+            return Err(WarpError(last_error_str()));
+        }
+        Ok(())
+    }
+
+    pub fn set_allow_local_io(&self, allow: bool) -> Result<(), WarpError> {
+        let rc = unsafe { ffi::warpdb_set_allow_local_io(self.sess, if allow { 1 } else { 0 }) };
+        if rc != 0 {
+            return Err(WarpError(last_error_str()));
+        }
+        Ok(())
+    }
+
+    pub fn allow_local_io(&self) -> Result<bool, WarpError> {
+        let rc = unsafe { ffi::warpdb_get_allow_local_io(self.sess) };
+        if rc < 0 {
+            return Err(WarpError(last_error_str()));
+        }
+        Ok(rc != 0)
     }
 
     pub fn cancel_handle(&self) -> CancelHandle {
@@ -335,6 +388,9 @@ impl QueryResult {
     pub fn column_names(&self) -> Vec<String> {
         let nc = self.num_columns();
         let mut out = Vec::with_capacity(nc);
+        if self.schema.children.is_null() {
+            return out;
+        }
         for c in 0..nc {
             unsafe {
                 let cs = *self.schema.children.add(c);
@@ -354,16 +410,26 @@ impl QueryResult {
     }
 
     pub fn rows(&self) -> Vec<Vec<Value>> {
-        let nr = self.num_rows();
-        let nc = self.num_columns();
+        if self.num_rows <= 0 || self.array.length <= 0 || self.array.offset < 0 {
+            return Vec::new();
+        }
+        let nr = self.num_rows.min(self.array.length) as usize;
+        let nc = self.schema.n_children.min(self.array.n_children).max(0) as usize;
+        if nc > 0 && (self.schema.children.is_null() || self.array.children.is_null()) {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(nr);
         for r in 0..nr {
+            let root_row = match (r as i64).checked_add(self.array.offset) {
+                Some(v) if v >= 0 => v,
+                _ => break,
+            };
             let mut row = Vec::with_capacity(nc);
             for c in 0..nc {
                 unsafe {
                     let cs = *self.schema.children.add(c);
                     let ca = *self.array.children.add(c);
-                    row.push(decode_arrow_cell(cs, ca, r as i64));
+                    row.push(decode_arrow_cell(cs, ca, root_row, 0));
                 }
             }
             out.push(row);
@@ -372,26 +438,81 @@ impl QueryResult {
     }
 }
 
+unsafe fn get_buf(arr: *const ArrowArray, bi: i64) -> Option<*const c_void> {
+    if arr.is_null() || bi < 0 || bi >= (*arr).n_buffers || (*arr).buffers.is_null() {
+        return None;
+    }
+    let p = *(*arr).buffers.add(bi as usize);
+    if p.is_null() {
+        None
+    } else {
+        Some(p)
+    }
+}
+
+unsafe fn get_child_schema(schema: *const ArrowSchema, ci: i64) -> Option<*const ArrowSchema> {
+    if schema.is_null() || ci < 0 || ci >= (*schema).n_children || (*schema).children.is_null() {
+        return None;
+    }
+    let cs = *(*schema).children.add(ci as usize);
+    if cs.is_null() {
+        None
+    } else {
+        Some(cs)
+    }
+}
+
+unsafe fn get_child_array(arr: *const ArrowArray, ci: i64) -> Option<*const ArrowArray> {
+    if arr.is_null() || ci < 0 || ci >= (*arr).n_children || (*arr).children.is_null() {
+        return None;
+    }
+    let ca = *(*arr).children.add(ci as usize);
+    if ca.is_null() {
+        None
+    } else {
+        Some(ca)
+    }
+}
+
 unsafe fn is_valid_at(arr: *const ArrowArray, idx: i64) -> bool {
-    if arr.is_null() || (*arr).buffers.is_null() || (*arr).n_buffers == 0 {
+    if idx < 0 || arr.is_null() {
+        return false;
+    }
+    if (*arr).n_buffers <= 0 || (*arr).buffers.is_null() || (*arr).null_count == 0 {
         return true;
     }
     let bm = *(*arr).buffers.add(0) as *const u8;
     if bm.is_null() {
         return true;
     }
-    let b = *bm.add((idx >> 3) as usize);
-    ((b >> (idx & 7)) & 1) != 0
+    let u_idx = idx as usize;
+    let b = *bm.add(u_idx >> 3);
+    ((b >> (u_idx & 7)) & 1) != 0
 }
 
-unsafe fn decode_arrow_cell(schema: *const ArrowSchema, arr: *const ArrowArray, row: i64) -> Value {
-    if schema.is_null() || arr.is_null() {
+unsafe fn decode_arrow_cell(
+    schema: *const ArrowSchema,
+    arr: *const ArrowArray,
+    row: i64,
+    depth: usize,
+) -> Value {
+    if depth > MAX_ARROW_DEPTH || schema.is_null() || arr.is_null() {
         return Value::Null;
     }
-    let idx = row + (*arr).offset;
+    if row < 0 || (*arr).length < 0 || (*arr).offset < 0 || row >= (*arr).length {
+        return Value::Null;
+    }
+    let idx = match row.checked_add((*arr).offset) {
+        Some(v) if v >= 0 => v,
+        _ => return Value::Null,
+    };
     if !is_valid_at(arr, idx) {
         return Value::Null;
     }
+    let u_idx = match usize::try_from(idx) {
+        Ok(v) => v,
+        Err(_) => return Value::Null,
+    };
     let fmt = if (*schema).format.is_null() {
         ""
     } else {
@@ -399,107 +520,208 @@ unsafe fn decode_arrow_cell(schema: *const ArrowSchema, arr: *const ArrowArray, 
     };
     match fmt {
         "b" => {
-            let p = *(*arr).buffers.add(1) as *const u8;
-            let b = *p.add((idx >> 3) as usize);
-            Value::Bool(((b >> (idx & 7)) & 1) != 0)
+            let Some(p) = get_buf(arr, 1) else {
+                return Value::Null;
+            };
+            let b = *(p as *const u8).add(u_idx >> 3);
+            Value::Bool(((b >> (u_idx & 7)) & 1) != 0)
         }
         "i" | "tdD" => {
-            let p = *(*arr).buffers.add(1) as *const i32;
-            Value::Int64(*p.add(idx as usize) as i64)
+            let Some(p) = get_buf(arr, 1) else {
+                return Value::Null;
+            };
+            let v = std::ptr::read_unaligned((p as *const i32).add(u_idx));
+            Value::Int64(v as i64)
         }
         "l" | "ttu" => {
-            let p = *(*arr).buffers.add(1) as *const i64;
-            Value::Int64(*p.add(idx as usize))
+            let Some(p) = get_buf(arr, 1) else {
+                return Value::Null;
+            };
+            Value::Int64(std::ptr::read_unaligned((p as *const i64).add(u_idx)))
         }
         "f" => {
-            let p = *(*arr).buffers.add(1) as *const f32;
-            Value::Float64(*p.add(idx as usize) as f64)
+            let Some(p) = get_buf(arr, 1) else {
+                return Value::Null;
+            };
+            Value::Float64(std::ptr::read_unaligned((p as *const f32).add(u_idx)) as f64)
         }
         "g" => {
-            let p = *(*arr).buffers.add(1) as *const f64;
-            Value::Float64(*p.add(idx as usize))
+            let Some(p) = get_buf(arr, 1) else {
+                return Value::Null;
+            };
+            Value::Float64(std::ptr::read_unaligned((p as *const f64).add(u_idx)))
         }
         "u" => {
-            let offs = *(*arr).buffers.add(1) as *const i32;
-            let chars = *(*arr).buffers.add(2) as *const u8;
-            let a = *offs.add(idx as usize) as usize;
-            let b = *offs.add((idx + 1) as usize) as usize;
-            let n = b.saturating_sub(a);
-            if n == 0 || chars.is_null() {
-                Value::String(String::new())
-            } else {
-                let slice = std::slice::from_raw_parts(chars.add(a), n);
-                Value::String(String::from_utf8_lossy(slice).into_owned())
+            let Some(offs_p) = get_buf(arr, 1) else {
+                return Value::Null;
+            };
+            if (*arr).n_buffers < 3 {
+                return Value::Null;
             }
+            let offs = offs_p as *const i32;
+            let a = std::ptr::read_unaligned(offs.add(u_idx));
+            let b = std::ptr::read_unaligned(offs.add(u_idx + 1));
+            if a < 0 || b < a {
+                return Value::Null;
+            }
+            let n = (b as i64 - a as i64) as usize;
+            if n == 0 {
+                return Value::String(String::new());
+            }
+            let Some(chars_p) = get_buf(arr, 2) else {
+                return Value::Null;
+            };
+            let slice = std::slice::from_raw_parts((chars_p as *const u8).add(a as usize), n);
+            Value::String(String::from_utf8_lossy(slice).into_owned())
         }
         "U" => {
-            let offs = *(*arr).buffers.add(1) as *const i64;
-            let chars = *(*arr).buffers.add(2) as *const u8;
-            let a = *offs.add(idx as usize) as usize;
-            let b = *offs.add((idx + 1) as usize) as usize;
-            let n = b.saturating_sub(a);
-            if n == 0 || chars.is_null() {
-                Value::String(String::new())
-            } else {
-                let slice = std::slice::from_raw_parts(chars.add(a), n);
-                Value::String(String::from_utf8_lossy(slice).into_owned())
+            let Some(offs_p) = get_buf(arr, 1) else {
+                return Value::Null;
+            };
+            if (*arr).n_buffers < 3 {
+                return Value::Null;
             }
+            let offs = offs_p as *const i64;
+            let a = std::ptr::read_unaligned(offs.add(u_idx));
+            let b = std::ptr::read_unaligned(offs.add(u_idx + 1));
+            if a < 0 || b < a {
+                return Value::Null;
+            }
+            let Some(diff) = b.checked_sub(a) else {
+                return Value::Null;
+            };
+            let (Ok(a_u), Ok(n)) = (usize::try_from(a), usize::try_from(diff)) else {
+                return Value::Null;
+            };
+            if n == 0 {
+                return Value::String(String::new());
+            }
+            let Some(chars_p) = get_buf(arr, 2) else {
+                return Value::Null;
+            };
+            let slice = std::slice::from_raw_parts((chars_p as *const u8).add(a_u), n);
+            Value::String(String::from_utf8_lossy(slice).into_owned())
         }
         "+l" => {
-            let offs = *(*arr).buffers.add(1) as *const i32;
-            let a = *offs.add(idx as usize);
-            let b = *offs.add((idx + 1) as usize);
-            let cs = *(*schema).children.add(0);
-            let ca = *(*arr).children.add(0);
-            let mut items = Vec::with_capacity((b - a).max(0) as usize);
+            let Some(offs_p) = get_buf(arr, 1) else {
+                return Value::Null;
+            };
+            let (Some(cs), Some(ca)) = (get_child_schema(schema, 0), get_child_array(arr, 0)) else {
+                return Value::Null;
+            };
+            if (*ca).length < 0 {
+                return Value::Null;
+            }
+            let offs = offs_p as *const i32;
+            let a = std::ptr::read_unaligned(offs.add(u_idx));
+            let b = std::ptr::read_unaligned(offs.add(u_idx + 1));
+            if a < 0 || b < a || (b as i64) > (*ca).length {
+                return Value::Null;
+            }
+            let mut items = Vec::with_capacity((b as i64 - a as i64) as usize);
             for k in a..b {
-                items.push(decode_arrow_cell(cs, ca, k as i64));
+                items.push(decode_arrow_cell(cs, ca, k as i64, depth + 1));
+            }
+            Value::List(items)
+        }
+        "+L" => {
+            let Some(offs_p) = get_buf(arr, 1) else {
+                return Value::Null;
+            };
+            let (Some(cs), Some(ca)) = (get_child_schema(schema, 0), get_child_array(arr, 0)) else {
+                return Value::Null;
+            };
+            if (*ca).length < 0 {
+                return Value::Null;
+            }
+            let offs = offs_p as *const i64;
+            let a = std::ptr::read_unaligned(offs.add(u_idx));
+            let b = std::ptr::read_unaligned(offs.add(u_idx + 1));
+            if a < 0 || b < a || b > (*ca).length {
+                return Value::Null;
+            }
+            let Ok(cap) = usize::try_from(b - a) else {
+                return Value::Null;
+            };
+            let mut items = Vec::with_capacity(cap);
+            for k in a..b {
+                items.push(decode_arrow_cell(cs, ca, k, depth + 1));
             }
             Value::List(items)
         }
         "+s" => {
-            let nf = (*schema).n_children.max(0) as usize;
-            let mut fields = Vec::with_capacity(nf);
+            let nf = (*schema).n_children.min((*arr).n_children).max(0);
+            let mut fields = Vec::with_capacity(nf as usize);
             for f in 0..nf {
-                let fs = *(*schema).children.add(f);
-                let fa = *(*arr).children.add(f);
+                let (Some(fs), Some(fa)) = (get_child_schema(schema, f), get_child_array(arr, f)) else {
+                    return Value::Null;
+                };
                 let fname = if (*fs).name.is_null() {
                     format!("f{}", f)
                 } else {
                     CStr::from_ptr((*fs).name).to_string_lossy().into_owned()
                 };
-                fields.push((fname, decode_arrow_cell(fs, fa, idx)));
+                fields.push((fname, decode_arrow_cell(fs, fa, idx, depth + 1)));
             }
             Value::Struct(fields)
         }
         "+m" => {
-            let offs = *(*arr).buffers.add(1) as *const i32;
-            let a = *offs.add(idx as usize);
-            let b = *offs.add((idx + 1) as usize);
-            let es = *(*schema).children.add(0);
-            let ea = *(*arr).children.add(0);
-            let ks = *(*es).children.add(0);
-            let vs = *(*es).children.add(1);
-            let ka = *(*ea).children.add(0);
-            let va = *(*ea).children.add(1);
-            let mut pairs = Vec::with_capacity((b - a).max(0) as usize);
+            let Some(offs_p) = get_buf(arr, 1) else {
+                return Value::Null;
+            };
+            let (Some(es), Some(ea)) = (get_child_schema(schema, 0), get_child_array(arr, 0)) else {
+                return Value::Null;
+            };
+            let (Some(ks), Some(vs), Some(ka), Some(va)) = (
+                get_child_schema(es, 0),
+                get_child_schema(es, 1),
+                get_child_array(ea, 0),
+                get_child_array(ea, 1),
+            ) else {
+                return Value::Null;
+            };
+            if (*ea).length < 0 || (*ea).offset < 0 {
+                return Value::Null;
+            }
+            let offs = offs_p as *const i32;
+            let a = std::ptr::read_unaligned(offs.add(u_idx));
+            let b = std::ptr::read_unaligned(offs.add(u_idx + 1));
+            if a < 0 || b < a || (b as i64) > (*ea).length {
+                return Value::Null;
+            }
+            let mut pairs = Vec::with_capacity((b as i64 - a as i64) as usize);
             for k in a..b {
+                let entry_idx = match (k as i64).checked_add((*ea).offset) {
+                    Some(v) if v >= 0 => v,
+                    _ => return Value::Null,
+                };
                 pairs.push((
-                    decode_arrow_cell(ks, ka, k as i64),
-                    decode_arrow_cell(vs, va, k as i64),
+                    decode_arrow_cell(ks, ka, entry_idx, depth + 1),
+                    decode_arrow_cell(vs, va, entry_idx, depth + 1),
                 ));
             }
             Value::Map(pairs)
         }
         s if s.starts_with("tsu:") => {
-            let p = *(*arr).buffers.add(1) as *const i64;
-            Value::Int64(*p.add(idx as usize))
+            let Some(p) = get_buf(arr, 1) else {
+                return Value::Null;
+            };
+            Value::Int64(std::ptr::read_unaligned((p as *const i64).add(u_idx)))
         }
         s if s.starts_with("d:") => {
+            let Some(p) = get_buf(arr, 1) else {
+                return Value::Null;
+            };
             let parts: Vec<&str> = s[2..].split(',').collect();
+            if parts.len() == 3 && parts[2] != "128" {
+                return Value::Null;
+            }
             let scale: i32 = parts.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
-            let p = *(*arr).buffers.add(1) as *const i128;
-            let raw = *p.add(idx as usize);
+            let Some(byte_off) = u_idx.checked_mul(16) else {
+                return Value::Null;
+            };
+            let byte_ptr = (p as *const u8).add(byte_off);
+            let raw = std::ptr::read_unaligned(byte_ptr as *const i128);
             Value::Float64((raw as f64) / 10f64.powi(scale))
         }
         _ => Value::Null,

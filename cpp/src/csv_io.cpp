@@ -1,16 +1,19 @@
 #include "warpdb/csv_io.hpp"
 
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 #include "warpdb/german_string.hpp"
@@ -47,10 +50,20 @@ inline bool try_parse_int64(std::string_view s, int64_t& out) {
 
 inline bool try_parse_double(std::string_view s, double& out) {
     if (s.empty()) return false;
+    // Reject leading/trailing whitespace and C99 hex floats (std::strtod skips leading spaces and accepts 0x...)
+    if (std::isspace(static_cast<unsigned char>(s.front())) ||
+        std::isspace(static_cast<unsigned char>(s.back()))) {
+        return false;
+    }
+    if ((s.size() >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) ||
+        (s.size() >= 3 && (s[0] == '+' || s[0] == '-') && s[1] == '0' && (s[2] == 'x' || s[2] == 'X'))) {
+        return false;
+    }
     char buf[128];
     if (s.size() >= sizeof(buf)) return false;
     std::memcpy(buf, s.data(), s.size());
     buf[s.size()] = '\0';
+    errno = 0;
     char* endp = nullptr;
     double v = std::strtod(buf, &endp);
     if (endp != buf + s.size() || !std::isfinite(v)) return false;
@@ -91,42 +104,70 @@ inline bool try_parse_bool(std::string_view s, uint8_t& out) {
     return false;
 }
 
+struct CsvField {
+    std::string val;
+    bool was_quoted = false;
+};
+
 inline bool is_null_token(std::string_view s) {
     return s.empty() || s == "NULL" || s == "null" || s == "\\N" || s == "NA";
 }
 
-// Parse one RFC-4180 CSV line starting at `pos` into `fields`, advancing `pos` past newline
-bool parse_csv_row(std::string_view data, size_t& pos, char delim, std::vector<std::string>& fields) {
+inline bool is_csv_null(const CsvField& cell) {
+    // Quoted tokens like "NA", "NULL", "null", "" are literal strings, NEVER SQL NULL.
+    if (cell.was_quoted) return false;
+    return is_null_token(cell.val);
+}
+
+// Parse one RFC-4180 CSV line starting at `pos` into `fields`, advancing `pos` past newline.
+// Tracks per-field `was_quoted`, rejects unclosed quotes, and rejects trailing characters after closing quotes.
+bool parse_csv_row(
+    std::string_view data,
+    size_t& pos,
+    char delim,
+    size_t row_num,
+    std::vector<CsvField>& fields) {
     fields.clear();
     if (pos >= data.size()) return false;
     while (pos < data.size()) {
-        std::string f;
+        CsvField cell;
         if (data[pos] == '"') {
+            cell.was_quoted = true;
             ++pos;
+            bool closed = false;
             while (pos < data.size()) {
                 char c = data[pos++];
                 if (c == '"') {
                     if (pos < data.size() && data[pos] == '"') {
-                        f.push_back('"');
+                        cell.val.push_back('"');
                         ++pos;
                     } else {
+                        closed = true;
                         break;
                     }
                 } else {
-                    f.push_back(c);
+                    cell.val.push_back(c);
                 }
             }
-            while (pos < data.size() && data[pos] != delim && data[pos] != '\n' && data[pos] != '\r') ++pos;
+            if (!closed) {
+                throw std::runtime_error("CSV parse error at row " + std::to_string(row_num) + ": unclosed quoted field");
+            }
+            if (pos < data.size() && data[pos] != delim && data[pos] != '\n' && data[pos] != '\r') {
+                throw std::runtime_error(
+                    "CSV parse error at row " + std::to_string(row_num) +
+                    ": unexpected trailing character after closing quote");
+            }
         } else {
+            cell.was_quoted = false;
             size_t start = pos;
             while (pos < data.size() && data[pos] != delim && data[pos] != '\n' && data[pos] != '\r') ++pos;
-            f.assign(data.data() + start, pos - start);
+            cell.val.assign(data.data() + start, pos - start);
         }
-        fields.push_back(std::move(f));
+        fields.push_back(std::move(cell));
         if (pos < data.size() && data[pos] == delim) {
             ++pos;
             if (pos >= data.size() || data[pos] == '\n' || data[pos] == '\r') {
-                fields.emplace_back();
+                fields.push_back(CsvField{"", false});
                 if (pos < data.size() && data[pos] == '\r') ++pos;
                 if (pos < data.size() && data[pos] == '\n') ++pos;
                 break;
@@ -139,6 +180,18 @@ bool parse_csv_row(std::string_view data, size_t& pos, char delim, std::vector<s
     }
     return !fields.empty();
 }
+
+struct CsvMmapGuard {
+    void* ptr = nullptr;
+    size_t len = 0;
+
+    CsvMmapGuard() = default;
+    CsvMmapGuard(const CsvMmapGuard&) = delete;
+    CsvMmapGuard& operator=(const CsvMmapGuard&) = delete;
+    ~CsvMmapGuard() {
+        if (ptr && len > 0) ::munmap(ptr, len);
+    }
+};
 
 void write_csv_escaped(FILE* f, std::string_view s) {
     bool need_q = false;
@@ -169,14 +222,16 @@ std::shared_ptr<TableMeta> import_csv_to_warpdb(
     struct stat st{};
     if (::fstat(fd, &st) != 0) { ::close(fd); throw std::runtime_error("fstat failed: " + csv_path); }
     size_t fbytes = static_cast<size_t>(st.st_size);
-    void* ptr = nullptr;
+    CsvMmapGuard mm;
+    mm.len = fbytes;
     if (fbytes > 0) {
-        ptr = ::mmap(nullptr, fbytes, PROT_READ, MAP_SHARED, fd, 0);
+        void* ptr = ::mmap(nullptr, fbytes, PROT_READ, MAP_SHARED, fd, 0);
         if (ptr == MAP_FAILED) { ::close(fd); throw std::runtime_error("mmap failed: " + csv_path); }
+        mm.ptr = ptr;
     }
     ::close(fd);
 
-    std::string_view data(static_cast<const char*>(ptr ? ptr : ""), fbytes);
+    std::string_view data(static_cast<const char*>(mm.ptr ? mm.ptr : ""), fbytes);
     // Strip UTF-8 BOM if present
     size_t pos = 0;
     if (data.size() >= 3 && static_cast<uint8_t>(data[0]) == 0xEF &&
@@ -184,120 +239,130 @@ std::shared_ptr<TableMeta> import_csv_to_warpdb(
         pos = 3;
     }
 
-    std::vector<std::string> headers;
-    if (!parse_csv_row(data, pos, delim, headers) || headers.empty()) {
-        if (ptr) ::munmap(ptr, fbytes);
+    std::vector<CsvField> header_fields;
+    if (!parse_csv_row(data, pos, delim, 1, header_fields) || header_fields.empty()) {
         throw std::runtime_error("Empty CSV file: " + csv_path);
     }
-    size_t ncols = headers.size();
+    const size_t ncols = header_fields.size();
+    std::vector<std::string> headers(ncols);
+    std::unordered_set<std::string> seen_headers;
+    seen_headers.reserve(ncols);
     for (size_t c = 0; c < ncols; ++c) {
-        if (headers[c].empty()) headers[c] = "col" + std::to_string(c);
+        headers[c] = header_fields[c].val.empty() ? ("col" + std::to_string(c)) : std::move(header_fields[c].val);
+        std::string lo = to_lower(headers[c]);
+        if (!seen_headers.insert(lo).second) {
+            throw std::runtime_error("Duplicate CSV header column name: " + headers[c]);
+        }
     }
 
-    // Parse all rows into per-column string pools (compact linear pass)
-    std::vector<std::vector<std::string>> cols_raw(ncols);
-    std::vector<std::string> row;
+    const size_t data_start_pos = pos;
+
+    // Pass 1: Streaming full-file schema inference & validation (O(ncols) scratch RAM, no 3-4x string matrix copy!)
+    struct ColInfer {
+        bool can_int = true;
+        bool can_dbl = true;
+        bool can_date = true;
+        bool can_ts = true;
+        bool can_bool = true;
+        bool has_nulls = false;
+        int64_t non_null = 0;
+    };
+    std::vector<ColInfer> infer(ncols);
+    std::vector<CsvField> row;
     row.reserve(ncols);
     int64_t nrows = 0;
+    size_t row_num = 1;
     while (pos < data.size()) {
         if (data[pos] == '\n' || data[pos] == '\r') { ++pos; continue; }
-        if (!parse_csv_row(data, pos, delim, row)) break;
-        if (row.size() == 1 && row[0].empty() && ncols > 1) continue;
+        ++row_num;
+        if (!parse_csv_row(data, pos, delim, row_num, row)) break;
+        if (row.size() == 1 && !row[0].was_quoted && row[0].val.empty() && ncols > 1) continue;
+        if (row.size() > ncols) {
+            throw std::runtime_error(
+                "CSV schema mismatch at row " + std::to_string(row_num) +
+                ": expected " + std::to_string(ncols) + " columns, got " + std::to_string(row.size()));
+        }
         for (size_t c = 0; c < ncols; ++c) {
-            cols_raw[c].push_back(c < row.size() ? std::move(row[c]) : std::string());
+            auto& st = infer[c];
+            if (c >= row.size() || is_csv_null(row[c])) {
+                st.has_nulls = true;
+                continue;
+            }
+            const std::string& v = row[c].val;
+            ++st.non_null;
+            if (st.can_int) { int64_t iv = 0; if (!try_parse_int64(v, iv)) st.can_int = false; }
+            if (st.can_dbl) { double dv = 0.0; if (!try_parse_double(v, dv)) st.can_dbl = false; }
+            if (st.can_date) { int32_t dt = 0; if (!try_parse_date(v, dt)) st.can_date = false; }
+            if (st.can_ts) { int64_t ts = 0; if (!try_parse_timestamp(v, ts)) st.can_ts = false; }
+            if (st.can_bool) { uint8_t bv = 0; if (!try_parse_bool(v, bv)) st.can_bool = false; }
         }
         ++nrows;
     }
-    if (ptr) ::munmap(ptr, fbytes);
 
-    // Infer column types cleanly across ALL rows (zero mid-file type failure!)
+    // Allocate final typed ResultTable once
     ResultTable rt;
     rt.num_rows = nrows;
     rt.columns.resize(ncols);
-
     for (size_t c = 0; c < ncols; ++c) {
-        bool can_int = true, can_dbl = true, can_date = true, can_ts = true, can_bool = true;
-        bool has_nulls = false;
-        int64_t non_null = 0;
-        for (int64_t r = 0; r < nrows; ++r) {
-            const std::string& v = cols_raw[c][static_cast<size_t>(r)];
-            if (is_null_token(v)) { has_nulls = true; continue; }
-            ++non_null;
-            if (can_int) { int64_t iv = 0; if (!try_parse_int64(v, iv)) can_int = false; }
-            if (can_dbl) { double dv = 0.0; if (!try_parse_double(v, dv)) can_dbl = false; }
-            if (can_date) { int32_t dt = 0; if (!try_parse_date(v, dt)) can_date = false; }
-            if (can_ts) { int64_t ts = 0; if (!try_parse_timestamp(v, ts)) can_ts = false; }
-            if (can_bool) { uint8_t bv = 0; if (!try_parse_bool(v, bv)) can_bool = false; }
-            if (!can_int && !can_dbl && !can_date && !can_ts && !can_bool && has_nulls) break;
-        }
+        const auto& st = infer[c];
         WarpType wt = WarpType::GERMAN_STRING;
-        if (non_null > 0) {
-            if (can_bool) wt = WarpType::BOOL;
-            else if (can_int) wt = WarpType::INT64;
-            else if (can_dbl) wt = WarpType::FLOAT64;
-            else if (can_date) wt = WarpType::DATE32;
-            else if (can_ts) wt = WarpType::TIMESTAMP;
+        if (st.non_null > 0) {
+            if (st.can_bool) wt = WarpType::BOOL;
+            else if (st.can_int) wt = WarpType::INT64;
+            else if (st.can_dbl) wt = WarpType::FLOAT64;
+            else if (st.can_date) wt = WarpType::DATE32;
+            else if (st.can_ts) wt = WarpType::TIMESTAMP;
         }
-
         auto& rc = rt.columns[c];
         rc.name = headers[c];
         rc.dtype = wt;
-        rc.nullable = has_nulls;
-        if (has_nulls) rc.valid.resize(static_cast<size_t>(nrows), 1);
+        rc.nullable = st.has_nulls;
+        if (st.has_nulls) rc.valid.resize(static_cast<size_t>(nrows), 1);
+        rc.data.resize(static_cast<size_t>(nrows) * warp_type_itemsize(wt), 0);
+    }
 
-        if (wt == WarpType::INT64) {
-            rc.data.resize(static_cast<size_t>(nrows) * 8, 0);
-            auto* dst = reinterpret_cast<int64_t*>(rc.data.data());
-            for (int64_t r = 0; r < nrows; ++r) {
-                const auto& v = cols_raw[c][static_cast<size_t>(r)];
-                if (is_null_token(v)) { if (has_nulls) rc.valid[static_cast<size_t>(r)] = 0; dst[r] = 0; }
-                else { int64_t iv = 0; try_parse_int64(v, iv); dst[r] = iv; }
+    // Pass 2: Populate typed columns directly from mmap'd CSV
+    pos = data_start_pos;
+    int64_t r = 0;
+    row_num = 1;
+    while (pos < data.size() && r < nrows) {
+        if (data[pos] == '\n' || data[pos] == '\r') { ++pos; continue; }
+        ++row_num;
+        if (!parse_csv_row(data, pos, delim, row_num, row)) break;
+        if (row.size() == 1 && !row[0].was_quoted && row[0].val.empty() && ncols > 1) continue;
+        for (size_t c = 0; c < ncols; ++c) {
+            auto& rc = rt.columns[c];
+            const bool is_null = (c >= row.size() || is_csv_null(row[c]));
+            if (is_null) {
+                if (rc.nullable) rc.valid[static_cast<size_t>(r)] = 0;
+                continue;
             }
-        } else if (wt == WarpType::FLOAT64) {
-            rc.data.resize(static_cast<size_t>(nrows) * 8, 0);
-            auto* dst = reinterpret_cast<double*>(rc.data.data());
-            for (int64_t r = 0; r < nrows; ++r) {
-                const auto& v = cols_raw[c][static_cast<size_t>(r)];
-                if (is_null_token(v)) { if (has_nulls) rc.valid[static_cast<size_t>(r)] = 0; dst[r] = 0.0; }
-                else { double dv = 0.0; try_parse_double(v, dv); dst[r] = dv; }
-            }
-        } else if (wt == WarpType::DATE32) {
-            rc.data.resize(static_cast<size_t>(nrows) * 4, 0);
-            auto* dst = reinterpret_cast<int32_t*>(rc.data.data());
-            for (int64_t r = 0; r < nrows; ++r) {
-                const auto& v = cols_raw[c][static_cast<size_t>(r)];
-                if (is_null_token(v)) { if (has_nulls) rc.valid[static_cast<size_t>(r)] = 0; dst[r] = 0; }
-                else { int32_t dt = 0; try_parse_date(v, dt); dst[r] = dt; }
-            }
-        } else if (wt == WarpType::TIMESTAMP) {
-            rc.data.resize(static_cast<size_t>(nrows) * 8, 0);
-            auto* dst = reinterpret_cast<int64_t*>(rc.data.data());
-            for (int64_t r = 0; r < nrows; ++r) {
-                const auto& v = cols_raw[c][static_cast<size_t>(r)];
-                if (is_null_token(v)) { if (has_nulls) rc.valid[static_cast<size_t>(r)] = 0; dst[r] = 0; }
-                else { int64_t ts = 0; try_parse_timestamp(v, ts); dst[r] = ts; }
-            }
-        } else if (wt == WarpType::BOOL) {
-            rc.data.resize(static_cast<size_t>(nrows), 0);
-            for (int64_t r = 0; r < nrows; ++r) {
-                const auto& v = cols_raw[c][static_cast<size_t>(r)];
-                if (is_null_token(v)) { if (has_nulls) rc.valid[static_cast<size_t>(r)] = 0; rc.data[static_cast<size_t>(r)] = 0; }
-                else { uint8_t bv = 0; try_parse_bool(v, bv); rc.data[static_cast<size_t>(r)] = bv; }
-            }
-        } else {
-            rc.data.resize(static_cast<size_t>(nrows) * sizeof(GermanString), 0);
-            auto* dst = reinterpret_cast<GermanString*>(rc.data.data());
-            for (int64_t r = 0; r < nrows; ++r) {
-                const auto& v = cols_raw[c][static_cast<size_t>(r)];
-                if (is_null_token(v)) {
-                    if (has_nulls) rc.valid[static_cast<size_t>(r)] = 0;
-                    dst[r] = GermanString{};
-                } else {
-                    dst[r] = gs_encode(v, rc.blob);
-                }
+            const std::string& v = row[c].val;
+            if (rc.dtype == WarpType::INT64) {
+                int64_t iv = 0;
+                try_parse_int64(v, iv);
+                reinterpret_cast<int64_t*>(rc.data.data())[r] = iv;
+            } else if (rc.dtype == WarpType::FLOAT64) {
+                double dv = 0.0;
+                try_parse_double(v, dv);
+                reinterpret_cast<double*>(rc.data.data())[r] = dv;
+            } else if (rc.dtype == WarpType::DATE32) {
+                int32_t dt = 0;
+                try_parse_date(v, dt);
+                reinterpret_cast<int32_t*>(rc.data.data())[r] = dt;
+            } else if (rc.dtype == WarpType::TIMESTAMP) {
+                int64_t ts = 0;
+                try_parse_timestamp(v, ts);
+                reinterpret_cast<int64_t*>(rc.data.data())[r] = ts;
+            } else if (rc.dtype == WarpType::BOOL) {
+                uint8_t bv = 0;
+                try_parse_bool(v, bv);
+                rc.data[static_cast<size_t>(r)] = bv;
+            } else {
+                reinterpret_cast<GermanString*>(rc.data.data())[r] = gs_encode(v, rc.blob);
             }
         }
-        std::vector<std::string>().swap(cols_raw[c]);
+        ++r;
     }
 
     return write_result_as_table(rt, dest_dir, table_name);
@@ -387,7 +452,9 @@ void write_result_to_csv(const ResultTable& rt, const std::string& csv_path) {
         }
         std::fputc('\n', f);
     }
-    std::fclose(f);
+    if (std::ferror(f) || std::fclose(f) != 0) {
+        throw std::runtime_error("Failed writing CSV output: " + csv_path);
+    }
 }
 
 }  // namespace warpdb

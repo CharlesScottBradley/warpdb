@@ -1,8 +1,12 @@
+export type UdfPolicy = "off" | "checked" | "unrestricted";
+
 export interface ConnectOptions {
-  backend?: "ftlc" | "warpcc" | "clang" | "gcc" | string;
+  backend?: "warpcc-jit" | "jit" | "ftlc" | "warpcc" | "clang" | "gcc" | string;
   cacheDir?: string;
   threads?: number;
   persistentWorkers?: boolean;
+  udfPolicy?: UdfPolicy | string;
+  allowLocalIo?: boolean;
 }
 
 export class QueryResult {
@@ -16,6 +20,10 @@ export class QueryResult {
 export class Connection {
   constructor(dbDir?: string, options?: ConnectOptions);
   defaultBackend(): string;
+  setUdfPolicy(policy: UdfPolicy | string): void;
+  setAllowLocalIo(allow: boolean): void;
+  allowLocalIo(): boolean;
+  cancel(): void;
   registerTable(name: string, dirPath: string): void;
   registerCppUdf(
     name: string,

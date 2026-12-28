@@ -1,6 +1,8 @@
 #include "warpdb/runtime_internal.hpp"
+#include "warpdb/tombstone.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -33,10 +35,108 @@ int64_t floor_div_i64(int64_t a, int64_t b) {
     return q;
 }
 
+int32_t neg_i32(int32_t v) { return static_cast<int32_t>(0U - static_cast<uint32_t>(v)); }
+int64_t neg_i64(int64_t v) { return static_cast<int64_t>(0ULL - static_cast<uint64_t>(v)); }
+__int128 neg_i128(__int128 v) { return static_cast<__int128>(static_cast<unsigned __int128>(0) - static_cast<unsigned __int128>(v)); }
+int32_t abs_i32(int32_t v) { return v < 0 ? neg_i32(v) : v; }
+int64_t abs_i64(int64_t v) { return v < 0 ? neg_i64(v) : v; }
+__int128 abs_i128(__int128 v) { return v < 0 ? neg_i128(v) : v; }
+
+bool try_f64_to_i64(double v, int64_t& out) {
+    if (!std::isfinite(v)) return false;
+    double r = std::rint(v);
+    if (r < -9223372036854775808.0 || r >= 9223372036854775808.0) return false;
+    out = static_cast<int64_t>(r);
+    return true;
+}
+
+bool try_f64_to_i32(double v, int32_t& out) {
+    if (!std::isfinite(v)) return false;
+    double r = std::rint(v);
+    if (r < -2147483648.0 || r > 2147483647.0) return false;
+    out = static_cast<int32_t>(r);
+    return true;
+}
+
+bool try_f64_to_dec128(double v, int32_t scale, __int128& out) {
+    if (!std::isfinite(v)) return false;
+    double p10 = std::pow(10.0, static_cast<double>(scale));
+    double r = std::rint(v * p10);
+    if (!std::isfinite(r) || r < -1.701411834604692e38 || r > 1.701411834604692e38) return false;
+    out = static_cast<__int128>(r);
+    return true;
+}
+
+bool try_f64_to_dec64(double v, int32_t scale, int64_t& out) {
+    if (!std::isfinite(v)) return false;
+    double p10 = std::pow(10.0, static_cast<double>(scale));
+    double r = std::rint(v * p10);
+    if (!std::isfinite(r) || r < -9223372036854775808.0 || r >= 9223372036854775808.0) return false;
+    out = static_cast<int64_t>(r);
+    return true;
+}
+
 __int128 round_div_i128(__int128 num, __int128 den) {
     if (den <= 0) return 0;
-    if (num >= 0) return (num + den / 2) / den;
-    return -((-num + den / 2) / den);
+    bool neg = num < 0;
+    unsigned __int128 u = neg ? (static_cast<unsigned __int128>(0) - static_cast<unsigned __int128>(num))
+                              : static_cast<unsigned __int128>(num);
+    unsigned __int128 ud = static_cast<unsigned __int128>(den);
+    unsigned __int128 q = (u + ud / 2U) / ud;
+    return neg ? neg_i128(static_cast<__int128>(q)) : static_cast<__int128>(q);
+}
+
+__int128 mul_dec128_scaled(__int128 a, __int128 b, int32_t drop_scale) {
+    bool neg = (a < 0) != (b < 0);
+    unsigned __int128 ua = (a < 0) ? (static_cast<unsigned __int128>(0) - static_cast<unsigned __int128>(a)) : static_cast<unsigned __int128>(a);
+    unsigned __int128 ub = (b < 0) ? (static_cast<unsigned __int128>(0) - static_cast<unsigned __int128>(b)) : static_cast<unsigned __int128>(b);
+    uint64_t a0 = static_cast<uint64_t>(ua), a1 = static_cast<uint64_t>(ua >> 64);
+    uint64_t b0 = static_cast<uint64_t>(ub), b1 = static_cast<uint64_t>(ub >> 64);
+    unsigned __int128 p00 = static_cast<unsigned __int128>(a0) * b0;
+    unsigned __int128 p01 = static_cast<unsigned __int128>(a0) * b1;
+    unsigned __int128 p10 = static_cast<unsigned __int128>(a1) * b0;
+    unsigned __int128 p11 = static_cast<unsigned __int128>(a1) * b1;
+    uint64_t limb[4] = {0, 0, 0, 0};
+    limb[0] = static_cast<uint64_t>(p00);
+    unsigned __int128 mid = (p00 >> 64) + static_cast<uint64_t>(p01) + static_cast<uint64_t>(p10);
+    limb[1] = static_cast<uint64_t>(mid);
+    unsigned __int128 hi = (mid >> 64) + (p01 >> 64) + (p10 >> 64) + static_cast<uint64_t>(p11);
+    limb[2] = static_cast<uint64_t>(hi);
+    limb[3] = static_cast<uint64_t>((hi >> 64) + (p11 >> 64));
+    if (drop_scale > 0) {
+        auto div_u64 = [&](uint64_t d) -> uint64_t {
+            uint64_t rem = 0;
+            for (int k = 3; k >= 0; --k) {
+                unsigned __int128 cur = (static_cast<unsigned __int128>(rem) << 64) | limb[k];
+                limb[k] = static_cast<uint64_t>(cur / d);
+                rem = static_cast<uint64_t>(cur % d);
+            }
+            return rem;
+        };
+        static constexpr uint64_t kP10u[19] = {
+            1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL, 10000000ULL, 100000000ULL,
+            1000000000ULL, 10000000000ULL, 100000000000ULL, 1000000000000ULL, 10000000000000ULL,
+            100000000000000ULL, 1000000000000000ULL, 10000000000000000ULL, 100000000000000000ULL,
+            1000000000000000000ULL
+        };
+        int32_t pre = drop_scale - 1;
+        while (pre > 0) {
+            int32_t step = pre > 18 ? 18 : pre;
+            (void)div_u64(kP10u[step]);
+            pre -= step;
+        }
+        uint64_t last_d = div_u64(10ULL);
+        if (last_d >= 5ULL) {
+            unsigned __int128 c = 1;
+            for (int k = 0; k < 4 && c; ++k) {
+                unsigned __int128 s = static_cast<unsigned __int128>(limb[k]) + c;
+                limb[k] = static_cast<uint64_t>(s);
+                c = s >> 64;
+            }
+        }
+    }
+    unsigned __int128 res = (static_cast<unsigned __int128>(limb[1]) << 64) | limb[0];
+    return neg ? neg_i128(static_cast<__int128>(res)) : static_cast<__int128>(res);
 }
 
 void days_to_ymd(int32_t days, int32_t& yr, int32_t& mo, int32_t& dy) {
@@ -69,8 +169,9 @@ __int128 rescale_to_dec_i128(const EvalVal& v, int32_t target_scale) {
         return round_div_i128(raw, pow10_i128(-diff));
     }
     if (is_float(v.dtype)) {
-        double scaled = v.f64 * std::pow(10.0, static_cast<double>(target_scale));
-        return static_cast<__int128>(std::llrint(scaled));
+        __int128 res = 0;
+        if (try_f64_to_dec128(v.f64, target_scale, res)) return res;
+        return 0;
     }
     return static_cast<__int128>(v.i64) * pow10_i128(target_scale);
 }
@@ -104,8 +205,10 @@ double ev_as_double(const EvalVal& v) {
 int64_t ev_as_int64(const EvalVal& v) {
     switch (v.dtype) {
         case WarpType::FLOAT32:
-        case WarpType::FLOAT64:
-            return static_cast<int64_t>(std::llrint(v.f64));
+        case WarpType::FLOAT64: {
+            int64_t iv = 0;
+            return try_f64_to_i64(v.f64, iv) ? iv : 0;
+        }
         case WarpType::DECIMAL64:
             return static_cast<int64_t>(round_div_i128(static_cast<__int128>(v.i64), pow10_i128(v.dec_scale)));
         case WarpType::DECIMAL128:
@@ -198,27 +301,130 @@ bool try_parse_dec128_strict(const std::string& s, int32_t scale, __int128& out)
     while (lo < hi && std::isspace(static_cast<unsigned char>(s[lo]))) ++lo;
     while (hi > lo && std::isspace(static_cast<unsigned char>(s[hi - 1]))) --hi;
     if (lo == hi) return false;
-    size_t i = lo;
-    if (s[i] == '+' || s[i] == '-') ++i;
+    bool neg = false;
+    if (s[lo] == '+' || s[lo] == '-') { neg = (s[lo] == '-'); ++lo; }
+    static constexpr unsigned __int128 kMaxPos = (static_cast<unsigned __int128>(1) << 127) - 1U;
+    unsigned __int128 lim = neg ? (kMaxPos + 1U) : kMaxPos;
+    unsigned __int128 acc = 0;
     bool any_digit = false;
     bool seen_dot = false;
-    for (; i < hi; ++i) {
+    int32_t frac = 0;
+    bool round_up = false;
+    for (size_t i = lo; i < hi; ++i) {
         char c = s[i];
-        if (c >= '0' && c <= '9') {
-            any_digit = true;
-        } else if (c == '.' && !seen_dot) {
+        if (c == '.') {
+            if (seen_dot) return false;
             seen_dot = true;
-        } else {
-            return false;
+            continue;
+        }
+        if (c < '0' || c > '9') return false;
+        any_digit = true;
+        unsigned __int128 d = static_cast<unsigned __int128>(c - '0');
+        if (!seen_dot) {
+            if (acc > (lim - d) / 10U) return false;
+            acc = acc * 10U + d;
+        } else if (frac < scale) {
+            if (acc > (lim - d) / 10U) return false;
+            acc = acc * 10U + d;
+            ++frac;
+        } else if (frac == scale) {
+            if (d >= 5U) round_up = true;
+            ++frac;
         }
     }
     if (!any_digit) return false;
-    try {
-        out = parse_decimal_i128(s.substr(lo, hi - lo), scale);
-        return true;
-    } catch (...) {
+    while (frac < scale) {
+        if (acc > lim / 10U) return false;
+        acc *= 10U;
+        ++frac;
+    }
+    if (round_up) {
+        if (acc >= lim) return false;
+        acc += 1U;
+    }
+    out = neg ? neg_i128(static_cast<__int128>(acc)) : static_cast<__int128>(acc);
+    return true;
+}
+
+bool try_parse_date_strict(const std::string& s, int32_t& out) {
+    int y = 0, m = 0, d = 0;
+    char extra = 0;
+    if (std::sscanf(s.c_str(), " %d-%d-%d %c", &y, &m, &d, &extra) != 3 || m < 1 || m > 12 || d < 1 || d > 31) {
         return false;
     }
+    out = days_from_civil(y, static_cast<uint32_t>(m), static_cast<uint32_t>(d));
+    return true;
+}
+
+bool try_parse_ts_strict(const std::string& s, int64_t& out) {
+    size_t lo = 0, hi = s.size();
+    while (lo < hi && std::isspace(static_cast<unsigned char>(s[lo]))) ++lo;
+    while (hi > lo && std::isspace(static_cast<unsigned char>(s[hi - 1]))) --hi;
+    if (lo >= hi) return false;
+    size_t pos = lo;
+    auto rd = [&](int& val, int max_d) -> bool {
+        int v = 0, cnt = 0;
+        while (pos < hi && cnt < max_d && s[pos] >= '0' && s[pos] <= '9') { v = v * 10 + (s[pos++] - '0'); ++cnt; }
+        if (cnt == 0) return false;
+        val = v;
+        return true;
+    };
+    int y = 0, mo = 0, d = 0, hh = 0, mi = 0, ss = 0;
+    if (!rd(y, 6) || pos >= hi || s[pos++] != '-' || !rd(mo, 2) || pos >= hi || s[pos++] != '-' || !rd(d, 2)) {
+        return false;
+    }
+    if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+    int64_t frac_us = 0;
+    int64_t tz_off_us = 0;
+    if (pos < hi) {
+        if (s[pos] != ' ' && s[pos] != 'T' && s[pos] != 't') return false;
+        ++pos;
+        while (pos < hi && s[pos] == ' ') ++pos;
+        if (!rd(hh, 2) || pos >= hi || s[pos++] != ':' || !rd(mi, 2)) return false;
+        if (pos < hi && s[pos] == ':') {
+            ++pos;
+            if (!rd(ss, 2)) return false;
+        }
+        if (hh < 0 || hh > 23 || mi < 0 || mi > 59 || ss < 0 || ss > 59) return false;
+        if (pos < hi && s[pos] == '.') {
+            ++pos;
+            int64_t mul = 100000;
+            bool any_f = false;
+            while (pos < hi && s[pos] >= '0' && s[pos] <= '9') {
+                any_f = true;
+                if (mul > 0) { frac_us += static_cast<int64_t>(s[pos] - '0') * mul; mul /= 10; }
+                ++pos;
+            }
+            if (!any_f) return false;
+        }
+        while (pos < hi && s[pos] == ' ') ++pos;
+        if (pos < hi) {
+            if (s[pos] == 'Z' || s[pos] == 'z') {
+                ++pos;
+            } else if (s[pos] == '+' || s[pos] == '-') {
+                int sign = (s[pos] == '-') ? -1 : 1;
+                ++pos;
+                int tzh = 0, tzm = 0;
+                if (!rd(tzh, 2)) return false;
+                if (pos < hi && s[pos] == ':') {
+                    ++pos;
+                    if (!rd(tzm, 2)) return false;
+                } else if (pos < hi && s[pos] >= '0' && s[pos] <= '9') {
+                    if (!rd(tzm, 2)) return false;
+                }
+                if (tzh > 23 || tzm > 59) return false;
+                tz_off_us = static_cast<int64_t>(sign) * (static_cast<int64_t>(tzh) * 3600LL + static_cast<int64_t>(tzm) * 60LL) * 1000000LL;
+            } else {
+                return false;
+            }
+        }
+        if (pos != hi) return false;
+    }
+    int32_t days = days_from_civil(y, static_cast<uint32_t>(mo), static_cast<uint32_t>(d));
+    out = static_cast<int64_t>(days) * 86400000000LL +
+          (static_cast<int64_t>(hh) * 3600LL + static_cast<int64_t>(mi) * 60LL + static_cast<int64_t>(ss)) * 1000000LL +
+          frac_us - tz_off_us;
+    return true;
 }
 
 bool try_parse_i64_strict(const std::string& s, int64_t& out) {
@@ -236,9 +442,8 @@ bool try_parse_i64_strict(const std::string& s, int64_t& out) {
         return true;
     }
     double dv = 0.0;
-    if (try_parse_f64_strict(sub, dv) && dv >= -9223372036854775808.0 && dv < 9223372036854775808.0) {
-        out = static_cast<int64_t>(std::llrint(dv));
-        return true;
+    if (try_parse_f64_strict(sub, dv)) {
+        return try_f64_to_i64(dv, out);
     }
     return false;
 }
@@ -395,6 +600,20 @@ EvalVal coerce_eval_val(const EvalVal& v, WarpType target, int32_t prec, int32_t
         return out;
     }
     if (is_decimal(target)) {
+        if (is_float(v.dtype)) {
+            if (target == WarpType::DECIMAL64) {
+                int64_t d64 = 0;
+                if (!try_f64_to_dec64(v.f64, scale, d64)) { out.is_null = true; return out; }
+                out.i64 = d64;
+                out.i128 = static_cast<__int128>(d64);
+                return out;
+            }
+            __int128 d128 = 0;
+            if (!try_f64_to_dec128(v.f64, scale, d128)) { out.is_null = true; return out; }
+            out.i128 = d128;
+            out.i64 = static_cast<int64_t>(d128);
+            return out;
+        }
         __int128 dv = rescale_to_dec_i128(v, scale);
         out.i128 = dv;
         out.i64 = static_cast<int64_t>(dv);
@@ -409,15 +628,34 @@ EvalVal coerce_eval_val(const EvalVal& v, WarpType target, int32_t prec, int32_t
         return out;
     }
     if (target == WarpType::INT32) {
-        if (is_float(v.dtype)) out.i64 = static_cast<int32_t>(std::llrint(v.f64));
-        else if (is_decimal(v.dtype)) out.i64 = static_cast<int32_t>(round_div_i128(v.dtype == WarpType::DECIMAL128 ? v.i128 : static_cast<__int128>(v.i64), pow10_i128(v.dec_scale)));
-        else out.i64 = static_cast<int32_t>(v.i64);
+        if (is_float(v.dtype)) {
+            int32_t iv = 0;
+            if (!try_f64_to_i32(v.f64, iv)) { out.is_null = true; return out; }
+            out.i64 = iv;
+        } else if (is_decimal(v.dtype)) {
+            __int128 dv = round_div_i128(v.dtype == WarpType::DECIMAL128 ? v.i128 : static_cast<__int128>(v.i64), pow10_i128(v.dec_scale));
+            if (dv < static_cast<__int128>(INT32_MIN) || dv > static_cast<__int128>(INT32_MAX)) { out.is_null = true; return out; }
+            out.i64 = static_cast<int32_t>(dv);
+        } else if (v.dtype == WarpType::INT64) {
+            if (v.i64 < static_cast<int64_t>(INT32_MIN) || v.i64 > static_cast<int64_t>(INT32_MAX)) { out.is_null = true; return out; }
+            out.i64 = static_cast<int32_t>(v.i64);
+        } else {
+            out.i64 = static_cast<int32_t>(v.i64);
+        }
         return out;
     }
     if (target == WarpType::INT64) {
-        if (is_float(v.dtype)) out.i64 = static_cast<int64_t>(std::llrint(v.f64));
-        else if (is_decimal(v.dtype)) out.i64 = static_cast<int64_t>(round_div_i128(v.dtype == WarpType::DECIMAL128 ? v.i128 : static_cast<__int128>(v.i64), pow10_i128(v.dec_scale)));
-        else out.i64 = v.i64;
+        if (is_float(v.dtype)) {
+            int64_t iv = 0;
+            if (!try_f64_to_i64(v.f64, iv)) { out.is_null = true; return out; }
+            out.i64 = iv;
+        } else if (is_decimal(v.dtype)) {
+            __int128 dv = round_div_i128(v.dtype == WarpType::DECIMAL128 ? v.i128 : static_cast<__int128>(v.i64), pow10_i128(v.dec_scale));
+            if (dv < static_cast<__int128>(INT64_MIN) || dv > static_cast<__int128>(INT64_MAX)) { out.is_null = true; return out; }
+            out.i64 = static_cast<int64_t>(dv);
+        } else {
+            out.i64 = v.i64;
+        }
         return out;
     }
     if (is_timestamp(target) && v.dtype == WarpType::DATE32) {
@@ -678,6 +916,9 @@ struct EvalContext {
                     if (e->dtype == WarpType::INT32 || e->dtype == WarpType::INT64) {
                         int64_t iv = 0;
                         if (!try_parse_i64_strict(sv, iv)) { out.is_null = true; return out; }
+                        if (e->dtype == WarpType::INT32 && (iv < static_cast<int64_t>(INT32_MIN) || iv > static_cast<int64_t>(INT32_MAX))) {
+                            out.is_null = true; return out;
+                        }
                         out.i64 = (e->dtype == WarpType::INT32) ? static_cast<int32_t>(iv) : iv;
                         return out;
                     }
@@ -688,17 +929,26 @@ struct EvalContext {
                         return out;
                     }
                     if (e->dtype == WarpType::BOOL) {
-                        std::string lo = to_lower(sv);
+                        size_t blo = 0, bhi = sv.size();
+                        while (blo < bhi && std::isspace(static_cast<unsigned char>(sv[blo]))) ++blo;
+                        while (bhi > blo && std::isspace(static_cast<unsigned char>(sv[bhi - 1]))) --bhi;
+                        std::string lo = to_lower(sv.substr(blo, bhi - blo));
                         if (lo == "true" || lo == "t" || lo == "1" || lo == "yes") { out.i64 = 1; return out; }
                         if (lo == "false" || lo == "f" || lo == "0" || lo == "no") { out.i64 = 0; return out; }
                         out.is_null = true;
                         return out;
                     }
                     if (e->dtype == WarpType::DATE32) {
-                        try { out.i64 = parse_date_literal(sv); return out; } catch (...) { out.is_null = true; return out; }
+                        int32_t dv = 0;
+                        if (!try_parse_date_strict(sv, dv)) { out.is_null = true; return out; }
+                        out.i64 = dv;
+                        return out;
                     }
                     if (is_timestamp(e->dtype)) {
-                        try { out.i64 = parse_timestamp_literal(sv); return out; } catch (...) { out.is_null = true; return out; }
+                        int64_t tv = 0;
+                        if (!try_parse_ts_strict(sv, tv)) { out.is_null = true; return out; }
+                        out.i64 = tv;
+                        return out;
                     }
                     if (e->dtype == WarpType::TIME) {
                         try { out.i64 = parse_time_literal(sv); return out; } catch (...) { out.is_null = true; return out; }
@@ -706,6 +956,9 @@ struct EvalContext {
                     if (is_decimal(e->dtype)) {
                         __int128 dv = 0;
                         if (!try_parse_dec128_strict(sv, e->decimal_scale, dv)) { out.is_null = true; return out; }
+                        if (e->dtype == WarpType::DECIMAL64 && (dv < static_cast<__int128>(INT64_MIN) || dv > static_cast<__int128>(INT64_MAX))) {
+                            out.is_null = true; return out;
+                        }
                         out.i128 = dv; out.i64 = static_cast<int64_t>(dv);
                         return out;
                     }
@@ -957,15 +1210,17 @@ struct EvalContext {
                 if (e->op == "NEG") {
                     out = a;
                     if (is_float(a.dtype)) out.f64 = -a.f64;
-                    else if (a.dtype == WarpType::DECIMAL128) { out.i128 = -a.i128; out.i64 = static_cast<int64_t>(out.i128); }
-                    else { out.i64 = (a.i64 == INT64_MIN) ? INT64_MIN : -a.i64; out.i128 = -a.i128; }
+                    else if (a.dtype == WarpType::DECIMAL128) { out.i128 = neg_i128(a.i128); out.i64 = static_cast<int64_t>(out.i128); }
+                    else if (a.dtype == WarpType::INT32 || a.dtype == WarpType::DATE32) { out.i64 = neg_i32(static_cast<int32_t>(a.i64)); out.i128 = static_cast<__int128>(out.i64); }
+                    else { out.i64 = neg_i64(a.i64); out.i128 = static_cast<__int128>(out.i64); }
                     return out;
                 }
                 if (e->op == "ABS") {
                     out = a;
                     if (is_float(a.dtype)) out.f64 = std::fabs(a.f64);
-                    else if (a.dtype == WarpType::DECIMAL128) { out.i128 = a.i128 < 0 ? -a.i128 : a.i128; out.i64 = static_cast<int64_t>(out.i128); }
-                    else { out.i64 = (a.i64 < 0 && a.i64 != INT64_MIN) ? -a.i64 : a.i64; out.i128 = static_cast<__int128>(out.i64); }
+                    else if (a.dtype == WarpType::DECIMAL128) { out.i128 = abs_i128(a.i128); out.i64 = static_cast<int64_t>(out.i128); }
+                    else if (a.dtype == WarpType::INT32 || a.dtype == WarpType::DATE32) { out.i64 = abs_i32(static_cast<int32_t>(a.i64)); out.i128 = static_cast<__int128>(out.i64); }
+                    else { out.i64 = abs_i64(a.i64); out.i128 = static_cast<__int128>(out.i64); }
                     return out;
                 }
                 double d = ev_as_double(a);
@@ -1043,11 +1298,12 @@ struct EvalContext {
                         return out;
                     }
                     if (is_decimal(e->dtype) || is_decimal(l.dtype) || is_decimal(r.dtype)) {
-                        int32_t cs = std::max(is_decimal(l.dtype) ? l.dec_scale : 0, is_decimal(r.dtype) ? r.dec_scale : 0);
+                        int32_t cs = std::max({e->decimal_scale, is_decimal(l.dtype) ? l.dec_scale : 0, is_decimal(r.dtype) ? r.dec_scale : 0});
                         __int128 sl = rescale_to_dec_i128(l, cs);
                         __int128 sr = rescale_to_dec_i128(r, cs);
                         if (sr == 0) { out.is_null = true; return out; }
-                        __int128 rv = sl % sr;
+                        __int128 rv = (sl == (static_cast<__int128>(1) << 127) && sr == -1) ? static_cast<__int128>(0) : (sl % sr);
+                        if (cs > e->decimal_scale) rv = round_div_i128(rv, pow10_i128(cs - e->decimal_scale));
                         out.i128 = rv;
                         out.i64 = static_cast<int64_t>(rv);
                         return out;
@@ -1063,6 +1319,15 @@ struct EvalContext {
                         __int128 sl = rescale_to_dec_i128(l, e->decimal_scale);
                         __int128 sr = rescale_to_dec_i128(r, e->decimal_scale);
                         res128 = (e->op == "+") ? (sl + sr) : (sl - sr);
+                    } else if (e->op == "*") {
+                        int32_t ls = is_decimal(l.dtype) ? l.dec_scale : 0;
+                        int32_t rs = is_decimal(r.dtype) ? r.dec_scale : 0;
+                        int32_t drop_s = (ls + rs) - e->decimal_scale;
+                        __int128 sl = (l.dtype == WarpType::DECIMAL128) ? l.i128 : static_cast<__int128>(l.i64);
+                        __int128 sr = (r.dtype == WarpType::DECIMAL128) ? r.i128 : static_cast<__int128>(r.i64);
+                        if (drop_s > 0) res128 = mul_dec128_scaled(sl, sr, drop_s);
+                        else if (drop_s < 0) res128 = (sl * sr) * pow10_i128(-drop_s);
+                        else res128 = sl * sr;
                     } else {
                         __int128 sl = (l.dtype == WarpType::DECIMAL128) ? l.i128 : static_cast<__int128>(l.i64);
                         __int128 sr = (r.dtype == WarpType::DECIMAL128) ? r.i128 : static_cast<__int128>(r.i64);
@@ -1078,8 +1343,8 @@ struct EvalContext {
                     out.f64 = (e->dtype == WarpType::FLOAT32) ? static_cast<double>(static_cast<float>(rv)) : rv;
                     return out;
                 }
-                int64_t a = l.i64, b = r.i64;
-                int64_t rv = (e->op == "+") ? (a + b) : (e->op == "-" ? (a - b) : (a * b));
+                uint64_t ua = static_cast<uint64_t>(l.i64), ub = static_cast<uint64_t>(r.i64);
+                int64_t rv = static_cast<int64_t>((e->op == "+") ? (ua + ub) : (e->op == "-" ? (ua - ub) : (ua * ub)));
                 out.i64 = (e->dtype == WarpType::INT32) ? static_cast<int32_t>(rv) : rv;
                 return out;
             }
@@ -1417,6 +1682,10 @@ std::optional<ExecResult> Session::try_execute_const_or_parquet_fastpath(
         return er;
     }
 
+    if (!stmt.from.file_path.empty()) {
+        authorize_io_path(stmt.from.file_path, false);
+    }
+
     // Case 1b: Parquet footer-only COUNT(*) (unfiltered or Hive-partition-only filtered)
     if (!stmt.from.file_path.empty() && stmt.from.file_format == "parquet" &&
         stmt.offset == 0 && (!stmt.limit.has_value() || *stmt.limit >= 1) &&
@@ -1520,7 +1789,7 @@ std::optional<ExecResult> Session::try_execute_table_fastpath(
 
     // Case 3: Unfiltered SELECT [cols | *] FROM t LIMIT k [OFFSET o] (k <= 1024)
     if (!stmt.limit.has_value() || *stmt.limit > 1024 || *stmt.limit < 0 || stmt.offset < 0 ||
-        tm.deleted_count > 0 || tm.needs_v4_materialize()) {
+        tm.deleted_count > 0 || !tm.tombstone_file.empty() || tm.needs_v4_materialize()) {
         return std::nullopt;
     }
     std::string alias_l = to_lower(stmt.from.alias.empty() ? stmt.from.table_name : stmt.from.alias);
@@ -1647,7 +1916,7 @@ std::optional<ExecResult> Session::try_execute_tiny_eval(
 
     // Load only referenced columns from SHM, v4 live reader, or disk
     std::unordered_map<int32_t, LoadedCol> loaded_cols;
-    std::vector<uint8_t> tombstones;
+    TombstoneBitmap tombstones;
     int64_t eval_rows = tm.num_rows;
 
     if (tm.needs_v4_materialize() && !tm.v4_root_dir.empty()) {
@@ -1661,12 +1930,7 @@ std::optional<ExecResult> Session::try_execute_tiny_eval(
     } else {
         if (!tm.tombstone_file.empty() && eval_rows > 0) {
             std::string tp = tm.path + "/" + tm.tombstone_file;
-            FILE* tf = std::fopen(tp.c_str(), "rb");
-            if (!tf) return std::nullopt;
-            tombstones.resize(static_cast<size_t>(eval_rows), 0);
-            size_t got = std::fread(tombstones.data(), 1, tombstones.size(), tf);
-            std::fclose(tf);
-            if (got != tombstones.size()) return std::nullopt;
+            if (!tombstones.load_file(tp, eval_rows)) return std::nullopt;
         }
         if (tm.is_inmem_shm) {
             if (tm.shm_fd < 0) return std::nullopt;
@@ -1720,6 +1984,9 @@ std::optional<ExecResult> Session::try_execute_tiny_eval(
             }
             EvalVal av = ctx.eval_expr(sp.arg, row);
             if (av.is_null) continue;
+            if (sp.distinct && sp.func != "COUNT_DISTINCT") {
+                if (!st.distinct_set.insert(eval_val_key_bytes(av, &sp.arg->dict_values)).second) continue;
+            }
             if (sp.func == "COUNT") {
                 ++st.cnt;
             } else if (sp.func == "COUNT_DISTINCT") {
@@ -1761,7 +2028,7 @@ std::optional<ExecResult> Session::try_execute_tiny_eval(
         if (plan.group_keys.empty()) {
             std::vector<EvalAggState> states(plan.aggregates.size());
             for (int64_t r = 0; r < eval_rows; ++r) {
-                if (!tombstones.empty() && tombstones[static_cast<size_t>(r)] != 0) continue;
+                if (tombstones.is_deleted(r)) continue;
                 if (plan.probe_filter) {
                     EvalVal fv = ctx.eval_expr(plan.probe_filter, r);
                     if (fv.is_null || fv.i64 == 0) continue;
@@ -1795,7 +2062,7 @@ std::optional<ExecResult> Session::try_execute_tiny_eval(
             std::vector<GroupEntry> groups;
             size_t ngk = plan.group_keys.size();
             for (int64_t r = 0; r < eval_rows; ++r) {
-                if (!tombstones.empty() && tombstones[static_cast<size_t>(r)] != 0) continue;
+                if (tombstones.is_deleted(r)) continue;
                 if (plan.probe_filter) {
                     EvalVal fv = ctx.eval_expr(plan.probe_filter, r);
                     if (fv.is_null || fv.i64 == 0) continue;
@@ -1845,7 +2112,7 @@ std::optional<ExecResult> Session::try_execute_tiny_eval(
         bool can_early_limit = (plan.order_by.empty() && !plan.distinct && plan.limit.has_value());
         int64_t stop_at = can_early_limit ? (*plan.limit + plan.offset) : -1;
         for (int64_t r = 0; r < eval_rows; ++r) {
-            if (!tombstones.empty() && tombstones[static_cast<size_t>(r)] != 0) continue;
+            if (tombstones.is_deleted(r)) continue;
             if (plan.probe_filter) {
                 EvalVal fv = ctx.eval_expr(plan.probe_filter, r);
                 if (fv.is_null || fv.i64 == 0) continue;

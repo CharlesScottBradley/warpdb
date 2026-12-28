@@ -1,11 +1,13 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <list>
 #include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "warpdb/codegen.hpp"
@@ -89,6 +91,8 @@ struct ExecOptions {
 };
 
 class PersistentWorker;
+class MmapCache;
+class InProcJitBackend;
 
 class Session {
 public:
@@ -161,8 +165,16 @@ public:
     void set_udf_policy(UdfPolicy p) { udf_policy_ = p; }
     bool allow_local_io() const { return allow_local_io_; }
     void set_allow_local_io(bool allow) { allow_local_io_ = allow; }
+    void authorize_io_path(const std::string& path, bool is_write = false) const;
+    void refresh_catalog_from_disk();
+    std::optional<ResultTable> describe_query_schema(
+        const std::string& sql,
+        const std::map<int32_t, ParamValue>& params = {});
     bool backend_has_plugin(const std::string& backend, const std::string& plugin_name) const;
-    CodegenOptions codegen_options_for(const std::string& backend, bool has_udfs) const;
+    CodegenOptions codegen_options_for(
+        const std::string& backend,
+        bool has_udfs,
+        const std::vector<std::shared_ptr<UdfSpec>>& used_udfs = {}) const;
     bool in_transaction() const { return in_tx_; }
     void begin_transaction();
     void commit_transaction();
@@ -174,6 +186,7 @@ private:
     std::string backend_;
     std::string temp_directory_;
     std::string shm_fallback_dir_;
+    std::string session_http_scope_;
     size_t max_workers_ = 8;
     size_t out_shm_bytes_ = 0;
     uint64_t tmp_seq_ = 0;
@@ -183,8 +196,18 @@ private:
     uint8_t* out_shm_ptr_ = nullptr;
     std::unordered_map<std::string, std::shared_ptr<TableMeta>> tables_;
     std::unordered_map<std::string, std::string> views_; // lower_name -> SELECT SQL
+    mutable std::unordered_map<std::string, std::string> views_disk_baseline_;
     std::unordered_map<std::string, std::shared_ptr<TableMeta>> file_cache_; // path|mtime|size -> temp TableMeta
-    std::unordered_map<std::string, std::pair<uint64_t, std::shared_ptr<TableMeta>>> v4_shm_cache_;
+    struct V4ShmCacheEntry {
+        uint64_t epoch = 0;
+        uint64_t wal_size = 0;
+        uint64_t manifest_ino = 0;
+        int64_t manifest_mtime_ns = 0;
+        int64_t wal_mtime_ns = 0;
+        int64_t wal_rows = 0;
+        std::shared_ptr<TableMeta> meta;
+    };
+    std::unordered_map<std::string, V4ShmCacheEntry> v4_shm_cache_;
     std::unordered_map<std::string, std::shared_ptr<UdfSpec>> udfs_;
     std::unordered_map<std::string, HttpSecret> secrets_;
     std::string http_ca_bundle_;
@@ -194,6 +217,8 @@ private:
         std::unique_ptr<PersistentWorker> worker;
     };
     std::list<WorkerEntry> workers_;
+    std::unique_ptr<MmapCache> mmap_cache_;
+    std::unique_ptr<InProcJitBackend> jit_backend_;
     struct TxTableUndo {
         std::string lower_name;
         std::string orig_name;
@@ -208,6 +233,7 @@ private:
         std::string new_lower;
         std::string old_dir;
         std::string new_dir;
+        std::string old_orig_name;
     };
     std::unordered_map<std::string, TxTableUndo> tx_undo_;
     std::vector<TxRenameRecord> tx_renames_;
@@ -228,6 +254,8 @@ private:
 
     std::string resolve_compiler(const std::string& backend) const;
     std::string pick_default_backend() const;
+    bool should_use_inproc_jit(const std::string& backend, bool emit_facts) const;
+    InProcJitBackend* ensure_jit_backend();
 
     struct CompileArtifact {
         std::string binary_path;
@@ -319,18 +347,57 @@ private:
     std::shared_ptr<TableMeta> pack_result_to_shm(const std::string& name, const ResultTable& rt);
     void prepare_v4_scope_tables(
         std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
-        bool force_materialize_tombstones);
+        bool force_materialize_tombstones,
+        const std::unordered_set<std::string>* referenced_tables = nullptr);
     void invalidate_v4_cache(const std::string& v4_root_dir);
     void tx_lock_table_ex(const std::string& dir_path);
+    bool tx_acquire_autocommit_ex(const std::string& dir_path);
+    void tx_release_autocommit_ex(const std::string& dir_path);
+    void tx_move_table_lock_key(const std::string& old_dir, const std::string& new_dir);
     void tx_release_all_table_locks();
     std::vector<std::string> tx_lock_tables_shared(std::vector<std::string> dirs);
     void tx_unlock_tables_shared(const std::vector<std::string>& dirs);
+    struct AutocommitLockGuard {
+        Session* s = nullptr;
+        std::vector<std::string> locked_dirs;
+        AutocommitLockGuard(Session* sess, const std::string& dir) : s(sess) {
+            if (s && !s->in_tx_ && !dir.empty()) {
+                if (s->tx_acquire_autocommit_ex(dir)) locked_dirs.push_back(dir);
+            }
+        }
+        AutocommitLockGuard(Session* sess, std::vector<std::string> dirs) : s(sess) {
+            if (!s || s->in_tx_) return;
+            std::sort(dirs.begin(), dirs.end());
+            dirs.erase(std::unique(dirs.begin(), dirs.end()), dirs.end());
+            try {
+                for (const auto& d : dirs) {
+                    if (!d.empty() && s->tx_acquire_autocommit_ex(d)) locked_dirs.push_back(d);
+                }
+            } catch (...) {
+                for (auto it = locked_dirs.rbegin(); it != locked_dirs.rend(); ++it) {
+                    s->tx_release_autocommit_ex(*it);
+                }
+                locked_dirs.clear();
+                throw;
+            }
+        }
+        ~AutocommitLockGuard() {
+            if (s) {
+                for (auto it = locked_dirs.rbegin(); it != locked_dirs.rend(); ++it) {
+                    s->tx_release_autocommit_ex(*it);
+                }
+            }
+        }
+        AutocommitLockGuard(const AutocommitLockGuard&) = delete;
+        AutocommitLockGuard& operator=(const AutocommitLockGuard&) = delete;
+    };
     std::string tx_resolve_orig_name(const std::string& lower_name) const;
     void tx_snapshot_table_before_write(const std::string& lower_name);
     void tx_record_new_table(const std::string& lower_name, const std::string& dir_path);
     void tx_stash_dropped_table(const std::string& lower_name, const std::string& dir_path);
     void tx_record_rename(const std::string& old_lower, const std::string& new_lower,
-                          const std::string& old_dir, const std::string& new_dir);
+                          const std::string& old_dir, const std::string& new_dir,
+                          const std::string& old_orig_name = "");
     void materialize_file_source(
         TableSourceAst& ts,
         std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,

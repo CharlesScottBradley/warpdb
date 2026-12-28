@@ -343,8 +343,9 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
         auto tm = it->second;
         if (tm->is_inmem_shm) throw std::runtime_error("Cannot INSERT into read-only in-memory Arrow table: " + parsed.insert_stmt.table_name);
         std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
-        v4_ensure_upgraded(root_dir);
+        AutocommitLockGuard ac_lk(this, root_dir);
         tx_snapshot_table_before_write(lname);
+        v4_ensure_upgraded(root_dir);
         tm = open_v4_table_meta(root_dir, tm->name);
 
         ResultTable batch;
@@ -425,8 +426,9 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
         auto tm = it->second;
         if (tm->is_inmem_shm) throw std::runtime_error("Cannot DELETE from read-only in-memory Arrow table");
         std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
-        v4_ensure_upgraded(root_dir);
+        AutocommitLockGuard ac_lk(this, root_dir);
         tx_snapshot_table_before_write(lname);
+        v4_ensure_upgraded(root_dir);
         close_workers();
         invalidate_v4_cache(root_dir);
 
@@ -435,8 +437,8 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
             deleted = open_v4_table_meta(root_dir, tm->name)->live_rows();
             tables_[lname] = v4_truncate(root_dir, /*preserve_segments=*/in_tx_);
         } else {
-            v4_checkpoint(root_dir);
-            ResultTable live = v4_read_live_table(root_dir, /*include_rowid=*/true);
+            uint64_t snap_epoch = 0;
+            ResultTable live = v4_read_live_table(root_dir, /*include_rowid=*/true, &snap_epoch);
             if (live.num_rows > 0) {
                 auto src_shm = pack_result_to_shm("__dml_src", live);
                 std::unordered_map<std::string, std::shared_ptr<TableMeta>> dml_scope = tables_;
@@ -468,7 +470,7 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
                     std::memcpy(rids.data(), qr.table.columns[0].data.data(), static_cast<size_t>(qr.table.num_rows) * 8);
                 }
                 std::shared_ptr<TableMeta> fresh_tm;
-                deleted = v4_delete_rowids(root_dir, rids, &fresh_tm);
+                deleted = v4_delete_rowids(root_dir, rids, &fresh_tm, snap_epoch);
                 tables_[lname] = fresh_tm;
             } else {
                 tables_[lname] = open_v4_table_meta(root_dir, tm->name);
@@ -487,11 +489,11 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
         auto tm = it->second;
         if (tm->is_inmem_shm) throw std::runtime_error("Cannot UPDATE read-only in-memory Arrow table");
         std::string root_dir = tm->v4_root_dir.empty() ? tm->path : tm->v4_root_dir;
-        v4_ensure_upgraded(root_dir);
+        AutocommitLockGuard ac_lk(this, root_dir);
         tx_snapshot_table_before_write(lname);
+        v4_ensure_upgraded(root_dir);
         close_workers();
         invalidate_v4_cache(root_dir);
-        v4_checkpoint(root_dir);
         tm = open_v4_table_meta(root_dir, tm->name);
 
         std::unordered_map<std::string, ExprAstPtr> assign_map;
@@ -503,7 +505,8 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
         }
 
         int64_t updated = 0;
-        ResultTable live = v4_read_live_table(root_dir, /*include_rowid=*/true);
+        uint64_t snap_epoch = 0;
+        ResultTable live = v4_read_live_table(root_dir, /*include_rowid=*/true, &snap_epoch);
         if (live.num_rows > 0) {
             auto src_shm = pack_result_to_shm("__dml_src", live);
             std::unordered_map<std::string, std::shared_ptr<TableMeta>> dml_scope = tables_;
@@ -550,7 +553,7 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
                     repl.columns.push_back(std::move(qr.table.columns[ci]));
                 }
                 std::shared_ptr<TableMeta> fresh_tm;
-                updated = v4_update_rowids(root_dir, rids, repl, &fresh_tm);
+                updated = v4_update_rowids(root_dir, rids, repl, &fresh_tm, snap_epoch);
                 tables_[lname] = fresh_tm;
             } else {
                 tables_[lname] = tm;

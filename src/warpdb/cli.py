@@ -33,12 +33,47 @@ def main(argv: Optional[List[str]] = None) -> int:
         fp.add_argument("--host", default="127.0.0.1")
         fp.add_argument("--port", type=int, default=8815)
         fp.add_argument("--db", default=None, help="Persistent WarpDB directory (omit for temporary in-memory DB)")
-        fp.add_argument("--backend", default=None, choices=["ftlc", "warpcc", "clang", "gcc"])
+        fp.add_argument("--backend", default=None, choices=["warpcc-jit", "jit", "ftlc", "warpcc", "clang", "gcc"])
         fp.add_argument("--threads", type=int, default=None)
+        fp.add_argument(
+            "--auth-token-env",
+            default=None,
+            help="Environment variable name containing the Bearer auth token (defaults to WARPDB_FLIGHT_TOKEN)",
+        )
+        fp.add_argument(
+            "--allow-local-io",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help="Allow local filesystem reads/writes on the Flight server (default: disabled)",
+        )
+        fp.add_argument(
+            "--udf-policy",
+            default="off",
+            choices=["off", "checked", "unrestricted"],
+            help="Inline C++ UDF/UDAF compilation policy (default: off)",
+        )
         fargs = fp.parse_args(raw_args[1:])
+        auth_token: Optional[str] = None
+        if fargs.auth_token_env is not None:
+            auth_token = os.environ.get(fargs.auth_token_env)
+            if not auth_token:
+                print(
+                    f"warpdb flight: environment variable {fargs.auth_token_env!r} is unset or empty",
+                    file=sys.stderr,
+                )
+                return 2
         from .flight import serve_flight
 
-        serve_flight(host=fargs.host, port=fargs.port, db_dir=fargs.db, backend=fargs.backend, threads=fargs.threads)
+        serve_flight(
+            host=fargs.host,
+            port=fargs.port,
+            db_dir=fargs.db,
+            backend=fargs.backend,
+            threads=fargs.threads,
+            udf_policy=fargs.udf_policy,
+            auth_token=auth_token,
+            allow_local_io=bool(fargs.allow_local_io),
+        )
         return 0
 
     # Delegate directly to the native C++23 binary unless invoking the Python `run` subcommand
@@ -53,7 +88,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         sp = sub.add_parser(name)
         sp.add_argument("sql_or_file", help="SQL query string or path to a .sql file")
         sp.add_argument("--table", action="append", default=[], help="Register table NAME=PATH (.warpdb dir, .parquet, or .csv)")
-        sp.add_argument("--backend", default=None, choices=["ftlc", "warpcc", "clang", "gcc"])
+        sp.add_argument("--backend", default=None, choices=["warpcc-jit", "jit", "ftlc", "warpcc", "clang", "gcc"])
         if name == "compile":
             sp.add_argument("-o", "--output", required=True, help="Output standalone executable path")
             sp.add_argument("--no-bake-paths", action="store_true", help="Do not bake default table paths into binary")

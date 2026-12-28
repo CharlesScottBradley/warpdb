@@ -137,6 +137,12 @@ def _bind_lib_signatures(lib: ctypes.CDLL) -> None:
     lib.warpdb_set_udf_policy.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     lib.warpdb_set_udf_policy.restype = ctypes.c_int32
 
+    lib.warpdb_set_allow_local_io.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+    lib.warpdb_set_allow_local_io.restype = ctypes.c_int32
+
+    lib.warpdb_get_allow_local_io.argtypes = [ctypes.c_void_p]
+    lib.warpdb_get_allow_local_io.restype = ctypes.c_int32
+
     lib.warpdb_default_backend.argtypes = [ctypes.c_void_p]
     lib.warpdb_default_backend.restype = ctypes.c_char_p
 
@@ -345,7 +351,12 @@ def write_german_col_native(
     data_buf = bufs[2]
     off_ptr = off_buf.address if off_buf is not None else 0
     bytes_ptr = data_buf.address if data_buf is not None else 0
-    valid_c = valid_np.ctypes.data if valid_np is not None else 0
+    valid_contig: Optional[np.ndarray] = None
+    if valid_np is not None:
+        valid_contig = np.ascontiguousarray(valid_np, dtype=np.uint8)
+        if valid_contig.ndim != 1 or valid_contig.shape[0] < n:
+            raise ValueError(f"valid_np must be 1-D with length >= {n}, got shape {valid_contig.shape}")
+    valid_c = valid_contig.ctypes.data if valid_contig is not None else 0
 
     zones_ptr = ctypes.c_void_p()
     fn = lib.warpdb_write_german_col64 if is_large else lib.warpdb_write_german_col
@@ -389,7 +400,12 @@ def write_str_lz4_col_native(
     data_buf = bufs[2]
     off_ptr = off_buf.address if off_buf is not None else 0
     bytes_ptr = data_buf.address if data_buf is not None else 0
-    valid_c = valid_np.ctypes.data if valid_np is not None else 0
+    valid_contig: Optional[np.ndarray] = None
+    if valid_np is not None:
+        valid_contig = np.ascontiguousarray(valid_np, dtype=np.uint8)
+        if valid_contig.ndim != 1 or valid_contig.shape[0] < n:
+            raise ValueError(f"valid_np must be 1-D with length >= {n}, got shape {valid_contig.shape}")
+    valid_c = valid_contig.ctypes.data if valid_contig is not None else 0
 
     zones_ptr = ctypes.c_void_p()
     fn = lib.warpdb_write_str_lz4_col64 if is_large else lib.warpdb_write_str_lz4_col
@@ -444,9 +460,10 @@ def read_str_lz4_col_native(
         null_buf = None
         null_count = 0
         if valid_np is not None:
-            null_count = int(n_rows - int(np.count_nonzero(valid_np)))
+            valid_contig = np.ascontiguousarray(valid_np, dtype=np.uint8)
+            null_count = int(n_rows - int(np.count_nonzero(valid_contig[:n_rows])))
             if null_count > 0:
-                packed = np.packbits(valid_np.astype(np.uint8), bitorder="little")
+                packed = np.packbits(valid_contig[:n_rows], bitorder="little")
                 null_buf = pa.py_buffer(packed.tobytes())
         larr = pa.Array.from_buffers(
             pa.large_string(),

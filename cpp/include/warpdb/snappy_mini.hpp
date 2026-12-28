@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -18,6 +19,9 @@ inline void decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
     bool got_len = false;
     while (pos < src_len) {
         uint8_t b = src[pos++];
+        if (shift == 63 && (b & 0xFEU) != 0U) {
+            throw std::runtime_error("Snappy varint overflow");
+        }
         uncomp_len |= static_cast<uint64_t>(b & 0x7FU) << shift;
         if ((b & 0x80U) == 0) {
             got_len = true;
@@ -30,8 +34,12 @@ inline void decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
     if (uncomp_len > max_bytes) {
         throw std::runtime_error("Snappy uncompressed length exceeds safety limit");
     }
+    const size_t target_len = static_cast<size_t>(uncomp_len);
     dst.clear();
-    dst.reserve(static_cast<size_t>(uncomp_len));
+    // Cap initial reserve against input size to prevent tiny-input pre-allocation DoS
+    size_t scaled_cap = (src_len <= (max_bytes / 16ULL)) ? (src_len * 16ULL) : max_bytes;
+    size_t init_reserve = std::min<size_t>(target_len, std::max<size_t>(scaled_cap, 4096ULL));
+    dst.reserve(init_reserve);
 
     while (pos < src_len) {
         uint8_t tag = src[pos++];
@@ -49,7 +57,7 @@ inline void decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
                 }
                 len += 1;
             }
-            if (len > src_len - pos || len > max_bytes - dst.size()) {
+            if (len > src_len - pos || len > target_len - dst.size()) {
                 throw std::runtime_error("Snappy literal copy EOF or size limit exceeded");
             }
             dst.insert(dst.end(), src + pos, src + pos + static_cast<size_t>(len));
@@ -74,11 +82,16 @@ inline void decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
                 pos += 4;
             }
             if (off == 0 || off > dst.size()) throw std::runtime_error("Snappy invalid back-reference");
-            if (len > max_bytes - dst.size()) throw std::runtime_error("Snappy output exceeds safety limit");
+            if (len > target_len - dst.size()) throw std::runtime_error("Snappy output exceeds declared uncompressed length");
             size_t base = dst.size() - off;
-            dst.reserve(dst.size() + len);
-            for (uint32_t k = 0; k < len; ++k) dst.push_back(dst[base + k]);
+            for (uint32_t k = 0; k < len; ++k) {
+                uint8_t b = dst[base + k];
+                dst.push_back(b);
+            }
         }
+    }
+    if (dst.size() != target_len) {
+        throw std::runtime_error("Snappy truncated stream (decoded size does not match header)");
     }
 }
 

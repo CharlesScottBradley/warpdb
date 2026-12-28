@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -7,6 +8,7 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "warpdb/german_string.hpp"
@@ -212,7 +214,7 @@ void print_help() {
         "Usage:\n"
         "  warpdb --version\n"
         "  warpdb [db_dir]                                                # Interactive SQL REPL\n"
-        "  warpdb serve [db_dir] [--host 127.0.0.1] [--port 5432] [--backend ftlc|warpcc|clang|gcc] [--threads N] [--udf-policy=off|checked|unrestricted] [--allow-cpp-udf] [--allow-local-io|--no-local-io] [--password <pw>] [--max-connections N]\n"
+        "  warpdb serve [db_dir] [--host 127.0.0.1] [--port 5432] [--backend ftlc|warpcc|clang|gcc] [--threads N] [--udf-policy=off|checked|unrestricted] [--allow-cpp-udf] [--allow-local-io|--no-local-io] [--password-env VAR | --password-fd FD | --password <pw>] [--max-connections N]\n"
         "  warpdb [query] [--db <dir>] [--table name=dir ...] -c \"SQL\" [--emit-cpp] [--format box|table|csv|json] [--backend ftlc|warpcc|clang|gcc]\n"
         "  warpdb import <file.parquet|file.csv> --as <name> --db <dir> [--format parquet|csv]\n"
         "  warpdb compile <query.sql | -c \"SQL\"> --table name=dir ... -o <out_bin> [--backend ftlc|warpcc|clang|gcc]\n"
@@ -290,6 +292,9 @@ int main(int argc, char** argv) {
     bool allow_local_io = false;
     bool allow_local_io_explicit = false;
     std::string serve_password;
+    bool serve_password_from_argv = false;
+    std::string serve_password_env;
+    int serve_password_fd = -1;
     int32_t max_connections = 128;
     warpdb::UdfPolicy udf_policy = warpdb::UdfPolicy::Off;
     bool udf_policy_explicit = false;
@@ -303,7 +308,18 @@ int main(int argc, char** argv) {
         else if (a == "--port" && i + 1 < argc) serve_port = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
         else if (a == "--threads" && i + 1 < argc) serve_threads = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
         else if (a == "--max-connections" && i + 1 < argc) max_connections = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
-        else if (a == "--password" && i + 1 < argc) serve_password = argv[++i];
+        else if (a == "--password" && i + 1 < argc) { serve_password = argv[++i]; serve_password_from_argv = true; }
+        else if (a == "--password-env" && i + 1 < argc) serve_password_env = argv[++i];
+        else if (a == "--password-fd" && i + 1 < argc) {
+            const char* raw_fd = argv[++i];
+            char* ep = nullptr;
+            long fd_val = std::strtol(raw_fd, &ep, 10);
+            if (!ep || *ep != '\0' || ep == raw_fd || fd_val < 0 || fd_val > 65535) {
+                std::fprintf(stderr, "warpdb: invalid --password-fd '%s'\n", raw_fd);
+                return 2;
+            }
+            serve_password_fd = static_cast<int>(fd_val);
+        }
         else if (a == "--format" && i + 1 < argc) { format = argv[++i]; format_explicit = true; import_fmt = format; }
         else if ((a == "-c" || a == "--sql") && i + 1 < argc) sql = argv[++i];
         else if ((a == "-o" || a == "--output") && i + 1 < argc) out_bin = argv[++i];
@@ -358,6 +374,44 @@ int main(int argc, char** argv) {
     }
 
     if (mode == "serve") {
+        if (!serve_password_env.empty()) {
+            const char* ev = std::getenv(serve_password_env.c_str());
+            if (!ev || !*ev) {
+                std::fprintf(stderr, "warpdb serve: environment variable '%s' specified by --password-env is unset or empty\n",
+                             serve_password_env.c_str());
+                return 2;
+            }
+            serve_password = ev;
+            serve_password_from_argv = false;
+        } else if (serve_password_fd >= 0) {
+            std::string pw_buf;
+            char chunk[256];
+            for (;;) {
+                ssize_t n = ::read(serve_password_fd, chunk, sizeof(chunk));
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    std::fprintf(stderr, "warpdb serve: failed to read --password-fd %d: %s\n",
+                                 serve_password_fd, std::strerror(errno));
+                    return 2;
+                }
+                if (n == 0) break;
+                if (pw_buf.size() + static_cast<size_t>(n) > 4096) {
+                    std::fprintf(stderr, "warpdb serve: password from --password-fd exceeds 4096 bytes\n");
+                    return 2;
+                }
+                pw_buf.append(chunk, static_cast<size_t>(n));
+                if (pw_buf.contains('\n')) break;
+            }
+            while (!pw_buf.empty() && (pw_buf.back() == '\n' || pw_buf.back() == '\r')) pw_buf.pop_back();
+            if (pw_buf.empty()) {
+                std::fprintf(stderr, "warpdb serve: empty password read from --password-fd %d\n", serve_password_fd);
+                return 2;
+            }
+            serve_password = std::move(pw_buf);
+            serve_password_from_argv = false;
+        } else if (serve_password_from_argv && !quiet) {
+            std::fprintf(stderr, "warpdb serve: WARNING: --password exposes credentials in process argv; prefer --password-env, --password-fd, or WARPDB_SERVER_PASSWORD\n");
+        }
         warpdb::PgWireConfig pcfg;
         pcfg.db_dir = db_dir;
         pcfg.host = serve_host;

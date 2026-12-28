@@ -54,7 +54,7 @@ jobs:
         run: |
           python scripts/build_wheel.py --verify
 
-      - name: Install editable package and run full test suite (all 25 modules)
+      - name: Install editable package and run full test suite (all 29 modules)
         env:
           WARPDB_FUZZ_SCALE: "0.06"
         run: |

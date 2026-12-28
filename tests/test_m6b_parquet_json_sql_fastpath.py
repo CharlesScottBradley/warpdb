@@ -529,8 +529,8 @@ def test_regex_functions_conditional_header(sample_tables: tuple[pa.Table, pa.Ta
         "FROM t ORDER BY s",
         {"t": t},
     )
-    # Verify non-regex queries do NOT emit #include <regex>
-    con = warpdb.connect()
+    # Verify non-regex queries do NOT emit #include <regex>, and std::regex fallback backend emits it for REGEXP_MATCHES
+    con = warpdb.connect(backend="ftlc")
     con.register_arrow("t", t)
     cpp_plain = con.generate_cpp("SELECT grp, SUM(v) FROM t GROUP BY grp")
     assert "#include <regex>" not in cpp_plain

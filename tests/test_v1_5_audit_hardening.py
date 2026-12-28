@@ -195,9 +195,15 @@ def test_codegen_and_eval_date_trunc_try_cast_and_distinct(tmp_path: Path) -> No
                 wcon.sql(f"SET jit_threshold = {jt}")
                 assert wcon.sql(q).fetchall() == exp, f"Mismatch for jt={jt} on {q}"
 
-        # Unsupported SUM(DISTINCT ...) must raise explicitly rather than silently returning wrong non-distinct SUM
-        with pytest.raises(RuntimeError, match="DISTINCT"):
-            wcon.sql("SELECT SUM(DISTINCT v) FROM src")
+        # SUM(DISTINCT ...) / AVG(DISTINCT ...) must match DuckDB across both eval and compiled paths
+        for dq in (
+            "SELECT SUM(DISTINCT v), AVG(DISTINCT v) FROM src",
+            "SELECT g, SUM(DISTINCT v) FROM src GROUP BY g ORDER BY g",
+        ):
+            dexp = dcon.execute(dq).fetchall()
+            for jt in (8192, 0):
+                wcon.sql(f"SET jit_threshold = {jt}")
+                assert wcon.sql(dq).fetchall() == dexp, f"Mismatch for jt={jt} on {dq}"
     finally:
         wcon.close()
         dcon.close()

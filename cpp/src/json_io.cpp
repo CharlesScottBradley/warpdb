@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -123,6 +125,7 @@ bool parse_json_str_raw(const char* p, size_t len, size_t& pos, std::string& out
 
 // Advance pos past a single JSON value and return its raw byte span [v_start, v_end)
 bool scan_json_value_span(const char* p, size_t len, size_t& pos, size_t& v_start, size_t& v_end) {
+    constexpr int kMaxJsonSpanDepth = 128;
     skip_ws(p, len, pos);
     if (pos >= len) return false;
     v_start = pos;
@@ -130,7 +133,11 @@ bool scan_json_value_span(const char* p, size_t len, size_t& pos, size_t& v_star
     if (c == '"') {
         ++pos;
         while (pos < len) {
-            if (p[pos] == '\\') { pos += 2; continue; }
+            if (p[pos] == '\\') {
+                if (pos + 1 >= len) return false;
+                pos += 2;
+                continue;
+            }
             if (p[pos] == '"') { ++pos; v_end = pos; return true; }
             ++pos;
         }
@@ -142,12 +149,17 @@ bool scan_json_value_span(const char* p, size_t len, size_t& pos, size_t& v_star
         while (pos < len) {
             char ch = p[pos++];
             if (in_str) {
-                if (ch == '\\' && pos < len) { ++pos; continue; }
+                if (ch == '\\') {
+                    if (pos >= len) return false;
+                    ++pos;
+                    continue;
+                }
                 if (ch == '"') in_str = false;
             } else {
                 if (ch == '"') in_str = true;
-                else if (ch == '{' || ch == '[') ++depth;
-                else if (ch == '}' || ch == ']') {
+                else if (ch == '{' || ch == '[') {
+                    if (++depth > kMaxJsonSpanDepth) return false;
+                } else if (ch == '}' || ch == ']') {
                     if (--depth == 0) { v_end = pos; return true; }
                 }
             }
@@ -161,6 +173,76 @@ bool scan_json_value_span(const char* p, size_t len, size_t& pos, size_t& v_star
     }
     v_end = pos;
     return v_end > v_start;
+}
+
+bool json_parse_i64(const char* p, size_t s, size_t e, int64_t& out) {
+    if (s >= e) return false;
+    size_t i = s;
+    bool neg = false;
+    if (p[i] == '-') {
+        neg = true;
+        ++i;
+    }
+    if (i >= e) return false;
+    constexpr uint64_t kAbsMin = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL;
+    const uint64_t limit = neg ? kAbsMin : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    uint64_t acc = 0;
+    for (; i < e; ++i) {
+        char c = p[i];
+        if (c < '0' || c > '9') return false;
+        uint64_t d = static_cast<uint64_t>(c - '0');
+        if (acc > (limit - d) / 10ULL) return false;
+        acc = acc * 10ULL + d;
+    }
+    if (neg) {
+        out = (acc == kAbsMin) ? std::numeric_limits<int64_t>::min() : -static_cast<int64_t>(acc);
+    } else {
+        out = static_cast<int64_t>(acc);
+    }
+    return true;
+}
+
+bool json_parse_f64(const char* p, size_t s, size_t e, double& out) {
+    if (s >= e) return false;
+    // Validate strict JSON number grammar before calling std::strtod
+    size_t i = s;
+    if (p[i] == '-') ++i;
+    size_t int_start = i;
+    while (i < e && p[i] >= '0' && p[i] <= '9') ++i;
+    if (i == int_start) return false;
+    if (i < e && p[i] == '.') {
+        ++i;
+        size_t frac_start = i;
+        while (i < e && p[i] >= '0' && p[i] <= '9') ++i;
+        if (i == frac_start) return false;
+    }
+    if (i < e && (p[i] == 'e' || p[i] == 'E')) {
+        ++i;
+        if (i < e && (p[i] == '+' || p[i] == '-')) ++i;
+        size_t exp_start = i;
+        while (i < e && p[i] >= '0' && p[i] <= '9') ++i;
+        if (i == exp_start) return false;
+    }
+    if (i != e) return false;
+
+    const size_t n = e - s;
+    char stack_buf[128];
+    std::string heap_buf;
+    const char* cstr = nullptr;
+    if (n < sizeof(stack_buf)) {
+        std::memcpy(stack_buf, p + s, n);
+        stack_buf[n] = '\0';
+        cstr = stack_buf;
+    } else {
+        heap_buf.assign(p + s, n);
+        cstr = heap_buf.c_str();
+    }
+    errno = 0;
+    char* endp = nullptr;
+    double v = std::strtod(cstr, &endp);
+    if (endp != cstr + n || !std::isfinite(v)) return false;
+    out = v;
+    return true;
 }
 
 enum class InferredKind : uint8_t {
@@ -208,12 +290,12 @@ InferredKind classify_raw_value(const char* p, size_t s, size_t e) {
         }
         return InferredKind::STRING;
     }
-    // Number check
-    bool has_dot_or_e = false;
-    for (size_t i = 0; i < sv.size(); ++i) {
-        if (sv[i] == '.' || sv[i] == 'e' || sv[i] == 'E') has_dot_or_e = true;
-    }
-    return has_dot_or_e ? InferredKind::FLOAT64 : InferredKind::INT64;
+    // Strict numeric classification (prevents arbitrary tokens / floats / exponents being classified as INT64)
+    int64_t iv = 0;
+    if (json_parse_i64(p, s, e, iv)) return InferredKind::INT64;
+    double dv = 0.0;
+    if (json_parse_f64(p, s, e, dv)) return InferredKind::FLOAT64;
+    return InferredKind::STRING;
 }
 
 InferredKind merge_kind(InferredKind cur, InferredKind obs) {
@@ -256,7 +338,27 @@ struct MappedJsonFile {
     size_t len = 0;
     std::string path;
 
+    MappedJsonFile() = default;
+    MappedJsonFile(const MappedJsonFile&) = delete;
+    MappedJsonFile& operator=(const MappedJsonFile&) = delete;
+    MappedJsonFile(MappedJsonFile&& o) noexcept : base(o.base), len(o.len), path(std::move(o.path)) {
+        o.base = nullptr;
+        o.len = 0;
+    }
+    MappedJsonFile& operator=(MappedJsonFile&& o) noexcept {
+        if (this != &o) {
+            close();
+            base = o.base;
+            len = o.len;
+            path = std::move(o.path);
+            o.base = nullptr;
+            o.len = 0;
+        }
+        return *this;
+    }
+
     void open_file(const std::string& p) {
+        close();
         path = p;
         int fd = ::open(p.c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("Failed to open JSON file: " + p);
@@ -285,33 +387,63 @@ struct MappedJsonFile {
 void collect_object_spans(const MappedJsonFile& mf, uint32_t fidx, std::vector<ObjSpan>& spans) {
     if (!mf.base || mf.len == 0) return;
     size_t pos = 0;
+    // Strip UTF-8 BOM if present (handles both JSON arrays and NDJSON files)
+    if (mf.len >= 3 &&
+        static_cast<uint8_t>(mf.base[0]) == 0xEF &&
+        static_cast<uint8_t>(mf.base[1]) == 0xBB &&
+        static_cast<uint8_t>(mf.base[2]) == 0xBF) {
+        pos = 3;
+    }
     skip_ws(mf.base, mf.len, pos);
     if (pos >= mf.len) return;
 
     if (mf.base[pos] == '[') {
         // JSON array of objects
         ++pos;
+        skip_ws(mf.base, mf.len, pos);
+        if (pos < mf.len && mf.base[pos] == ']') {
+            ++pos;
+            skip_ws(mf.base, mf.len, pos);
+            if (pos != mf.len) {
+                throw std::runtime_error("Unexpected trailing characters after JSON array in: " + mf.path);
+            }
+            return;
+        }
         for (;;) {
             skip_ws(mf.base, mf.len, pos);
-            if (pos >= mf.len || mf.base[pos] == ']') break;
-            if (mf.base[pos] == ',') { ++pos; continue; }
+            if (pos >= mf.len) {
+                throw std::runtime_error("Unterminated JSON array in: " + mf.path);
+            }
             size_t vs = 0, ve = 0;
-            if (!scan_json_value_span(mf.base, mf.len, pos, vs, ve)) break;
+            if (!scan_json_value_span(mf.base, mf.len, pos, vs, ve)) {
+                throw std::runtime_error("Malformed JSON array element in: " + mf.path);
+            }
             if (mf.base[vs] == '{') spans.push_back({fidx, vs, ve});
+            skip_ws(mf.base, mf.len, pos);
+            if (pos >= mf.len) {
+                throw std::runtime_error("Unterminated JSON array in: " + mf.path);
+            }
+            if (mf.base[pos] == ',') { ++pos; continue; }
+            if (mf.base[pos] == ']') { ++pos; break; }
+            throw std::runtime_error("Expected ',' or ']' in JSON array: " + mf.path);
+        }
+        skip_ws(mf.base, mf.len, pos);
+        if (pos != mf.len) {
+            throw std::runtime_error("Unexpected trailing characters after JSON array in: " + mf.path);
         }
     } else {
         // NDJSON / JSONL (one JSON object per non-empty line, or stream of concatenated objects)
         while (pos < mf.len) {
             skip_ws(mf.base, mf.len, pos);
             if (pos >= mf.len) break;
-            if (mf.base[pos] == '{') {
-                size_t vs = 0, ve = 0;
-                if (!scan_json_value_span(mf.base, mf.len, pos, vs, ve)) break;
-                spans.push_back({fidx, vs, ve});
-            } else {
-                // Skip to next line
-                while (pos < mf.len && mf.base[pos] != '\n') ++pos;
+            if (mf.base[pos] != '{') {
+                throw std::runtime_error("Malformed NDJSON input (expected JSON object) in: " + mf.path);
             }
+            size_t vs = 0, ve = 0;
+            if (!scan_json_value_span(mf.base, mf.len, pos, vs, ve)) {
+                throw std::runtime_error("Malformed/truncated JSON object in: " + mf.path);
+            }
+            spans.push_back({fidx, vs, ve});
         }
     }
 }
@@ -334,26 +466,6 @@ void for_each_obj_kv(const char* p, size_t s, size_t e, std::string& key_buf, Fn
         if (!scan_json_value_span(p, e, pos, vs, ve)) break;
         cb(key_buf, vs, ve);
     }
-}
-
-bool json_parse_i64(const char* p, size_t s, size_t e, int64_t& out) {
-    if (s >= e) return false;
-    std::string tmp(p + s, e - s);
-    char* endp = nullptr;
-    long long v = std::strtoll(tmp.c_str(), &endp, 10);
-    if (endp == tmp.c_str()) return false;
-    out = static_cast<int64_t>(v);
-    return true;
-}
-
-bool json_parse_f64(const char* p, size_t s, size_t e, double& out) {
-    if (s >= e) return false;
-    std::string tmp(p + s, e - s);
-    char* endp = nullptr;
-    double v = std::strtod(tmp.c_str(), &endp);
-    if (endp == tmp.c_str()) return false;
-    out = v;
-    return true;
 }
 
 template <typename Fn>
@@ -624,14 +736,13 @@ std::shared_ptr<TableMeta> import_json_to_warpdb(
         collect_object_spans(files[fi], static_cast<uint32_t>(fi), spans);
     }
 
-    // Schema inference on up to first 2,048 rows across files (recursive for nested arrays/objects)
+    // Full-file schema inference across ALL rows (zero truncation / dropped late columns past row 2,048!)
     std::vector<std::string> col_order;
     std::unordered_map<std::string, size_t> col_idx_by_lower;
     std::vector<JsonSchemaNode> col_schemas;
     std::string kbuf;
 
-    size_t sample_n = std::min<size_t>(spans.size(), 2048);
-    for (size_t r = 0; r < sample_n; ++r) {
+    for (size_t r = 0; r < spans.size(); ++r) {
         const auto& sp = spans[r];
         const char* base = files[sp.file_idx].base;
         for_each_obj_kv(base, sp.start, sp.end, kbuf, [&](const std::string& key, size_t vs, size_t ve) {
@@ -730,26 +841,40 @@ std::shared_ptr<TableMeta> import_json_to_warpdb(
                 auto it = col_idx_by_lower.find(to_lower(key));
                 if (it == col_idx_by_lower.end()) return;
                 size_t ci = it->second;
-                std::string_view sv(base + vs, ve - vs);
-                if (sv == "null") return;
                 auto& rc = ch.cols[ci];
                 WarpType dt = rc.dtype;
+                auto clear_cell_null = [&]() {
+                    rc.valid[lr] = 0;
+                    size_t isz = warp_type_itemsize(dt);
+                    std::memset(rc.data.data() + lr * isz, 0, isz);
+                };
+                std::string_view sv(base + vs, ve - vs);
+                if (sv == "null") {
+                    clear_cell_null();
+                    return;
+                }
                 if (dt == WarpType::BOOL) {
                     if (sv == "true") { rc.data[lr] = 1; rc.valid[lr] = 1; }
                     else if (sv == "false") { rc.data[lr] = 0; rc.valid[lr] = 1; }
+                    else { clear_cell_null(); }
                 } else if (dt == WarpType::INT64) {
                     int64_t v = 0;
                     if (json_parse_i64(base, vs, ve, v)) {
                         std::memcpy(rc.data.data() + lr * 8, &v, 8);
                         rc.valid[lr] = 1;
+                    } else {
+                        clear_cell_null();
                     }
                 } else if (dt == WarpType::FLOAT64) {
                     double v = 0.0;
                     if (json_parse_f64(base, vs, ve, v)) {
                         std::memcpy(rc.data.data() + lr * 8, &v, 8);
                         rc.valid[lr] = 1;
+                    } else {
+                        clear_cell_null();
                     }
                 } else if (dt == WarpType::DATE32) {
+                    bool ok = false;
                     if (base[vs] == '"') {
                         size_t tp = vs;
                         if (parse_json_str_raw(base, ve, tp, sbuf)) {
@@ -757,10 +882,13 @@ std::shared_ptr<TableMeta> import_json_to_warpdb(
                                 int32_t d = parse_date_literal(sbuf);
                                 std::memcpy(rc.data.data() + lr * 4, &d, 4);
                                 rc.valid[lr] = 1;
+                                ok = true;
                             } catch (...) {}
                         }
                     }
+                    if (!ok) clear_cell_null();
                 } else if (dt == WarpType::TIMESTAMP) {
+                    bool ok = false;
                     if (base[vs] == '"') {
                         size_t tp = vs;
                         if (parse_json_str_raw(base, ve, tp, sbuf)) {
@@ -768,9 +896,11 @@ std::shared_ptr<TableMeta> import_json_to_warpdb(
                                 int64_t ts = parse_timestamp_literal(sbuf);
                                 std::memcpy(rc.data.data() + lr * 8, &ts, 8);
                                 rc.valid[lr] = 1;
+                                ok = true;
                             } catch (...) {}
                         }
                     }
+                    if (!ok) clear_cell_null();
                 } else {
                     // GERMAN_STRING: unescape JSON strings; preserve nested objects/arrays/numbers verbatim
                     GermanString gs;
@@ -929,10 +1059,15 @@ void write_result_to_json(const ResultTable& rt, const std::string& out_path, bo
         line.push_back('}');
         if (json_array && r + 1 < rt.num_rows) line.push_back(',');
         line.push_back('\n');
-        std::fwrite(line.data(), 1, line.size(), f);
+        if (std::fwrite(line.data(), 1, line.size(), f) != line.size()) {
+            std::fclose(f);
+            throw std::runtime_error("Failed writing JSON output: " + out_path);
+        }
     }
     if (json_array) std::fputs("]\n", f);
-    std::fclose(f);
+    if (std::ferror(f) || std::fclose(f) != 0) {
+        throw std::runtime_error("Failed closing JSON output: " + out_path);
+    }
 }
 
 }  // namespace warpdb

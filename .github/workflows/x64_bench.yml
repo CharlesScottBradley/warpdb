@@ -7,6 +7,14 @@ on:
         description: "FTLC release tag to benchmark on x86_64 Linux"
         required: false
         default: "0.5.0"
+      ftlc_sha256:
+        description: "Expected SHA-256 hex digest of ftlc-x64-linux release binary (required unless building from warpcc_ref)"
+        required: false
+        default: ""
+      warpcc_ref:
+        description: "Optional pinned warpcc git commit/tag to build from source instead of downloading a release binary"
+        required: false
+        default: ""
       scales:
         description: "TPC-H scale factors (comma-separated; free 16 GB runner supports 1)"
         required: false
@@ -35,20 +43,38 @@ jobs:
           python -m pip install --upgrade pip setuptools wheel
           python -m pip install numpy pyarrow duckdb polars pytest "psycopg[binary]"
 
-      - name: Install FTLC x64-linux binary
+      - name: Install verified FTLC/warpcc x64-linux compiler
+        shell: bash
         env:
           FTLC_VER: ${{ inputs.ftlc_version || '0.5.0' }}
+          FTLC_SHA256: ${{ inputs.ftlc_sha256 }}
+          WARPCC_REF: ${{ inputs.warpcc_ref }}
         run: |
+          set -euo pipefail
           mkdir -p "$HOME/.ftlc/bin"
-          curl -fsSL "https://github.com/rysana-os/ftlc/releases/download/${FTLC_VER}/ftlc-x64-linux" -o "$HOME/.ftlc/bin/ftlc"
-          chmod +x "$HOME/.ftlc/bin/ftlc"
+          if [ -n "$WARPCC_REF" ]; then
+            git clone --depth 1 --branch "$WARPCC_REF" https://github.com/rysana-os/ftlc.git /tmp/ftlc-src
+            make -C /tmp/ftlc-src -j"$(nproc)"
+            cp /tmp/ftlc-src/ftlc "$HOME/.ftlc/bin/ftlc"
+            rm -rf /tmp/ftlc-src
+          else
+            if [ -z "$FTLC_SHA256" ] || ! [[ "$FTLC_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+              echo "ERROR: ftlc_sha256 (64-char SHA-256 hex digest) or warpcc_ref is required; refusing unverified binary download." >&2
+              exit 1
+            fi
+            TMP_BIN="$(mktemp /tmp/ftlc-x64-linux.XXXXXX)"
+            trap 'rm -f "$TMP_BIN"' EXIT
+            curl -fsSL "https://github.com/rysana-os/ftlc/releases/download/${FTLC_VER}/ftlc-x64-linux" -o "$TMP_BIN"
+            echo "${FTLC_SHA256}  ${TMP_BIN}" | sha256sum -c -
+            install -m 0755 "$TMP_BIN" "$HOME/.ftlc/bin/ftlc"
+          fi
           echo "$HOME/.ftlc/bin" >> "$GITHUB_PATH"
           "$HOME/.ftlc/bin/ftlc" --version
 
       - name: Build WarpDB (FTLC CLI + g++ shared library)
         run: |
           make clean
-          make all FTLC="$HOME/.ftlc/bin/ftlc" CXX_SHARED=g++
+          make -j"$(nproc)" all FTLC="$HOME/.ftlc/bin/ftlc" CXX_SHARED=g++
           ./build/warpdb --version
           python -m pip install --no-deps --no-build-isolation -e .
 

@@ -34,10 +34,18 @@ struct FseTable {
 
     void build_from_norm(const int16_t* norm, size_t num_syms, uint8_t alog) {
         if (alog > 9) throw std::runtime_error("ZSTD FSE accuracy_log > 9");
+        if (num_syms == 0 || num_syms > 256) throw std::runtime_error("ZSTD FSE invalid symbol count");
         accuracy_log = alog;
         uint32_t table_size = 1U << alog;
         uint32_t table_mask = table_size - 1U;
         uint32_t step = (table_size >> 1) + (table_size >> 3) + 3U;
+
+        uint32_t norm_sum = 0;
+        for (size_t s = 0; s < num_syms; ++s) {
+            if (norm[s] < -1) throw std::runtime_error("ZSTD FSE invalid negative probability");
+            norm_sum += (norm[s] == -1) ? 1U : static_cast<uint32_t>(norm[s]);
+        }
+        if (norm_sum != table_size) throw std::runtime_error("ZSTD FSE normalized sum mismatch");
 
         entries.assign(table_size, FseEntry{});
         std::vector<uint16_t> sym_next(num_syms, 0);
@@ -68,12 +76,16 @@ struct FseTable {
         for (uint32_t i = 0; i < table_size; ++i) {
             uint8_t sym = entries[i].symbol;
             uint16_t next_state = sym_next[sym]++;
+            if (next_state == 0) throw std::runtime_error("ZSTD FSE zero next state");
             uint8_t high_bit = 0;
             uint16_t tmp = next_state;
             while (tmp > 1) { tmp >>= 1; ++high_bit; }
+            if (high_bit > alog) throw std::runtime_error("ZSTD FSE state bit-width overflow");
             uint8_t nb = static_cast<uint8_t>(alog - high_bit);
+            uint32_t shifted = static_cast<uint32_t>(next_state) << nb;
+            if (shifted < table_size) throw std::runtime_error("ZSTD FSE baseline underflow");
             entries[i].num_bits = nb;
-            entries[i].baseline = static_cast<uint16_t>((static_cast<uint32_t>(next_state) << nb) - table_size);
+            entries[i].baseline = static_cast<uint16_t>(shifted - table_size);
         }
         valid = true;
     }
@@ -109,36 +121,37 @@ struct RevBitReader {
 
     inline uint32_t read_bits(int n) {
         if (n == 0) return 0;
+        if (n < 0 || n > 32) throw std::runtime_error("ZSTD invalid bit count");
         if (bits_left < n) refill();
         if (bits_left < n) {
-            // Padding zeroes allowed at end of stream for Huffman peek, but exact read checks remaining
-            int missing = n - bits_left;
-            uint32_t v = (bits_left > 0) ? static_cast<uint32_t>(bit_buf << missing) : 0U;
-            bit_buf = 0;
-            bits_left = 0;
-            return v & ((n == 32) ? 0xFFFFFFFFU : ((1U << n) - 1U));
+            throw std::runtime_error("ZSTD reverse bitstream underflow");
         }
         bits_left -= n;
-        uint32_t v = static_cast<uint32_t>((bit_buf >> bits_left) & ((n == 32) ? 0xFFFFFFFFU : ((1ULL << n) - 1ULL)));
-        return v;
+        uint64_t mask = (n == 32) ? 0xFFFFFFFFULL : ((1ULL << n) - 1ULL);
+        return static_cast<uint32_t>((bit_buf >> bits_left) & mask);
     }
 
     inline uint32_t peek_bits(int n) {
+        if (n == 0) return 0;
+        if (n < 0 || n > 16) throw std::runtime_error("ZSTD invalid peek bit count");
         if (bits_left < n) refill();
+        uint64_t mask = (1ULL << n) - 1ULL;
         if (bits_left >= n) {
-            return static_cast<uint32_t>((bit_buf >> (bits_left - n)) & ((1ULL << n) - 1ULL));
+            return static_cast<uint32_t>((bit_buf >> (bits_left - n)) & mask);
         }
         int missing = n - bits_left;
-        uint32_t v = (bits_left > 0) ? static_cast<uint32_t>(bit_buf << missing) : 0U;
-        return v & ((1U << n) - 1U);
+        uint64_t v = (bits_left > 0) ? (bit_buf << missing) : 0ULL;
+        return static_cast<uint32_t>(v & mask);
     }
 
     inline void consume_bits(int n) {
-        if (n <= bits_left) {
-            bits_left -= n;
-        } else {
-            bits_left = 0;
+        if (n == 0) return;
+        if (n < 0 || n > 32) throw std::runtime_error("ZSTD invalid consume bit count");
+        if (bits_left < n) refill();
+        if (bits_left < n) {
+            throw std::runtime_error("ZSTD Huffman bitstream underflow");
         }
+        bits_left -= n;
     }
 
     inline bool empty() const {
@@ -157,6 +170,7 @@ struct HuffTable {
     bool valid = false;
 
     void build_from_weights(const uint8_t* weights, size_t n_syms) {
+        if (n_syms == 0 || n_syms > 255) throw std::runtime_error("ZSTD invalid Huffman symbol count");
         uint32_t weight_sum = 0;
         uint8_t max_w = 0;
         for (size_t i = 0; i < n_syms; ++i) {
@@ -171,9 +185,10 @@ struct HuffTable {
         while ((1U << mb) <= weight_sum) ++mb;
         if (mb > 11) throw std::runtime_error("ZSTD Huffman max_bits > 11");
         uint32_t rem = (1U << mb) - weight_sum;
-        if ((rem & (rem - 1U)) != 0U) throw std::runtime_error("ZSTD Huffman last weight not power of 2");
+        if (rem == 0 || (rem & (rem - 1U)) != 0U) throw std::runtime_error("ZSTD Huffman last weight not power of 2");
         uint8_t last_w = 1;
         while ((1U << (last_w - 1U)) < rem) ++last_w;
+        if (last_w > mb || last_w > 11) throw std::runtime_error("ZSTD Huffman invalid last weight");
 
         std::vector<uint8_t> all_w(n_syms + 1);
         std::memcpy(all_w.data(), weights, n_syms);
@@ -209,18 +224,23 @@ struct HuffTable {
     }
 
     void decode_stream(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out, size_t expected_out) const {
+        if (expected_out == 0) {
+            if (src_len != 0) throw std::runtime_error("ZSTD non-empty Huffman stream for zero output");
+            return;
+        }
         RevBitReader br;
         br.init(src, src_len);
         size_t start_sz = out.size();
-        while (out.size() - start_sz < expected_out && !br.empty()) {
+        while (out.size() - start_sz < expected_out) {
+            if (br.empty()) throw std::runtime_error("ZSTD Huffman stream truncated");
             uint32_t code = br.peek_bits(max_bits);
             const auto& e = entries[code];
             if (e.num_bits == 0) throw std::runtime_error("ZSTD corrupt Huffman table entry");
-            out.push_back(e.symbol);
             br.consume_bits(e.num_bits);
+            out.push_back(e.symbol);
         }
-        if (out.size() - start_sz != expected_out) {
-            throw std::runtime_error("ZSTD Huffman stream decoded length mismatch");
+        if (!br.empty()) {
+            throw std::runtime_error("ZSTD Huffman stream trailing bits");
         }
     }
 };
@@ -365,28 +385,124 @@ inline size_t decode_huff_tree_desc(const uint8_t* src, size_t src_len, HuffTabl
         uint32_t st2 = br.read_bits(wt_fse.accuracy_log);
         weights.reserve(256);
         for (;;) {
+            if (st1 >= wt_fse.entries.size() || st2 >= wt_fse.entries.size()) {
+                throw std::runtime_error("ZSTD Huffman weights FSE state out of range");
+            }
             const auto& e1 = wt_fse.entries[st1];
+            if (weights.size() >= 255) throw std::runtime_error("ZSTD too many Huffman weights");
             weights.push_back(e1.symbol);
+            br.refill();
             if (br.byte_pos == 0 && br.bits_left < e1.num_bits) {
+                if (weights.size() >= 255) throw std::runtime_error("ZSTD too many Huffman weights");
                 weights.push_back(wt_fse.entries[st2].symbol);
                 break;
             }
             st1 = e1.baseline + br.read_bits(e1.num_bits);
+            if (st1 >= wt_fse.entries.size()) {
+                throw std::runtime_error("ZSTD Huffman weights FSE state out of range");
+            }
 
             const auto& e2 = wt_fse.entries[st2];
+            if (weights.size() >= 255) throw std::runtime_error("ZSTD too many Huffman weights");
             weights.push_back(e2.symbol);
+            br.refill();
             if (br.byte_pos == 0 && br.bits_left < e2.num_bits) {
+                if (weights.size() >= 255) throw std::runtime_error("ZSTD too many Huffman weights");
                 weights.push_back(wt_fse.entries[st1].symbol);
                 break;
             }
             st2 = e2.baseline + br.read_bits(e2.num_bits);
-            if (weights.size() > 255) throw std::runtime_error("ZSTD too many Huffman weights");
         }
         consumed = 1 + comp_sz;
     }
 
     huff.build_from_weights(weights.data(), weights.size());
     return consumed;
+}
+
+inline uint64_t rotl64(uint64_t x, int r) {
+    return (x << r) | (x >> (64 - r));
+}
+
+inline uint64_t xxh64_round(uint64_t acc, uint64_t input) {
+    constexpr uint64_t kP1 = 0x9E3779B185EBCA87ULL;
+    constexpr uint64_t kP2 = 0xC2B2AE3D27D4EB4FULL;
+    acc += input * kP2;
+    acc = rotl64(acc, 31);
+    acc *= kP1;
+    return acc;
+}
+
+inline uint64_t xxh64_merge_round(uint64_t acc, uint64_t val) {
+    constexpr uint64_t kP1 = 0x9E3779B185EBCA87ULL;
+    constexpr uint64_t kP4 = 0x85EBCA77C2B2AE63ULL;
+    val = xxh64_round(0, val);
+    acc ^= val;
+    acc = acc * kP1 + kP4;
+    return acc;
+}
+
+inline uint64_t xxh64(const uint8_t* data, size_t len, uint64_t seed = 0) {
+    constexpr uint64_t kP1 = 0x9E3779B185EBCA87ULL;
+    constexpr uint64_t kP2 = 0xC2B2AE3D27D4EB4FULL;
+    constexpr uint64_t kP3 = 0x165667B19E3779F9ULL;
+    constexpr uint64_t kP4 = 0x85EBCA77C2B2AE63ULL;
+    constexpr uint64_t kP5 = 0x27D4EB2F165667C5ULL;
+
+    uint64_t h64 = 0;
+    size_t pos = 0;
+    if (len >= 32) {
+        uint64_t v1 = seed + kP1 + kP2;
+        uint64_t v2 = seed + kP2;
+        uint64_t v3 = seed;
+        uint64_t v4 = seed - kP1;
+        while (pos + 32 <= len) {
+            uint64_t k1 = 0, k2 = 0, k3 = 0, k4 = 0;
+            std::memcpy(&k1, data + pos, 8);
+            std::memcpy(&k2, data + pos + 8, 8);
+            std::memcpy(&k3, data + pos + 16, 8);
+            std::memcpy(&k4, data + pos + 24, 8);
+            v1 = xxh64_round(v1, k1);
+            v2 = xxh64_round(v2, k2);
+            v3 = xxh64_round(v3, k3);
+            v4 = xxh64_round(v4, k4);
+            pos += 32;
+        }
+        h64 = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18);
+        h64 = xxh64_merge_round(h64, v1);
+        h64 = xxh64_merge_round(h64, v2);
+        h64 = xxh64_merge_round(h64, v3);
+        h64 = xxh64_merge_round(h64, v4);
+    } else {
+        h64 = seed + kP5;
+    }
+    h64 += static_cast<uint64_t>(len);
+    while (pos + 8 <= len) {
+        uint64_t k1 = 0;
+        std::memcpy(&k1, data + pos, 8);
+        k1 = xxh64_round(0, k1);
+        h64 ^= k1;
+        h64 = rotl64(h64, 27) * kP1 + kP4;
+        pos += 8;
+    }
+    if (pos + 4 <= len) {
+        uint32_t k1 = 0;
+        std::memcpy(&k1, data + pos, 4);
+        h64 ^= static_cast<uint64_t>(k1) * kP1;
+        h64 = rotl64(h64, 23) * kP2 + kP3;
+        pos += 4;
+    }
+    while (pos < len) {
+        h64 ^= static_cast<uint64_t>(data[pos]) * kP5;
+        h64 = rotl64(h64, 11) * kP1;
+        ++pos;
+    }
+    h64 ^= h64 >> 33;
+    h64 *= kP2;
+    h64 ^= h64 >> 29;
+    h64 *= kP3;
+    h64 ^= h64 >> 32;
+    return h64;
 }
 
 inline void decompress(
@@ -417,67 +533,94 @@ inline void decompress(
         12, 13, 14, 15, 16
     };
 
+    if (!src && src_len > 0) throw std::runtime_error("ZSTD null input buffer");
     dst.clear();
     size_t pos = 0;
 
     while (pos < src_len) {
-        if (pos + 4 > src_len) throw std::runtime_error("ZSTD truncated magic");
+        if (src_len - pos < 4) throw std::runtime_error("ZSTD truncated magic");
         uint32_t magic = 0;
         std::memcpy(&magic, src + pos, 4);
         pos += 4;
 
         // Skippable frame
         if ((magic & 0xFFFFFFF0U) == 0x184D2A50U) {
-            if (pos + 4 > src_len) throw std::runtime_error("ZSTD truncated skippable frame");
+            if (src_len - pos < 4) throw std::runtime_error("ZSTD truncated skippable frame");
             uint32_t fsz = 0;
             std::memcpy(&fsz, src + pos, 4);
-            pos += 4 + fsz;
-            if (pos > src_len) throw std::runtime_error("ZSTD skippable frame overflow");
+            pos += 4;
+            if (fsz > src_len - pos) throw std::runtime_error("ZSTD skippable frame overflow");
+            pos += fsz;
             continue;
         }
         if (magic != 0xFD2FB528U) throw std::runtime_error("ZSTD invalid frame magic");
         if (pos >= src_len) throw std::runtime_error("ZSTD truncated frame header");
 
         uint8_t fhd = src[pos++];
+        if (((fhd >> 3) & 1U) != 0U) throw std::runtime_error("ZSTD reserved frame header bit set");
         uint8_t fcs_flag = (fhd >> 6) & 3U;
         bool single_seg = ((fhd >> 5) & 1U) != 0U;
         bool has_checksum = ((fhd >> 2) & 1U) != 0U;
         uint8_t dict_id_flag = fhd & 3U;
 
+        uint64_t window_size = 0;
         if (!single_seg) {
             if (pos >= src_len) throw std::runtime_error("ZSTD truncated window descriptor");
-            ++pos; // window descriptor (not needed to bound allocation in Parquet pages)
+            uint8_t wd = src[pos++];
+            uint32_t exp = wd >> 3;
+            uint32_t mant = wd & 7U;
+            uint64_t wbase = 1ULL << (10U + exp);
+            window_size = wbase + (wbase >> 3) * mant;
+            constexpr uint64_t kMaxWindowBytes = 512ULL * 1024ULL * 1024ULL;
+            if (window_size > kMaxWindowBytes) {
+                throw std::runtime_error("ZSTD window size exceeds safety limit");
+            }
         }
         static constexpr size_t kDictBytes[4] = {0, 1, 2, 4};
         if (dict_id_flag != 0) {
             size_t db = kDictBytes[dict_id_flag];
-            if (pos + db > src_len) throw std::runtime_error("ZSTD truncated dict_id");
+            if (src_len - pos < db) throw std::runtime_error("ZSTD truncated dict_id");
             uint32_t did = 0;
-            for (size_t k = 0; k < db; ++k) did |= static_cast<uint32_t>(src[pos++]) << (8 * k);
+            for (size_t k = 0; k < db; ++k) did |= static_cast<uint32_t>(src[pos++]) << (8U * k);
             if (did != 0) throw std::runtime_error("ZSTD custom dictionaries are not supported");
         }
+
+        bool has_fcs = false;
+        uint64_t expected_fcs = 0;
         if (fcs_flag == 0 && single_seg) {
-            if (pos + 1 > src_len) throw std::runtime_error("ZSTD truncated FCS1");
-            uint8_t fcs = src[pos++];
-            if (fcs > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD output exceeds safety limit");
-            dst.reserve(dst.size() + fcs);
+            if (src_len - pos < 1) throw std::runtime_error("ZSTD truncated FCS1");
+            expected_fcs = src[pos++];
+            has_fcs = true;
         } else if (fcs_flag == 1) {
-            if (pos + 2 > src_len) throw std::runtime_error("ZSTD truncated FCS2");
+            if (src_len - pos < 2) throw std::runtime_error("ZSTD truncated FCS2");
             uint16_t fcs = 0; std::memcpy(&fcs, src + pos, 2); pos += 2;
-            size_t need = static_cast<size_t>(fcs) + 256U;
-            if (need > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD output exceeds safety limit");
-            dst.reserve(dst.size() + need);
+            expected_fcs = static_cast<uint64_t>(fcs) + 256ULL;
+            has_fcs = true;
         } else if (fcs_flag == 2) {
-            if (pos + 4 > src_len) throw std::runtime_error("ZSTD truncated FCS4");
+            if (src_len - pos < 4) throw std::runtime_error("ZSTD truncated FCS4");
             uint32_t fcs = 0; std::memcpy(&fcs, src + pos, 4); pos += 4;
-            if (fcs > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD output exceeds safety limit");
-            dst.reserve(dst.size() + fcs);
+            expected_fcs = fcs;
+            has_fcs = true;
         } else if (fcs_flag == 3) {
-            if (pos + 8 > src_len) throw std::runtime_error("ZSTD truncated FCS8");
+            if (src_len - pos < 8) throw std::runtime_error("ZSTD truncated FCS8");
             uint64_t fcs = 0; std::memcpy(&fcs, src + pos, 8); pos += 8;
-            if (fcs > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD output exceeds safety limit");
-            dst.reserve(dst.size() + static_cast<size_t>(fcs));
+            expected_fcs = fcs;
+            has_fcs = true;
         }
+        if (single_seg) {
+            window_size = expected_fcs;
+        }
+        if (has_fcs) {
+            if (expected_fcs > max_output_bytes - dst.size()) {
+                throw std::runtime_error("ZSTD output exceeds safety limit");
+            }
+            // Cap initial pre-reserve against input size to prevent tiny-input OOM DoS
+            size_t scaled_cap = (src_len <= (max_output_bytes / 16ULL)) ? (src_len * 16ULL) : max_output_bytes;
+            size_t init_res = std::min<size_t>(static_cast<size_t>(expected_fcs), std::max<size_t>(scaled_cap, 4096ULL));
+            dst.reserve(dst.size() + init_res);
+        }
+        const size_t block_max_size = static_cast<size_t>(std::min<uint64_t>(131072ULL, window_size));
+        const size_t frame_start = dst.size();
 
         HuffTable huff;
         FseTable ll_tab, of_tab, ml_tab;
@@ -486,7 +629,7 @@ inline void decompress(
 
         bool last_block = false;
         while (!last_block) {
-            if (pos + 3 > src_len) throw std::runtime_error("ZSTD truncated block header");
+            if (src_len - pos < 3) throw std::runtime_error("ZSTD truncated block header");
             uint32_t bh = static_cast<uint32_t>(src[pos]) |
                           (static_cast<uint32_t>(src[pos + 1]) << 8) |
                           (static_cast<uint32_t>(src[pos + 2]) << 16);
@@ -496,21 +639,25 @@ inline void decompress(
             uint32_t bsize = bh >> 3;
 
             if (btype == 0) {
+                if (bsize > block_max_size) throw std::runtime_error("ZSTD raw block exceeds block maximum size");
                 if (bsize > src_len - pos) throw std::runtime_error("ZSTD raw block EOF");
                 if (bsize > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD raw block exceeds output limit");
                 dst.insert(dst.end(), src + pos, src + pos + bsize);
                 pos += bsize;
             } else if (btype == 1) {
+                if (bsize > block_max_size) throw std::runtime_error("ZSTD RLE block exceeds block maximum size");
                 if (pos >= src_len) throw std::runtime_error("ZSTD RLE block EOF");
                 if (bsize > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD RLE block exceeds output limit");
                 uint8_t v = src[pos++];
                 dst.insert(dst.end(), bsize, v);
             } else if (btype == 2) {
+                if (bsize > 131072U) throw std::runtime_error("ZSTD compressed block exceeds 128 KiB limit");
                 if (bsize > src_len - pos) throw std::runtime_error("ZSTD compressed block EOF");
                 const uint8_t* blk = src + pos;
                 const uint8_t* blk_end = blk + bsize;
                 pos += bsize;
                 const uint8_t* p = blk;
+                const size_t block_start = dst.size();
 
                 // 1. Literals section
                 if (p >= blk_end) throw std::runtime_error("ZSTD empty compressed block");
@@ -525,16 +672,17 @@ inline void decompress(
                         rsz = lhdr >> 3;
                         p += 1;
                     } else if (sfmt == 1) {
-                        if (p + 2 > blk_end) throw std::runtime_error("ZSTD lit hdr2 EOF");
+                        if (blk_end - p < 2) throw std::runtime_error("ZSTD lit hdr2 EOF");
                         uint16_t u = static_cast<uint16_t>(p[0] | (p[1] << 8));
                         rsz = u >> 4;
                         p += 2;
                     } else {
-                        if (p + 3 > blk_end) throw std::runtime_error("ZSTD lit hdr3 EOF");
+                        if (blk_end - p < 3) throw std::runtime_error("ZSTD lit hdr3 EOF");
                         uint32_t u = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16);
                         rsz = u >> 4;
                         p += 3;
                     }
+                    if (rsz > block_max_size) throw std::runtime_error("ZSTD literals exceed block maximum size");
                     if (ltype == 0) {
                         if (rsz > static_cast<size_t>(blk_end - p)) throw std::runtime_error("ZSTD raw literals EOF");
                         if (rsz > max_output_bytes) throw std::runtime_error("ZSTD raw literals exceed output limit");
@@ -550,19 +698,19 @@ inline void decompress(
                     bool four_streams = (sfmt != 0);
                     size_t rsz = 0, csz = 0;
                     if (sfmt == 0 || sfmt == 1) {
-                        if (p + 3 > blk_end) throw std::runtime_error("ZSTD huff lit hdr3 EOF");
+                        if (blk_end - p < 3) throw std::runtime_error("ZSTD huff lit hdr3 EOF");
                         uint32_t u = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16);
                         rsz = (u >> 4) & 0x3FFU;
                         csz = (u >> 14) & 0x3FFU;
                         p += 3;
                     } else if (sfmt == 2) {
-                        if (p + 4 > blk_end) throw std::runtime_error("ZSTD huff lit hdr4 EOF");
+                        if (blk_end - p < 4) throw std::runtime_error("ZSTD huff lit hdr4 EOF");
                         uint32_t u = 0; std::memcpy(&u, p, 4);
                         rsz = (u >> 4) & 0x3FFFU;
                         csz = (u >> 18) & 0x3FFFU;
                         p += 4;
                     } else {
-                        if (p + 5 > blk_end) throw std::runtime_error("ZSTD huff lit hdr5 EOF");
+                        if (blk_end - p < 5) throw std::runtime_error("ZSTD huff lit hdr5 EOF");
                         uint64_t u = static_cast<uint64_t>(p[0]) | (static_cast<uint64_t>(p[1]) << 8) |
                                      (static_cast<uint64_t>(p[2]) << 16) | (static_cast<uint64_t>(p[3]) << 24) |
                                      (static_cast<uint64_t>(p[4]) << 32);
@@ -570,7 +718,8 @@ inline void decompress(
                         csz = static_cast<size_t>((u >> 22) & 0x3FFFFULL);
                         p += 5;
                     }
-                    if (p + csz > blk_end) throw std::runtime_error("ZSTD huff literals body EOF");
+                    if (rsz > block_max_size) throw std::runtime_error("ZSTD Huffman literals exceed block maximum size");
+                    if (csz > static_cast<size_t>(blk_end - p)) throw std::runtime_error("ZSTD huff literals body EOF");
                     const uint8_t* stream_start = p;
                     size_t stream_rem = csz;
                     p += csz;
@@ -620,21 +769,26 @@ inline void decompress(
                     if (p >= blk_end) throw std::runtime_error("ZSTD seq count2 EOF");
                     num_seq = (static_cast<uint32_t>(b0 - 128) << 8) + (*p++);
                 } else {
-                    if (p + 2 > blk_end) throw std::runtime_error("ZSTD seq count3 EOF");
+                    if (blk_end - p < 2) throw std::runtime_error("ZSTD seq count3 EOF");
                     num_seq = static_cast<uint32_t>(p[0]) + (static_cast<uint32_t>(p[1]) << 8) + 0x7F00U;
                     p += 2;
                 }
 
                 if (num_seq == 0) {
+                    if (p != blk_end) throw std::runtime_error("ZSTD trailing bytes after 0-sequence block");
                     if (lits.size() > max_output_bytes - dst.size()) {
                         throw std::runtime_error("ZSTD literal block exceeds output limit");
                     }
                     dst.insert(dst.end(), lits.begin(), lits.end());
+                    if (dst.size() - block_start > block_max_size) {
+                        throw std::runtime_error("ZSTD block output exceeds maximum block size");
+                    }
                     continue;
                 }
 
                 if (p >= blk_end) throw std::runtime_error("ZSTD missing symbol modes byte");
                 uint8_t modes = *p++;
+                if ((modes & 3U) != 0U) throw std::runtime_error("ZSTD reserved sequence mode bits set");
                 uint8_t ll_m = (modes >> 6) & 3U;
                 uint8_t of_m = (modes >> 4) & 3U;
                 uint8_t ml_m = (modes >> 2) & 3U;
@@ -644,7 +798,9 @@ inline void decompress(
                         predef(tab);
                     } else if (mode == 1) {
                         if (p >= blk_end) throw std::runtime_error("ZSTD RLE FSE EOF");
-                        tab.build_rle(*p++);
+                        uint8_t sym = *p++;
+                        if (sym > msym) throw std::runtime_error("ZSTD RLE FSE symbol out of range");
+                        tab.build_rle(sym);
                     } else if (mode == 2) {
                         size_t used = read_fse_table_header(p, static_cast<size_t>(blk_end - p), mlog, msym, tab);
                         p += used;
@@ -678,35 +834,36 @@ inline void decompress(
                         throw std::runtime_error("ZSTD invalid sequence symbol");
                     }
 
-                    uint32_t of_val = (1U << of_code) + sbr.read_bits(of_code);
+                    uint64_t of_val = (1ULL << of_code) + static_cast<uint64_t>(sbr.read_bits(of_code));
                     uint32_t match_len = kMLBase[ml_code] + sbr.read_bits(kMLBits[ml_code]);
                     uint32_t lit_len = kLLBase[ll_code] + sbr.read_bits(kLLBits[ll_code]);
 
-                    uint32_t offset = 0;
-                    if (of_val > 3U) {
-                        offset = of_val - 3U;
+                    uint64_t offset = 0;
+                    if (of_val > 3ULL) {
+                        offset = of_val - 3ULL;
+                        if (offset > window_size) throw std::runtime_error("ZSTD match offset exceeds window size");
                         rep[2] = rep[1];
                         rep[1] = rep[0];
-                        rep[0] = offset;
+                        rep[0] = static_cast<uint32_t>(offset);
                     } else {
-                        uint32_t idx = of_val - 1U + (lit_len == 0 ? 1U : 0U);
+                        uint32_t idx = static_cast<uint32_t>(of_val - 1ULL) + (lit_len == 0 ? 1U : 0U);
                         if (idx == 0) {
                             offset = rep[0];
                         } else if (idx == 1) {
                             offset = rep[1];
                             rep[1] = rep[0];
-                            rep[0] = offset;
+                            rep[0] = static_cast<uint32_t>(offset);
                         } else if (idx == 2) {
                             offset = rep[2];
                             rep[2] = rep[1];
                             rep[1] = rep[0];
-                            rep[0] = offset;
+                            rep[0] = static_cast<uint32_t>(offset);
                         } else {
-                            offset = rep[0] - 1U;
+                            offset = static_cast<uint64_t>(rep[0]) - 1ULL;
                             if (offset == 0) throw std::runtime_error("ZSTD invalid zero repeat offset");
                             rep[2] = rep[1];
                             rep[1] = rep[0];
-                            rep[0] = offset;
+                            rep[0] = static_cast<uint32_t>(offset);
                         }
                     }
 
@@ -717,12 +874,18 @@ inline void decompress(
                                    lits.begin() + static_cast<ptrdiff_t>(lit_pos + lit_len));
                         lit_pos += lit_len;
                     }
-                    if (offset == 0 || offset > dst.size()) throw std::runtime_error("ZSTD invalid match offset");
+                    const size_t frame_written = dst.size() - frame_start;
+                    if (offset == 0 || offset > frame_written || offset > window_size) {
+                        throw std::runtime_error("ZSTD invalid match offset");
+                    }
                     if (match_len > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD match exceeds output limit");
-                    size_t mbase = dst.size() - offset;
-                    dst.reserve(dst.size() + match_len);
+                    if ((dst.size() - block_start) + match_len > block_max_size) {
+                        throw std::runtime_error("ZSTD block output exceeds maximum block size");
+                    }
+                    size_t mbase = dst.size() - static_cast<size_t>(offset);
                     for (uint32_t k = 0; k < match_len; ++k) {
-                        dst.push_back(dst[mbase + k]);
+                        uint8_t b = dst[mbase + k];
+                        dst.push_back(b);
                     }
 
                     if (si + 1 < num_seq) {
@@ -731,9 +894,15 @@ inline void decompress(
                         of_st = of_e.baseline + sbr.read_bits(of_e.num_bits);
                     }
                 }
+                if (!sbr.empty()) {
+                    throw std::runtime_error("ZSTD sequence bitstream trailing bits");
+                }
                 if (lit_pos < lits.size()) {
                     size_t tail = lits.size() - lit_pos;
                     if (tail > max_output_bytes - dst.size()) throw std::runtime_error("ZSTD trailing literals exceed output limit");
+                    if ((dst.size() - block_start) + tail > block_max_size) {
+                        throw std::runtime_error("ZSTD block output exceeds maximum block size");
+                    }
                     dst.insert(dst.end(), lits.begin() + static_cast<ptrdiff_t>(lit_pos), lits.end());
                 }
             } else {
@@ -741,9 +910,18 @@ inline void decompress(
             }
         }
 
+        if (has_fcs && (dst.size() - frame_start) != expected_fcs) {
+            throw std::runtime_error("ZSTD frame content size mismatch");
+        }
         if (has_checksum) {
-            if (pos + 4 > src_len) throw std::runtime_error("ZSTD truncated checksum");
+            if (src_len - pos < 4) throw std::runtime_error("ZSTD truncated checksum");
+            uint32_t expect_ck = 0;
+            std::memcpy(&expect_ck, src + pos, 4);
             pos += 4;
+            uint32_t actual_ck = static_cast<uint32_t>(xxh64(dst.data() + frame_start, dst.size() - frame_start, 0) & 0xFFFFFFFFULL);
+            if (actual_ck != expect_ck) {
+                throw std::runtime_error("ZSTD content checksum mismatch");
+            }
         }
     }
 }

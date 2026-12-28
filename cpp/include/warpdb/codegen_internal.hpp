@@ -15,6 +15,7 @@
 
 #include "warpdb/codegen.hpp"
 #include "warpdb/german_string.hpp"
+#include "warpdb/host_ctx.hpp"
 
 namespace warpdb::codegen_detail {
 
@@ -42,8 +43,29 @@ inline std::string cpp_escape(std::string_view s) {
     return out;
 }
 
+inline std::string csv_escape_field(std::string_view s) {
+    bool need_q = false;
+    for (char c : s) {
+        if (c == ',' || c == '"' || c == '\n' || c == '\r') { need_q = true; break; }
+    }
+    if (!need_q) return std::string(s);
+    std::string out;
+    out.reserve(s.size() + 4);
+    out.push_back('"');
+    for (char c : s) {
+        if (c == '"') out.push_back('"');
+        out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
 inline std::string cpp_double_lit(double d) {
-    if (!std::isfinite(d)) return "0.0";
+    if (std::isnan(d)) return "std::numeric_limits<double>::quiet_NaN()";
+    if (std::isinf(d)) {
+        return std::signbit(d) ? "(-std::numeric_limits<double>::infinity())"
+                               : "std::numeric_limits<double>::infinity()";
+    }
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%.17g", d);
     std::string s(buf);
@@ -51,6 +73,11 @@ inline std::string cpp_double_lit(double d) {
         s += ".0";
     }
     return "double(" + s + ")";
+}
+
+inline std::string cpp_i64_lit(int64_t v) {
+    if (v == INT64_MIN) return "INT64_MIN";
+    return "int64_t(" + std::to_string(v) + "LL)";
 }
 
 inline std::string cpp_lit(const ExprIR& e) {
@@ -63,21 +90,22 @@ inline std::string cpp_lit(const ExprIR& e) {
         case WarpType::INT32:
         case WarpType::DATE32:
         case WarpType::DICT_STRING:
+            if (e.ival == INT32_MIN) return "INT32_MIN";
             return "int32_t(" + std::to_string(e.ival) + ")";
         case WarpType::INT64:
         case WarpType::TIMESTAMP:
         case WarpType::TIMESTAMPTZ:
         case WarpType::TIME:
         case WarpType::DECIMAL64:
-            return "int64_t(" + std::to_string(e.ival) + "LL)";
+            return cpp_i64_lit(e.ival);
         case WarpType::DECIMAL128: {
             __int128 v = e.i128val;
             if (v >= INT64_MIN && v <= INT64_MAX) {
-                return "static_cast<__int128>(" + std::to_string(static_cast<int64_t>(v)) + "LL)";
+                return "static_cast<__int128>(" + cpp_i64_lit(static_cast<int64_t>(v)) + ")";
             }
             int64_t hi = static_cast<int64_t>(v >> 64);
             uint64_t lo = static_cast<uint64_t>(v);
-            return "((static_cast<__int128>(" + std::to_string(hi) + "LL) << 64) | static_cast<__int128>(" + std::to_string(lo) + "ULL))";
+            return "((static_cast<__int128>(" + cpp_i64_lit(hi) + ") << 64) | static_cast<__int128>(" + std::to_string(lo) + "ULL))";
         }
         case WarpType::FLOAT32:
             return "static_cast<float>(" + cpp_double_lit(e.dval) + ")";
@@ -288,7 +316,8 @@ inline bool re_plugin_pattern_compatible(std::string_view pat) {
         unsigned char c = static_cast<unsigned char>(pat[i]);
         if (c == 0 || c == '\r' || c == '\n') return false;
         if (c == '\\' && i + 1 < pat.size()) {
-            char nxt = pat[i + 1];
+            unsigned char nxt = static_cast<unsigned char>(pat[i + 1]);
+            if (nxt == 0 || nxt == '\r' || nxt == '\n') return false;
             // FTLC re plugin does not support backreferences (\1..\9) or word boundaries (\b, \B).
             if ((nxt >= '1' && nxt <= '9') || nxt == 'b' || nxt == 'B') return false;
             ++i;
@@ -471,10 +500,30 @@ public:
     bool is_streaming_or_lazy_lz4(int32_t slot, int32_t col_index) const {
         return is_probe_stream_lz4(slot, col_index) || is_build_stream_lz4(slot, col_index) || is_lazy_out_lz4(slot, col_index);
     }
+    static bool col_is_nullable(const ColumnMeta* cm) {
+        return cm && (cm->has_nulls || !cm->parent_valid_files.empty());
+    }
+    bool slot_has_tombstones(int32_t slot) const {
+        const auto& stbl = (slot == 0) ? p_.probe_table : p_.joins[static_cast<size_t>(slot - 1)].build_table;
+        return stbl && !stbl->tombstone_file.empty() && !stbl->is_virtual;
+    }
+    void emit_tomb_skip(int32_t slot, const std::string& row_var, const std::string& ind) {
+        if (!slot_has_tombstones(slot)) return;
+        out_ << ind << "if (warp_is_row_tombstoned(s" << slot << "_tomb, s" << slot << "_tomb_words, " << row_var << ")) continue;\n";
+    }
+    bool agg_needs_finalize() const {
+        for (const auto& a : p_.aggregates) {
+            if (a.distinct || a.func == "COUNT_DISTINCT" || a.func == "STRING_AGG" ||
+                a.func == "QUANTILE" || a.func == "ARRAY_AGG") {
+                return true;
+            }
+        }
+        return false;
+    }
     void init_streaming_lz4_cols();
     void init_scaled_i128_aggs();
     void init_agg_cse();
-    bool analyze_scaled_i128(const ExprIRPtr& e, int32_t& out_scale, double& out_max_abs, bool& out_uses_scaled) const;
+    bool analyze_scaled_i128(const ExprIRPtr& e, int32_t& out_scale, double& out_max_abs, double& out_peak_abs, bool& out_uses_scaled) const;
     std::string scaled_expr_key(const ExprIRPtr& e) const;
     std::string emit_scaled_i128_expr(
         const ExprIRPtr& e,
@@ -521,6 +570,44 @@ public:
     bool slot_is_outer_nullable(int32_t slot) const;
     bool is_branchless_safe(const ExprIRPtr& e) const;
     std::string cse_key(const ExprIRPtr& e) const;
+    std::string expr_row_idx(int32_t slot, const std::string& row_var_0, int32_t build_override_slot, const std::string& build_override_idx) const;
+    std::string to_double_expr(const ExprIRPtr& child, const std::string& cv) const;
+    std::string as_gs(const ExprIRPtr& child, const std::string& cv) const;
+    std::string rescale_to_dec(const ExprIRPtr& child, const std::string& cv, WarpType target_dt, int32_t target_s) const;
+    static std::string to_ts_us(const ExprIRPtr& child, const std::string& cv);
+    __attribute__((noinline)) std::pair<std::string, std::string> emit_expr_leaf(
+        const ExprIRPtr& e, std::vector<std::string>& stmts, const std::string& row_var_0,
+        const std::string& agg_var, const std::string& key_var, const std::string& win_var,
+        std::unordered_map<std::string, std::pair<std::string, std::string>>* cse,
+        int32_t build_override_slot, const std::string& build_override_idx);
+    __attribute__((noinline)) std::pair<std::string, std::string> emit_expr_cast_date(
+        const ExprIRPtr& e, std::vector<std::string>& stmts, const std::string& row_var_0,
+        const std::string& agg_var, const std::string& key_var, const std::string& win_var,
+        std::unordered_map<std::string, std::pair<std::string, std::string>>* cse,
+        bool branchless, int32_t build_override_slot, const std::string& build_override_idx);
+    __attribute__((noinline)) std::pair<std::string, std::string> emit_expr_string(
+        const ExprIRPtr& e, std::vector<std::string>& stmts, const std::string& row_var_0,
+        const std::string& agg_var, const std::string& key_var, const std::string& win_var,
+        std::unordered_map<std::string, std::pair<std::string, std::string>>* cse,
+        int32_t build_override_slot, const std::string& build_override_idx);
+    __attribute__((noinline)) std::pair<std::string, std::string> emit_expr_unary_binary(
+        const ExprIRPtr& e, std::vector<std::string>& stmts, const std::string& row_var_0,
+        const std::string& agg_var, const std::string& key_var, const std::string& win_var,
+        std::unordered_map<std::string, std::pair<std::string, std::string>>* cse,
+        bool branchless, int32_t build_override_slot, const std::string& build_override_idx);
+    __attribute__((noinline)) std::pair<std::string, std::string> emit_expr_in_like(
+        const ExprIRPtr& e, std::vector<std::string>& stmts, const std::string& row_var_0,
+        const std::string& agg_var, const std::string& key_var, const std::string& win_var,
+        int32_t build_override_slot, const std::string& build_override_idx);
+    __attribute__((noinline)) std::pair<std::string, std::string> emit_expr_case_coalesce_udf(
+        const ExprIRPtr& e, std::vector<std::string>& stmts, const std::string& row_var_0,
+        const std::string& agg_var, const std::string& key_var, const std::string& win_var,
+        std::unordered_map<std::string, std::pair<std::string, std::string>>* cse,
+        int32_t build_override_slot, const std::string& build_override_idx);
+    __attribute__((noinline)) std::pair<std::string, std::string> emit_expr_nested(
+        const ExprIRPtr& e, std::vector<std::string>& stmts, const std::string& row_var_0,
+        const std::string& agg_var, const std::string& key_var, const std::string& win_var,
+        int32_t build_override_slot, const std::string& build_override_idx);
     std::pair<std::string, std::string> emit_expr(
         const ExprIRPtr& e,
         std::vector<std::string>& stmts,
@@ -538,16 +625,22 @@ public:
     static std::string eq_expr(const std::string& a, const std::string& b, WarpType dt) {
         if (dt == WarpType::GERMAN_STRING) return "gs_eq(" + a + ", " + b + ")";
         if (is_nested(dt)) return "wn_eq(" + a + ", " + b + ")";
+        if (dt == WarpType::FLOAT32) return "warp_f32_eq(" + a + ", " + b + ")";
+        if (dt == WarpType::FLOAT64) return "warp_f64_eq(" + a + ", " + b + ")";
         return "(" + a + " == " + b + ")";
     }
     static std::string lt_expr(const std::string& a, const std::string& b, WarpType dt) {
         if (dt == WarpType::GERMAN_STRING) return "(gs_cmp(" + a + ", " + b + ") < 0)";
         if (is_nested(dt)) return "wn_lt(" + a + ", " + b + ")";
+        if (dt == WarpType::FLOAT32) return "warp_f32_lt(" + a + ", " + b + ")";
+        if (dt == WarpType::FLOAT64) return "warp_f64_lt(" + a + ", " + b + ")";
         return "(" + a + " < " + b + ")";
     }
     static std::string gt_expr(const std::string& a, const std::string& b, WarpType dt) {
         if (dt == WarpType::GERMAN_STRING) return "(gs_cmp(" + a + ", " + b + ") > 0)";
         if (is_nested(dt)) return "wn_lt(" + b + ", " + a + ")";
+        if (dt == WarpType::FLOAT32) return "warp_f32_lt(" + b + ", " + a + ")";
+        if (dt == WarpType::FLOAT64) return "warp_f64_lt(" + b + ", " + a + ")";
         return "(" + a + " > " + b + ")";
     }
     static void emit_hash_field(std::ostringstream& os, const std::string& expr, WarpType dt, const std::string& tag) {
@@ -558,8 +651,7 @@ public:
         } else if (dt == WarpType::DECIMAL128) {
             os << "    { unsigned __int128 u" << tag << " = static_cast<unsigned __int128>(" << expr << "); h = warp_mix64(h ^ static_cast<uint64_t>(u" << tag << ")); h = warp_mix64(h ^ static_cast<uint64_t>(u" << tag << " >> 64)); }\n";
         } else if (is_float(dt)) {
-            os << "    uint64_t b" << tag << " = 0; double d" << tag << " = double(" << expr << "); if (d" << tag << " == 0.0) d" << tag << " = 0.0; else if (std::isnan(d" << tag << ")) d" << tag << " = std::numeric_limits<double>::quiet_NaN(); std::memcpy(&b" << tag << ", &d" << tag << ", 8);\n";
-            os << "    h = warp_mix64(h ^ b" << tag << ");\n";
+            os << "    h = warp_mix64(h ^ warp_f64_bits_canon(double(" << expr << ")));\n";
         } else {
             os << "    h = warp_mix64(h ^ static_cast<uint64_t>(" << expr << "));\n";
         }
@@ -648,12 +740,23 @@ public:
         const std::string& null_action = "continue;");
     void emit_unmatched_outer_joins(const std::vector<std::string>& leaf_body, const std::string& ind);
     void emit_pipeline_dispatch();
-    static void emit_serve_loop_footer(std::ostringstream& os, const std::map<int32_t, WarpType>& params, const std::string& param_prefix, bool reset_gs_arena);
+    static void emit_serve_loop_footer(std::ostringstream& os, const std::map<int32_t, WarpType>& params, const std::string& param_prefix, bool uses_gs, bool uses_spill = false);
     void emit_nested_col_mmap(const ColumnMeta& cm, size_t slot, const std::string& pfx, const std::string& dir_expr = "", const std::string& threads_expr = "default_nthreads");
+    void emit_nested_col_host(const ColumnMeta& cm, size_t slot, const std::string& pfx, const std::string& col_expr, const std::string& threads_expr = "nthreads");
     void emit_nested_col_loader(const ColumnMeta& cm, const std::string& pfx, const std::string& fn_name);
-    std::string emit_wrap_to_wn(const std::string& val, const std::string& ok, WarpType dt, const std::string& dict_ref = "", size_t dict_len = 0) const;
+    std::string emit_wrap_to_wn(const std::string& val, const std::string& ok, WarpType dt, const std::string& dict_ref = "", size_t dict_len = 0, int32_t dec_scale = 0) const;
     std::string emit_unwrap_from_wn(const std::string& wvar, WarpType dt) const;
     void emit_main();
+    void emit_jit_entry_fn();
+
+    static bool can_bake_tiny_table(const TableMeta* tbl, const std::vector<ColumnMeta>& used_cols, bool bake_paths);
+    static bool emit_baked_tiny_col(
+        std::ostringstream& out,
+        const TableMeta& tbl,
+        const ColumnMeta& cm,
+        const std::string& array_pfx,
+        const std::string& ptr_decl_pfx,
+        const std::string& assign_target = "");
 
 private:
     const QueryPlan& p_;

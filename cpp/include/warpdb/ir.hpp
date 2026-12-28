@@ -44,7 +44,11 @@ struct UdfSpec {
         }
         std::string out;
         if (!helpers.empty()) {
-            out += helpers + "\n";
+            if (checked_attr) {
+                out += "namespace " + cpp_fn_name + "_h {\n" + helpers + "\n} // namespace " + cpp_fn_name + "_h\n";
+            } else {
+                out += helpers + "\n";
+            }
         }
         if (checked_attr) out += "[[warpdb::udf]] ";
         out += "static inline " + std::string(cpp_type_name(ret_type)) + " " + cpp_fn_name + "(";
@@ -52,7 +56,11 @@ struct UdfSpec {
             if (i > 0) out += ", ";
             out += std::string(cpp_type_name(args[i].second)) + " " + args[i].first;
         }
-        out += ") {\n// WARPDB_UDF_START:" + name + "\n" + body + "\n// WARPDB_UDF_END:" + name + "\n}";
+        out += ") {\n";
+        if (checked_attr && !helpers.empty()) {
+            out += "using namespace " + cpp_fn_name + "_h;\n";
+        }
+        out += "// WARPDB_UDF_START:" + name + "\n" + body + "\n// WARPDB_UDF_END:" + name + "\n}";
         return out;
     }
 };
@@ -129,6 +137,8 @@ struct AggSpec {
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
     bool nullable = false;
+    bool distinct = false;
+    bool quantile_desc = false;
 };
 
 struct WindowOrderKey {
@@ -150,6 +160,7 @@ struct WindowSpec {
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
     bool has_frame = false;
+    bool is_range = false;
     bool nullable = false;
 };
 

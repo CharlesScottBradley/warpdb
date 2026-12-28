@@ -28,11 +28,26 @@ def _read_version() -> str:
 
 def build_payload() -> dict:
     version = _read_version()
-    audit = _load("v1_5_1_audit_meta.json")
+    audit_base = _load("v1_5_1_audit_meta.json")
+    audit = dict(audit_base)
+    audit.update({
+        "version": version,
+        "test_modules": 29,
+        "pytest_macos": 753,
+        "pytest_linux_a64": 752,
+        "total_tests_macos": 755,
+        "total_tests_linux_a64": 754,
+        "udf_vectors_blocked": 45,
+    })
 
-    tpch_mac = _load("v1_5_1_tpch_macos.json")
-    tpch_lin = _load("v1_5_1_tpch_linux_a64.json")
+    tpch_mac = _load("v2_0_tpch_macos.json")
+    tpch_lin = _load("v2_0_tpch_linux_a64.json")
     tpch_x64 = _load("v1_5_1_tpch_linux_x64.json")
+    vec_mac = _load("v2_0_vec_topk_macos.json")
+    vec_lin = _load("v2_0_vec_topk_linux_a64.json")
+
+    v1_5_1_mac = _load("v1_5_1_tpch_macos.json")
+    v1_5_1_lin = _load("v1_5_1_tpch_linux_a64.json")
 
     plug_mac = _load("v1_5_1_plugins_macos.json")
     plug_lin = _load("v1_5_1_plugins_linux_a64.json")
@@ -64,7 +79,11 @@ def build_payload() -> dict:
     v1_5_mac = _load("v1_5_tpch_macos.json")
 
     def extract_tpch(doc: dict, fb_key: str, fb_label: str) -> dict:
-        has_wc = bool(doc.get("include_warpcc", False))
+        sample_sf = next(iter(doc["results"].values()))
+        sample_q = next(iter(sample_sf["queries"].values()))
+        is_v2_jit = "warpdb_jit" in sample_q
+        has_wc = is_v2_jit or bool(doc.get("include_warpcc", False))
+        has_cold = is_v2_jit
         has_e2e = doc.get("timing_methodology", "").startswith("symmetric_e2e") or any(
             v.get("summary", {}).get("timing_methodology", "").startswith("symmetric_e2e")
             for v in doc.get("results", {}).values()
@@ -73,6 +92,8 @@ def build_payload() -> dict:
             "cli": doc["cli"],
             "fallback_label": fb_label,
             "has_warpcc": has_wc,
+            "is_v2_jit": is_v2_jit,
+            "has_cold": has_cold,
             "has_e2e": has_e2e,
             "cpu_count": doc.get("cpu_count"),
             "host_state": doc.get("host_state", "idle"),
@@ -87,7 +108,7 @@ def build_payload() -> dict:
             for i in range(1, 23):
                 qk = f"Q{i:02d}"
                 q = doc["results"][sf]["queries"][qk]
-                wc = q.get("warpdb_warpcc")
+                wc = q.get("warpdb_jit") if is_v2_jit else q.get("warpdb_warpcc")
                 ft = q["warpdb_ftlc"]
                 fb = q[fb_key]
                 qs.append({
@@ -98,53 +119,102 @@ def build_payload() -> dict:
                     "ftlc_e2e_ms": ft.get("warm_e2e_ms", ft["warm_exec_ms"]),
                     "ftlc_exec_ms": ft["warm_exec_ms"],
                     "ftlc_compile_ms": ft["compile_ms"],
+                    "ftlc_cold_ms": ft.get("cold_e2e_ms"),
                     "warpcc_e2e_ms": wc.get("warm_e2e_ms", wc["warm_exec_ms"]) if wc else None,
                     "warpcc_exec_ms": wc["warm_exec_ms"] if wc else None,
                     "warpcc_compile_ms": wc["compile_ms"] if wc else None,
+                    "warpcc_cold_ms": wc.get("cold_e2e_ms") if wc else None,
                     "fb_e2e_ms": fb.get("warm_e2e_ms", fb["warm_exec_ms"]),
                     "fb_exec_ms": fb["warm_exec_ms"],
                     "fb_compile_ms": fb["compile_ms"],
+                    "fb_cold_ms": fb.get("cold_e2e_ms"),
                     "max_rel_diff": wc["max_rel_diff"] if wc else ft["max_rel_diff"],
                 })
             st = s["storage"]
-            out["scales"][sf] = {
-                "summary": {
-                    "duckdb_total_ms": s["duckdb_total_ms"],
-                    "duckdb_arrow_total_ms": s.get("duckdb_arrow_total_ms"),
-                    "polars_total_ms": s["polars_total_ms"],
-                    "ftlc_e2e_total_ms": s.get("warpdb_ftlc_total_e2e_ms", s["warpdb_ftlc_total_warm_ms"]),
-                    "ftlc_exec_total_ms": s.get("warpdb_ftlc_total_exec_ms", s["warpdb_ftlc_total_warm_ms"]),
-                    "ftlc_wall_ms": s["warpdb_ftlc_total_wall_ms"],
-                    "ftlc_geomean": s["warpdb_ftlc_geomean_speedup"],
-                    "ftlc_exec_geomean": s.get("warpdb_ftlc_exec_geomean_speedup", s["warpdb_ftlc_geomean_speedup"]),
-                    "ftlc_wins": s["warpdb_ftlc_wins_count"],
-                    "ftlc_exec_wins": s.get("warpdb_ftlc_exec_wins_count", s["warpdb_ftlc_wins_count"]),
-                    "ftlc_compile_ms": s["warpdb_ftlc_median_compile_ms"],
-                    "ftlc_vs_polars": s["warpdb_ftlc_geomean_vs_polars"],
-                    "ftlc_wins_polars": s["warpdb_ftlc_wins_vs_polars"],
-                    "warpcc_e2e_total_ms": s.get("warpdb_warpcc_total_e2e_ms", s.get("warpdb_warpcc_total_warm_ms")),
-                    "warpcc_exec_total_ms": s.get("warpdb_warpcc_total_exec_ms", s.get("warpdb_warpcc_total_warm_ms")),
-                    "warpcc_wall_ms": s.get("warpdb_warpcc_total_wall_ms"),
-                    "warpcc_geomean": s.get("warpdb_warpcc_geomean_speedup"),
-                    "warpcc_exec_geomean": s.get("warpdb_warpcc_exec_geomean_speedup", s.get("warpdb_warpcc_geomean_speedup")),
-                    "warpcc_wins": s.get("warpdb_warpcc_wins_count"),
-                    "warpcc_exec_wins": s.get("warpdb_warpcc_exec_wins_count", s.get("warpdb_warpcc_wins_count")),
-                    "warpcc_compile_ms": s.get("warpdb_warpcc_median_compile_ms"),
-                    "warpcc_vs_polars": s.get("warpdb_warpcc_geomean_vs_polars"),
-                    "warpcc_wins_polars": s.get("warpdb_warpcc_wins_vs_polars"),
-                    "fb_e2e_total_ms": s.get(f"{fb_key}_total_e2e_ms", s[f"{fb_key}_total_warm_ms"]),
-                    "fb_exec_total_ms": s.get(f"{fb_key}_total_exec_ms", s[f"{fb_key}_total_warm_ms"]),
-                    "fb_geomean": s[f"{fb_key}_geomean_speedup"],
-                    "fb_exec_geomean": s.get(f"{fb_key}_exec_geomean_speedup", s[f"{fb_key}_geomean_speedup"]),
-                    "fb_wins": s[f"{fb_key}_wins_count"],
-                    "fb_compile_ms": s[f"{fb_key}_median_compile_ms"],
-                    "storage_v3_mb": st["warpdb_v3_mb"],
-                    "storage_v2_mb": st.get("warpdb_v2_mb"),
-                    "storage_duckdb_mb": st["duckdb_mb"],
-                    "storage_ratio": st.get("v2_to_v3_compression_ratio"),
-                },
-                "queries": qs,
-            }
+            if is_v2_jit:
+                wc_exec_wins = sum(1 for q in qs if q["warpcc_exec_ms"] <= q["duckdb_ms"])
+                ft_exec_wins = sum(1 for q in qs if q["ftlc_exec_ms"] <= q["duckdb_ms"])
+                out["scales"][sf] = {
+                    "summary": {
+                        "duckdb_total_ms": s["duckdb_total_ms"],
+                        "duckdb_arrow_total_ms": s.get("duckdb_arrow_total_ms"),
+                        "polars_total_ms": s["polars_total_ms"],
+                        "ftlc_e2e_total_ms": s["warpdb_ftlc_total_warm_e2e_ms"],
+                        "ftlc_exec_total_ms": s["warpdb_ftlc_total_warm_exec_ms"],
+                        "ftlc_cold_total_ms": s["warpdb_ftlc_total_cold_e2e_ms"],
+                        "ftlc_geomean": s["warpdb_ftlc_geomean_speedup_vs_duckdb"],
+                        "ftlc_exec_geomean": s["warpdb_ftlc_geomean_speedup_vs_duckdb"],
+                        "ftlc_wins": s["warpdb_ftlc_wins_vs_duckdb"],
+                        "ftlc_exec_wins": ft_exec_wins,
+                        "ftlc_compile_ms": s["warpdb_ftlc_median_compile_ms"],
+                        "ftlc_vs_polars": s["warpdb_ftlc_geomean_vs_polars"],
+                        "ftlc_wins_polars": s["warpdb_ftlc_wins_vs_polars"],
+                        "warpcc_e2e_total_ms": s["warpdb_jit_total_warm_e2e_ms"],
+                        "warpcc_exec_total_ms": s["warpdb_jit_total_warm_exec_ms"],
+                        "warpcc_cold_total_ms": s["warpdb_jit_total_cold_e2e_ms"],
+                        "warpcc_cold_median_ms": s["warpdb_jit_median_cold_e2e_ms"],
+                        "cold_geomean_vs_ftlc": s["cold_geomean_speedup_jit_vs_ftlc"],
+                        "cold_overhead_ratio": s["cold_overhead_ratio_ftlc_vs_jit"],
+                        "warpcc_geomean": s["warpdb_jit_geomean_speedup_vs_duckdb"],
+                        "warpcc_exec_geomean": s["warpdb_jit_exec_geomean_speedup_vs_duckdb"],
+                        "warpcc_wins": s["warpdb_jit_wins_vs_duckdb"],
+                        "warpcc_exec_wins": wc_exec_wins,
+                        "warpcc_compile_ms": s["warpdb_jit_median_compile_ms"],
+                        "warpcc_vs_polars": s["warpdb_jit_geomean_vs_polars"],
+                        "warpcc_wins_polars": s["warpdb_jit_wins_vs_polars"],
+                        "fb_e2e_total_ms": s[f"{fb_key}_total_warm_e2e_ms"],
+                        "fb_exec_total_ms": s[f"{fb_key}_total_warm_e2e_ms"],
+                        "fb_cold_total_ms": s[f"{fb_key}_total_cold_e2e_ms"],
+                        "fb_geomean": s[f"{fb_key}_geomean_speedup_vs_duckdb"],
+                        "fb_exec_geomean": s[f"{fb_key}_geomean_speedup_vs_duckdb"],
+                        "fb_wins": s[f"{fb_key}_wins_vs_duckdb"],
+                        "fb_compile_ms": s[f"{fb_key}_median_compile_ms"],
+                        "storage_v3_mb": st["warpdb_v3_mb"],
+                        "storage_v2_mb": st.get("warpdb_v2_mb"),
+                        "storage_duckdb_mb": st["duckdb_mb"],
+                        "storage_ratio": st.get("v2_to_v3_compression_ratio"),
+                    },
+                    "queries": qs,
+                }
+            else:
+                out["scales"][sf] = {
+                    "summary": {
+                        "duckdb_total_ms": s["duckdb_total_ms"],
+                        "duckdb_arrow_total_ms": s.get("duckdb_arrow_total_ms"),
+                        "polars_total_ms": s["polars_total_ms"],
+                        "ftlc_e2e_total_ms": s.get("warpdb_ftlc_total_e2e_ms", s["warpdb_ftlc_total_warm_ms"]),
+                        "ftlc_exec_total_ms": s.get("warpdb_ftlc_total_exec_ms", s["warpdb_ftlc_total_warm_ms"]),
+                        "ftlc_wall_ms": s["warpdb_ftlc_total_wall_ms"],
+                        "ftlc_geomean": s["warpdb_ftlc_geomean_speedup"],
+                        "ftlc_exec_geomean": s.get("warpdb_ftlc_exec_geomean_speedup", s["warpdb_ftlc_geomean_speedup"]),
+                        "ftlc_wins": s["warpdb_ftlc_wins_count"],
+                        "ftlc_exec_wins": s.get("warpdb_ftlc_exec_wins_count", s["warpdb_ftlc_wins_count"]),
+                        "ftlc_compile_ms": s["warpdb_ftlc_median_compile_ms"],
+                        "ftlc_vs_polars": s["warpdb_ftlc_geomean_vs_polars"],
+                        "ftlc_wins_polars": s["warpdb_ftlc_wins_vs_polars"],
+                        "warpcc_e2e_total_ms": s.get("warpdb_warpcc_total_e2e_ms", s.get("warpdb_warpcc_total_warm_ms")),
+                        "warpcc_exec_total_ms": s.get("warpdb_warpcc_total_exec_ms", s.get("warpdb_warpcc_total_warm_ms")),
+                        "warpcc_wall_ms": s.get("warpdb_warpcc_total_wall_ms"),
+                        "warpcc_geomean": s.get("warpdb_warpcc_geomean_speedup"),
+                        "warpcc_exec_geomean": s.get("warpdb_warpcc_exec_geomean_speedup", s.get("warpdb_warpcc_geomean_speedup")),
+                        "warpcc_wins": s.get("warpdb_warpcc_wins_count"),
+                        "warpcc_exec_wins": s.get("warpdb_warpcc_exec_wins_count", s.get("warpdb_warpcc_wins_count")),
+                        "warpcc_compile_ms": s.get("warpdb_warpcc_median_compile_ms"),
+                        "warpcc_vs_polars": s.get("warpdb_warpcc_geomean_vs_polars"),
+                        "warpcc_wins_polars": s.get("warpdb_warpcc_wins_vs_polars"),
+                        "fb_e2e_total_ms": s.get(f"{fb_key}_total_e2e_ms", s[f"{fb_key}_total_warm_ms"]),
+                        "fb_exec_total_ms": s.get(f"{fb_key}_total_exec_ms", s[f"{fb_key}_total_warm_ms"]),
+                        "fb_geomean": s[f"{fb_key}_geomean_speedup"],
+                        "fb_exec_geomean": s.get(f"{fb_key}_exec_geomean_speedup", s[f"{fb_key}_geomean_speedup"]),
+                        "fb_wins": s[f"{fb_key}_wins_count"],
+                        "fb_compile_ms": s[f"{fb_key}_median_compile_ms"],
+                        "storage_v3_mb": st["warpdb_v3_mb"],
+                        "storage_v2_mb": st.get("warpdb_v2_mb"),
+                        "storage_duckdb_mb": st["duckdb_mb"],
+                        "storage_ratio": st.get("v2_to_v3_compression_ratio"),
+                    },
+                    "queries": qs,
+                }
         return out
 
     def extract_plugins(doc: dict, fb_key: str, fb_label: str) -> dict:
@@ -258,13 +328,22 @@ def build_payload() -> dict:
                 "geomean": v1_5_mac["results"]["sf10"]["summary"]["warpdb_warpcc_geomean_speedup"],
             },
             {
-                "ver": f"v{version}",
+                "ver": "v1.5.1",
                 "note": "FTLC 0.5.0 + warpcc 0.5.0 (e2e)",
-                "ftlc_ms": tpch_mac["results"]["sf10"]["summary"]["warpdb_ftlc_total_e2e_ms"],
-                "warpcc_ms": tpch_mac["results"]["sf10"]["summary"]["warpdb_warpcc_total_e2e_ms"],
-                "fb_ms": tpch_mac["results"]["sf10"]["summary"]["warpdb_clang_total_e2e_ms"],
+                "ftlc_ms": v1_5_1_mac["results"]["sf10"]["summary"]["warpdb_ftlc_total_e2e_ms"],
+                "warpcc_ms": v1_5_1_mac["results"]["sf10"]["summary"]["warpdb_warpcc_total_e2e_ms"],
+                "fb_ms": v1_5_1_mac["results"]["sf10"]["summary"]["warpdb_clang_total_e2e_ms"],
+                "duckdb_ms": v1_5_1_mac["results"]["sf10"]["summary"]["duckdb_total_ms"],
+                "geomean": v1_5_1_mac["results"]["sf10"]["summary"]["warpdb_warpcc_geomean_speedup"],
+            },
+            {
+                "ver": f"v{version}",
+                "note": "In-process warpcc-jit + MmapCache (e2e)",
+                "ftlc_ms": tpch_mac["results"]["sf10"]["summary"]["warpdb_ftlc_total_warm_e2e_ms"],
+                "warpcc_ms": tpch_mac["results"]["sf10"]["summary"]["warpdb_jit_total_warm_e2e_ms"],
+                "fb_ms": tpch_mac["results"]["sf10"]["summary"]["warpdb_clang_total_warm_e2e_ms"],
                 "duckdb_ms": tpch_mac["results"]["sf10"]["summary"]["duckdb_total_ms"],
-                "geomean": tpch_mac["results"]["sf10"]["summary"]["warpdb_warpcc_geomean_speedup"],
+                "geomean": tpch_mac["results"]["sf10"]["summary"]["warpdb_jit_geomean_speedup_vs_duckdb"],
             },
         ],
         "linux": [
@@ -314,13 +393,22 @@ def build_payload() -> dict:
                 "geomean": v1_5_lin["results"]["sf10"]["summary"]["warpdb_warpcc_geomean_speedup"],
             },
             {
-                "ver": f"v{version}",
+                "ver": "v1.5.1",
                 "note": "FTLC 0.5.0 + warpcc 0.5.0 (22/22 e2e)",
-                "ftlc_ms": tpch_lin["results"]["sf10"]["summary"]["warpdb_ftlc_total_e2e_ms"],
-                "warpcc_ms": tpch_lin["results"]["sf10"]["summary"]["warpdb_warpcc_total_e2e_ms"],
-                "fb_ms": tpch_lin["results"]["sf10"]["summary"]["warpdb_gcc_total_e2e_ms"],
+                "ftlc_ms": v1_5_1_lin["results"]["sf10"]["summary"]["warpdb_ftlc_total_e2e_ms"],
+                "warpcc_ms": v1_5_1_lin["results"]["sf10"]["summary"]["warpdb_warpcc_total_e2e_ms"],
+                "fb_ms": v1_5_1_lin["results"]["sf10"]["summary"]["warpdb_gcc_total_e2e_ms"],
+                "duckdb_ms": v1_5_1_lin["results"]["sf10"]["summary"]["duckdb_total_ms"],
+                "geomean": v1_5_1_lin["results"]["sf10"]["summary"]["warpdb_warpcc_geomean_speedup"],
+            },
+            {
+                "ver": f"v{version}",
+                "note": "In-process warpcc-jit + MmapCache (22/22)",
+                "ftlc_ms": tpch_lin["results"]["sf10"]["summary"]["warpdb_ftlc_total_warm_e2e_ms"],
+                "warpcc_ms": tpch_lin["results"]["sf10"]["summary"]["warpdb_jit_total_warm_e2e_ms"],
+                "fb_ms": tpch_lin["results"]["sf10"]["summary"]["warpdb_gcc_total_warm_e2e_ms"],
                 "duckdb_ms": tpch_lin["results"]["sf10"]["summary"]["duckdb_total_ms"],
-                "geomean": tpch_lin["results"]["sf10"]["summary"]["warpdb_warpcc_geomean_speedup"],
+                "geomean": tpch_lin["results"]["sf10"]["summary"]["warpdb_jit_geomean_speedup_vs_duckdb"],
             },
         ],
     }
@@ -378,6 +466,10 @@ def build_payload() -> dict:
         "daily": {
             "macos": daily_mac,
             "linux": daily_lin,
+        },
+        "vec_topk": {
+            "macos": vec_mac,
+            "linux": vec_lin,
         },
         "progression": progression,
         "ecosystem": ecosystem,
@@ -568,7 +660,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="seg" id="tpch-plat-seg">
           <button class="active" data-val="macos">Apple Silicon macOS (Idle)</button>
           <button data-val="linux">ARM64 Linux 20c (Idle)</button>
-          <button data-val="x64">x86_64 Linux AVX2 (2c)</button>
+          <button data-val="x64">x86_64 Linux AVX2 (4c CI)</button>
         </div>
         <div class="seg" id="tpch-scale-seg">
           <button class="active" data-val="sf10">SF10 (60M rows)</button>
@@ -580,6 +672,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
         <div class="seg" id="tpch-metric-seg">
           <button class="active" data-val="throughput">Throughput (Bars)</button>
+          <button data-val="cold">Cold Ad-Hoc (Empty Cache)</button>
           <button data-val="speedup">Speedup vs DuckDB</button>
           <button data-val="compile">Compile Latency</button>
         </div>
@@ -591,6 +684,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <table id="tpch-table"></table>
     </div>
     <div class="callout-note" id="tpch-note"></div>
+  </section>
+
+  <!-- Fused SIMD VEC_TOPK Benchmark (v2.0) -->
+  <section class="card">
+    <div class="card-head">
+      <div class="card-title-group">
+        <h2>Fused SIMD Filtered Vector Top-K (100K &times; 128-dim float32, v2.0)</h2>
+        <p>SQL filter predicate, NEON/AVX2 <code>vec_cosine</code> / <code>vec_l2</code> / <code>vec_dot</code> scoring, and per-thread K-element heap fused into one scan loop with zero intermediate matrix copy (<code>results/v2_0_vec_topk_*.json</code>).</p>
+      </div>
+      <div class="controls">
+        <div class="seg" id="vec-plat-seg">
+          <button class="active" data-val="macos">Apple Silicon macOS</button>
+          <button data-val="linux">ARM64 Linux</button>
+        </div>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table id="vec-table"></table>
+    </div>
+    <div class="callout-note" id="vec-note"></div>
   </section>
 
   <!-- Compile-Time DFA Regex & UDF Gate -->
@@ -765,8 +878,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   ].map(b => `<span class="badge">${b}</span>`).join("");
 
   document.getElementById("legend").innerHTML = [
-    [COL.gold, "WarpDB (warpcc)"],
-    [COL.teal, `WarpDB (FTLC ${A.stock_ftlc_version})`],
+    [COL.gold, "WarpDB v2.0 (warpcc-jit)"],
+    [COL.teal, `WarpDB (FTLC ${A.stock_ftlc_version} subproc)`],
     [COL.blue, "WarpDB (Clang / GCC -O3)"],
     [COL.red, `Polars ${DATA.polars_version}`],
     [COL.slate, `DuckDB ${DATA.duckdb_version} (warm in-memory) / baseline`],
@@ -805,28 +918,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   const kpis = [
     {
+      label: "Cold Ad-Hoc SF10 (Empty Cache)",
+      val: `${fmtInt(mac10.warpcc_cold_total_ms)} ms`,
+      color: COL.gold,
+      sub: `macOS cold beats warm DuckDB (${fmtInt(mac10.duckdb_total_ms)} ms) & Polars · ${fmt(mac10.cold_geomean_vs_ftlc)}x faster cold than FTLC subproc (${fmt(mac10.cold_overhead_ratio)}x less ovh)`,
+    },
+    {
       label: `TPC-H SF10 macOS Idle (${mac10.warpcc_wins}/22)`,
       val: `${fmt(mac10.warpcc_geomean)}x`,
       color: COL.gold,
-      sub: `${fmtInt(mac10.warpcc_e2e_total_ms)} ms e2e (${fmtInt(mac10.warpcc_exec_total_ms)} exec) vs ${fmtInt(mac10.duckdb_total_ms)} ms DuckDB · ${fmt(mac10.warpcc_vs_polars)}x Polars (${mac10.warpcc_wins_polars}/22)`,
+      sub: `${fmtInt(mac10.warpcc_e2e_total_ms)} ms e2e (${fmtInt(mac10.warpcc_exec_total_ms)} exec, 22/22) vs ${fmtInt(mac10.duckdb_total_ms)} ms DuckDB · ${fmt(mac10.warpcc_vs_polars)}x Polars`,
     },
     {
       label: `TPC-H SF10 Linux Idle (${lin10.warpcc_wins}/22)`,
       val: `${fmt(lin10.warpcc_geomean)}x`,
       color: COL.teal,
-      sub: `${fmtInt(lin10.warpcc_e2e_total_ms)} ms e2e (${fmtInt(lin10.warpcc_exec_total_ms)} exec) vs ${fmtInt(lin10.duckdb_total_ms)} ms DuckDB · ${fmt(lin10.warpcc_vs_polars)}x Polars (${lin10.warpcc_wins_polars}/22) · beats GCC`,
+      sub: `${fmtInt(lin10.warpcc_e2e_total_ms)} ms e2e (${fmtInt(lin10.warpcc_cold_total_ms)} cold) vs ${fmtInt(lin10.duckdb_total_ms)} ms DuckDB · ${fmt(lin10.warpcc_vs_polars)}x Polars (${lin10.warpcc_wins_polars}/22) · beats GCC`,
     },
     {
-      label: "TPC-H SF1 x86_64 AVX2",
-      val: `${fmt(x64_1.ftlc_geomean)}x`,
+      label: "Filtered SIMD VEC_TOPK",
+      val: `${fmt(DATA.vec_topk.macos.workloads.filtered_cosine_topk10_20pct.speedup_jit_e2e_vs_duckdb_array)}x`,
       color: COL.blue,
-      sub: `${fmtInt(x64_1.ftlc_exec_total_ms)} vs ${fmtInt(x64_1.duckdb_total_ms)} ms DuckDB · ${fmt(x64_1.ftlc_vs_polars)}x Polars (${x64_1.ftlc_wins_polars}/22)`,
-    },
-    {
-      label: "Median Query Compile",
-      val: `${fmt(lin10.fb_compile_ms / lin10.warpcc_compile_ms, 1)}x`,
-      color: COL.gold,
-      sub: `${fmt(lin10.warpcc_compile_ms, 1)} vs ${fmtInt(lin10.fb_compile_ms)} ms GCC · ${fmt(mac10.fb_compile_ms / mac10.warpcc_compile_ms, 1)}x vs Clang · ${fmt(x64_1.fb_compile_ms / x64_1.ftlc_compile_ms, 1)}x x64`,
+      sub: `${fmt(DATA.vec_topk.macos.workloads.filtered_cosine_topk10_20pct.warpdb_jit_warm_e2e_ms)} ms cos / ${fmt(DATA.vec_topk.macos.workloads.filtered_l2_topk10_15pct.warpdb_jit_warm_e2e_ms)} ms L2 Mac · ${fmt(DATA.vec_topk.linux.workloads.filtered_l2_topk10_15pct.speedup_jit_e2e_vs_duckdb_array)}x L2 Linux · ${fmt(DATA.vec_topk.macos.workloads.filtered_cosine_topk10_20pct.speedup_jit_e2e_vs_numpy)}x NumPy`,
     },
     {
       label: "20M Inline C++23 UDAF",
@@ -1028,7 +1141,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     renderOvCol("Plugins · Zero-FFI C++23 · Tiered · SHM · S3", rightRows);
 
   // 3. Interactive TPC-H Explorer
-  const state = { tpchPlat: "macos", tpchScale: "sf10", tpchTiming: "e2e", tpchMetric: "throughput", sortKey: "id", sortDir: 1, plugPlat: "macos", progPlat: "macos", neonPlat: "macos", dailyPlat: "macos" };
+  const state = { tpchPlat: "macos", tpchScale: "sf10", tpchTiming: "e2e", tpchMetric: "throughput", sortKey: "id", sortDir: 1, plugPlat: "macos", progPlat: "macos", neonPlat: "macos", dailyPlat: "macos", vecPlat: "macos" };
 
   function bindSeg(id, key, onChange) {
     const el = document.getElementById(id);
@@ -1064,6 +1177,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       e2eBtn.disabled = false; e2eBtn.style.opacity = "1";
     }
 
+    const coldBtn = document.querySelector('#tpch-metric-seg button[data-val="cold"]');
+    if (!platObj.has_cold) {
+      if (state.tpchMetric === "cold") {
+        state.tpchMetric = "throughput";
+        coldBtn.classList.remove("active");
+        document.querySelector('#tpch-metric-seg button[data-val="throughput"]').classList.add("active");
+      }
+      coldBtn.disabled = true; coldBtn.style.opacity = "0.35";
+    } else {
+      coldBtn.disabled = false; coldBtn.style.opacity = "1";
+    }
+
     const useE2e = state.tpchTiming === "e2e" && platObj.has_e2e;
     const modeTag = useE2e ? "e2e" : "exec";
     const fbLabel = platObj.fallback_label;
@@ -1079,17 +1204,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const wcWins = useE2e ? s.warpcc_wins : s.warpcc_exec_wins;
     const ftWins = useE2e ? s.ftlc_wins : s.ftlc_exec_wins;
     const pComp = hasWc ? s.warpcc_compile_ms : s.ftlc_compile_ms;
-    const pName = hasWc ? "warpcc" : "FTLC";
+    const pName = platObj.is_v2_jit ? "warpcc-jit" : (hasWc ? "warpcc" : "FTLC");
 
     const sumCards = [];
     if (hasWc) {
-      sumCards.push({ l: `WarpDB (warpcc) ${modeTag}`, v: `${fmt(wcTotal)} ms`, d: `${fmt(wcGeo)}x vs DuckDB (${wcWins}/22) · ${fmt(s.warpcc_vs_polars)}x Polars (${s.warpcc_wins_polars}/22)`, c: COL.gold });
+      const coldTag = s.warpcc_cold_total_ms ? ` · cold ${fmtInt(s.warpcc_cold_total_ms)} ms` : "";
+      sumCards.push({ l: `WarpDB (${pName}) ${modeTag}`, v: `${fmt(wcTotal)} ms`, d: `${fmt(wcGeo)}x vs DuckDB (${wcWins}/22) · ${fmt(s.warpcc_vs_polars)}x Polars${coldTag}`, c: COL.gold });
     }
     sumCards.push(
-      { l: `WarpDB (FTLC ${A.stock_ftlc_version}) ${modeTag}`, v: `${fmt(ftTotal)} ms`, d: `${fmt(ftGeo)}x vs DuckDB (${ftWins}/22) · ${fmt(s.ftlc_vs_polars)}x Polars (${s.ftlc_wins_polars}/22)`, c: COL.teal },
+      { l: `WarpDB (FTLC ${A.stock_ftlc_version}) ${modeTag}`, v: `${fmt(ftTotal)} ms`, d: `${fmt(ftGeo)}x vs DuckDB (${ftWins}/22)${s.ftlc_cold_total_ms ? ` · cold ${fmtInt(s.ftlc_cold_total_ms)} ms` : ""}`, c: COL.teal },
       { l: `WarpDB (${fbLabel}) ${modeTag}`, v: `${fmt(fbTotal)} ms`, d: `${fmt(fbGeo)}x vs DuckDB (${s.fb_wins}/22) · ${fmt(s.fb_compile_ms, 0)} ms compile`, c: "#7cb3ff" },
       { l: `DuckDB ${DATA.duckdb_version} / Polars`, v: `${fmt(s.duckdb_total_ms)} ms`, d: `Polars ${DATA.polars_version}: ${fmt(s.polars_total_ms)} ms${s.duckdb_arrow_total_ms ? ` · Arrow ${fmt(s.duckdb_arrow_total_ms)} ms` : ""}`, c: "var(--text-primary)" },
-      { l: "Compile Speedup", v: `${fmt(s.fb_compile_ms / pComp, 1)}x`, d: `${pName} ${fmt(pComp, 1)} ms vs ${fbLabel} ${fmt(s.fb_compile_ms, 0)} ms${s.storage_ratio ? ` · v3 ${fmt(s.storage_ratio, 2)}x` : ""}`, c: COL.green }
+      { l: "Compile Speedup", v: `${fmt(s.fb_compile_ms / pComp, 1)}x`, d: `${pName} ${fmt(pComp, 1)} ms vs ${fbLabel} ${fmt(s.fb_compile_ms, 0)} ms${s.cold_geomean_vs_ftlc ? ` · ${fmt(s.cold_geomean_vs_ftlc)}x cold` : ""}`, c: COL.green }
     );
     document.getElementById("tpch-summary").innerHTML = sumCards.map(x => `<div class="s-box"><div class="sl">${x.l}</div><div class="sv" style="color:${x.c}">${x.v}</div><div class="sd">${x.d}</div></div>`).join("");
 
@@ -1116,6 +1242,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           { color: COL.red, ratio: best / q.polars_ms },
         );
         statHtml = `<span class="win">${fmt(pMs(q))} ms</span><br>${fmt(q.duckdb_ms / pMs(q))}x Duck`;
+      } else if (state.tpchMetric === "cold" && platObj.has_cold) {
+        const bestCold = Math.min(q.warpcc_cold_ms, q.ftlc_cold_ms, q.duckdb_ms);
+        bars.push(
+          { color: COL.gold, ratio: bestCold / q.warpcc_cold_ms },
+          { color: COL.slate, ratio: bestCold / q.duckdb_ms },
+          { color: COL.teal, ratio: bestCold / q.ftlc_cold_ms },
+          { color: COL.blue, ratio: bestCold / q.fb_cold_ms },
+        );
+        statHtml = `<span class="win">${fmt(q.warpcc_cold_ms, 1)} ms</span><br>${fmt(q.ftlc_cold_ms / q.warpcc_cold_ms, 1)}x vs subproc`;
       } else if (state.tpchMetric === "speedup") {
         const spP = q.duckdb_ms / pMs(q);
         if (hasWc) bars.push({ color: COL.gold, ratio: spP / maxSpeedup });
@@ -1205,12 +1340,45 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const noteEl = document.getElementById("tpch-note");
     const hostNote = platObj.host_note ? ` (${platObj.host_note}).` : ".";
     if (state.tpchPlat === "x64") {
-      noteEl.innerHTML = `<strong>Native x86_64 Linux AVX2 (${platObj.cpu_count}c CI, locked v1.3.0 exec):</strong> Stock <code>FTLC ${A.stock_ftlc_version}</code> runs all 22 SF1 queries in <strong>${fmt(s.ftlc_exec_total_ms)} ms</strong> (<strong>${fmt(s.ftlc_geomean)}x</strong> geomean vs. DuckDB ${s.ftlc_wins}/22, <strong>${fmt(s.ftlc_vs_polars)}x</strong> vs. Polars ${s.ftlc_wins_polars}/22) while compiling <strong>${fmt(s.fb_compile_ms / s.ftlc_compile_ms, 1)}x faster</strong> than <code>GCC -O3</code>.`;
+      noteEl.innerHTML = `<strong>Native x86_64 Linux AVX2 (${platObj.cpu_count}c CI, locked v1.5.1 e2e):</strong> Stock <code>FTLC ${A.stock_ftlc_version}</code> runs all 22 SF1 queries in <strong>${fmt(s.ftlc_e2e_total_ms)} ms</strong> e2e (<strong>${fmt(s.ftlc_exec_total_ms)} ms</strong> exec, <strong>${fmt(s.ftlc_geomean)}x</strong> geomean vs. DuckDB ${s.ftlc_wins}/22, <strong>${fmt(s.ftlc_vs_polars)}x</strong> vs. Polars ${s.ftlc_wins_polars}/22) while compiling <strong>${fmt(s.fb_compile_ms / s.ftlc_compile_ms, 1)}x faster</strong> than <code>GCC -O3</code>.`;
     } else if (state.tpchPlat === "macos") {
-      noteEl.innerHTML = `<strong>Apple Silicon macOS (${platObj.cpu_count}c, ${state.tpchScale.toUpperCase()}):</strong> <code>WarpDB (warpcc)</code> finishes in <strong>${fmt(s.warpcc_e2e_total_ms)} ms</strong> symmetric e2e (<strong>${fmt(s.warpcc_exec_total_ms)} ms</strong> kernel exec, <strong>${fmt(s.warpcc_geomean)}x</strong> vs. DuckDB ${s.warpcc_wins}/22, <strong>${fmt(s.warpcc_vs_polars)}x</strong> vs. Polars ${s.warpcc_wins_polars}/22, <strong>${fmt(s.fb_compile_ms / s.warpcc_compile_ms, 1)}x</strong> faster compile than Clang)${hostNote}`;
+      noteEl.innerHTML = `<strong>Apple Silicon macOS (${platObj.cpu_count}c, ${state.tpchScale.toUpperCase()}):</strong> <code>WarpDB v2.0 (warpcc-jit)</code> finishes warm in <strong>${fmt(s.warpcc_e2e_total_ms)} ms</strong> symmetric e2e (<strong>${fmt(s.warpcc_exec_total_ms)} ms</strong> exec, <strong>${fmt(s.warpcc_geomean)}x</strong> vs. DuckDB ${s.warpcc_wins}/22 e2e / ${s.warpcc_exec_wins}/22 exec, <strong>${fmt(s.warpcc_vs_polars)}x</strong> vs. Polars) and <strong>${fmt(s.warpcc_cold_total_ms)} ms</strong> cold from an empty cache (<strong>${fmt(s.cold_geomean_vs_ftlc)}x</strong> faster cold than FTLC subprocess ${fmt(s.ftlc_cold_total_ms)} ms)${hostNote}`;
     } else {
-      noteEl.innerHTML = `<strong>ARM64 Linux (${platObj.cpu_count}c, ${state.tpchScale.toUpperCase()}):</strong> <code>WarpDB (warpcc)</code> finishes in <strong>${fmt(s.warpcc_e2e_total_ms)} ms</strong> symmetric e2e (<strong>${fmt(s.warpcc_exec_total_ms)} ms</strong> kernel exec, <strong>${fmt(s.warpcc_geomean)}x</strong> vs. DuckDB ${s.warpcc_wins}/22) and <code>FTLC</code> finishes in <strong>${fmt(s.ftlc_e2e_total_ms)} ms</strong> (${fmt(s.ftlc_geomean)}x, ${s.ftlc_wins}/22)${hostNote}`;
+      noteEl.innerHTML = `<strong>ARM64 Linux (${platObj.cpu_count}c, ${state.tpchScale.toUpperCase()}):</strong> <code>WarpDB v2.0 (warpcc-jit)</code> finishes warm in <strong>${fmt(s.warpcc_e2e_total_ms)} ms</strong> symmetric e2e (<strong>${fmt(s.warpcc_exec_total_ms)} ms</strong> exec, <strong>${fmt(s.warpcc_geomean)}x</strong> vs. DuckDB ${s.warpcc_wins}/22 sweep, <strong>${fmt(s.warpcc_vs_polars)}x</strong> vs. Polars ${s.warpcc_wins_polars}/22 sweep) and <strong>${fmt(s.warpcc_cold_total_ms)} ms</strong> cold from an empty cache (faster cold than warm DuckDB ${fmt(s.duckdb_total_ms)} ms)${hostNote}`;
     }
+  }
+
+  // 3b. Fused SIMD VEC_TOPK Table
+  function renderVecTopk() {
+    const v = DATA.vec_topk[state.vecPlat];
+    const labels = [
+      ["filtered_cosine_topk10_20pct", "Filtered Cosine Top-10 (20%)", "19,754 matching rows · fused filter + NEON cosine + heap"],
+      ["filtered_l2_topk10_15pct", "Filtered L2 Top-10 (15%)", "14,773 matching rows · fused filter + NEON L2 + heap"],
+      ["unfiltered_dot_topk10_100pct", "Unfiltered Dot Top-10 (100%)", "100,000 rows · full-scan NEON dot product + heap"],
+    ];
+    const head = `<thead><tr>
+      <th>Workload (100K &times; 128d float32)</th><th>warpcc-jit (e2e)</th><th>warpcc-jit (exec)</th><th>warpcc-jit (cold)</th>
+      <th>DuckDB FLOAT[128]</th><th>DuckDB LIST</th><th>NumPy</th><th>vs DuckDB</th><th>vs NumPy</th>
+    </tr></thead>`;
+    const body = `<tbody>${labels.map(([k, title, sub]) => {
+      const r = v.workloads[k];
+      return `<tr>
+        <td>${title}<div style="font-size:11px;color:var(--text-muted);font-weight:400">${sub}</div></td>
+        <td class="hl-gold">${fmt(r.warpdb_jit_warm_e2e_ms)} ms</td>
+        <td class="hl-teal">${fmt(r.warpdb_jit_warm_exec_ms)} ms</td>
+        <td>${fmt(r.warpdb_jit_cold_e2e_ms, 1)} ms</td>
+        <td>${fmt(r.duckdb_array_ms)} ms</td>
+        <td>${fmt(r.duckdb_list_ms)} ms</td>
+        <td>${fmt(r.numpy_ms)} ms</td>
+        <td><span class="pill">${fmt(r.speedup_jit_e2e_vs_duckdb_array)}x</span></td>
+        <td><span class="pill ${r.speedup_jit_e2e_vs_numpy >= 1.0 ? "teal" : "muted"}">${fmt(r.speedup_jit_e2e_vs_numpy)}x</span></td>
+      </tr>`;
+    }).join("")}</tbody>`;
+    document.getElementById("vec-table").innerHTML = head + body;
+    const fc = v.workloads.filtered_cosine_topk10_20pct;
+    const fl = v.workloads.filtered_l2_topk10_15pct;
+    document.getElementById("vec-note").innerHTML =
+      `<strong>Exact Parity &amp; Zero-Copy Scan (${state.vecPlat === "linux" ? "ARM64 Linux 20c" : "Apple Silicon M5 Max 18c"}):</strong> All 3 workloads match NumPy top-10 IDs identically (max score diff &le; <code>1.5e-5</code> float32). Fused <code>VEC_TOPK</code> skips non-matching rows before computing dot products, delivering <strong>${fmt(fc.speedup_jit_e2e_vs_duckdb_array)}x</strong> cosine and <strong>${fmt(fl.speedup_jit_e2e_vs_duckdb_array)}x</strong> L2 over DuckDB <code>FLOAT[128]</code> (<strong>${fmt(fc.speedup_jit_e2e_vs_numpy)}x</strong> / <strong>${fmt(fl.speedup_jit_e2e_vs_numpy)}x</strong> over NumPy).`;
   }
 
   // 4. Plugins Table
@@ -1372,11 +1540,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   bindSeg("tpch-timing-seg", "tpchTiming", renderTpch);
   bindSeg("tpch-metric-seg", "tpchMetric", renderTpch);
   bindSeg("plug-plat-seg", "plugPlat", renderPlugins);
+  bindSeg("vec-plat-seg", "vecPlat", renderVecTopk);
   bindSeg("prog-plat-seg", "progPlat", renderProg);
   bindSeg("neon-plat-seg", "neonPlat", renderNeon);
   bindSeg("daily-plat-seg", "dailyPlat", renderDaily);
 
   renderTpch();
+  renderVecTopk();
   renderPlugins();
   renderProg();
   renderNeon();

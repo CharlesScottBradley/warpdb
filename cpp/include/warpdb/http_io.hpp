@@ -33,9 +33,11 @@ struct HttpStats {
 struct HttpSessionContext {
     std::vector<HttpSecret> secrets;
     std::string ca_bundle;
+    std::string cache_scope;
     HttpStats* stats = nullptr;
     bool verify_ssl = true;
     bool enable_cache = true;
+    bool block_private_ips = false;
 };
 
 bool is_remote_url(std::string_view path);
@@ -60,6 +62,8 @@ std::vector<std::pair<std::string, std::string>> aws_sigv4_sign_headers(
     std::string_view amz_date_override = "");
 
 void http_clear_global_cache();
+void http_clear_cache_scope(std::string_view cache_scope);
+std::string http_context_fingerprint(const HttpSessionContext& ctx);
 
 struct ResolvedRemoteTarget {
     std::string url;           // concrete http:// or https:// URL
@@ -100,8 +104,10 @@ public:
 private:
     ResolvedRemoteTarget target_;
     HttpSessionContext ctx_;
+    std::string cache_key_;
     uint64_t file_size_ = 0;
     std::string sock_host_;
+    std::string sock_read_carry_;
     int sock_fd_ = -1;
     uint16_t sock_port_ = 0;
 

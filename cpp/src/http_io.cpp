@@ -1,6 +1,7 @@
 #include "warpdb/http_io.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <array>
 #include <cctype>
 #include <cerrno>
@@ -9,6 +10,8 @@
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <limits>
 #include <mutex>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -196,10 +199,64 @@ bool has_http_ctl_chars(std::string_view s) {
     return false;
 }
 
+bool has_http_uri_forbidden_chars(std::string_view s) {
+    for (unsigned char c : s) {
+        if (c <= 0x20U || c == 0x7FU) return true;
+    }
+    return false;
+}
+
 void reject_http_ctl(std::string_view s, const char* label) {
     if (has_http_ctl_chars(s)) {
         throw std::runtime_error(std::string("Invalid ") + label + ": control or newline characters are not permitted");
     }
+}
+
+void reject_http_target_chars(std::string_view s, const char* label) {
+    if (has_http_uri_forbidden_chars(s)) {
+        throw std::runtime_error(std::string("Invalid ") + label + ": whitespace, control or newline characters are not permitted");
+    }
+}
+
+void reject_http_header_name(std::string_view s, const char* label) {
+    if (s.empty()) {
+        throw std::runtime_error(std::string("Invalid ") + label + ": empty header name");
+    }
+    for (unsigned char c : s) {
+        if (c <= 0x20U || c >= 0x7FU || c == ':') {
+            throw std::runtime_error(std::string("Invalid ") + label + ": illegal character in header name");
+        }
+    }
+}
+
+bool parse_strict_uint64_dec(std::string_view s, uint64_t& out) {
+    if (s.empty()) return false;
+    uint64_t val = 0;
+    for (unsigned char c : s) {
+        if (c < '0' || c > '9') return false;
+        uint64_t d = static_cast<uint64_t>(c - '0');
+        if (val > (std::numeric_limits<uint64_t>::max() - d) / 10ULL) return false;
+        val = val * 10ULL + d;
+    }
+    out = val;
+    return true;
+}
+
+bool parse_strict_hex_size(std::string_view s, size_t& out) {
+    std::string trimmed = trim_http_ws(s);
+    if (trimmed.empty()) return false;
+    uint64_t val = 0;
+    for (unsigned char c : trimmed) {
+        uint64_t d = 0;
+        if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') d = 10ULL + static_cast<uint64_t>(c - 'a');
+        else if (c >= 'A' && c <= 'F') d = 10ULL + static_cast<uint64_t>(c - 'A');
+        else return false;
+        if (val > (std::numeric_limits<size_t>::max() - d) / 16ULL) return false;
+        val = val * 16ULL + d;
+    }
+    out = static_cast<size_t>(val);
+    return true;
 }
 
 std::string redact_url_for_error(std::string_view url) {
@@ -226,42 +283,259 @@ bool parse_http_url_parts(
     std::string& host_header,
     std::string& path,
     std::string& query) {
+    if (has_http_uri_forbidden_chars(url)) return false;
     size_t sc_end = url.find("://");
-    if (sc_end == std::string::npos) return false;
+    if (sc_end == std::string::npos || sc_end == 0) return false;
     scheme = to_lower(url.substr(0, sc_end));
+    if (scheme != "http" && scheme != "https") return false;
+
     size_t pos = sc_end + 3;
-    size_t slash = url.find('/', pos);
-    size_t qmark = url.find('?', pos);
-    size_t auth_end = std::min(slash, qmark);
-    std::string auth = (auth_end == std::string::npos) ? url.substr(pos) : url.substr(pos, auth_end - pos);
-    if (auth.empty()) return false;
+    // Strip fragment (#...) first, then split query (?...) BEFORE searching for path ('/')
+    size_t hash_pos = url.find('#', pos);
+    std::string_view core = (hash_pos == std::string::npos)
+                                ? std::string_view(url)
+                                : std::string_view(url).substr(0, hash_pos);
+    size_t qmark = core.find('?', pos);
+    std::string_view before_q = (qmark == std::string_view::npos) ? core : core.substr(0, qmark);
+    query = (qmark == std::string_view::npos) ? std::string() : std::string(core.substr(qmark + 1));
+
+    size_t slash = before_q.find('/', pos);
+    std::string_view auth_sv = (slash == std::string_view::npos)
+                                   ? before_q.substr(pos)
+                                   : before_q.substr(pos, slash - pos);
+    path = (slash == std::string_view::npos) ? std::string("/") : std::string(before_q.substr(slash));
+    if (auth_sv.empty() || auth_sv.contains('@')) return false;
 
     uint16_t def_port = (scheme == "https") ? 443 : 80;
-    size_t colon = auth.rfind(':');
-    if (colon != std::string::npos && (!auth.contains(']') || colon > auth.find(']'))) {
-        host = auth.substr(0, colon);
-        port = static_cast<uint16_t>(std::strtoul(auth.substr(colon + 1).c_str(), nullptr, 10));
-        if (port == 0) port = def_port;
+    bool is_bracketed_v6 = false;
+    std::string_view port_sv;
+    if (auth_sv.front() == '[') {
+        size_t rb = auth_sv.find(']');
+        if (rb == std::string_view::npos || rb <= 1) return false;
+        host = std::string(auth_sv.substr(1, rb - 1));
+        is_bracketed_v6 = true;
+        std::string_view rest = auth_sv.substr(rb + 1);
+        if (!rest.empty()) {
+            if (rest.front() != ':' || rest.size() == 1) return false;
+            port_sv = rest.substr(1);
+        }
     } else {
-        host = auth;
+        if (auth_sv.contains('[') || auth_sv.contains(']')) return false;
+        size_t first_col = auth_sv.find(':');
+        if (first_col != std::string_view::npos) {
+            if (auth_sv.find(':', first_col + 1) != std::string_view::npos) return false; // unbracketed IPv6
+            host = std::string(auth_sv.substr(0, first_col));
+            port_sv = auth_sv.substr(first_col + 1);
+            if (port_sv.empty()) return false;
+        } else {
+            host = std::string(auth_sv);
+        }
+    }
+    if (host.empty()) return false;
+
+    if (!port_sv.empty()) {
+        uint64_t pval = 0;
+        if (!parse_strict_uint64_dec(port_sv, pval) || pval < 1ULL || pval > 65535ULL) return false;
+        port = static_cast<uint16_t>(pval);
+    } else {
         port = def_port;
     }
-    if (!host.empty() && host.front() == '[' && host.back() == ']') {
-        host = host.substr(1, host.size() - 2);
-    }
-    host_header = (port == def_port) ? host : (host + ":" + std::to_string(port));
 
-    if (slash == std::string::npos) {
-        path = "/";
-        query = (qmark == std::string::npos) ? "" : url.substr(qmark + 1);
-    } else if (qmark == std::string::npos || qmark < slash) {
-        path = url.substr(slash);
-        query = "";
-    } else {
-        path = url.substr(slash, qmark - slash);
-        query = url.substr(qmark + 1);
+    std::string hdr_host = is_bracketed_v6 ? ("[" + host + "]") : host;
+    host_header = (port == def_port) ? hdr_host : (hdr_host + ":" + std::to_string(port));
+    return true;
+}
+
+// =========================================================================
+// SSRF Egress IP Policy & DNS Pinning
+// =========================================================================
+bool is_blocked_ipv4_u32(uint32_t ip) {
+    if ((ip & 0xFF000000U) == 0x00000000U) return true; // 0.0.0.0/8 (unspecified / this-host)
+    if ((ip & 0xFF000000U) == 0x0A000000U) return true; // 10.0.0.0/8 (RFC1918)
+    if ((ip & 0xFFC00000U) == 0x64400000U) return true; // 100.64.0.0/10 (CGNAT / cloud internal)
+    if ((ip & 0xFF000000U) == 0x7F000000U) return true; // 127.0.0.0/8 (loopback)
+    if ((ip & 0xFFFF0000U) == 0xA9FE0000U) return true; // 169.254.0.0/16 (link-local / IMDS)
+    if ((ip & 0xFFF00000U) == 0xAC100000U) return true; // 172.16.0.0/12 (RFC1918)
+    if ((ip & 0xFFFFFF00U) == 0xC0000000U) return true; // 192.0.0.0/24 (IETF protocol)
+    if ((ip & 0xFFFFFF00U) == 0xC0000200U) return true; // 192.0.2.0/24 (TEST-NET-1)
+    if ((ip & 0xFFFF0000U) == 0xC0A80000U) return true; // 192.168.0.0/16 (RFC1918)
+    if ((ip & 0xFFFE0000U) == 0xC6120000U) return true; // 198.18.0.0/15 (benchmarking)
+    if ((ip & 0xFFFFFF00U) == 0xC6336400U) return true; // 198.51.100.0/24 (TEST-NET-2)
+    if ((ip & 0xFFFFFF00U) == 0xCB007100U) return true; // 203.0.113.0/24 (TEST-NET-3)
+    if ((ip & 0xF0000000U) == 0xE0000000U) return true; // 224.0.0.0/4 (multicast)
+    if ((ip & 0xF0000000U) == 0xF0000000U) return true; // 240.0.0.0/4 (reserved + broadcast)
+    return false;
+}
+
+bool is_blocked_ipv6_bytes(const uint8_t b[16]) {
+    auto all_zero = [&](size_t from, size_t to) {
+        for (size_t i = from; i < to; ++i) if (b[i] != 0) return false;
+        return true;
+    };
+    auto read_v4 = [&](size_t off) -> uint32_t {
+        return (static_cast<uint32_t>(b[off]) << 24) |
+               (static_cast<uint32_t>(b[off + 1]) << 16) |
+               (static_cast<uint32_t>(b[off + 2]) << 8) |
+               static_cast<uint32_t>(b[off + 3]);
+    };
+    // :: (unspecified) and ::1 (loopback)
+    if (all_zero(0, 15) && (b[15] == 0 || b[15] == 1)) return true;
+    // ::ffff:0:0/96 (IPv4-mapped IPv6)
+    if (all_zero(0, 10) && b[10] == 0xFFU && b[11] == 0xFFU) {
+        return is_blocked_ipv4_u32(read_v4(12));
+    }
+    // ::/96 (deprecated IPv4-compatible IPv6)
+    if (all_zero(0, 12)) return true;
+    // 64:ff9b::/96 (NAT64 well-known prefix -> check embedded IPv4)
+    if (b[0] == 0x00U && b[1] == 0x64U && b[2] == 0xFFU && b[3] == 0x9BU && all_zero(4, 12)) {
+        return is_blocked_ipv4_u32(read_v4(12));
+    }
+    // 64:ff9b:1::/48 (NAT64 local-use)
+    if (b[0] == 0x00U && b[1] == 0x64U && b[2] == 0xFFU && b[3] == 0x9BU && b[4] == 0x00U && b[5] == 0x01U) {
+        return true;
+    }
+    // 2002::/16 (6to4 -> check embedded IPv4 in bytes 2..5)
+    if (b[0] == 0x20U && b[1] == 0x02U && is_blocked_ipv4_u32(read_v4(2))) return true;
+    // 2001:0000::/32 (Teredo) and 2001:0db8::/32 (documentation)
+    if (b[0] == 0x20U && b[1] == 0x01U &&
+        ((b[2] == 0x00U && b[3] == 0x00U) || (b[2] == 0x0DU && b[3] == 0xB8U))) {
+        return true;
+    }
+    // 100::/64 (discard-only)
+    if (b[0] == 0x01U && b[1] == 0x00U && all_zero(2, 8)) return true;
+    // fc00::/7 (ULA)
+    if ((b[0] & 0xFEU) == 0xFCU) return true;
+    // fe80::/10 (link-local) and fec0::/10 (site-local)
+    if (b[0] == 0xFEU && ((b[1] & 0xC0U) == 0x80U || (b[1] & 0xC0U) == 0xC0U)) return true;
+    // ff00::/8 (multicast)
+    if (b[0] == 0xFFU) return true;
+    return false;
+}
+
+bool is_blocked_sockaddr(const struct sockaddr* sa) {
+    if (!sa) return true;
+    if (sa->sa_family == AF_INET) {
+        const auto* sin = reinterpret_cast<const struct sockaddr_in*>(sa);
+        return is_blocked_ipv4_u32(ntohl(sin->sin_addr.s_addr));
+    }
+    if (sa->sa_family == AF_INET6) {
+        const auto* sin6 = reinterpret_cast<const struct sockaddr_in6*>(sa);
+        return is_blocked_ipv6_bytes(sin6->sin6_addr.s6_addr);
     }
     return true;
+}
+
+bool is_ip_literal(const std::string& host) {
+    struct in_addr v4{};
+    struct in6_addr v6{};
+    return (::inet_pton(AF_INET, host.c_str(), &v4) == 1) ||
+           (::inet_pton(AF_INET6, host.c_str(), &v6) == 1);
+}
+
+struct ResolvedIpTarget {
+    struct sockaddr_storage addr{};
+    socklen_t addrlen = 0;
+    int family = AF_UNSPEC;
+    int socktype = SOCK_STREAM;
+    int protocol = 0;
+    std::string ip_literal;
+};
+
+std::vector<ResolvedIpTarget> resolve_and_validate_host(
+    const std::string& host,
+    uint16_t port,
+    bool block_private_ips) {
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    std::string port_s = std::to_string(port);
+    int rc = ::getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res);
+    if (rc != 0 || !res) {
+        throw std::runtime_error("DNS resolution failed for host '" + host + "'");
+    }
+
+    std::vector<ResolvedIpTarget> out;
+    for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+        if (rp->ai_family != AF_INET && rp->ai_family != AF_INET6) continue;
+        if (block_private_ips && is_blocked_sockaddr(rp->ai_addr)) {
+            ::freeaddrinfo(res);
+            throw std::runtime_error(
+                "insufficient_privilege: blocked SSRF egress to private, loopback, or link-local IP address for host '" +
+                host + "'");
+        }
+        char ipbuf[INET6_ADDRSTRLEN] = {};
+        const char* p = nullptr;
+        if (rp->ai_family == AF_INET) {
+            p = ::inet_ntop(AF_INET, &reinterpret_cast<const struct sockaddr_in*>(rp->ai_addr)->sin_addr,
+                            ipbuf, sizeof(ipbuf));
+        } else {
+            p = ::inet_ntop(AF_INET6, &reinterpret_cast<const struct sockaddr_in6*>(rp->ai_addr)->sin6_addr,
+                            ipbuf, sizeof(ipbuf));
+        }
+        if (!p || rp->ai_addrlen > sizeof(struct sockaddr_storage)) continue;
+        ResolvedIpTarget t;
+        std::memcpy(&t.addr, rp->ai_addr, rp->ai_addrlen);
+        t.addrlen = rp->ai_addrlen;
+        t.family = rp->ai_family;
+        t.socktype = rp->ai_socktype;
+        t.protocol = rp->ai_protocol;
+        t.ip_literal = p;
+        out.push_back(std::move(t));
+    }
+    ::freeaddrinfo(res);
+    if (out.empty()) {
+        throw std::runtime_error("No usable IP address resolved for host '" + host + "'");
+    }
+    return out;
+}
+
+std::string build_curl_resolve_entry(
+    const std::string& host,
+    uint16_t port,
+    const std::vector<ResolvedIpTarget>& ips) {
+    if (is_ip_literal(host) || ips.empty()) return "";
+    std::string out = host + ":" + std::to_string(port) + ":";
+    size_t added = 0;
+    for (const auto& ip : ips) {
+        if (added >= 8) break;
+        if (added > 0) out.push_back(',');
+        if (ip.family == AF_INET6) {
+            out.push_back('[');
+            out += ip.ip_literal;
+            out.push_back(']');
+        } else {
+            out += ip.ip_literal;
+        }
+        ++added;
+    }
+    return out;
+}
+
+void append_len_prefixed(std::string& dst, std::string_view v) {
+    dst += std::to_string(v.size());
+    dst.push_back(':');
+    dst.append(v.data(), v.size());
+    dst.push_back('|');
+}
+
+std::string compute_target_cache_key(
+    const ResolvedRemoteTarget& tgt,
+    const HttpSessionContext& ctx) {
+    std::string fp_in;
+    fp_in.reserve(256);
+    append_len_prefixed(fp_in, ctx.cache_scope);
+    append_len_prefixed(fp_in, ctx.verify_ssl ? "1" : "0");
+    append_len_prefixed(fp_in, ctx.block_private_ips ? "1" : "0");
+    append_len_prefixed(fp_in, ctx.ca_bundle);
+    append_len_prefixed(fp_in, tgt.use_sigv4 ? "1" : "0");
+    append_len_prefixed(fp_in, tgt.s3_region);
+    append_len_prefixed(fp_in, tgt.s3_service);
+    append_len_prefixed(fp_in, tgt.access_key);
+    append_len_prefixed(fp_in, tgt.secret_key);
+    append_len_prefixed(fp_in, tgt.session_token);
+    append_len_prefixed(fp_in, tgt.bearer_token);
+    return ctx.cache_scope + "|" + sha256_hex(fp_in) + "|" + tgt.url;
 }
 
 std::string env_or_empty(const char* name) {
@@ -270,39 +544,56 @@ std::string env_or_empty(const char* name) {
 }
 
 // =========================================================================
-// Thread-Safe Bounded LRU Block Cache (64 MB cap)
+// Thread-Safe Bounded, Session+Credential-Scoped LRU Block Cache (64 MB cap)
 // =========================================================================
 struct CachedRangeEntry {
-    std::string url;
+    std::string cache_key;
+    std::string cache_scope;
     uint64_t offset = 0;
     std::vector<uint8_t> data;
 };
 
 struct GlobalHttpCache {
     static constexpr size_t kMaxBytes = 64ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kMaxRangeEntries = 4096;
+    static constexpr size_t kMaxFileSizes = 4096;
     std::mutex mu;
     std::list<CachedRangeEntry> lru;
-    std::unordered_map<std::string, uint64_t> file_sizes;
+    std::list<std::string> size_lru;
+    std::unordered_map<std::string, std::pair<uint64_t, std::list<std::string>::iterator>> file_sizes;
     size_t total_bytes = 0;
 
-    bool lookup_size(const std::string& url, uint64_t& out_sz) {
+    bool lookup_size(const std::string& cache_key, uint64_t& out_sz) {
         std::lock_guard<std::mutex> lk(mu);
-        auto it = file_sizes.find(url);
+        auto it = file_sizes.find(cache_key);
         if (it == file_sizes.end()) return false;
-        out_sz = it->second;
+        out_sz = it->second.first;
+        size_lru.splice(size_lru.begin(), size_lru, it->second.second);
         return true;
     }
 
-    void store_size(const std::string& url, uint64_t sz) {
+    void store_size(const std::string& cache_key, uint64_t sz) {
         std::lock_guard<std::mutex> lk(mu);
-        file_sizes[url] = sz;
+        auto it = file_sizes.find(cache_key);
+        if (it != file_sizes.end()) {
+            it->second.first = sz;
+            size_lru.splice(size_lru.begin(), size_lru, it->second.second);
+            return;
+        }
+        while (file_sizes.size() >= kMaxFileSizes && !size_lru.empty()) {
+            file_sizes.erase(size_lru.back());
+            size_lru.pop_back();
+        }
+        size_lru.push_front(cache_key);
+        file_sizes.emplace(cache_key, std::make_pair(sz, size_lru.begin()));
     }
 
-    bool lookup_range(const std::string& url, uint64_t offset, size_t len, std::vector<uint8_t>& out) {
+    bool lookup_range(const std::string& cache_key, uint64_t offset, size_t len, std::vector<uint8_t>& out) {
         std::lock_guard<std::mutex> lk(mu);
         for (auto it = lru.begin(); it != lru.end(); ++it) {
-            if (it->url != url) continue;
-            if (offset >= it->offset && offset + len <= it->offset + it->data.size()) {
+            if (it->cache_key != cache_key) continue;
+            if (offset >= it->offset && offset <= it->offset + it->data.size() &&
+                len <= (it->offset + it->data.size()) - offset) {
                 size_t rel = static_cast<size_t>(offset - it->offset);
                 out.assign(it->data.begin() + static_cast<ptrdiff_t>(rel),
                            it->data.begin() + static_cast<ptrdiff_t>(rel + len));
@@ -313,20 +604,43 @@ struct GlobalHttpCache {
         return false;
     }
 
-    void store_range(const std::string& url, uint64_t offset, const std::vector<uint8_t>& data) {
+    void store_range(const std::string& cache_key, const std::string& cache_scope, uint64_t offset, const std::vector<uint8_t>& data) {
         if (data.empty() || data.size() > kMaxBytes / 2) return;
         std::lock_guard<std::mutex> lk(mu);
-        while (total_bytes + data.size() > kMaxBytes && !lru.empty()) {
+        while ((total_bytes + data.size() > kMaxBytes || lru.size() >= kMaxRangeEntries) && !lru.empty()) {
             total_bytes -= lru.back().data.size();
             lru.pop_back();
         }
         total_bytes += data.size();
-        lru.push_front(CachedRangeEntry{url, offset, data});
+        lru.push_front(CachedRangeEntry{cache_key, cache_scope, offset, data});
     }
 
-    void clear() {
+    void clear_scope(std::string_view scope) {
+        if (scope.empty()) return;
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto it = lru.begin(); it != lru.end(); ) {
+            if (it->cache_scope == scope) {
+                total_bytes -= it->data.size();
+                it = lru.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        std::string pfx = std::string(scope) + "|";
+        for (auto it = file_sizes.begin(); it != file_sizes.end(); ) {
+            if (it->first.rfind(pfx, 0) == 0) {
+                size_lru.erase(it->second.second);
+                it = file_sizes.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    [[maybe_unused]] void clear() {
         std::lock_guard<std::mutex> lk(mu);
         lru.clear();
+        size_lru.clear();
         file_sizes.clear();
         total_bytes = 0;
     }
@@ -412,15 +726,21 @@ size_t curl_write_vec_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     return n;
 }
 
+constexpr size_t kMaxHttpHeaderBytes = 256ULL * 1024ULL;
+
 size_t curl_header_str_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    if (size != 0 && nmemb > kMaxHttpHeaderBytes / size) return 0;
     size_t n = size * nmemb;
     auto* s = static_cast<std::string*>(userdata);
+    if (n > kMaxHttpHeaderBytes || s->size() > kMaxHttpHeaderBytes - n) {
+        return 0; // abort transfer cleanly via CURLE_WRITE_ERROR
+    }
     s->append(ptr, n);
     return n;
 }
 #endif
 
-// Parse HTTP response headers (from socket or curl -D)
+// Strict RFC 9110/9112 HTTP response headers parser (from socket or curl -i)
 void parse_headers_block(
     std::string_view hdr_block,
     int& status,
@@ -429,6 +749,12 @@ void parse_headers_block(
     std::string& location,
     bool& chunked,
     bool& conn_close) {
+    constexpr size_t kMaxHeaders = 256;
+    constexpr size_t kMaxBlockBytes = 256ULL * 1024ULL;
+    if (hdr_block.size() > kMaxBlockBytes) {
+        throw std::runtime_error("HTTP response headers exceed 256 KiB limit");
+    }
+
     status = 0;
     content_length = -1;
     total_size = -1;
@@ -438,6 +764,9 @@ void parse_headers_block(
 
     size_t pos = 0;
     bool first = true;
+    size_t header_count = 0;
+    bool saw_content_length = false;
+
     while (pos < hdr_block.size()) {
         size_t eol = hdr_block.find('\n', pos);
         std::string_view line = (eol == std::string_view::npos) ? hdr_block.substr(pos) : hdr_block.substr(pos, eol - pos);
@@ -447,31 +776,85 @@ void parse_headers_block(
 
         if (first) {
             first = false;
-            size_t sp = line.find(' ');
-            if (sp != std::string_view::npos) {
-                status = static_cast<int>(std::strtol(std::string(line.substr(sp + 1)).c_str(), nullptr, 10));
+            if (line.size() < 12 || line.substr(0, 7) != "HTTP/1." ||
+                (line[7] != '0' && line[7] != '1') || line[8] != ' ') {
+                throw std::runtime_error("Malformed HTTP response status line");
             }
+            if (line[9] < '1' || line[9] > '5' ||
+                line[10] < '0' || line[10] > '9' ||
+                line[11] < '0' || line[11] > '9' ||
+                (line.size() > 12 && line[12] != ' ')) {
+                throw std::runtime_error("Malformed HTTP response status code");
+            }
+            status = (line[9] - '0') * 100 + (line[10] - '0') * 10 + (line[11] - '0');
+            if (line[7] == '0') conn_close = true; // HTTP/1.0 defaults to close
             continue;
         }
+        if (++header_count > kMaxHeaders) {
+            throw std::runtime_error("HTTP response exceeds maximum header count (256)");
+        }
         size_t col = line.find(':');
-        if (col == std::string_view::npos) continue;
-        std::string key = to_lower(trim_http_ws(line.substr(0, col)));
+        if (col == std::string_view::npos || col == 0) {
+            throw std::runtime_error("Malformed HTTP response header line");
+        }
+        std::string_view raw_key = line.substr(0, col);
+        for (unsigned char c : raw_key) {
+            if (c <= 0x20U || c >= 0x7FU) {
+                throw std::runtime_error("Invalid whitespace or control character in HTTP response header name");
+            }
+        }
+        std::string key = to_lower(raw_key);
         std::string val = trim_http_ws(line.substr(col + 1));
         if (key == "content-length") {
-            content_length = std::strtoll(val.c_str(), nullptr, 10);
+            // Strict RFC 9110 Content-Length validation: reject non-digits, negative, overflow, or conflicts
+            size_t p = 0;
+            while (p <= val.size()) {
+                size_t comma = val.find(',', p);
+                std::string part = trim_http_ws(
+                    comma == std::string::npos ? std::string_view(val).substr(p) : std::string_view(val).substr(p, comma - p));
+                uint64_t parsed = 0;
+                if (!parse_strict_uint64_dec(part, parsed) ||
+                    parsed > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                    throw std::runtime_error("Invalid HTTP Content-Length header");
+                }
+                int64_t cl = static_cast<int64_t>(parsed);
+                if (saw_content_length && content_length != cl) {
+                    throw std::runtime_error("Conflicting duplicate HTTP Content-Length headers");
+                }
+                saw_content_length = true;
+                content_length = cl;
+                if (comma == std::string::npos) break;
+                p = comma + 1;
+            }
         } else if (key == "content-range") {
             // e.g. "bytes 0-1023/1048576"
             size_t sl = val.find('/');
             if (sl != std::string::npos && sl + 1 < val.size() && val[sl + 1] != '*') {
-                total_size = std::strtoll(val.substr(sl + 1).c_str(), nullptr, 10);
+                uint64_t parsed_tot = 0;
+                std::string tot_s = trim_http_ws(std::string_view(val).substr(sl + 1));
+                if (!parse_strict_uint64_dec(tot_s, parsed_tot) ||
+                    parsed_tot > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                    throw std::runtime_error("Invalid HTTP Content-Range total length");
+                }
+                total_size = static_cast<int64_t>(parsed_tot);
             }
         } else if (key == "location") {
             location = val;
         } else if (key == "transfer-encoding") {
             if (to_lower(val).contains("chunked")) chunked = true;
         } else if (key == "connection") {
-            if (to_lower(val).contains("close")) conn_close = true;
+            std::string lo_v = to_lower(val);
+            if (lo_v.contains("close")) conn_close = true;
+            else if (lo_v.contains("keep-alive")) conn_close = false;
         }
+    }
+    if (first) {
+        throw std::runtime_error("Empty HTTP response header block");
+    }
+    if (chunked && saw_content_length) {
+        // RFC 9112 §6.3: Transfer-Encoding overrides Content-Length; close connection to prevent smuggling
+        content_length = -1;
+        conn_close = true;
     }
 }
 
@@ -515,14 +898,18 @@ bool recv_exact_append(int fd, std::vector<uint8_t>& buf, size_t need) {
     return true;
 }
 
-bool recv_line_crlf(int fd, std::string& carry, std::string& out_line) {
+bool recv_line_crlf(int fd, std::string& carry, std::string& out_line, size_t max_line_bytes = 65536) {
+    size_t search_from = 0;
     for (;;) {
-        size_t p = carry.find("\r\n");
+        size_t p = carry.find("\r\n", search_from);
         if (p != std::string::npos) {
+            if (p > max_line_bytes) return false;
             out_line = carry.substr(0, p);
             carry.erase(0, p + 2);
             return true;
         }
+        if (carry.size() > max_line_bytes) return false;
+        search_from = (!carry.empty()) ? (carry.size() - 1) : 0;
         char tmp[4096];
         ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
         if (n < 0) {
@@ -657,10 +1044,44 @@ void http_clear_global_cache() {
     global_http_cache().clear();
 }
 
+void http_clear_cache_scope(std::string_view cache_scope) {
+    global_http_cache().clear_scope(cache_scope);
+}
+
+std::string http_context_fingerprint(const HttpSessionContext& ctx) {
+    std::string raw;
+    raw.reserve(256);
+    append_len_prefixed(raw, ctx.cache_scope);
+    append_len_prefixed(raw, ctx.verify_ssl ? "1" : "0");
+    append_len_prefixed(raw, ctx.block_private_ips ? "1" : "0");
+    append_len_prefixed(raw, ctx.ca_bundle);
+    std::vector<const HttpSecret*> sorted;
+    sorted.reserve(ctx.secrets.size());
+    for (const auto& s : ctx.secrets) sorted.push_back(&s);
+    std::sort(sorted.begin(), sorted.end(), [](const HttpSecret* a, const HttpSecret* b) {
+        if (a->name != b->name) return a->name < b->name;
+        if (a->type != b->type) return a->type < b->type;
+        return a->scope < b->scope;
+    });
+    for (const HttpSecret* s : sorted) {
+        append_len_prefixed(raw, s->name);
+        append_len_prefixed(raw, s->type);
+        append_len_prefixed(raw, s->key_id);
+        append_len_prefixed(raw, s->secret);
+        append_len_prefixed(raw, s->session_token);
+        append_len_prefixed(raw, s->region);
+        append_len_prefixed(raw, s->endpoint);
+        append_len_prefixed(raw, s->url_style);
+        append_len_prefixed(raw, s->scope);
+        append_len_prefixed(raw, s->use_ssl ? "1" : "0");
+    }
+    return sha256_hex(raw);
+}
+
 ResolvedRemoteTarget resolve_remote_target(
     const std::string& raw_url,
     const HttpSessionContext& ctx) {
-    reject_http_ctl(raw_url, "remote URL");
+    reject_http_target_chars(raw_url, "remote URL");
     for (const auto& s : ctx.secrets) {
         reject_http_ctl(s.key_id, "secret key_id");
         reject_http_ctl(s.secret, "secret value");
@@ -809,11 +1230,13 @@ void RemoteRangeReader::close_http_socket() {
         sock_fd_ = -1;
     }
     sock_host_.clear();
+    sock_read_carry_.clear();
     sock_port_ = 0;
 }
 
 void RemoteRangeReader::close() {
     close_http_socket();
+    cache_key_.clear();
     file_size_ = 0;
 }
 
@@ -821,18 +1244,19 @@ bool RemoteRangeReader::ensure_http_socket(const std::string& host, uint16_t por
     if (sock_fd_ >= 0 && sock_host_ == host && sock_port_ == port) return true;
     close_http_socket();
 
-    struct addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo* res = nullptr;
-    std::string port_s = std::to_string(port);
-    int rc = ::getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res);
-    if (rc != 0 || !res) return false;
+    // Resolve and validate ALL IPs before connecting, then connect directly to the validated sockaddr
+    // (blocks private/loopback/IMDS SSRF and prevents DNS rebinding between check and connect).
+    auto ips = resolve_and_validate_host(host, port, ctx_.block_private_ips);
 
     int fd = -1;
-    for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
-        fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+    for (const auto& ip : ips) {
+        int sock_type = ip.socktype;
+#ifdef SOCK_CLOEXEC
+        sock_type |= SOCK_CLOEXEC;
+#endif
+        fd = ::socket(ip.family, sock_type, ip.protocol);
         if (fd < 0) continue;
+        ::fcntl(fd, F_SETFD, FD_CLOEXEC);
         struct timeval tv{};
         tv.tv_sec = 30;
         tv.tv_usec = 0;
@@ -843,11 +1267,10 @@ bool RemoteRangeReader::ensure_http_socket(const std::string& host, uint16_t por
 #ifdef SO_NOSIGPIPE
         ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-        if (::connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
+        if (::connect(fd, reinterpret_cast<const struct sockaddr*>(&ip.addr), ip.addrlen) == 0) break;
         ::close(fd);
         fd = -1;
     }
-    ::freeaddrinfo(res);
     if (fd < 0) return false;
     sock_fd_ = fd;
     sock_host_ = host;
@@ -859,11 +1282,18 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_http_raw(
     const ResolvedRemoteTarget& tgt,
     const std::string& method,
     const std::string& range_hdr) {
-    reject_http_ctl(tgt.host_header, "HTTP Host header");
-    reject_http_ctl(tgt.path, "HTTP request path");
-    reject_http_ctl(tgt.query, "HTTP request query");
+    reject_http_target_chars(method, "HTTP method");
+    reject_http_target_chars(tgt.host_header, "HTTP Host header");
+    reject_http_target_chars(tgt.path, "HTTP request path");
+    reject_http_target_chars(tgt.query, "HTTP request query");
     reject_http_ctl(range_hdr, "HTTP Range header");
     reject_http_ctl(tgt.bearer_token, "HTTP bearer token");
+
+    constexpr size_t kMaxHttpHeaders = 256ULL * 1024ULL;
+    constexpr int kMaxInterimResponses = 4;
+    constexpr size_t kMaxTrailerLines = 64;
+    constexpr size_t kMaxHttpBody = 512ULL * 1024ULL * 1024ULL;
+
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!ensure_http_socket(tgt.host, tgt.port)) {
             throw std::runtime_error("HTTP connect failed to " + tgt.host + ":" + std::to_string(tgt.port));
@@ -882,7 +1312,11 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_http_raw(
                                              tgt.s3_region, tgt.s3_service,
                                              tgt.access_key, tgt.secret_key, tgt.session_token,
                                              range_hdr);
-            for (const auto& kv : sh) req << kv.first << ": " << kv.second << "\r\n";
+            for (const auto& kv : sh) {
+                reject_http_header_name(kv.first, "HTTP header");
+                reject_http_ctl(kv.second, "HTTP header value");
+                req << kv.first << ": " << kv.second << "\r\n";
+            }
         }
         req << "\r\n";
         std::string req_str = req.str();
@@ -892,14 +1326,22 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_http_raw(
             throw std::runtime_error("HTTP send failed: " + redact_url_for_error(tgt.url));
         }
 
-        // Read header block(s) up to \r\n\r\n (skipping interim 1xx responses such as 100 Continue)
-        std::string raw;
+        // Read header block(s) up to \r\n\r\n (skipping up to 4 interim 1xx responses)
+        std::string raw = std::move(sock_read_carry_);
+        sock_read_carry_.clear();
         HttpReply rep;
         bool chunked = false;
         char buf[8192];
+        int interim_count = 0;
         for (;;) {
+            size_t search_from = 0;
             size_t hdr_end = raw.find("\r\n\r\n");
             while (hdr_end == std::string::npos) {
+                if (raw.size() > kMaxHttpHeaders) {
+                    close_http_socket();
+                    throw std::runtime_error("HTTP response headers exceed 256 KiB limit: " + redact_url_for_error(tgt.url));
+                }
+                search_from = (raw.size() >= 3) ? (raw.size() - 3) : 0;
                 ssize_t n = ::recv(sock_fd_, buf, sizeof(buf), 0);
                 if (n < 0) {
                     if (errno == EINTR) continue;
@@ -907,45 +1349,69 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_http_raw(
                 }
                 if (n == 0) break;
                 raw.append(buf, static_cast<size_t>(n));
-                hdr_end = raw.find("\r\n\r\n");
-                if (raw.size() > 262144) break;
+                hdr_end = raw.find("\r\n\r\n", search_from);
             }
             if (hdr_end == std::string::npos) {
                 close_http_socket();
-                if (attempt == 0) {
+                if (attempt == 0 && raw.empty()) {
                     rep.status = -1;
                     break;
                 }
                 throw std::runtime_error("HTTP truncated response headers: " + redact_url_for_error(tgt.url));
             }
-            parse_headers_block(std::string_view(raw.data(), hdr_end),
-                                rep.status, rep.content_length, rep.total_size,
-                                rep.location, chunked, rep.connection_close);
+            try {
+                parse_headers_block(std::string_view(raw.data(), hdr_end),
+                                    rep.status, rep.content_length, rep.total_size,
+                                    rep.location, chunked, rep.connection_close);
+            } catch (...) {
+                close_http_socket();
+                throw;
+            }
             raw.erase(0, hdr_end + 4);
             if (rep.status >= 100 && rep.status < 200 && rep.status != 101) {
+                if (++interim_count > kMaxInterimResponses) {
+                    close_http_socket();
+                    throw std::runtime_error("Too many HTTP 1xx interim responses: " + redact_url_for_error(tgt.url));
+                }
                 continue;
             }
             break;
         }
         if (rep.status < 0) continue;
 
-        constexpr size_t kMaxHttpBody = 512ULL * 1024ULL * 1024ULL;
         std::string carry = std::move(raw);
-        if (method != "HEAD") {
+        bool no_body_response = (method == "HEAD" || rep.status == 204 || rep.status == 304 ||
+                                 (rep.status >= 100 && rep.status < 200));
+        if (!no_body_response) {
             if (chunked) {
                 for (;;) {
                     std::string sz_line;
                     if (!recv_line_crlf(sock_fd_, carry, sz_line)) {
                         close_http_socket();
-                        throw std::runtime_error("HTTP chunked EOF: " + redact_url_for_error(tgt.url));
+                        throw std::runtime_error("HTTP chunked size line EOF or too long: " + redact_url_for_error(tgt.url));
                     }
                     size_t semi = sz_line.find(';');
                     if (semi != std::string::npos) sz_line.resize(semi);
-                    size_t csz = static_cast<size_t>(std::strtoull(sz_line.c_str(), nullptr, 16));
+                    size_t csz = 0;
+                    if (!parse_strict_hex_size(sz_line, csz)) {
+                        close_http_socket();
+                        throw std::runtime_error("Malformed HTTP chunk size: " + redact_url_for_error(tgt.url));
+                    }
                     if (csz == 0) {
-                        // Consume optional trailing headers up to terminating CRLF
-                        std::string trailer;
-                        while (recv_line_crlf(sock_fd_, carry, trailer) && !trailer.empty()) {}
+                        // Consume optional trailing headers up to terminating CRLF (capped)
+                        size_t trailer_lines = 0;
+                        for (;;) {
+                            std::string trailer;
+                            if (!recv_line_crlf(sock_fd_, carry, trailer)) {
+                                close_http_socket();
+                                throw std::runtime_error("HTTP chunked trailer EOF or too long: " + redact_url_for_error(tgt.url));
+                            }
+                            if (trailer.empty()) break;
+                            if (++trailer_lines > kMaxTrailerLines) {
+                                close_http_socket();
+                                throw std::runtime_error("HTTP chunked response exceeds max trailer headers (64): " + redact_url_for_error(tgt.url));
+                            }
+                        }
                         break;
                     }
                     if (csz > kMaxHttpBody || rep.body.size() > kMaxHttpBody - csz) {
@@ -954,8 +1420,20 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_http_raw(
                     }
                     while (carry.size() < csz + 2) {
                         ssize_t n = ::recv(sock_fd_, buf, sizeof(buf), 0);
-                        if (n <= 0) { close_http_socket(); throw std::runtime_error("HTTP chunk body EOF"); }
+                        if (n < 0) {
+                            if (errno == EINTR) continue;
+                            close_http_socket();
+                            throw std::runtime_error("HTTP chunk body read failed");
+                        }
+                        if (n == 0) {
+                            close_http_socket();
+                            throw std::runtime_error("HTTP chunk body EOF");
+                        }
                         carry.append(buf, static_cast<size_t>(n));
+                    }
+                    if (carry[csz] != '\r' || carry[csz + 1] != '\n') {
+                        close_http_socket();
+                        throw std::runtime_error("Malformed HTTP chunk terminator (expected CRLF): " + redact_url_for_error(tgt.url));
                     }
                     rep.body.insert(rep.body.end(),
                                     reinterpret_cast<const uint8_t*>(carry.data()),
@@ -974,6 +1452,7 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_http_raw(
                     rep.body.insert(rep.body.end(),
                                     reinterpret_cast<const uint8_t*>(carry.data()),
                                     reinterpret_cast<const uint8_t*>(carry.data()) + take);
+                    carry.erase(0, take);
                 }
                 if (want > take) {
                     if (!recv_exact_append(sock_fd_, rep.body, want - take)) {
@@ -989,6 +1468,7 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_http_raw(
                 rep.body.insert(rep.body.end(),
                                 reinterpret_cast<const uint8_t*>(carry.data()),
                                 reinterpret_cast<const uint8_t*>(carry.data()) + carry.size());
+                carry.clear();
                 for (;;) {
                     ssize_t n = ::recv(sock_fd_, buf, sizeof(buf), 0);
                     if (n < 0) { if (errno == EINTR) continue; break; }
@@ -1004,7 +1484,11 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_http_raw(
                 rep.connection_close = true;
             }
         }
-        if (rep.connection_close) close_http_socket();
+        if (rep.connection_close) {
+            close_http_socket();
+        } else if (!carry.empty()) {
+            sock_read_carry_ = std::move(carry);
+        }
         return rep;
     }
     throw std::runtime_error("HTTP request failed after retry: " + redact_url_for_error(tgt.url));
@@ -1014,6 +1498,12 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
     const ResolvedRemoteTarget& tgt,
     const std::string& method,
     const std::string& range_hdr) {
+    reject_http_target_chars(tgt.url, "HTTPS URL");
+    // Resolve and validate ALL destination IPs BEFORE invoking libcurl or curl subprocess,
+    // and pin the resolved IP(s) via CURLOPT_RESOLVE / --resolve to prevent DNS rebinding.
+    auto validated_ips = resolve_and_validate_host(tgt.host, tgt.port, ctx_.block_private_ips);
+    std::string resolve_entry = build_curl_resolve_entry(tgt.host, tgt.port, validated_ips);
+
     std::vector<std::pair<std::string, std::string>> headers;
     if (!range_hdr.empty()) headers.emplace_back("Range", range_hdr);
     if (!tgt.bearer_token.empty()) headers.emplace_back("Authorization", "Bearer " + tgt.bearer_token);
@@ -1023,6 +1513,10 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
                                          tgt.access_key, tgt.secret_key, tgt.session_token,
                                          range_hdr);
         headers.insert(headers.end(), sh.begin(), sh.end());
+    }
+    for (const auto& kv : headers) {
+        reject_http_header_name(kv.first, "HTTP header");
+        reject_http_ctl(kv.second, "HTTP header value");
     }
 
 #ifndef __FTLC__
@@ -1039,6 +1533,7 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
             constexpr int kOptHeaderData = 10029;
             constexpr int kOptNobody = 44;
             constexpr int kOptFollowLocation = 52;
+            constexpr int kOptMaxRedirs = 68;
             constexpr int kOptSslVerifyPeer = 64;
             constexpr int kOptSslVerifyHost = 81;
             constexpr int kOptCaInfo = 10065;
@@ -1048,27 +1543,34 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
             constexpr int kOptConnectTimeout = 78;
             constexpr int kOptProtocols = 181;
             constexpr int kOptRedirProtocols = 182;
-            constexpr long kProtoHttpHttps = 1L | 2L; // CURLPROTO_HTTP | CURLPROTO_HTTPS
+            constexpr int kOptResolve = 10203;
+            constexpr long kProtoHttpsOnly = 2L; // CURLPROTO_HTTPS
             constexpr int kInfoResponseCode = 0x200002;
 
             HttpReply rep;
             std::string hdr_acc;
             void* slist = nullptr;
+            void* resolve_slist = nullptr;
             for (const auto& kv : headers) {
                 std::string line = kv.first + ": " + kv.second;
                 slist = curl.slist_append(slist, line.c_str());
             }
+            if (!resolve_entry.empty()) {
+                resolve_slist = curl.slist_append(resolve_slist, resolve_entry.c_str());
+            }
 
             curl.easy_setopt(ch, kOptUrl, tgt.url.c_str());
             if (slist) curl.easy_setopt(ch, kOptHttpHeader, slist);
+            if (resolve_slist) curl.easy_setopt(ch, kOptResolve, resolve_slist);
             curl.easy_setopt(ch, kOptWriteFunction, curl_write_vec_cb);
             curl.easy_setopt(ch, kOptWriteData, &rep.body);
             curl.easy_setopt(ch, kOptHeaderFunction, curl_header_str_cb);
             curl.easy_setopt(ch, kOptHeaderData, &hdr_acc);
-            // Redirects handled explicitly by execute_request() so auth/SigV4 headers are stripped across hops
+            // Redirects handled explicitly by execute_request() so every hop is SSRF/downgrade validated
             curl.easy_setopt(ch, kOptFollowLocation, 0L);
-            curl.easy_setopt(ch, kOptProtocols, kProtoHttpHttps);
-            curl.easy_setopt(ch, kOptRedirProtocols, kProtoHttpHttps);
+            curl.easy_setopt(ch, kOptMaxRedirs, 0L);
+            curl.easy_setopt(ch, kOptProtocols, kProtoHttpsOnly);
+            curl.easy_setopt(ch, kOptRedirProtocols, kProtoHttpsOnly);
             curl.easy_setopt(ch, kOptHttpVersion, 2L); // HTTP/1.1
             curl.easy_setopt(ch, kOptNoSignal, 1L);
             curl.easy_setopt(ch, kOptConnectTimeout, 15L);
@@ -1084,12 +1586,13 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
             int rc = curl.easy_perform(ch);
             long code = 0;
             curl.easy_getinfo(ch, kInfoResponseCode, &code);
+            if (resolve_slist) curl.slist_free_all(resolve_slist);
             if (slist) curl.slist_free_all(slist);
             curl.easy_cleanup(ch);
             if (rc != 0) {
                 throw std::runtime_error("libcurl HTTPS request failed (code " + std::to_string(rc) + "): " + redact_url_for_error(tgt.url));
             }
-            // Parse last header block (after any redirects)
+            // Parse last header block (skipping any 1xx interim blocks)
             size_t last_blk = hdr_acc.rfind("\r\n\r\n");
             std::string_view final_hdrs = hdr_acc;
             if (last_blk != std::string::npos) {
@@ -1109,16 +1612,21 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
     }
 #endif
 
-    // Zero-link-dependency posix_spawn /usr/bin/curl transport (always used in standalone FTLC CLI).
-    // Pass sensitive headers via stdin (-K -) so credentials never appear in ps /proc/<pid>/cmdline.
-    reject_http_ctl(tgt.url, "HTTPS URL");
+    // Zero-link-dependency posix_spawn /usr/bin/curl transport (used in standalone FTLC CLI).
+    // -q MUST be first to disable ~/.curlrc; -g disables URL globbing; --max-redirs 0 disables redirects
+    // so execute_request() validates every redirect hop against SSRF and HTTPS->HTTP downgrades.
     const char* curl_bin = (::access("/usr/bin/curl", X_OK) == 0) ? "/usr/bin/curl" : "curl";
     std::vector<std::string> cmd = {
-        curl_bin, "--http1.1", "-sS", "-i",
-        "--proto", "=http,https", "--proto-redir", "=http,https",
+        curl_bin, "-q", "-g", "--http1.1", "-sS", "-i",
+        "--max-redirs", "0",
+        "--proto", "=https", "--proto-redir", "=https",
         "--connect-timeout", "15", "--max-time", "60",
         "-K", "-"
     };
+    if (!resolve_entry.empty()) {
+        cmd.push_back("--resolve");
+        cmd.push_back(resolve_entry);
+    }
     if (method == "HEAD") cmd.push_back("-I");
     if (!ctx_.verify_ssl) cmd.push_back("-k");
     else if (!ctx_.ca_bundle.empty()) {
@@ -1137,8 +1645,6 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
         }
     };
     for (const auto& kv : headers) {
-        reject_http_ctl(kv.first, "HTTP header name");
-        reject_http_ctl(kv.second, "HTTP header value");
         curl_cfg += "header = \"";
         append_cfg_escaped(kv.first);
         curl_cfg += ": ";
@@ -1146,18 +1652,50 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
         curl_cfg += "\"\n";
     }
 
+    // Use AF_UNIX socketpair for stdin so send_all(..., MSG_NOSIGNAL / SO_NOSIGPIPE) never triggers SIGPIPE
     int p_in[2];
     int p_out[2];
-    if (::pipe(p_in) != 0) throw std::runtime_error("pipe(in) failed for curl");
+    int sp_type = SOCK_STREAM;
+#ifdef SOCK_CLOEXEC
+    sp_type |= SOCK_CLOEXEC;
+#endif
+    if (::socketpair(AF_UNIX, sp_type, 0, p_in) != 0) throw std::runtime_error("socketpair(in) failed for curl");
+    ::fcntl(p_in[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(p_in[1], F_SETFD, FD_CLOEXEC);
+#if defined(__linux__)
+    if (::pipe2(p_out, O_CLOEXEC) != 0) { ::close(p_in[0]); ::close(p_in[1]); throw std::runtime_error("pipe2(out) failed for curl"); }
+#else
     if (::pipe(p_out) != 0) { ::close(p_in[0]); ::close(p_in[1]); throw std::runtime_error("pipe(out) failed for curl"); }
+    ::fcntl(p_out[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(p_out[1], F_SETFD, FD_CLOEXEC);
+#endif
+#ifdef SO_NOSIGPIPE
+    {
+        int one = 1;
+        ::setsockopt(p_in[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_adddup2(&actions, p_in[0], 0);
     posix_spawn_file_actions_adddup2(&actions, p_out[1], 1);
-    posix_spawn_file_actions_addclose(&actions, p_in[0]);
-    posix_spawn_file_actions_addclose(&actions, p_in[1]);
-    posix_spawn_file_actions_addclose(&actions, p_out[0]);
-    posix_spawn_file_actions_addclose(&actions, p_out[1]);
+    if (p_in[0] != 0) posix_spawn_file_actions_addclose(&actions, p_in[0]);
+    if (p_in[1] != 0 && p_in[1] != 1) posix_spawn_file_actions_addclose(&actions, p_in[1]);
+    if (p_out[0] != 0 && p_out[0] != 1) posix_spawn_file_actions_addclose(&actions, p_out[0]);
+    if (p_out[1] != 1) posix_spawn_file_actions_addclose(&actions, p_out[1]);
+
+    posix_spawnattr_t attr;
+    bool have_attr = (::posix_spawnattr_init(&attr) == 0);
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+    if (have_attr) {
+        ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+        if (::fcntl(STDERR_FILENO, F_GETFD) != -1) {
+            posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO);
+        } else {
+            posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        }
+    }
+#endif
 
     std::vector<char*> argv;
     argv.reserve(cmd.size() + 1);
@@ -1165,7 +1703,8 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
     argv.push_back(nullptr);
 
     pid_t pid = -1;
-    int rc = ::posix_spawnp(&pid, cmd[0].c_str(), &actions, nullptr, argv.data(), environ);
+    int rc = ::posix_spawnp(&pid, cmd[0].c_str(), &actions, have_attr ? &attr : nullptr, argv.data(), environ);
+    if (have_attr) ::posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     ::close(p_in[0]);
     ::close(p_out[1]);
@@ -1175,14 +1714,9 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
         throw std::runtime_error("posix_spawnp(curl) failed: " + std::string(std::strerror(rc)));
     }
     if (!curl_cfg.empty()) {
-        size_t off = 0;
-        while (off < curl_cfg.size()) {
-            ssize_t wn = ::write(p_in[1], curl_cfg.data() + off, curl_cfg.size() - off);
-            if (wn < 0) { if (errno == EINTR) continue; break; }
-            if (wn == 0) break;
-            off += static_cast<size_t>(wn);
-        }
+        (void)send_all(p_in[1], curl_cfg.data(), curl_cfg.size());
     }
+    ::shutdown(p_in[1], SHUT_WR);
     ::close(p_in[1]);
 
     constexpr size_t kMaxCurlRawBytes = 512ULL * 1024ULL * 1024ULL + 262144ULL;
@@ -1201,7 +1735,7 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
     }
     ::close(p_out[0]);
     int st = 0;
-    ::waitpid(pid, &st, 0);
+    while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     if (truncated) {
         throw std::runtime_error("HTTPS response exceeds 512 MiB limit for: " + redact_url_for_error(tgt.url));
     }
@@ -1209,9 +1743,10 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
         throw std::runtime_error("curl HTTPS fetch failed for: " + redact_url_for_error(tgt.url));
     }
 
-    // Skip any 1xx/3xx header blocks emitted by -L -i and find final header/body separator
+    // Parse header block(s) (skipping up to 4 interim 1xx blocks)
     size_t pos = 0;
     HttpReply rep;
+    int interim_blocks = 0;
     for (;;) {
         std::string_view rem(reinterpret_cast<const char*>(raw.data() + pos), raw.size() - pos);
         size_t sep = rem.find("\r\n\r\n");
@@ -1220,19 +1755,22 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_https_raw(
             sep = rem.find("\n\n");
             sep_len = 2;
         }
-        if (sep == std::string_view::npos) break;
+        if (sep == std::string_view::npos) {
+            throw std::runtime_error("Malformed HTTPS response headers from curl: " + redact_url_for_error(tgt.url));
+        }
         bool chunked = false;
         parse_headers_block(rem.substr(0, sep), rep.status, rep.content_length, rep.total_size,
                             rep.location, chunked, rep.connection_close);
         pos += sep + sep_len;
-        if (rep.status >= 300 && rep.status < 400 && pos < raw.size() &&
-            std::string_view(reinterpret_cast<const char*>(raw.data() + pos), std::min<size_t>(5, raw.size() - pos)) == "HTTP/") {
+        if (rep.status >= 100 && rep.status < 200 && rep.status != 101 && pos < raw.size()) {
+            if (++interim_blocks > 4) {
+                throw std::runtime_error("Too many HTTP 1xx interim responses: " + redact_url_for_error(tgt.url));
+            }
             continue;
         }
-        if (rep.status == 100 && pos < raw.size()) continue;
         break;
     }
-    if (method != "HEAD" && pos < raw.size()) {
+    if (method != "HEAD" && rep.status != 204 && rep.status != 304 && pos < raw.size()) {
         rep.body.assign(raw.begin() + static_cast<ptrdiff_t>(pos), raw.end());
     }
     return rep;
@@ -1250,13 +1788,39 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_request(
             ctx_.stats->requests += 1;
             ctx_.stats->bytes_read += static_cast<int64_t>(rep.body.size());
         }
-        if ((rep.status == 301 || rep.status == 302 || rep.status == 307 || rep.status == 308) && !rep.location.empty()) {
-            reject_http_ctl(rep.location, "HTTP redirect Location");
+        if ((rep.status == 301 || rep.status == 302 || rep.status == 303 || rep.status == 307 || rep.status == 308) &&
+            !rep.location.empty()) {
+            reject_http_target_chars(rep.location, "HTTP redirect Location");
             ResolvedRemoteTarget next_t = cur;
             next_t.use_sigv4 = false; // never leak SigV4 across redirects
-            if (rep.location.rfind("http://", 0) == 0 || rep.location.rfind("https://", 0) == 0) {
+
+            // Detect explicit RFC 3986 scheme prefix ([A-Za-z][A-Za-z0-9+.-]*:)
+            bool has_scheme = false;
+            std::string loc_scheme;
+            if (!rep.location.empty() && std::isalpha(static_cast<unsigned char>(rep.location[0]))) {
+                size_t si = 1;
+                while (si < rep.location.size()) {
+                    unsigned char ch = static_cast<unsigned char>(rep.location[si]);
+                    if (std::isalnum(ch) || ch == '+' || ch == '-' || ch == '.') { ++si; continue; }
+                    if (ch == ':') {
+                        has_scheme = true;
+                        loc_scheme = to_lower(std::string_view(rep.location).substr(0, si));
+                    }
+                    break;
+                }
+            }
+            if (has_scheme) {
+                if (loc_scheme != "http" && loc_scheme != "https") {
+                    throw std::runtime_error("Blocked non-HTTP(S) redirect scheme: " + loc_scheme);
+                }
+                if (rep.location.size() < loc_scheme.size() + 3 ||
+                    rep.location.compare(loc_scheme.size(), 3, "://") != 0) {
+                    throw std::runtime_error("Invalid HTTP redirect Location: " + redact_url_for_error(rep.location));
+                }
                 next_t.url = rep.location;
-            } else if (!rep.location.empty() && rep.location[0] == '/') {
+            } else if (rep.location.rfind("//", 0) == 0) {
+                next_t.url = cur.scheme + ":" + rep.location;
+            } else if (rep.location[0] == '/') {
                 next_t.url = cur.scheme + "://" + cur.host_header + rep.location;
             } else {
                 next_t.url = cur.scheme + "://" + cur.host_header + "/" + rep.location;
@@ -1267,7 +1831,11 @@ RemoteRangeReader::HttpReply RemoteRangeReader::execute_request(
             if (next_t.scheme != "http" && next_t.scheme != "https") {
                 throw std::runtime_error("Blocked non-HTTP(S) redirect scheme: " + next_t.scheme);
             }
-            if (next_t.host_header != cur.host_header || next_t.scheme != cur.scheme) {
+            // ALWAYS block insecure HTTPS -> HTTP redirect downgrade
+            if (cur.scheme == "https" && next_t.scheme != "https") {
+                throw std::runtime_error("Blocked insecure HTTPS-to-" + next_t.scheme + " redirect downgrade");
+            }
+            if (next_t.host != cur.host || next_t.port != cur.port || next_t.scheme != cur.scheme) {
                 next_t.bearer_token.clear(); // never forward credentials across origins
             }
             cur = std::move(next_t);
@@ -1282,10 +1850,11 @@ void RemoteRangeReader::open(const std::string& url, const HttpSessionContext& c
     close();
     ctx_ = ctx;
     target_ = resolve_remote_target(url, ctx_);
+    cache_key_ = compute_target_cache_key(target_, ctx_);
 
     if (ctx_.enable_cache) {
         uint64_t cached_sz = 0;
-        if (global_http_cache().lookup_size(target_.url, cached_sz)) {
+        if (global_http_cache().lookup_size(cache_key_, cached_sz)) {
             file_size_ = cached_sz;
             if (ctx_.stats) ctx_.stats->cache_hits += 1;
             return;
@@ -1306,7 +1875,7 @@ void RemoteRangeReader::open(const std::string& url, const HttpSessionContext& c
             throw std::runtime_error("Remote file unavailable (HTTP " + std::to_string(r2.status) + "): " + redact_url_for_error(url));
         }
     }
-    if (ctx_.enable_cache) global_http_cache().store_size(target_.url, file_size_);
+    if (ctx_.enable_cache) global_http_cache().store_size(cache_key_, file_size_);
 }
 
 void RemoteRangeReader::read_range(uint64_t offset, size_t length, std::vector<uint8_t>& out) {
@@ -1317,7 +1886,7 @@ void RemoteRangeReader::read_range(uint64_t offset, size_t length, std::vector<u
     }
     size_t clamped = static_cast<size_t>(std::min<uint64_t>(length, file_size_ - offset));
 
-    if (ctx_.enable_cache && global_http_cache().lookup_range(target_.url, offset, clamped, out)) {
+    if (ctx_.enable_cache && global_http_cache().lookup_range(cache_key_, offset, clamped, out)) {
         if (ctx_.stats) ctx_.stats->cache_hits += 1;
         return;
     }
@@ -1340,7 +1909,7 @@ void RemoteRangeReader::read_range(uint64_t offset, size_t length, std::vector<u
         throw std::runtime_error("Remote Range GET failed (HTTP " + std::to_string(rep.status) + "): " + redact_url_for_error(target_.url));
     }
 
-    if (ctx_.enable_cache) global_http_cache().store_range(target_.url, offset, out);
+    if (ctx_.enable_cache) global_http_cache().store_range(cache_key_, ctx_.cache_scope, offset, out);
 }
 
 std::vector<uint8_t> http_fetch_all(const std::string& url, const HttpSessionContext& ctx) {

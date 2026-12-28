@@ -72,6 +72,7 @@ inline PhysEncoding parse_phys_encoding(std::string_view s) {
 
 struct ColumnMeta {
     std::string name;
+    int64_t col_id = 0;
     int64_t phys_base = 0;
     double phys_base_d = 0.0;
     std::string data_file;
@@ -121,11 +122,7 @@ struct TableMeta {
     int64_t row_group_size = kDefaultRowGroupSize;
     std::vector<ColumnMeta> columns;
     std::unordered_map<std::string, int32_t> col_index_by_lower;
-    int32_t format_version = 2;
-    int32_t producer_stage = -1;
-    int shm_fd = -1;
-    bool is_virtual = false;
-    bool is_inmem_shm = false;
+    uint64_t shm_gen_id = 0;
     // .warpdb v4 mutable multi-segment / WAL / tombstone metadata
     uint64_t epoch = 0;
     int64_t deleted_count = 0;
@@ -133,6 +130,11 @@ struct TableMeta {
     std::string tombstone_file; // relative to path; non-empty on single-segment v4 tables with deletions
     std::string v4_root_dir;    // root directory containing manifest.json + wal.bin + seg_*
     std::vector<SegmentRef> segments;
+    int32_t format_version = 2;
+    int32_t producer_stage = -1;
+    int shm_fd = -1;
+    bool is_virtual = false;
+    bool is_inmem_shm = false;
 
     int32_t find_col(const std::string& col_name) const {
         auto it = col_index_by_lower.find(to_lower(col_name));
@@ -171,6 +173,7 @@ struct TableMeta {
 // Materialized columnar result buffer (also used to write CTE/subquery/UNION temp tables & Arrow C export)
 struct ResultColumn {
     std::string name;
+    int64_t col_id = 0;
     WarpType dtype = WarpType::INT64;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
@@ -231,6 +234,7 @@ inline bool result_has_nested_cols(const ResultTable& rt) {
 }
 
 std::shared_ptr<TableMeta> open_table_meta(const std::string& dir_path, const std::string& name_override = "");
+void validate_safe_meta_filename(std::string_view fn, const char* label);
 
 std::shared_ptr<TableMeta> write_result_as_table(
     const ResultTable& res,

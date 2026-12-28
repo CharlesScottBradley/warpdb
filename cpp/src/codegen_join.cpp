@@ -3,16 +3,16 @@
 namespace warpdb::codegen_detail {
 
 bool Codegen::is_dense_asof(const JoinStep& js, int64_t& alo, int64_t& ahi) {
-    if (js.build_keys.size() != 1 || !is_integer(js.key_types[0]) || js.build_keys[0]->kind != ExprIR::Kind::ColRef) return false;
+    if (!js.build_table || js.build_keys.size() != 1 || !is_integer(js.key_types[0]) || js.build_keys[0]->kind != ExprIR::Kind::ColRef) return false;
     const auto& bcm = js.build_table->columns[static_cast<size_t>(js.build_keys[0]->col_index)];
+    if (bcm.zone_maps.empty() || bcm.zone_maps.size() != static_cast<size_t>(js.build_table->num_row_groups())) return false;
     bool any = false;
     for (const auto& z : bcm.zone_maps) {
-        if (z.has_bounds && !z.is_float) {
-            if (!any) { alo = z.min_i; ahi = z.max_i; any = true; }
-            else { if (z.min_i < alo) alo = z.min_i; if (z.max_i > ahi) ahi = z.max_i; }
-        }
+        if (!z.has_bounds || z.is_float) return false;
+        if (!any) { alo = z.min_i; ahi = z.max_i; any = true; }
+        else { if (z.min_i < alo) alo = z.min_i; if (z.max_i > ahi) ahi = z.max_i; }
     }
-    return any && ahi >= alo && (ahi - alo + 1) <= 262144;
+    return any && ahi >= alo && (static_cast<uint64_t>(ahi) - static_cast<uint64_t>(alo)) < 262144ULL;
 }
 
 bool Codegen::is_inverted_semi() const {
@@ -90,7 +90,7 @@ bool Codegen::can_use_prefetch_batch_probe() const {
 
 bool Codegen::unique_pj_uses_bits(const JoinStep& js) const {
     if (!is_unique_pj(js)) return false;
-    uint64_t jspan = static_cast<uint64_t>(js.perfect_join_range->second - js.perfect_join_range->first + 1);
+    uint64_t jspan = static_cast<uint64_t>(js.perfect_join_range->second) - static_cast<uint64_t>(js.perfect_join_range->first) + 1ULL;
     return jspan > 4096ULL;
 }
 
@@ -116,12 +116,12 @@ bool Codegen::is_identity_pj(const JoinStep& js) const {
     int32_t ci = js.build_keys[0]->col_index;
     const auto& cm = js.build_table->columns[static_cast<size_t>(ci)];
     if (!cm.is_sorted || !cm.is_unique || cm.has_nulls || !is_integer(cm.dtype)) return false;
-    uint64_t jspan = static_cast<uint64_t>(js.perfect_join_range->second - js.perfect_join_range->first + 1);
+    uint64_t jspan = static_cast<uint64_t>(js.perfect_join_range->second) - static_cast<uint64_t>(js.perfect_join_range->first) + 1ULL;
     return jspan == static_cast<uint64_t>(js.build_table->num_rows);
 }
 
 bool Codegen::is_unfiltered_identity_pj(const JoinStep& js) const {
-    return is_identity_pj(js) && !js.build_filter && js.build_semi_checks.empty();
+    return is_identity_pj(js) && !js.build_filter && js.build_semi_checks.empty() && js.build_table->tombstone_file.empty();
 }
 
 bool Codegen::is_single_int_join(const JoinStep& js) const {
@@ -476,8 +476,9 @@ void Codegen::emit_join_structs() {
                 out_ << "    return h ? h : 1ULL;\n}\n";
             }
             if (dense_asof) {
-                out_ << "static constexpr int64_t kAsofLo_" << jid << " = " << alo << "LL;\n";
-                out_ << "static constexpr uint64_t kAsofSpan_" << jid << " = " << (ahi - alo + 1) << "ULL;\n";
+                uint64_t aspan = static_cast<uint64_t>(ahi) - static_cast<uint64_t>(alo) + 1ULL;
+                out_ << "static constexpr int64_t kAsofLo_" << jid << " = " << cpp_i64_lit(alo) << ";\n";
+                out_ << "static constexpr uint64_t kAsofSpan_" << jid << " = " << aspan << "ULL;\n";
                 out_ << "struct AsofTable_" << jid << " {\n"
                      << "    static constexpr bool kDense = true;\n"
                      << "    std::vector<uint32_t> offsets;\n"
@@ -492,7 +493,7 @@ void Codegen::emit_join_structs() {
                      << "                if (hi - lo > 1) {\n"
                      << "                    auto* p0 = entries.data() + lo;\n"
                      << "                    auto* p1 = entries.data() + hi;\n"
-                     << "                    auto cmp = [](const AsofEntry_" << jid << "& a, const AsofEntry_" << jid << "& b){ return a.ts < b.ts; };\n"
+                     << "                    auto cmp = [](const AsofEntry_" << jid << "& a, const AsofEntry_" << jid << "& b){ return " << lt_expr("a.ts", "b.ts", js.asof_type) << "; };\n"
                      << "                    if (!std::is_sorted(p0, p1, cmp)) std::sort(p0, p1, cmp);\n"
                      << "                }\n"
                      << "            }\n"
@@ -500,7 +501,7 @@ void Codegen::emit_join_structs() {
                      << "        warp_parallel(nthreads, sw);\n"
                      << "    }\n"
                      << "    inline int32_t find_match(int64_t key, " << asof_ct << " pts) const {\n"
-                     << "        uint64_t u = static_cast<uint64_t>(key - kAsofLo_" << jid << ");\n"
+                     << "        uint64_t u = static_cast<uint64_t>(key) - static_cast<uint64_t>(kAsofLo_" << jid << ");\n"
                      << "        if (u >= kAsofSpan_" << jid << ") return -1;\n"
                      << "        uint32_t lo = offsets[u], hi = offsets[u + 1];\n"
                      << "        if (lo == hi) return -1;\n"
@@ -514,7 +515,7 @@ void Codegen::emit_join_structs() {
                      << "    void init(size_t est) { all.reserve(est); }\n"
                      << "    inline void insert(" << asof_ct << " ts, int32_t row_id) { all.push_back({ts, row_id}); }\n"
                      << "    void finalize(unsigned) {\n"
-                     << "        auto cmp = [](const AsofEntry_" << jid << "& a, const AsofEntry_" << jid << "& b){ return a.ts < b.ts; };\n"
+                     << "        auto cmp = [](const AsofEntry_" << jid << "& a, const AsofEntry_" << jid << "& b){ return " << lt_expr("a.ts", "b.ts", js.asof_type) << "; };\n"
                      << "        if (!std::is_sorted(all.begin(), all.end(), cmp)) std::sort(all.begin(), all.end(), cmp);\n"
                      << "    }\n"
                      << "    inline int32_t find_match(" << asof_ct << " pts) const {\n"
@@ -554,7 +555,7 @@ void Codegen::emit_join_structs() {
                      << "                if (b >= buckets.size()) break;\n"
                      << "                auto& v = buckets[b];\n"
                      << "                if (v.size() > 1) {\n"
-                     << "                    auto cmp = [](const AsofEntry_" << jid << "& a, const AsofEntry_" << jid << "& b){ return a.ts < b.ts; };\n"
+                     << "                    auto cmp = [](const AsofEntry_" << jid << "& a, const AsofEntry_" << jid << "& b){ return " << lt_expr("a.ts", "b.ts", js.asof_type) << "; };\n"
                      << "                    if (!std::is_sorted(v.begin(), v.end(), cmp)) std::sort(v.begin(), v.end(), cmp);\n"
                      << "                }\n"
                      << "            }\n"
@@ -594,8 +595,8 @@ void Codegen::emit_join_structs() {
 
         if (js.perfect_join_range.has_value()) {
             int64_t jlo = js.perfect_join_range->first;
-            uint64_t jspan = static_cast<uint64_t>(js.perfect_join_range->second - jlo + 1);
-            out_ << "static constexpr int64_t kJoinLo_" << jid << " = " << jlo << "LL;\n";
+            uint64_t jspan = static_cast<uint64_t>(js.perfect_join_range->second) - static_cast<uint64_t>(jlo) + 1ULL;
+            out_ << "static constexpr int64_t kJoinLo_" << jid << " = " << cpp_i64_lit(jlo) << ";\n";
             out_ << "static constexpr uint64_t kJoinSpan_" << jid << " = " << jspan << "ULL;\n";
             if (is_bitset_only_pj(js)) {
                 out_ << "struct PerfectJoinTable_" << jid << " {\n"
@@ -613,7 +614,7 @@ void Codegen::emit_join_structs() {
                      << "        return static_cast<int>((bits[u >> 6] >> (u & 63)) & 1ULL);\n"
                      << "    }\n"
                      << "    inline bool contains_key(int64_t key) const {\n"
-                     << "        return bit_contains(static_cast<uint64_t>(key - kJoinLo_" << jid << ")) != 0;\n"
+                     << "        return bit_contains(static_cast<uint64_t>(key) - static_cast<uint64_t>(kJoinLo_" << jid << ")) != 0;\n"
                      << "    }\n"
                      << "};\n\n";
             } else if (is_unfiltered_identity_pj(js)) {
@@ -625,7 +626,7 @@ void Codegen::emit_join_structs() {
                      << "    inline View view() const { return {}; }\n"
                      << "    inline int bit_contains(uint64_t u) const { return (u < kJoinSpan_" << jid << ") ? 1 : 0; }\n"
                      << "    inline int32_t find_row(uint64_t u) const { return (u < kJoinSpan_" << jid << ") ? static_cast<int32_t>(u) : -1; }\n"
-                     << "    inline bool contains_key(int64_t key) const { return bit_contains(static_cast<uint64_t>(key - kJoinLo_" << jid << ")) != 0; }\n"
+                     << "    inline bool contains_key(int64_t key) const { return bit_contains(static_cast<uint64_t>(key) - static_cast<uint64_t>(kJoinLo_" << jid << ")) != 0; }\n"
                      << "};\n\n";
             } else if (is_identity_pj(js)) {
                 out_ << "struct PerfectJoinTable_" << jid << " {\n"
@@ -651,7 +652,7 @@ void Codegen::emit_join_structs() {
                      << "        return ((bits[u >> 6] >> (u & 63)) & 1ULL) ? static_cast<int32_t>(u) : -1;\n"
                      << "    }\n"
                      << "    inline bool contains_key(int64_t key) const {\n"
-                     << "        return bit_contains(static_cast<uint64_t>(key - kJoinLo_" << jid << ")) != 0;\n"
+                     << "        return bit_contains(static_cast<uint64_t>(key) - static_cast<uint64_t>(kJoinLo_" << jid << ")) != 0;\n"
                      << "    }\n"
                      << "};\n\n";
             } else if (is_unique_pj(js)) {
@@ -697,7 +698,7 @@ void Codegen::emit_join_structs() {
                 }
                 out_ << "    }\n"
                      << "    inline bool contains_key(int64_t key) const {\n"
-                     << "        return bit_contains(static_cast<uint64_t>(key - kJoinLo_" << jid << ")) != 0;\n"
+                     << "        return bit_contains(static_cast<uint64_t>(key) - static_cast<uint64_t>(kJoinLo_" << jid << ")) != 0;\n"
                      << "    }\n"
                      << "};\n\n";
             } else {
@@ -720,7 +721,7 @@ void Codegen::emit_join_structs() {
                      << "        return static_cast<int>((bits[u >> 6] >> (u & 63)) & 1ULL);\n"
                      << "    }\n"
                      << "    inline bool contains_key(int64_t key) const {\n"
-                     << "        return bit_contains(static_cast<uint64_t>(key - kJoinLo_" << jid << ")) != 0;\n"
+                     << "        return bit_contains(static_cast<uint64_t>(key) - static_cast<uint64_t>(kJoinLo_" << jid << ")) != 0;\n"
                      << "    }\n"
                      << "};\n\n";
             }
@@ -904,9 +905,7 @@ void Codegen::emit_join_builds() {
              << "                int64_t rlo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"
              << "                int64_t rhi = std::min(t_rows[0], rlo + rg_size);\n"
              << "                for (int64_t i = rlo; i < rhi; ++i) {\n";
-        if (!p_.probe_table->tombstone_file.empty()) {
-            out_ << "                    if ((s0_tomb[i >> 6] >> (i & 63)) & 1ULL) continue;\n";
-        }
+        emit_tomb_skip(0, "i", "                    ");
         {
             std::vector<std::string> pf;
             auto [pv, pok] = emit_expr(p_.probe_filter, pf, "i", "st", "gk", "wr", nullptr, is_branchless_safe(p_.probe_filter));
@@ -948,6 +947,7 @@ void Codegen::emit_join_builds() {
              << "                int64_t r_end = (r_blk + 64 < rhi) ? (r_blk + 64) : rhi;\n"
              << "                JoinKey_0 _bk[64]; uint64_t _bh[64]; int64_t _bn = 0;\n"
              << "                for (int64_t r_row = r_blk; r_row < r_end; ++r_row) {\n";
+        emit_tomb_skip(1, "r_row", "                    ");
         if (js.build_filter) {
             std::vector<std::string> bs;
             auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, 1, "r_row");
@@ -1014,29 +1014,30 @@ void Codegen::emit_join_builds() {
              << "        }\n"
              << "    } grace_st{};\n"
              << "    {\n"
-             << "        long pid_v = static_cast<long>(::getpid());\n"
-             << "        uint64_t seq_v = g_spill_seq.fetch_add(1, std::memory_order_relaxed);\n"
-             << "        int b_fds[64]; int p_fds[64];\n"
-             << "        pthread_mutex_t b_mtx[64]; pthread_mutex_t p_mtx[64];\n"
-             << "        for (size_t p = 0; p < 64ULL; ++p) {\n"
-             << "            char bp[1024], pp[1024];\n"
-             << "            std::snprintf(bp, sizeof(bp), \"%s/warp_ghjb_%ld_%llu_%zu.spill\", g_spill_dir, pid_v, static_cast<unsigned long long>(seq_v), p);\n"
-             << "            std::snprintf(pp, sizeof(pp), \"%s/warp_ghjp_%ld_%llu_%zu.spill\", g_spill_dir, pid_v, static_cast<unsigned long long>(seq_v), p);\n"
-             << "            grace_st.b_paths[p] = bp; grace_st.p_paths[p] = pp;\n"
-             << "            b_fds[p] = ::open(bp, O_CREAT | O_WRONLY | O_TRUNC, 0600);\n"
-             << "            p_fds[p] = ::open(pp, O_CREAT | O_WRONLY | O_TRUNC, 0600);\n"
-             << "            if (b_fds[p] >= 0) g_spill_files.fetch_add(1, std::memory_order_relaxed);\n"
-             << "            if (p_fds[p] >= 0) g_spill_files.fetch_add(1, std::memory_order_relaxed);\n"
-             << "            ::pthread_mutex_init(&b_mtx[p], nullptr); ::pthread_mutex_init(&p_mtx[p], nullptr);\n"
-             << "        }\n"
-             << "        unsigned bt = static_cast<unsigned>(std::max<int64_t>(1LL, std::min<int64_t>(static_cast<int64_t>(nthreads), (t_rows[1] + 8191LL) / 8192LL)));\n"
-             << "        auto part_b = [&](unsigned tid) {\n"
-             << "            std::vector<GraceRec> buf[64];\n"
-             << "            for (size_t p = 0; p < 64ULL; ++p) buf[p].reserve(2048);\n"
-             << "            int64_t rlo = (t_rows[1] * static_cast<int64_t>(tid)) / static_cast<int64_t>(bt);\n"
-             << "            int64_t rhi = (t_rows[1] * static_cast<int64_t>(tid + 1)) / static_cast<int64_t>(bt);\n"
-             << "            for (int64_t r_1 = rlo; r_1 < rhi; ++r_1) {\n"
-             << "                if ((r_1 & 65535LL) == 0 && WARP_CANCELLED()) break;\n";
+             << R"(        long pid_v = static_cast<long>(::getpid());
+        uint64_t seq_v = g_spill_seq.fetch_add(1, std::memory_order_relaxed);
+        int b_fds[64];
+        pthread_mutex_t b_mtx[64];
+        for (size_t p = 0; p < 64ULL; ++p) {
+            char bp[1024], pp[1024];
+            std::snprintf(bp, sizeof(bp), "%s/warp_ghjb_%ld_%llu_%zu.spill", g_spill_dir, pid_v, static_cast<unsigned long long>(seq_v), p);
+            std::snprintf(pp, sizeof(pp), "%s/warp_ghjp_%ld_%llu_%zu.spill", g_spill_dir, pid_v, static_cast<unsigned long long>(seq_v), p);
+            grace_st.b_paths[p] = bp; grace_st.p_paths[p] = pp;
+            b_fds[p] = ::open(bp, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            if (b_fds[p] >= 0) g_spill_files.fetch_add(1, std::memory_order_relaxed);
+            else warp_report_io_error("warpdb: grace join build spill open error");
+            ::pthread_mutex_init(&b_mtx[p], nullptr);
+        }
+        unsigned bt = static_cast<unsigned>(std::max<int64_t>(1LL, std::min<int64_t>(static_cast<int64_t>(nthreads), (t_rows[1] + 8191LL) / 8192LL)));
+        auto part_b = [&](unsigned tid) {
+            std::vector<GraceRec> buf[64];
+            for (size_t p = 0; p < 64ULL; ++p) buf[p].reserve(2048);
+            int64_t rlo = (t_rows[1] * static_cast<int64_t>(tid)) / static_cast<int64_t>(bt);
+            int64_t rhi = (t_rows[1] * static_cast<int64_t>(tid + 1)) / static_cast<int64_t>(bt);
+            for (int64_t r_1 = rlo; r_1 < rhi; ++r_1) {
+                if ((r_1 & 65535LL) == 0 && (WARP_CANCELLED() || warp_has_io_error())) break;
+)";
+        emit_tomb_skip(1, "r_1", "                ");
         if (js.build_filter) {
             std::vector<std::string> bf;
             auto [bv, bok] = emit_expr(js.build_filter, bf, "0", "st", "gk", "wr", nullptr, false, 1, "r_1");
@@ -1054,37 +1055,53 @@ void Codegen::emit_join_builds() {
                  << "                buf[_gp].push_back({_gk, static_cast<int32_t>(r_1)});\n"
                  << "                if (buf[_gp].size() >= 2048ULL) {\n"
                  << "                    ::pthread_mutex_lock(&b_mtx[_gp]);\n"
-                 << "                    warp_spill_write_all(b_fds[_gp], buf[_gp].data(), buf[_gp].size() * sizeof(GraceRec));\n"
-                 << "                    grace_st.b_counts[_gp] += static_cast<int64_t>(buf[_gp].size());\n"
+                 << "                    bool _wok = warp_spill_write_all(b_fds[_gp], buf[_gp].data(), buf[_gp].size() * sizeof(GraceRec));\n"
+                 << "                    if (_wok) grace_st.b_counts[_gp] += static_cast<int64_t>(buf[_gp].size());\n"
+                 << "                    else warp_report_io_error(\"warpdb: grace join build spill write error\");\n"
                  << "                    ::pthread_mutex_unlock(&b_mtx[_gp]);\n"
                  << "                    buf[_gp].clear();\n"
+                 << "                    if (!_wok) break;\n"
                  << "                }\n";
         }
         out_ << "            }\n"
-             << "            for (size_t p = 0; p < 64ULL; ++p) {\n"
+             << "            for (size_t p = 0; p < 64ULL && !warp_has_io_error(); ++p) {\n"
              << "                if (!buf[p].empty()) {\n"
              << "                    ::pthread_mutex_lock(&b_mtx[p]);\n"
-             << "                    warp_spill_write_all(b_fds[p], buf[p].data(), buf[p].size() * sizeof(GraceRec));\n"
-             << "                    grace_st.b_counts[p] += static_cast<int64_t>(buf[p].size());\n"
+             << "                    bool _wok = warp_spill_write_all(b_fds[p], buf[p].data(), buf[p].size() * sizeof(GraceRec));\n"
+             << "                    if (_wok) grace_st.b_counts[p] += static_cast<int64_t>(buf[p].size());\n"
+             << "                    else warp_report_io_error(\"warpdb: grace join build spill write error\");\n"
              << "                    ::pthread_mutex_unlock(&b_mtx[p]);\n"
              << "                }\n"
              << "            }\n"
              << "        };\n"
-             << "        warp_parallel(bt, part_b);\n"
+             << "        if (!warp_has_io_error()) warp_parallel(bt, part_b);\n"
+             << "        for (size_t p = 0; p < 64ULL; ++p) {\n"
+             << "            if (b_fds[p] >= 0 && ::close(b_fds[p]) != 0) warp_report_io_error(\"warpdb: grace join build spill close error\");\n"
+             << "            ::pthread_mutex_destroy(&b_mtx[p]);\n"
+             << "        }\n"
+             << "        int p_fds[64];\n"
+             << "        pthread_mutex_t p_mtx[64];\n"
+             << "        for (size_t p = 0; p < 64ULL; ++p) {\n"
+             << "            p_fds[p] = -1;\n"
+             << "            ::pthread_mutex_init(&p_mtx[p], nullptr);\n"
+             << "            if (!WARP_CANCELLED() && !warp_has_io_error()) {\n"
+             << "                p_fds[p] = ::open(grace_st.p_paths[p].c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);\n"
+             << "                if (p_fds[p] >= 0) g_spill_files.fetch_add(1, std::memory_order_relaxed);\n"
+             << "                else warp_report_io_error(\"warpdb: grace join probe spill open error\");\n"
+             << "            }\n"
+             << "        }\n"
              << "        std::atomic<size_t> gp_rg{0};\n"
              << "        auto part_p = [&](unsigned) {\n"
              << "            std::vector<GraceRec> buf[64];\n"
              << "            for (size_t p = 0; p < 64ULL; ++p) buf[p].reserve(2048);\n"
              << "            for (;;) {\n"
-             << "                if (WARP_CANCELLED()) break;\n"
+             << "                if (WARP_CANCELLED() || warp_has_io_error()) break;\n"
              << "                size_t pos = gp_rg.fetch_add(1, std::memory_order_relaxed);\n"
              << "                if (pos >= active_rgs.size()) break;\n"
              << "                int64_t lo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"
              << "                int64_t hi = std::min(t_rows[0], lo + rg_size);\n"
              << "                for (int64_t i = lo; i < hi; ++i) {\n";
-        if (!p_.probe_table->tombstone_file.empty()) {
-            out_ << "                    if ((s0_tomb[i >> 6] >> (i & 63)) & 1ULL) continue;\n";
-        }
+        emit_tomb_skip(0, "i", "                    ");
         if (p_.probe_filter) {
             std::vector<std::string> pf;
             auto [pv, pok] = emit_expr(p_.probe_filter, pf);
@@ -1112,28 +1129,29 @@ void Codegen::emit_join_builds() {
                  << "                    buf[_gp].push_back({_gk, static_cast<int32_t>(i)});\n"
                  << "                    if (buf[_gp].size() >= 2048ULL) {\n"
                  << "                        ::pthread_mutex_lock(&p_mtx[_gp]);\n"
-                 << "                        warp_spill_write_all(p_fds[_gp], buf[_gp].data(), buf[_gp].size() * sizeof(GraceRec));\n"
-                 << "                        grace_st.p_counts[_gp] += static_cast<int64_t>(buf[_gp].size());\n"
+                 << "                        bool _wok = warp_spill_write_all(p_fds[_gp], buf[_gp].data(), buf[_gp].size() * sizeof(GraceRec));\n"
+                 << "                        if (_wok) grace_st.p_counts[_gp] += static_cast<int64_t>(buf[_gp].size());\n"
+                 << "                        else warp_report_io_error(\"warpdb: grace join probe spill write error\");\n"
                  << "                        ::pthread_mutex_unlock(&p_mtx[_gp]);\n"
                  << "                        buf[_gp].clear();\n"
+                 << "                        if (!_wok) break;\n"
                  << "                    }\n";
         }
         out_ << "                }\n"
              << "            }\n"
-             << "            for (size_t p = 0; p < 64ULL; ++p) {\n"
+             << "            for (size_t p = 0; p < 64ULL && !warp_has_io_error(); ++p) {\n"
              << "                if (!buf[p].empty()) {\n"
              << "                    ::pthread_mutex_lock(&p_mtx[p]);\n"
-             << "                    warp_spill_write_all(p_fds[p], buf[p].data(), buf[p].size() * sizeof(GraceRec));\n"
-             << "                    grace_st.p_counts[p] += static_cast<int64_t>(buf[p].size());\n"
+             << "                    bool _wok = warp_spill_write_all(p_fds[p], buf[p].data(), buf[p].size() * sizeof(GraceRec));\n"
+             << "                    if (_wok) grace_st.p_counts[p] += static_cast<int64_t>(buf[p].size());\n"
+             << "                    else warp_report_io_error(\"warpdb: grace join probe spill write error\");\n"
              << "                    ::pthread_mutex_unlock(&p_mtx[p]);\n"
              << "                }\n"
              << "            }\n"
              << "        };\n"
-             << "        warp_parallel(bt, part_p);\n"
+             << "        if (!WARP_CANCELLED() && !warp_has_io_error()) warp_parallel(bt, part_p);\n"
              << "        for (size_t p = 0; p < 64ULL; ++p) {\n"
-             << "            if (b_fds[p] >= 0) ::close(b_fds[p]);\n"
-             << "            if (p_fds[p] >= 0) ::close(p_fds[p]);\n"
-             << "            ::pthread_mutex_destroy(&b_mtx[p]);\n"
+             << "            if (p_fds[p] >= 0 && ::close(p_fds[p]) != 0) warp_report_io_error(\"warpdb: grace join probe spill close error\");\n"
              << "            ::pthread_mutex_destroy(&p_mtx[p]);\n"
              << "        }\n"
              << "    }\n";
@@ -1179,13 +1197,14 @@ void Codegen::emit_join_builds() {
                      << "            int64_t rhi = (" << rc_var << " * (tid + 1)) / bt;\n"
                      << "            uint32_t* __restrict c = t_cnt[tid].data();\n"
                      << "            for (int64_t r_row = rlo; r_row < rhi; ++r_row) {\n";
+                emit_tomb_skip(slot, "r_row", "                ");
                 for (const auto& s : filt_s) out_ << "                " << s << "\n";
                 if (!b_cond.empty()) out_ << "                if (!" << b_cond << ") continue;\n";
                 for (const auto& s : ts_s) out_ << "                " << s << "\n";
                 if (tok != "true") out_ << "                if (!(" << tok << ")) continue;\n";
                 for (const auto& s : ks_s) out_ << "                " << s << "\n";
                 if (kok0 != "true") out_ << "                if (!(" << kok0 << ")) continue;\n";
-                out_ << "                uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv0 << ") - kAsofLo_" << jid << ");\n"
+                out_ << "                uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv0 << ")) - static_cast<uint64_t>(kAsofLo_" << jid << ");\n"
                      << "                if (u < kAsofSpan_" << jid << ") ++c[u];\n"
                      << "            }\n        };\n"
                      << "        warp_parallel(bt, cnt_fn);\n"
@@ -1204,13 +1223,14 @@ void Codegen::emit_join_builds() {
                      << "            AsofEntry_" << jid << "* __restrict dst = jht_" << jid << ".entries.data();\n"
                      << "            for (int64_t r_row = rlo; r_row < rhi; ++r_row) {\n";
                 (void)span;
+                emit_tomb_skip(slot, "r_row", "                ");
                 for (const auto& s : filt_s) out_ << "                " << s << "\n";
                 if (!b_cond.empty()) out_ << "                if (!" << b_cond << ") continue;\n";
                 for (const auto& s : ts_s) out_ << "                " << s << "\n";
                 if (tok != "true") out_ << "                if (!(" << tok << ")) continue;\n";
                 for (const auto& s : ks_s) out_ << "                " << s << "\n";
                 if (kok0 != "true") out_ << "                if (!(" << kok0 << ")) continue;\n";
-                out_ << "                uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv0 << ") - kAsofLo_" << jid << ");\n"
+                out_ << "                uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv0 << ")) - static_cast<uint64_t>(kAsofLo_" << jid << ");\n"
                      << "                if (u < kAsofSpan_" << jid << ") dst[pos[u]++] = {static_cast<" << cpp_type_name(js.asof_type) << ">(" << tv << "), static_cast<int32_t>(r_row)};\n"
                      << "            }\n        };\n"
                      << "        warp_parallel(bt, scat_fn);\n"
@@ -1220,6 +1240,7 @@ void Codegen::emit_join_builds() {
             }
             out_ << "    jht_" << jid << ".init(static_cast<size_t>(" << rc_var << "));\n";
             out_ << "    for (int64_t r_row = 0; r_row < " << rc_var << "; ++r_row) {\n";
+            emit_tomb_skip(slot, "r_row", "        ");
             if (js.build_filter) {
                 std::vector<std::string> bs;
                 auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
@@ -1296,6 +1317,7 @@ void Codegen::emit_join_builds() {
                     out_ << "                int64_t rlo = (" << rc_var << " * tid) / bt;\n                int64_t rhi = (" << rc_var << " * (tid + 1)) / bt;\n                for (int64_t r_row = rlo; r_row < rhi; ++r_row) {\n";
                 }
                 std::string ind = has_blz4 ? "                        " : "                    ";
+                emit_tomb_skip(slot, "r_row", ind);
                 if (js.build_filter) {
                     bind_blz4_masks();
                     std::vector<std::string> bs;
@@ -1310,7 +1332,7 @@ void Codegen::emit_join_builds() {
                     auto [kv, kok] = emit_expr(js.build_keys[0], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
                     for (const auto& s : ks) out_ << ind << s << "\n";
                     if (kok != "true") out_ << ind << "if (!(" << kok << ")) continue;\n";
-                    out_ << ind << "uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ");\n"
+                    out_ << ind << "uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ")) - static_cast<uint64_t>(kJoinLo_" << jid << ");\n"
                          << ind << "if (u < kJoinSpan_" << jid << ") lbp[u >> 6] |= (1ULL << (u & 63));\n";
                 }
                 if (has_blz4) out_ << "                    }\n                }\n            };\n";
@@ -1343,6 +1365,7 @@ void Codegen::emit_join_builds() {
                 } else {
                     out_ << "                int64_t rlo = (" << rc_var << " * tid) / bt;\n                int64_t rhi = (" << rc_var << " * (tid + 1)) / bt;\n                for (int64_t r_row = rlo; r_row < rhi; ++r_row) {\n";
                 }
+                emit_tomb_skip(slot, "r_row", ind);
                 if (js.build_filter) {
                     bind_blz4_masks();
                     std::vector<std::string> bs;
@@ -1357,7 +1380,7 @@ void Codegen::emit_join_builds() {
                     auto [kv, kok] = emit_expr(js.build_keys[0], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
                     for (const auto& s : ks) out_ << ind << s << "\n";
                     if (kok != "true") out_ << ind << "if (!(" << kok << ")) continue;\n";
-                    out_ << ind << "uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ");\n"
+                    out_ << ind << "uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ")) - static_cast<uint64_t>(kJoinLo_" << jid << ");\n"
                          << ind << "if (u < kJoinSpan_" << jid << ") {\n"
                          << ind << "    uint64_t w = u >> 6, m = 1ULL << (u & 63);\n"
                          << ind << "    if (w == cur_w) cur_m |= m;\n"
@@ -1378,7 +1401,7 @@ void Codegen::emit_join_builds() {
                      << "        if (kNWords) std::memset(jht_" << jid << ".bits.data(), 0, kNWords * sizeof(uint64_t));\n"
                      << "        uint64_t* __restrict bp = jht_" << jid << ".bits.data();\n";
                 if (has_blz4) out_ << "        int64_t n_brg = (" << rc_var << " + " << brg_sz << "LL - 1) / " << brg_sz << "LL;\n        std::atomic<int64_t> next_brg{0};\n";
-                bool can_bl_id = (!has_blz4) && (!js.build_filter || is_branchless_safe(js.build_filter)) && (js.build_semi_checks.size() <= 1);
+                bool can_bl_id = (!has_blz4) && !slot_has_tombstones(slot) && (!js.build_filter || is_branchless_safe(js.build_filter)) && (js.build_semi_checks.size() <= 1);
                 if (can_bl_id && js.build_semi_checks.size() == 1) {
                     const auto& bsc = js.build_semi_checks[0];
                     const auto& tjs = p_.joins[static_cast<size_t>(bsc.target_join_idx)];
@@ -1425,11 +1448,12 @@ void Codegen::emit_join_builds() {
                         std::vector<std::string> ks;
                         auto [kv, kok] = emit_expr(bsc.keys[0], ks, "0", "st", "gk", "wr", nullptr, true, slot, "r_row");
                         for (const auto& s : ks) out_ << ind << s << "\n";
-                        std::string scond = "((" + kok + ") ? static_cast<uint64_t>(_bsv_0.bit_contains(static_cast<uint64_t>(static_cast<int64_t>(" + kv + ") - kJoinLo_" + tjid + "))) : 0ULL)";
+                        std::string scond = "((" + kok + ") ? static_cast<uint64_t>(_bsv_0.bit_contains(static_cast<uint64_t>(static_cast<int64_t>(" + kv + ")) - static_cast<uint64_t>(kJoinLo_" + tjid + "))) : 0ULL)";
                         cond_expr = (cond_expr == "1ULL") ? scond : ("(" + cond_expr + " & " + scond + ")");
                     }
                     out_ << ind << "wm |= (" << cond_expr << " << static_cast<unsigned>(r_row - r0));\n";
                 } else {
+                    emit_tomb_skip(slot, "r_row", ind);
                     if (js.build_filter) {
                         bind_blz4_masks();
                         std::vector<std::string> bs;
@@ -1470,6 +1494,7 @@ void Codegen::emit_join_builds() {
                     out_ << "            int64_t rlo = (" << rc_var << " * tid) / bt;\n            int64_t rhi = (" << rc_var << " * (tid + 1)) / bt;\n            for (int64_t r_row = rlo; r_row < rhi; ++r_row) {\n";
                 }
                 std::string ind = has_blz4 ? "                    " : "                ";
+                emit_tomb_skip(slot, "r_row", ind);
                 if (js.build_filter) {
                     bind_blz4_masks();
                     std::vector<std::string> bs;
@@ -1484,7 +1509,7 @@ void Codegen::emit_join_builds() {
                     auto [kv, kok] = emit_expr(js.build_keys[0], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
                     for (const auto& s : ks) out_ << ind << s << "\n";
                     if (kok != "true") out_ << ind << "if (!(" << kok << ")) continue;\n";
-                    out_ << ind << "uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ");\n";
+                    out_ << ind << "uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ")) - static_cast<uint64_t>(kJoinLo_" << jid << ");\n";
                     if (ubits) {
                         out_ << ind << "if (u < kJoinSpan_" << jid << ") {\n"
                              << ind << "    u_rp[u] = static_cast<int32_t>(r_row);\n"
@@ -1522,6 +1547,7 @@ void Codegen::emit_join_builds() {
                          << "            for (int64_t r_row = rlo; r_row < rhi; ++r_row) {\n";
                 }
                 std::string ind = has_blz4 ? "                    " : "                ";
+                emit_tomb_skip(slot, "r_row", ind);
                 if (js.build_filter) {
                     bind_blz4_masks();
                     std::vector<std::string> bs;
@@ -1536,7 +1562,7 @@ void Codegen::emit_join_builds() {
                     auto [kv, kok] = emit_expr(js.build_keys[0], ks, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
                     for (const auto& s : ks) out_ << ind << s << "\n";
                     if (kok != "true") out_ << ind << "if (!(" << kok << ")) continue;\n";
-                    out_ << ind << "uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ");\n"
+                    out_ << ind << "uint64_t u = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ")) - static_cast<uint64_t>(kJoinLo_" << jid << ");\n"
                          << ind << "if (u < kJoinSpan_" << jid << ") lp[u / kSliceSz].push_back({static_cast<uint32_t>(u), static_cast<int32_t>(r_row)});\n";
                 }
                 if (has_blz4) out_ << "                }\n            }\n        };\n";
@@ -1589,7 +1615,7 @@ void Codegen::emit_join_builds() {
         }
 
         bool track_outer = (js.join_type == "FULL" || js.join_type == "RIGHT");
-        bool has_bfilt = (js.build_filter != nullptr || !js.build_semi_checks.empty());
+        bool has_bfilt = (js.build_filter != nullptr || !js.build_semi_checks.empty() || slot_has_tombstones(slot));
         if (track_outer) {
             out_ << "    std::vector<std::atomic<uint8_t>> r_matched_" << jid << "(static_cast<size_t>(" << rc_var << "));\n";
             out_ << "    for (auto& m : r_matched_" << jid << ") m.store(" << (has_bfilt ? "1" : "0") << ", std::memory_order_relaxed);\n";
@@ -1645,6 +1671,7 @@ void Codegen::emit_join_builds() {
                      << "                for (int64_t r_row = rlo; r_row < rhi; ++r_row) {\n";
             }
             std::string ind = "                    ";
+            emit_tomb_skip(slot, "r_row", ind);
             if (js.build_filter) {
                 bind_blz4_masks();
                 std::vector<std::string> bs;
@@ -1682,7 +1709,7 @@ void Codegen::emit_join_builds() {
                  << "        };\n"
                  << "        warp_parallel(bt, p2);\n"
                  << "    }\n";
-        } else if (js.build_filter || !js.build_semi_checks.empty()) {
+        } else if (js.build_filter || !js.build_semi_checks.empty() || slot_has_tombstones(slot)) {
             out_ << "    struct BuildTmp_" << jid << " { JoinKey_" << jid << " k; uint64_t h; int32_t row_id; };\n";
             out_ << "    std::vector<BuildTmp_" << jid << "> bsurv_" << jid << ";\n";
             out_ << "    bsurv_" << jid << ".reserve(static_cast<size_t>(" << rc_var << " > 1024 ? " << rc_var << " / 4 : " << rc_var << "));\n";
@@ -1705,6 +1732,7 @@ void Codegen::emit_join_builds() {
                 out_ << "    for (int64_t r_row = 0; r_row < " << rc_var << "; ++r_row) {\n";
             }
             std::string ind = has_blz4 ? "            " : "        ";
+            emit_tomb_skip(slot, "r_row", ind);
             if (js.build_filter) {
                 bind_blz4_masks();
                 std::vector<std::string> bs;
@@ -1903,6 +1931,7 @@ void Codegen::emit_witness_pipeline_build() {
              << "                        int64_t r_end = (r_blk + 64 < rhi) ? (r_blk + 64) : rhi;\n"
              << "                        int64_t _bk[64]; uint64_t _bh[64]; int64_t _bn = 0;\n"
              << "                        for (int64_t r_row = r_blk; r_row < r_end; ++r_row) {\n";
+        emit_tomb_skip(slot, "r_row", "                            ");
         if (js.build_filter) {
             std::vector<std::string> bs;
             auto [bv, bok] = emit_expr(js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, slot, "r_row");
@@ -2041,6 +2070,7 @@ void Codegen::emit_witness_pipeline_build() {
                 }
             }
             out_ << "                            for (int64_t r_row = _rs[_q]; r_row < _re[_q]; ++r_row) {\n";
+            emit_tomb_skip(lead_slot, "r_row", "                                ");
             for (size_t w : grp) {
                 const auto& ws = p_.witness.checks[w];
                 const auto& wjs = p_.joins[static_cast<size_t>(ws.join_idx)];
@@ -2088,6 +2118,7 @@ void Codegen::emit_witness_pipeline_build() {
              << "                        int64_t r_end = (r_blk + 64 < rhi) ? (r_blk + 64) : rhi;\n"
              << "                        int64_t _br[64]; int64_t _bk[64]; uint64_t _bh[64]; int64_t _bn = 0;\n"
              << "                        for (int64_t r_row = r_blk; r_row < r_end; ++r_row) {\n";
+        emit_tomb_skip(lead_slot, "r_row", "                            ");
         if (grp.size() == 1 && lead_js.build_filter) {
             std::vector<std::string> bs;
             auto [bv, bok] = emit_expr(lead_js.build_filter, bs, "0", "st", "gk", "wr", nullptr, false, lead_slot, "r_row");
@@ -2203,9 +2234,7 @@ void Codegen::emit_probe_pipeline(const std::vector<std::string>& leaf_body, con
         for (const auto& s : leaf_body) out_ << ind << s << "\n";
         return;
     }
-    if (!p_.probe_table->tombstone_file.empty()) {
-        out_ << ind << "if ((s0_tomb[i >> 6] >> (i & 63)) & 1ULL) continue;\n";
-    }
+    emit_tomb_skip(0, "i", ind);
     // Check fast-path fusion for probe_filter + join 0 (Perfect Hash Join or Bloom)
     bool fused_j0 = false;
     if (!p_.joins.empty() && !(witness_collecting_ && join_handled_by_witness(0)) &&
@@ -2276,6 +2305,7 @@ void Codegen::emit_join_level(size_t j, const std::vector<std::string>& leaf_bod
 
     if (js.join_type == "CROSS") {
         out_ << ind << "for (int64_t " << rvar << " = 0; " << rvar << " < t_rows[" << js.table_slot << "]; ++" << rvar << ") {\n";
+        emit_tomb_skip(js.table_slot, rvar, ind2);
         emit_join_level(j + 1, leaf_body, ind2, false);
         out_ << ind << "}\n";
         return;
@@ -2347,15 +2377,15 @@ void Codegen::emit_join_level(size_t j, const std::vector<std::string>& leaf_bod
             auto [kv, _2] = emit_expr(js.probe_keys[0], ks, "i", "st", "gk", "wr", nullptr, true);
             for (const auto& s : ks) out_ << ind << s << "\n";
             out_ << ind << "if ((" << pv << ") == 0) continue;\n";
-            out_ << ind << "uint64_t _pu0 = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_0);\n";
+            out_ << ind << "uint64_t _pu0 = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ")) - static_cast<uint64_t>(kJoinLo_0);\n";
             if (js.join_type == "SEMI") out_ << ind << "if (!" << pj_ref << ".bit_contains(_pu0)) continue;\n";
             else out_ << ind << "if (" << pj_ref << ".bit_contains(_pu0)) continue;\n";
         } else {
             std::vector<std::string> ks;
             auto [kv, kok] = emit_expr(js.probe_keys[0], ks);
             for (const auto& s : ks) out_ << ind << s << "\n";
-            if (kok != "true") out_ << ind << "uint64_t _pu_" << jid << " = (" << kok << ") ? static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ") : kJoinSpan_" << jid << ";\n";
-            else out_ << ind << "uint64_t _pu_" << jid << " = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ");\n";
+            if (kok != "true") out_ << ind << "uint64_t _pu_" << jid << " = (" << kok << ") ? (static_cast<uint64_t>(static_cast<int64_t>(" << kv << ")) - static_cast<uint64_t>(kJoinLo_" << jid << ")) : kJoinSpan_" << jid << ";\n";
+            else out_ << ind << "uint64_t _pu_" << jid << " = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ")) - static_cast<uint64_t>(kJoinLo_" << jid << ");\n";
             out_ << ind << "int _pbc_" << jid << " = " << pj_ref << ".bit_contains(_pu_" << jid << ");\n";
             if (js.join_type == "SEMI") out_ << ind << "if (!_pbc_" << jid << ") continue;\n";
             else out_ << ind << "if (_pbc_" << jid << ") continue;\n";
@@ -2374,7 +2404,7 @@ void Codegen::emit_join_level(size_t j, const std::vector<std::string>& leaf_bod
                 auto [kv, _2] = emit_expr(js.probe_keys[0], ks, "i", "st", "gk", "wr", nullptr, true);
                 for (const auto& s : ks) out_ << ind << s << "\n";
                 out_ << ind << "if ((" << pv << ") == 0) continue;\n"
-                     << ind << "uint64_t _u_0 = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_0);\n"
+                     << ind << "uint64_t _u_0 = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ")) - static_cast<uint64_t>(kJoinLo_0);\n"
                      << ind << "if (!" << pj_ref << ".bit_contains(_u_0)) continue;\n"
                      << ind << "[[maybe_unused]] int64_t " << rvar << " = static_cast<int64_t>(_u_0);\n";
             } else {
@@ -2382,7 +2412,7 @@ void Codegen::emit_join_level(size_t j, const std::vector<std::string>& leaf_bod
                 auto [kv, kok] = emit_expr(js.probe_keys[0], ks);
                 for (const auto& s : ks) out_ << ind << s << "\n";
                 if (kok != "true") out_ << ind << "if (!(" << kok << ")) continue;\n";
-                out_ << ind << "uint64_t _u_" << jid << " = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ");\n"
+                out_ << ind << "uint64_t _u_" << jid << " = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ")) - static_cast<uint64_t>(kJoinLo_" << jid << ");\n"
                      << ind << "if (!" << pj_ref << ".bit_contains(_u_" << jid << ")) continue;\n"
                      << ind << "[[maybe_unused]] int64_t " << rvar << " = static_cast<int64_t>(_u_" << jid << ");\n";
             }
@@ -2402,13 +2432,13 @@ void Codegen::emit_join_level(size_t j, const std::vector<std::string>& leaf_bod
             auto [kv, _2] = emit_expr(js.probe_keys[0], ks, "i", "st", "gk", "wr", nullptr, true);
             for (const auto& s : ks) out_ << ind << s << "\n";
             out_ << ind << "if ((" << pv << ") == 0) continue;\n";
-            out_ << ind << "int32_t _ur_0 = " << pj_ref << ".find_row(static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_0));\n";
+            out_ << ind << "int32_t _ur_0 = " << pj_ref << ".find_row(static_cast<uint64_t>(static_cast<int64_t>(" << kv << ")) - static_cast<uint64_t>(kJoinLo_0));\n";
         } else {
             std::vector<std::string> ks;
             auto [kv, kok] = emit_expr(js.probe_keys[0], ks);
             for (const auto& s : ks) out_ << ind << s << "\n";
-            if (kok != "true") out_ << ind << "int32_t _ur_" << jid << " = (" << kok << ") ? " << pj_ref << ".find_row(static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ")) : -1;\n";
-            else out_ << ind << "int32_t _ur_" << jid << " = " << pj_ref << ".find_row(static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << "));\n";
+            if (kok != "true") out_ << ind << "int32_t _ur_" << jid << " = (" << kok << ") ? " << pj_ref << ".find_row(static_cast<uint64_t>(static_cast<int64_t>(" << kv << ")) - static_cast<uint64_t>(kJoinLo_" << jid << ")) : -1;\n";
+            else out_ << ind << "int32_t _ur_" << jid << " = " << pj_ref << ".find_row(static_cast<uint64_t>(static_cast<int64_t>(" << kv << ")) - static_cast<uint64_t>(kJoinLo_" << jid << "));\n";
         }
         if (js.join_type == "INNER") {
             out_ << ind << "if (_ur_" << jid << " < 0) continue;\n";
@@ -2457,15 +2487,15 @@ void Codegen::emit_join_level(size_t j, const std::vector<std::string>& leaf_bod
             auto [kv, _2] = emit_expr(js.probe_keys[0], ks, "i", "st", "gk", "wr", nullptr, true);
             for (const auto& s : ks) out_ << ind << s << "\n";
             out_ << ind << "if ((" << pv << ") == 0) continue;\n";
-            out_ << ind << "uint64_t _pu0 = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_0);\n";
+            out_ << ind << "uint64_t _pu0 = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ")) - static_cast<uint64_t>(kJoinLo_0);\n";
             out_ << ind << "if (!" << pj_ref << ".bit_contains(_pu0)) continue;\n";
             out_ << ind << "uint32_t _jlo_0 = " << pj_ref << ".offsets[_pu0], _jhi_0 = " << pj_ref << ".offsets[_pu0 + 1];\n";
         } else {
             std::vector<std::string> ks;
             auto [kv, kok] = emit_expr(js.probe_keys[0], ks);
             for (const auto& s : ks) out_ << ind << s << "\n";
-            if (kok != "true") out_ << ind << "uint64_t _pu_" << jid << " = (" << kok << ") ? static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ") : kJoinSpan_" << jid << ";\n";
-            else out_ << ind << "uint64_t _pu_" << jid << " = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ") - kJoinLo_" << jid << ");\n";
+            if (kok != "true") out_ << ind << "uint64_t _pu_" << jid << " = (" << kok << ") ? (static_cast<uint64_t>(static_cast<int64_t>(" << kv << ")) - static_cast<uint64_t>(kJoinLo_" << jid << ")) : kJoinSpan_" << jid << ";\n";
+            else out_ << ind << "uint64_t _pu_" << jid << " = static_cast<uint64_t>(static_cast<int64_t>(" << kv << ")) - static_cast<uint64_t>(kJoinLo_" << jid << ");\n";
             out_ << ind << "int _pbc_" << jid << " = " << pj_ref << ".bit_contains(_pu_" << jid << ");\n";
             out_ << ind << "uint32_t _jlo_" << jid << " = _pbc_" << jid << " ? " << pj_ref << ".offsets[_pu_" << jid << "] : 0U;\n";
             out_ << ind << "uint32_t _jhi_" << jid << " = _pbc_" << jid << " ? " << pj_ref << ".offsets[_pu_" << jid << " + 1] : 0U;\n";
@@ -2618,17 +2648,17 @@ void Codegen::emit_prefetch_batch_rg_loop(const std::vector<std::string>& body, 
         for (const auto& s : lks) out_ << ind2 << s << "\n";
         if (is_identity_pj(jl)) {
             if (lkok != "true") out_ << ind2 << "if (!(" << lkok << ")) continue;\n";
-            out_ << ind2 << "uint64_t _u_" << ljid << " = static_cast<uint64_t>(static_cast<int64_t>(" << lkv << ") - kJoinLo_" << ljid << ");\n"
+            out_ << ind2 << "uint64_t _u_" << ljid << " = static_cast<uint64_t>(static_cast<int64_t>(" << lkv << ")) - static_cast<uint64_t>(kJoinLo_" << ljid << ");\n"
                  << ind2 << "if (!" << lref << ".bit_contains(_u_" << ljid << ")) continue;\n"
                  << ind2 << "int32_t _ur_" << ljid << " = static_cast<int32_t>(_u_" << ljid << ");\n"
                  << ind2 << "[[maybe_unused]] int64_t " << lrvar << " = static_cast<int64_t>(_u_" << ljid << ");\n";
         } else {
             if (lkok != "true") {
                 out_ << ind2 << "int32_t _ur_" << ljid << " = (" << lkok << ") ? " << lref
-                     << ".find_row(static_cast<uint64_t>(static_cast<int64_t>(" << lkv << ") - kJoinLo_" << ljid << ")) : -1;\n";
+                     << ".find_row(static_cast<uint64_t>(static_cast<int64_t>(" << lkv << ")) - static_cast<uint64_t>(kJoinLo_" << ljid << ")) : -1;\n";
             } else {
                 out_ << ind2 << "int32_t _ur_" << ljid << " = " << lref
-                     << ".find_row(static_cast<uint64_t>(static_cast<int64_t>(" << lkv << ") - kJoinLo_" << ljid << "));\n";
+                     << ".find_row(static_cast<uint64_t>(static_cast<int64_t>(" << lkv << ")) - static_cast<uint64_t>(kJoinLo_" << ljid << "));\n";
             }
             out_ << ind2 << "if (_ur_" << ljid << " < 0) continue;\n"
                  << ind2 << "[[maybe_unused]] int64_t " << lrvar << " = _ur_" << ljid << ";\n";
@@ -2743,7 +2773,7 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
             c->left->table_slot == 0 && !c->left->col_has_nulls && c->left->dtype != WarpType::GERMAN_STRING &&
             !c->args.empty() && c->args.size() <= 4) {
             const ColumnMeta* cm = col_meta_for(0, c->left->col_index);
-            if (cm && (cm->phys_encoding == PhysEncoding::DICT_U8 || cm->phys_encoding == PhysEncoding::FOR_U8 ||
+            if (cm && !col_is_nullable(cm) && (cm->phys_encoding == PhysEncoding::DICT_U8 || cm->phys_encoding == PhysEncoding::FOR_U8 ||
                        cm->phys_encoding == PhysEncoding::SCALED_U8)) {
                 bool ok_in = true;
                 std::vector<int64_t> vals;
@@ -2813,7 +2843,7 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                 const ExprIRPtr& ce = *col_p;
                 const ExprIRPtr& le = *lit_p;
                 const ColumnMeta* cm = col_meta_for(0, ce->col_index);
-                if (cm) {
+                if (cm && !col_is_nullable(cm)) {
                     int bits = 0;
                     int64_t max_t = 0;
                     int64_t r_lo = 0, r_hi = 0;
@@ -3037,7 +3067,7 @@ void Codegen::emit_morsel_scan(
              << "        if (tid >= g_max_t) return;\n"
              << "        std::vector<GraceRec> pchunk(16384);\n"
              << "        for (;;) {\n"
-             << "            if (WARP_CANCELLED()) break;\n"
+             << "            if (WARP_CANCELLED() || warp_has_io_error()) break;\n"
              << "            size_t pid = grace_st.next_p.fetch_add(1, std::memory_order_relaxed);\n"
              << "            if (pid >= 64ULL) break;\n"
              << "            int64_t bc = grace_st.b_counts[pid];\n"
@@ -3054,28 +3084,35 @@ void Codegen::emit_morsel_scan(
              << "            std::vector<int32_t> b_next; b_next.reserve(static_cast<size_t>(bc));\n"
              << "            if (bc > 0) {\n"
              << "                int bfd = ::open(grace_st.b_paths[pid].c_str(), O_RDONLY);\n"
-             << "                if (bfd >= 0) {\n"
-             << "                    std::vector<GraceRec> bbuf(static_cast<size_t>(bc));\n"
-             << "                    size_t got = warp_spill_read_some(bfd, bbuf.data(), bbuf.size() * sizeof(GraceRec));\n"
-             << "                    ::close(bfd);\n"
-             << "                    size_t bn = got / sizeof(GraceRec);\n"
-             << "                    for (size_t k = 0; k < bn; ++k) {\n"
-             << "                        uint64_t h = warp_mix64(static_cast<uint64_t>(bbuf[k].key));\n"
-             << "                        size_t sl = static_cast<size_t>(h) & mask;\n"
-             << "                        int32_t idx = static_cast<int32_t>(b_keys.size());\n"
-             << "                        b_keys.push_back(bbuf[k].key); b_rids.push_back(bbuf[k].row_id); b_next.push_back(buckets[sl]);\n"
-             << "                        buckets[sl] = idx;\n"
-             << "                    }\n"
+             << "                if (bfd < 0) { warp_report_io_error(\"warpdb: grace join build spill read open error\"); break; }\n"
+             << "                std::vector<GraceRec> bbuf(static_cast<size_t>(bc));\n"
+             << "                size_t got = 0;\n"
+             << "                bool rok = warp_spill_read_some_checked(bfd, bbuf.data(), bbuf.size() * sizeof(GraceRec), got);\n"
+             << "                ::close(bfd);\n"
+             << "                if (!rok || got != bbuf.size() * sizeof(GraceRec)) { warp_report_io_error(\"warpdb: grace join build spill read error\"); break; }\n"
+             << "                size_t bn = got / sizeof(GraceRec);\n"
+             << "                for (size_t k = 0; k < bn; ++k) {\n"
+             << "                    uint64_t h = warp_mix64(static_cast<uint64_t>(bbuf[k].key));\n"
+             << "                    size_t sl = static_cast<size_t>(h) & mask;\n"
+             << "                    int32_t idx = static_cast<int32_t>(b_keys.size());\n"
+             << "                    b_keys.push_back(bbuf[k].key); b_rids.push_back(bbuf[k].row_id); b_next.push_back(buckets[sl]);\n"
+             << "                    buckets[sl] = idx;\n"
              << "                }\n"
              << "            }\n"
              << "            int pfd = ::open(grace_st.p_paths[pid].c_str(), O_RDONLY);\n"
-             << "            if (pfd >= 0) {\n"
-             << "                for (;;) {\n"
-             << "                    if (WARP_CANCELLED()) break;\n"
-             << "                    size_t got = warp_spill_read_some(pfd, pchunk.data(), pchunk.size() * sizeof(GraceRec));\n"
-             << "                    size_t pn = got / sizeof(GraceRec);\n"
-             << "                    if (pn == 0) break;\n"
-             << "                    for (size_t k = 0; k < pn; ++k) {\n"
+             << "            if (pfd < 0) { warp_report_io_error(\"warpdb: grace join probe spill read open error\"); break; }\n"
+             << "            int64_t total_pr = 0;\n"
+             << "            for (;;) {\n"
+             << "                if (WARP_CANCELLED() || warp_has_io_error()) break;\n"
+             << "                size_t got = 0;\n"
+             << "                if (!warp_spill_read_some_checked(pfd, pchunk.data(), pchunk.size() * sizeof(GraceRec), got) || (got % sizeof(GraceRec)) != 0) {\n"
+             << "                    warp_report_io_error(\"warpdb: grace join probe spill read error\");\n"
+             << "                    break;\n"
+             << "                }\n"
+             << "                size_t pn = got / sizeof(GraceRec);\n"
+             << "                if (pn == 0) break;\n"
+             << "                total_pr += static_cast<int64_t>(pn);\n"
+             << "                for (size_t k = 0; k < pn; ++k) {\n"
              << "                        [[maybe_unused]] int64_t i = static_cast<int64_t>(pchunk[k].row_id);\n"
              << "                        " << kt << " _pk = pchunk[k].key;\n"
              << "                        uint64_t _ph = warp_mix64(static_cast<uint64_t>(_pk));\n"
@@ -3116,9 +3153,12 @@ void Codegen::emit_morsel_scan(
             }
             out_ << "                        }\n";
         }
-        out_ << "                    }\n"
-             << "                }\n"
-             << "                ::close(pfd);\n"
+        out_ << "                }\n"
+             << "            }\n"
+             << "            ::close(pfd);\n"
+             << "            if (!WARP_CANCELLED() && !warp_has_io_error() && total_pr != pc) {\n"
+             << "                warp_report_io_error(\"warpdb: grace join probe spill truncated read\");\n"
+             << "                break;\n"
              << "            }\n"
              << "            ::unlink(grace_st.b_paths[pid].c_str());\n"
              << "            ::unlink(grace_st.p_paths[pid].c_str());\n"
@@ -3161,6 +3201,7 @@ void Codegen::emit_morsel_scan(
              << "            int64_t r_end = (r_blk + 64 < _rhi) ? (r_blk + 64) : _rhi;\n"
              << "            int64_t _br[64]; " << ktype << " _bk[64]; uint64_t _bh[64]; int64_t _bn = 0;\n"
              << "            for (int64_t r_row = r_blk; r_row < r_end; ++r_row) {\n";
+        emit_tomb_skip(bslot, "r_row", "                ");
         {
             std::vector<std::string> ks;
             auto [kv, _] = emit_expr(ljs.build_keys[0], ks, "0", "st", "gk", "wr", nullptr, false, bslot, "r_row");
@@ -3278,8 +3319,9 @@ void Codegen::emit_unmatched_outer_joins(const std::vector<std::string>& leaf_bo
         for (size_t k = 0; k < j; ++k) {
             out_ << ind1 << "[[maybe_unused]] int64_t r_" << p_.joins[k].table_slot << " = -1;\n";
         }
-        out_ << ind1 << "for (int64_t " << rvar << " = 0; " << rvar << " < t_rows[" << js.table_slot << "]; ++" << rvar << ") {\n"
-             << ind2 << "if (r_matched_" << jid << "[static_cast<size_t>(" << rvar << ")].load(std::memory_order_relaxed)) continue;\n";
+        out_ << ind1 << "for (int64_t " << rvar << " = 0; " << rvar << " < t_rows[" << js.table_slot << "]; ++" << rvar << ") {\n";
+        emit_tomb_skip(js.table_slot, rvar, ind2);
+        out_ << ind2 << "if (r_matched_" << jid << "[static_cast<size_t>(" << rvar << ")].load(std::memory_order_relaxed)) continue;\n";
         emit_join_level(j + 1, leaf_body, ind2, false);
         out_ << ind1 << "}\n"
              << ind << "}\n";

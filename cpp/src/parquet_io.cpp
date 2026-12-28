@@ -6,13 +6,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <fnmatch.h>
 #include <glob.h>
+#include <limits>
 #include <map>
-#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
@@ -44,20 +44,26 @@ std::vector<std::string> expand_file_glob(const std::string& pattern) {
     std::vector<std::string> out;
     size_t dstar = pattern.find("**");
     if (dstar != std::string::npos) {
-        // Recursive glob: split base dir before "**" and match relative path or filename against suffix
+        // Recursive glob: preserve absolute root '/' for patterns like "/**/*.parquet"
+        const bool is_abs = (!pattern.empty() && pattern[0] == '/');
         std::string base = pattern.substr(0, dstar);
-        while (!base.empty() && base.back() == '/') base.pop_back();
-        if (base.empty()) base = ".";
+        while (base.size() > (is_abs ? 1U : 0U) && base.back() == '/') base.pop_back();
+        if (base.empty()) base = is_abs ? "/" : ".";
         std::string rest = pattern.substr(dstar + 2);
         while (!rest.empty() && rest.front() == '/') rest.erase(rest.begin());
 
         std::error_code ec;
-        for (const auto& entry : std::filesystem::recursive_directory_iterator(base, ec)) {
-            if (!entry.is_regular_file()) continue;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(
+                 base, std::filesystem::directory_options::skip_permission_denied, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
             std::string p = entry.path().string();
             std::string fname = entry.path().filename().string();
             std::string rel = p;
-            if (base != "." && rel.rfind(base + "/", 0) == 0) rel = rel.substr(base.size() + 1);
+            if (base == "/") {
+                if (!rel.empty() && rel[0] == '/') rel = rel.substr(1);
+            } else if (base != "." && rel.rfind(base + "/", 0) == 0) {
+                rel = rel.substr(base.size() + 1);
+            }
             if (rest.empty() ||
                 ::fnmatch(rest.c_str(), rel.c_str(), 0) == 0 ||
                 (!rest.contains('/') && ::fnmatch(rest.c_str(), fname.c_str(), 0) == 0)) {
@@ -88,9 +94,19 @@ std::vector<std::string> expand_file_glob(const std::string& pattern) {
 
 namespace {
 
+constexpr int kMaxParquetSchemaDepth = 64;
+constexpr size_t kMaxParquetPageBytes = 256ULL * 1024ULL * 1024ULL;
+constexpr size_t kMaxParquetPageValues = 32ULL * 1024ULL * 1024ULL;
+constexpr size_t kMaxParquetDictValues = 16ULL * 1024ULL * 1024ULL;
+constexpr uint32_t kMaxParquetSchemaElems = 65536U;
+constexpr uint32_t kMaxParquetRowGroups = 65536U;
+constexpr uint32_t kMaxParquetCols = 65536U;
+
 // =========================================================================
-// Hive Partition Parsing & Pruning
+// Hive Partition Parsing & Pruning (Scoped Strictly to Glob Root)
 // =========================================================================
+using HiveValMap = std::map<std::string, std::optional<std::string>>;
+
 bool is_valid_hive_key(std::string_view k) {
     if (k.empty()) return false;
     if (!(std::isalpha(static_cast<unsigned char>(k[0])) || k[0] == '_')) return false;
@@ -100,18 +116,87 @@ bool is_valid_hive_key(std::string_view k) {
     return true;
 }
 
-std::map<std::string, std::string> parse_hive_partitions(const std::string& path) {
-    std::map<std::string, std::string> kv;
-    std::filesystem::path p(path);
-    std::filesystem::path parent = p.parent_path();
-    for (const auto& part : parent) {
+std::string hive_url_decode(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    auto hex_digit = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size()) {
+            int h1 = hex_digit(s[i + 1]);
+            int h2 = hex_digit(s[i + 2]);
+            if (h1 >= 0 && h2 >= 0) {
+                out.push_back(static_cast<char>((h1 << 4) | h2));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+// Compute the scan root directory strictly before the first glob wildcard segment.
+std::filesystem::path compute_glob_hive_root(const std::string& pattern, bool& has_glob) {
+    has_glob = pattern.contains('*') || pattern.contains('?') || pattern.contains('[');
+    if (!has_glob || is_remote_url(pattern)) {
+        return std::filesystem::path(pattern).parent_path();
+    }
+    size_t first_wc = pattern.find_first_of("*?[");
+    std::string prefix = pattern.substr(0, first_wc);
+    size_t last_slash = prefix.rfind('/');
+    if (last_slash == std::string::npos) {
+        return std::filesystem::path(".");
+    }
+    if (last_slash == 0) {
+        return std::filesystem::path("/");
+    }
+    return std::filesystem::path(prefix.substr(0, last_slash));
+}
+
+// Compute longest common parent directory across a multi-file list (fallback when no glob pattern given).
+std::filesystem::path compute_common_parent_dir(const std::vector<std::string>& files) {
+    if (files.empty()) return {};
+    std::filesystem::path common = std::filesystem::path(files[0]).parent_path().lexically_normal();
+    for (size_t i = 1; i < files.size(); ++i) {
+        std::filesystem::path cur = std::filesystem::path(files[i]).parent_path().lexically_normal();
+        std::filesystem::path next;
+        auto it1 = common.begin();
+        auto it2 = cur.begin();
+        while (it1 != common.end() && it2 != cur.end() && *it1 == *it2) {
+            next /= *it1;
+            ++it1;
+            ++it2;
+        }
+        common = std::move(next);
+    }
+    return common;
+}
+
+HiveValMap parse_hive_partitions_under_root(const std::string& path, const std::filesystem::path& root_dir) {
+    HiveValMap kv;
+    if (root_dir.empty() || is_remote_url(path)) return kv;
+    std::filesystem::path parent = std::filesystem::path(path).parent_path().lexically_normal();
+    std::filesystem::path norm_root = root_dir.lexically_normal();
+    std::filesystem::path rel = parent.lexically_relative(norm_root);
+    if (rel.empty() || rel == ".") return kv;
+    for (const auto& part : rel) {
         std::string s = part.string();
+        if (s == "..") return {}; // Escapes scan root — never walk up to '/'
         size_t eq = s.find('=');
         if (eq == std::string::npos || eq == 0 || eq + 1 >= s.size()) continue;
         std::string k = s.substr(0, eq);
-        std::string v = s.substr(eq + 1);
-        if (is_valid_hive_key(k)) {
-            kv[to_lower(k)] = v;
+        std::string v_raw = s.substr(eq + 1);
+        if (!is_valid_hive_key(k)) continue;
+        std::string v = hive_url_decode(v_raw);
+        if (v == "__HIVE_DEFAULT_PARTITION__") {
+            kv[to_lower(k)] = std::nullopt;
+        } else {
+            kv[to_lower(k)] = std::move(v);
         }
     }
     return kv;
@@ -121,14 +206,26 @@ bool str_is_int64(std::string_view s, int64_t& out) {
     if (s.empty()) return false;
     size_t i = 0;
     bool neg = false;
-    if (s[0] == '-' || s[0] == '+') { neg = (s[0] == '-'); i = 1; }
+    if (s[0] == '-') { neg = true; i = 1; }
+    else if (s[0] == '+') { i = 1; }
     if (i >= s.size()) return false;
+    // Preserve leading-zero codes (e.g., zip=00123) as VARCHAR rather than collapsing to integer
+    if (s.size() - i > 1 && s[i] == '0') return false;
+    constexpr uint64_t kAbsMin = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL;
+    const uint64_t limit = neg ? kAbsMin : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
     uint64_t acc = 0;
     for (; i < s.size(); ++i) {
-        if (!std::isdigit(static_cast<unsigned char>(s[i]))) return false;
-        acc = acc * 10 + static_cast<uint64_t>(s[i] - '0');
+        char c = s[i];
+        if (c < '0' || c > '9') return false;
+        uint64_t d = static_cast<uint64_t>(c - '0');
+        if (acc > (limit - d) / 10ULL) return false;
+        acc = acc * 10ULL + d;
     }
-    out = neg ? -static_cast<int64_t>(acc) : static_cast<int64_t>(acc);
+    if (neg) {
+        out = (acc == kAbsMin) ? std::numeric_limits<int64_t>::min() : -static_cast<int64_t>(acc);
+    } else {
+        out = static_cast<int64_t>(acc);
+    }
     return true;
 }
 
@@ -211,24 +308,25 @@ bool range_can_match_str(std::string_view lo, std::string_view hi, const PqFilte
 }
 
 bool hive_file_matches_preds(
-    const std::map<std::string, std::string>& hive_vals,
+    const HiveValMap& hive_vals,
     const std::vector<HiveColSpec>& hive_specs,
     const std::vector<PqFilterPred>& preds) {
     for (const auto& pr : preds) {
         auto it = hive_vals.find(pr.col_lower);
-        if (it == hive_vals.end()) continue;
+        if (it == hive_vals.end() || !it->second.has_value()) continue;
+        const std::string& val = *it->second;
         WarpType dt = WarpType::GERMAN_STRING;
         for (const auto& hs : hive_specs) {
             if (hs.name == pr.col_lower) { dt = hs.dtype; break; }
         }
         if (dt == WarpType::INT64) {
             int64_t v = 0;
-            if (str_is_int64(it->second, v) && !range_can_match_i64(v, v, pr)) return false;
+            if (str_is_int64(val, v) && !range_can_match_i64(v, v, pr)) return false;
         } else if (dt == WarpType::DATE32) {
             int32_t d = 0;
-            if (str_is_date32(it->second, d) && !range_can_match_i64(d, d, pr)) return false;
+            if (str_is_date32(val, d) && !range_can_match_i64(d, d, pr)) return false;
         } else {
-            if (!range_can_match_str(it->second, it->second, pr)) return false;
+            if (!range_can_match_str(val, val, pr)) return false;
         }
     }
     return true;
@@ -268,6 +366,7 @@ struct ThriftReader {
         int shift = 0;
         for (;;) {
             uint8_t b = read_u8();
+            if (shift == 63 && (b & 0xFEU) != 0U) throw std::runtime_error("Parquet varint overflow");
             res |= static_cast<uint64_t>(b & 0x7FU) << shift;
             if ((b & 0x80U) == 0) break;
             shift += 7;
@@ -308,7 +407,15 @@ struct ThriftReader {
         uint8_t b = read_u8();
         elem_type = b & 0x0FU;
         uint8_t sz = (b >> 4) & 0x0FU;
-        count = (sz == 15) ? static_cast<uint32_t>(read_varint()) : static_cast<uint32_t>(sz);
+        if (sz == 15) {
+            uint64_t raw = read_varint();
+            if (raw > std::numeric_limits<uint32_t>::max()) {
+                throw std::runtime_error("Parquet Thrift list count overflow");
+            }
+            count = static_cast<uint32_t>(raw);
+        } else {
+            count = static_cast<uint32_t>(sz);
+        }
     }
 
     static constexpr int kMaxThriftDepth = 64;
@@ -431,56 +538,23 @@ struct ThriftWriter {
 };
 
 // =========================================================================
-// Compression Codecs (UNCOMPRESSED, SNAPPY, pure-C++23 GZIP & ZSTD)
+// Compression Codecs (UNCOMPRESSED, pure-C++23 SNAPPY, GZIP & ZSTD; zero dlopen)
 // =========================================================================
-void zstd_decompress_any(const uint8_t* src, size_t src_len, size_t uncomp_len, std::vector<uint8_t>& dst) {
-    bool force_pure = (std::getenv("WARPDB_PURE_ZSTD") != nullptr);
-    if (!force_pure) {
-        using ZstdFn = size_t (*)(void*, size_t, const void*, size_t);
-        using ZstdIsErr = unsigned (*)(size_t);
-        static std::once_flag zstd_once;
-        static ZstdFn fn_dec = nullptr;
-        static ZstdIsErr fn_err = nullptr;
-        std::call_once(zstd_once, []() {
-            const char* cands[] = {
-                "libzstd.so.1", "libzstd.so",
-                "/opt/homebrew/lib/libzstd.dylib", "/usr/local/lib/libzstd.dylib", "libzstd.dylib"
-            };
-            for (const char* p : cands) {
-                void* h = ::dlopen(p, RTLD_LAZY);
-                if (!h) continue;
-                fn_dec = reinterpret_cast<ZstdFn>(::dlsym(h, "ZSTD_decompress"));
-                fn_err = reinterpret_cast<ZstdIsErr>(::dlsym(h, "ZSTD_isError"));
-                if (fn_dec) break;
-            }
-        });
-        if (fn_dec) {
-            constexpr size_t kMaxPageBytes = 256ULL * 1024ULL * 1024ULL;
-            if (uncomp_len > kMaxPageBytes) throw std::runtime_error("Parquet ZSTD page exceeds 256 MiB limit");
-            dst.resize(uncomp_len);
-            size_t rc = fn_dec(dst.data(), dst.size(), src, src_len);
-            if (fn_err && fn_err(rc)) throw std::runtime_error("ZSTD_decompress failed");
-            dst.resize(rc);
-            return;
-        }
-    }
-    // Pure-C++23 fallback (zero dlopen, works natively inside FTLC standalone build/warpdb!)
-    zstd_mini::decompress(src, src_len, dst);
-}
-
 void decompress_page(int32_t codec, const uint8_t* src, size_t src_len, size_t uncomp_len, std::vector<uint8_t>& dst) {
-    constexpr size_t kMaxPageBytes = 256ULL * 1024ULL * 1024ULL;
-    if (uncomp_len > kMaxPageBytes) {
+    if (uncomp_len > kMaxParquetPageBytes) {
         throw std::runtime_error("Parquet uncompressed page size exceeds 256 MiB limit");
     }
     if (codec == 0) {
+        if (src_len > kMaxParquetPageBytes) {
+            throw std::runtime_error("Parquet uncompressed page payload exceeds 256 MiB limit");
+        }
         dst.assign(src, src + src_len);
     } else if (codec == 1) {
-        snappy_mini::decompress(src, src_len, dst);
+        snappy_mini::decompress(src, src_len, dst, uncomp_len);
     } else if (codec == 2) {
-        deflate_mini::gzip_decompress(src, src_len, dst);
+        deflate_mini::gzip_decompress(src, src_len, dst, uncomp_len);
     } else if (codec == 6) {
-        zstd_decompress_any(src, src_len, uncomp_len, dst);
+        zstd_mini::decompress(src, src_len, dst, uncomp_len);
     } else {
         throw std::runtime_error("Unsupported Parquet compression codec id: " + std::to_string(codec));
     }
@@ -623,6 +697,10 @@ PqColMeta parse_col_meta(ThriftReader& tr) {
         else if (fid == 3 && ft == T_LIST) {
             uint8_t et = 0; uint32_t cnt = 0;
             tr.read_list_header(et, cnt);
+            if (cnt > tr.len - tr.pos || cnt > 256U) {
+                throw std::runtime_error("Parquet column path length exceeds safety limit");
+            }
+            cm.path.reserve(cnt);
             for (uint32_t i = 0; i < cnt; ++i) cm.path.push_back(tr.read_binary());
         } else if (fid == 4 && ft == T_I32) cm.codec = tr.read_i32();
         else if (fid == 5 && ft == T_I64) cm.num_values = tr.read_i64();
@@ -652,10 +730,14 @@ PqRowGroup parse_row_group(ThriftReader& tr) {
         if (fid == 1 && ft == T_LIST) {
             uint8_t et = 0; uint32_t cnt = 0;
             tr.read_list_header(et, cnt);
+            if (cnt > tr.len - tr.pos || cnt > kMaxParquetCols) {
+                throw std::runtime_error("Parquet row group column count exceeds safety limit");
+            }
             rg.cols.reserve(cnt);
             for (uint32_t i = 0; i < cnt; ++i) rg.cols.push_back(parse_col_chunk(tr));
         } else if (fid == 3 && ft == T_I64) {
             rg.num_rows = tr.read_i64();
+            if (rg.num_rows < 0) throw std::runtime_error("Parquet negative row group num_rows");
         } else {
             tr.skip(ft);
         }
@@ -671,13 +753,20 @@ PqFileMeta parse_file_meta(const uint8_t* buf, size_t len) {
         if (fid == 2 && ft == T_LIST) {
             uint8_t et = 0; uint32_t cnt = 0;
             tr.read_list_header(et, cnt);
+            if (cnt > tr.len - tr.pos || cnt > kMaxParquetSchemaElems) {
+                throw std::runtime_error("Parquet schema element count exceeds safety limit");
+            }
             fm.schema.reserve(cnt);
             for (uint32_t i = 0; i < cnt; ++i) fm.schema.push_back(parse_schema_elem(tr));
         } else if (fid == 3 && ft == T_I64) {
             fm.num_rows = tr.read_i64();
+            if (fm.num_rows < 0) throw std::runtime_error("Parquet negative file num_rows");
         } else if (fid == 4 && ft == T_LIST) {
             uint8_t et = 0; uint32_t cnt = 0;
             tr.read_list_header(et, cnt);
+            if (cnt > tr.len - tr.pos || cnt > kMaxParquetRowGroups) {
+                throw std::runtime_error("Parquet row group count exceeds safety limit");
+            }
             fm.row_groups.reserve(cnt);
             for (uint32_t i = 0; i < cnt; ++i) fm.row_groups.push_back(parse_row_group(tr));
         } else {
@@ -741,38 +830,50 @@ PqPageHeader parse_page_header(ThriftReader& tr) {
 // =========================================================================
 void decode_rle_hybrid(const uint8_t* src, size_t src_len, uint8_t bit_width, size_t count, std::vector<uint32_t>& out) {
     if (bit_width > 32) throw std::runtime_error("Parquet RLE bit_width exceeds 32");
+    if (count > kMaxParquetPageValues) {
+        throw std::runtime_error("Parquet RLE value count exceeds safety limit");
+    }
     out.clear();
-    out.reserve(count);
+    if (count == 0) return;
     if (bit_width == 0) {
         out.assign(count, 0);
         return;
     }
+    // Cap initial reserve against input size to prevent tiny-page OOM pre-allocation
+    size_t scaled_cap = (src_len <= (kMaxParquetPageValues / 16ULL)) ? (src_len * 16ULL) : kMaxParquetPageValues;
+    out.reserve(std::min<size_t>(count, std::max<size_t>(scaled_cap, 4096ULL)));
     size_t pos = 0;
     uint32_t mask = (bit_width == 32) ? 0xFFFFFFFFU : ((1U << bit_width) - 1U);
     size_t byte_width = (bit_width + 7U) / 8U;
     while (out.size() < count && pos < src_len) {
         uint64_t hdr = 0;
         int sh = 0;
+        bool got_hdr = false;
         while (pos < src_len) {
             uint8_t b = src[pos++];
+            if (sh == 63 && (b & 0xFEU) != 0U) throw std::runtime_error("Parquet RLE header varint overflow");
             hdr |= static_cast<uint64_t>(b & 0x7FU) << sh;
-            if ((b & 0x80U) == 0) break;
+            if ((b & 0x80U) == 0) { got_hdr = true; break; }
             sh += 7;
             if (sh > 63) throw std::runtime_error("Parquet RLE header varint overflow");
         }
+        if (!got_hdr) throw std::runtime_error("Parquet RLE header varint EOF");
         if ((hdr & 1ULL) == 0) {
-            size_t run_len = static_cast<size_t>(hdr >> 1);
+            uint64_t raw_run = hdr >> 1;
             if (byte_width > src_len - pos) throw std::runtime_error("Parquet RLE run value EOF");
             uint32_t val = 0;
             for (size_t k = 0; k < byte_width; ++k) val |= static_cast<uint32_t>(src[pos++]) << (8U * k);
-            size_t take = std::min(run_len, count - out.size());
+            size_t rem = count - out.size();
+            size_t take = (raw_run > rem) ? rem : static_cast<size_t>(raw_run);
             out.insert(out.end(), take, val);
         } else {
             uint64_t ngroups = hdr >> 1;
-            if (ngroups > (1ULL << 28)) throw std::runtime_error("Parquet RLE bit-packed group count overflow");
-            size_t num_vals = static_cast<size_t>(ngroups) * 8;
-            size_t total_bits = num_vals * bit_width;
-            size_t total_bytes = (total_bits + 7) / 8;
+            if (ngroups > (kMaxParquetPageValues / 8ULL)) {
+                throw std::runtime_error("Parquet RLE bit-packed group count overflow");
+            }
+            size_t num_vals = static_cast<size_t>(ngroups) * 8U;
+            size_t total_bits = num_vals * static_cast<size_t>(bit_width);
+            size_t total_bytes = (total_bits + 7U) / 8U;
             const uint8_t* bp = src + pos;
             size_t avail_bytes = std::min(total_bytes, src_len - pos);
             uint64_t bitbuf = 0;
@@ -783,12 +884,18 @@ void decode_rle_hybrid(const uint8_t* src, size_t src_len, uint8_t bit_width, si
                     bitbuf |= static_cast<uint64_t>(bp[bi++]) << bits_in_buf;
                     bits_in_buf += 8;
                 }
+                if (bits_in_buf < bit_width) {
+                    throw std::runtime_error("Parquet RLE bit-packed stream truncated");
+                }
                 out.push_back(static_cast<uint32_t>(bitbuf) & mask);
                 bitbuf >>= bit_width;
                 bits_in_buf -= bit_width;
             }
             pos += avail_bytes;
         }
+    }
+    if (out.size() < count) {
+        throw std::runtime_error("Parquet RLE stream truncated");
     }
 }
 
@@ -797,6 +904,7 @@ uint64_t read_uleb(const uint8_t* p, size_t len, size_t& pos) {
     int sh = 0;
     while (pos < len) {
         uint8_t b = p[pos++];
+        if (sh == 63 && (b & 0xFEU) != 0U) throw std::runtime_error("Parquet delta ULEB128 overflow");
         res |= static_cast<uint64_t>(b & 0x7FU) << sh;
         if ((b & 0x80U) == 0) return res;
         sh += 7;
@@ -815,26 +923,40 @@ void decode_delta_binary_packed(const uint8_t* src, size_t src_len, size_t& pos,
     uint64_t num_miniblocks = read_uleb(src, src_len, pos);
     uint64_t total_count = read_uleb(src, src_len, pos);
     int64_t first_val = read_zigzag_raw(src, src_len, pos);
-    if (total_count > (1ULL << 28) || num_miniblocks == 0 || num_miniblocks > 4096 || block_size == 0) {
+    if (total_count > kMaxParquetPageValues || num_miniblocks == 0 || num_miniblocks > 4096 ||
+        block_size == 0 || block_size > (1ULL << 24) || (block_size % num_miniblocks) != 0) {
         throw std::runtime_error("Parquet DELTA_BINARY_PACKED invalid header");
     }
     out.clear();
-    out.reserve(static_cast<size_t>(total_count));
     if (total_count == 0) return;
+    // Cap initial reserve against remaining compressed payload to prevent tiny-input OOM
+    size_t rem_in = src_len - pos;
+    size_t scaled_cap = (rem_in <= (kMaxParquetPageValues / 8ULL)) ? (rem_in * 8ULL) : kMaxParquetPageValues;
+    out.reserve(std::min<size_t>(static_cast<size_t>(total_count), std::max<size_t>(scaled_cap, 256ULL)));
     out.push_back(first_val);
-    int64_t cur = first_val;
+    uint64_t cur_u = static_cast<uint64_t>(first_val);
     uint64_t vals_per_mb = block_size / num_miniblocks;
     if (vals_per_mb == 0) throw std::runtime_error("Parquet DELTA_BINARY_PACKED zero miniblock size");
 
     while (out.size() < total_count && pos < src_len) {
         int64_t min_delta = read_zigzag_raw(src, src_len, pos);
+        uint64_t min_delta_u = static_cast<uint64_t>(min_delta);
         if (num_miniblocks > src_len - pos) throw std::runtime_error("Parquet DELTA_BINARY_PACKED bitwidth EOF");
         std::vector<uint8_t> bws(static_cast<size_t>(num_miniblocks));
         for (uint64_t m = 0; m < num_miniblocks; ++m) bws[static_cast<size_t>(m)] = src[pos++];
         for (uint64_t m = 0; m < num_miniblocks && out.size() < total_count; ++m) {
             uint8_t bw = bws[static_cast<size_t>(m)];
             if (bw > 64) throw std::runtime_error("Parquet DELTA_BINARY_PACKED bitwidth > 64");
-            size_t mb_bytes = static_cast<size_t>((vals_per_mb * bw + 7) / 8);
+            if (bw > 0 && vals_per_mb > (std::numeric_limits<uint64_t>::max() - 7ULL) / static_cast<uint64_t>(bw)) {
+                throw std::runtime_error("Parquet DELTA_BINARY_PACKED miniblock size overflow");
+            }
+            uint64_t mb_bits = vals_per_mb * static_cast<uint64_t>(bw);
+            size_t mb_bytes = static_cast<size_t>((mb_bits + 7ULL) / 8ULL);
+            uint64_t need_vals = std::min<uint64_t>(vals_per_mb, total_count - out.size());
+            size_t need_bytes = static_cast<size_t>((need_vals * static_cast<uint64_t>(bw) + 7ULL) / 8ULL);
+            if (need_bytes > src_len - pos) {
+                throw std::runtime_error("Parquet DELTA_BINARY_PACKED miniblock EOF");
+            }
             const uint8_t* bp = src + pos;
             size_t avail = std::min(mb_bytes, src_len - pos);
             uint64_t mask = (bw == 64) ? ~0ULL : ((1ULL << bw) - 1ULL);
@@ -849,32 +971,39 @@ void decode_delta_binary_packed(const uint8_t* src, size_t src_len, size_t& pos,
                             bitbuf |= static_cast<uint64_t>(bp[bi++]) << bits;
                             bits += 8;
                         }
+                        if (bits < bw) throw std::runtime_error("Parquet DELTA_BINARY_PACKED bit EOF");
                         u = bitbuf & mask;
                         bitbuf >>= bw;
                         bits -= bw;
                     } else {
                         for (int b = 0; b < bw; ++b) {
-                            size_t bit_idx = static_cast<size_t>(k) * bw + static_cast<size_t>(b);
-                            if ((bit_idx >> 3) < avail && ((bp[bit_idx >> 3] >> (bit_idx & 7)) & 1U)) {
+                            size_t bit_idx = static_cast<size_t>(k) * static_cast<size_t>(bw) + static_cast<size_t>(b);
+                            if ((bit_idx >> 3) >= avail) throw std::runtime_error("Parquet DELTA_BINARY_PACKED bit EOF");
+                            if ((bp[bit_idx >> 3] >> (bit_idx & 7)) & 1U) {
                                 u |= (1ULL << b);
                             }
                         }
                     }
                 }
-                cur += min_delta + static_cast<int64_t>(u);
-                out.push_back(cur);
+                // Modular two's-complement accumulation in uint64_t (zero signed-overflow UB)
+                cur_u = cur_u + min_delta_u + u;
+                out.push_back(static_cast<int64_t>(cur_u));
             }
             pos += avail;
         }
     }
+    if (out.size() < total_count) {
+        throw std::runtime_error("Parquet DELTA_BINARY_PACKED truncated stream");
+    }
 }
 
 __int128 decode_be_decimal_i128(const uint8_t* p, size_t n) {
-    __int128 acc = (n > 0 && (p[0] & 0x80U)) ? static_cast<__int128>(-1) : static_cast<__int128>(0);
+    if (n > 16) throw std::runtime_error("Parquet DECIMAL byte length exceeds 16");
+    unsigned __int128 acc = (n > 0 && (p[0] & 0x80U)) ? ~static_cast<unsigned __int128>(0) : static_cast<unsigned __int128>(0);
     for (size_t i = 0; i < n; ++i) {
-        acc = (acc << 8) | static_cast<__int128>(p[i]);
+        acc = (acc << 8) | static_cast<unsigned __int128>(p[i]);
     }
-    return acc;
+    return static_cast<__int128>(acc);
 }
 
 int64_t scale_parquet_temporal_to_us(int64_t v, const PqSchemaElem& se) {
@@ -968,7 +1097,9 @@ struct DictValues {
 };
 
 void decode_dict_page(const PqSchemaElem& se, WarpType wt, const uint8_t* p, size_t len, int32_t nvals, DictValues& dict) {
-    if (nvals < 0) throw std::runtime_error("Parquet negative dictionary value count");
+    if (nvals < 0 || static_cast<size_t>(nvals) > kMaxParquetDictValues) {
+        throw std::runtime_error("Parquet dictionary value count out of safe bounds");
+    }
     size_t n = static_cast<size_t>(nvals);
     size_t pos = 0;
     if (se.phys_type == 1) {
@@ -1021,6 +1152,8 @@ void decode_dict_page(const PqSchemaElem& se, WarpType wt, const uint8_t* p, siz
         dict.f64.resize(n);
         if (n > 0) std::memcpy(dict.f64.data(), p, n * 8);
     } else if (se.phys_type == 6) {
+        // Every BYTE_ARRAY entry carries a 4-byte length prefix
+        if (n > len / 4) throw std::runtime_error("Parquet dict BYTE_ARRAY count exceeds page size");
         if (wt == WarpType::DECIMAL64) dict.i64.resize(n);
         else if (wt == WarpType::DECIMAL128) dict.i128.resize(n);
         else dict.str.resize(n);
@@ -1084,7 +1217,20 @@ uint8_t pq_bits_needed(int32_t max_val) {
     return bw;
 }
 
-PqNode build_pq_tree_rec(const std::vector<PqSchemaElem>& schema, size_t& idx, int32_t p_def, int32_t p_rep, int32_t& next_leaf, bool is_root) {
+PqNode build_pq_tree_rec(
+    const std::vector<PqSchemaElem>& schema,
+    size_t& idx,
+    int32_t p_def,
+    int32_t p_rep,
+    int32_t& next_leaf,
+    bool is_root,
+    int depth = 0) {
+    if (depth > kMaxParquetSchemaDepth) {
+        throw std::runtime_error("Parquet schema nesting depth exceeds safety limit (64)");
+    }
+    if (idx >= schema.size()) {
+        throw std::runtime_error("Parquet schema tree truncated");
+    }
     PqNode n;
     n.elem = schema[idx++];
     if (is_root) {
@@ -1097,9 +1243,12 @@ PqNode build_pq_tree_rec(const std::vector<PqSchemaElem>& schema, size_t& idx, i
     if (n.elem.num_children == 0 && n.elem.phys_type >= 0 && !is_root) {
         n.leaf_idx = next_leaf++;
     } else {
-        n.children.reserve(static_cast<size_t>(std::max<int32_t>(0, n.elem.num_children)));
-        for (int32_t k = 0; k < n.elem.num_children && idx < schema.size(); ++k) {
-            n.children.push_back(build_pq_tree_rec(schema, idx, n.max_def, n.max_rep, next_leaf, false));
+        if (n.elem.num_children < 0 || static_cast<size_t>(n.elem.num_children) > schema.size() - idx) {
+            throw std::runtime_error("Parquet schema num_children exceeds remaining elements");
+        }
+        n.children.reserve(static_cast<size_t>(n.elem.num_children));
+        for (int32_t k = 0; k < n.elem.num_children; ++k) {
+            n.children.push_back(build_pq_tree_rec(schema, idx, n.max_def, n.max_rep, next_leaf, false, depth + 1));
         }
     }
     return n;
@@ -1138,24 +1287,27 @@ bool pq_is_map_node(const PqNode& n, const PqNode*& kv_group, const PqNode*& key
     return false;
 }
 
-TypeDesc pq_node_to_typedesc(const PqNode& n, bool is_list_elem = false) {
+TypeDesc pq_node_to_typedesc(const PqNode& n, bool is_list_elem = false, int depth = 0) {
+    if (depth > kMaxParquetSchemaDepth) {
+        throw std::runtime_error("Parquet schema nesting depth exceeds safety limit (64)");
+    }
     const PqNode* rg = nullptr;
     const PqNode* el = nullptr;
     bool bare = false;
     if (pq_is_list_node(n, is_list_elem, rg, el, bare)) {
-        return TypeDesc::list_of(pq_node_to_typedesc(*el, true));
+        return TypeDesc::list_of(pq_node_to_typedesc(*el, true, depth + 1));
     }
     const PqNode* kv = nullptr;
     const PqNode* kn = nullptr;
     const PqNode* vn = nullptr;
     if (pq_is_map_node(n, kv, kn, vn)) {
-        return TypeDesc::map_of(pq_node_to_typedesc(*kn, false), pq_node_to_typedesc(*vn, false));
+        return TypeDesc::map_of(pq_node_to_typedesc(*kn, false, depth + 1), pq_node_to_typedesc(*vn, false, depth + 1));
     }
     if (n.leaf_idx < 0 && !n.children.empty()) {
         std::vector<TypeDesc> ftds;
         ftds.reserve(n.children.size());
         for (const auto& ch : n.children) {
-            TypeDesc ftd = pq_node_to_typedesc(ch, false);
+            TypeDesc ftd = pq_node_to_typedesc(ch, false, depth + 1);
             ftd.field_name = ch.elem.name;
             ftds.push_back(std::move(ftd));
         }
@@ -1167,12 +1319,15 @@ TypeDesc pq_node_to_typedesc(const PqNode& n, bool is_list_elem = false) {
     return TypeDesc::scalar(wt, dp, ds);
 }
 
-void collect_pq_leaves(const PqNode& n, std::vector<const PqNode*>& out) {
+void collect_pq_leaves(const PqNode& n, std::vector<const PqNode*>& out, int depth = 0) {
+    if (depth > kMaxParquetSchemaDepth) {
+        throw std::runtime_error("Parquet schema nesting depth exceeds safety limit (64)");
+    }
     if (n.leaf_idx >= 0) {
         out.push_back(&n);
         return;
     }
-    for (const auto& ch : n.children) collect_pq_leaves(ch, out);
+    for (const auto& ch : n.children) collect_pq_leaves(ch, out, depth + 1);
 }
 
 struct MappedParquet {
@@ -1184,6 +1339,10 @@ struct MappedParquet {
     PqNode root;
     bool is_remote = false;
     bool has_nested_top = false;
+
+    MappedParquet() = default;
+    MappedParquet(const MappedParquet&) = delete;
+    MappedParquet& operator=(const MappedParquet&) = delete;
 
     void build_schema_tree() {
         leaves.clear();
@@ -1506,6 +1665,12 @@ void validate_page_header_bounds(const PqPageHeader& ph, size_t body_off, size_t
         ph.rep_levels_byte_len < 0 || ph.def_levels_byte_len < 0) {
         throw std::runtime_error("Parquet negative page header size");
     }
+    if (static_cast<size_t>(ph.uncomp_size) > kMaxParquetPageBytes) {
+        throw std::runtime_error("Parquet page uncompressed size exceeds 256 MiB limit");
+    }
+    if (static_cast<size_t>(ph.num_values) > kMaxParquetPageValues) {
+        throw std::runtime_error("Parquet page num_values exceeds safety limit");
+    }
     if (static_cast<size_t>(ph.comp_size) > limit_off - body_off) {
         throw std::runtime_error("Parquet page compressed size exceeds column chunk");
     }
@@ -1529,25 +1694,35 @@ void decode_parquet_col_rg(
     std::vector<uint8_t>& page_buf,
     std::vector<uint32_t>& def_lvls,
     std::vector<uint32_t>& dict_idxs) {
-    if (ci >= rg.cols.size()) return;
+    if (rg.num_rows < 0) throw std::runtime_error("Parquet negative row group num_rows");
+    if (rg.num_rows == 0) return;
+    if (ci >= rg.cols.size()) {
+        throw std::runtime_error("Parquet row group missing column chunk");
+    }
     const PqColMeta& cm = rg.cols[ci];
+    if (cm.num_values < 0 || cm.num_values < rg.num_rows) {
+        throw std::runtime_error("Parquet column chunk num_values smaller than row group num_rows");
+    }
     int64_t start_off = (cm.dict_page_offset >= 0 && cm.dict_page_offset < cm.data_page_offset)
                             ? cm.dict_page_offset
                             : cm.data_page_offset;
-    if (start_off < 0 || cm.total_compressed_size < 0 || static_cast<uint64_t>(start_off) > static_cast<uint64_t>(mp.fbytes)) {
-        throw std::runtime_error("Parquet column chunk offset out of bounds");
+    if (start_off < 0 || cm.total_compressed_size <= 0 ||
+        static_cast<uint64_t>(start_off) >= static_cast<uint64_t>(mp.fbytes)) {
+        throw std::runtime_error("Parquet column chunk offset/size out of bounds");
     }
-    int64_t end_off = start_off + cm.total_compressed_size;
-    if (end_off > static_cast<int64_t>(mp.fbytes)) end_off = static_cast<int64_t>(mp.fbytes);
-    if (end_off <= start_off) return;
+    uint64_t avail_file = static_cast<uint64_t>(mp.fbytes) - static_cast<uint64_t>(start_off);
+    uint64_t chunk_span = std::min<uint64_t>(static_cast<uint64_t>(cm.total_compressed_size), avail_file);
+    if (chunk_span == 0) {
+        throw std::runtime_error("Parquet empty column chunk for non-empty row group");
+    }
 
     std::vector<uint8_t> remote_chunk;
     const uint8_t* chunk_ptr = mp.base;
     size_t chunk_len = mp.fbytes;
     size_t cur_off = static_cast<size_t>(start_off);
-    size_t limit_off = static_cast<size_t>(end_off);
+    size_t limit_off = static_cast<size_t>(static_cast<uint64_t>(start_off) + chunk_span);
     if (mp.is_remote) {
-        size_t req_len = static_cast<size_t>(end_off - start_off);
+        size_t req_len = static_cast<size_t>(chunk_span);
         mp.remote.read_range(static_cast<uint64_t>(start_off), req_len, remote_chunk);
         chunk_ptr = remote_chunk.data();
         chunk_len = remote_chunk.size();
@@ -1555,10 +1730,14 @@ void decode_parquet_col_rg(
         limit_off = chunk_len;
     }
 
+    const size_t item_sz = warp_type_itemsize(wt);
+    const size_t rows_before = rc.data.size() / item_sz;
+
     DictValues dict;
     int64_t vals_read = 0;
+    const bool rg_zero_nulls = (cm.stats.has_null_count && cm.stats.null_count == 0);
 
-    while (vals_read < cm.num_values && cur_off < limit_off) {
+    while (vals_read < rg.num_rows && cur_off < limit_off) {
         ThriftReader htr{chunk_ptr, chunk_len, cur_off};
         PqPageHeader ph = parse_page_header(htr);
         size_t body_off = htr.pos;
@@ -1573,6 +1752,9 @@ void decode_parquet_col_rg(
         }
         if (ph.type != 0 && ph.type != 3) continue;
 
+        if (ph.num_values > rg.num_rows - vals_read) {
+            throw std::runtime_error("Parquet column page value count exceeds row group num_rows");
+        }
         size_t nvals = static_cast<size_t>(ph.num_values);
         const uint8_t* val_ptr = nullptr;
         size_t val_len = 0;
@@ -1588,14 +1770,16 @@ void decode_parquet_col_rg(
                 std::memcpy(&dl_len, page_buf.data() + ppos, 4);
                 ppos += 4;
                 if (dl_len > page_buf.size() - ppos) throw std::runtime_error("Parquet v1 def_levels overrun");
-                decode_rle_hybrid(page_buf.data() + ppos, dl_len, 1, nvals, def_lvls);
+                if (!rg_zero_nulls) {
+                    decode_rle_hybrid(page_buf.data() + ppos, dl_len, 1, nvals, def_lvls);
+                }
                 ppos += dl_len;
             }
             val_ptr = page_buf.data() + ppos;
             val_len = page_buf.size() - ppos;
         } else {
             size_t lvl_off = body_off + static_cast<size_t>(ph.rep_levels_byte_len);
-            if (se.repetition == 1 && ph.def_levels_byte_len > 0) {
+            if (se.repetition == 1 && ph.def_levels_byte_len > 0 && !rg_zero_nulls) {
                 decode_rle_hybrid(chunk_ptr + lvl_off, static_cast<size_t>(ph.def_levels_byte_len), 1, nvals, def_lvls);
             }
             size_t data_off = lvl_off + static_cast<size_t>(ph.def_levels_byte_len);
@@ -1617,20 +1801,32 @@ void decode_parquet_col_rg(
 
         size_t non_null_cnt = nvals;
         if (!def_lvls.empty()) {
-            if (def_lvls.size() < nvals) def_lvls.resize(nvals, 0);
+            if (def_lvls.size() != nvals) throw std::runtime_error("Parquet def_levels count mismatch");
             non_null_cnt = 0;
+            size_t prev_rows = rc.data.size() / item_sz;
             for (size_t k = 0; k < nvals; ++k) {
                 uint8_t v = def_lvls[k] ? 1 : 0;
-                if (!v) any_null = true;
-                valid_tmp.push_back(v);
+                if (!v && !any_null) {
+                    any_null = true;
+                    valid_tmp.assign(prev_rows + k, 1);
+                }
+                if (any_null) valid_tmp.push_back(v);
                 non_null_cnt += v;
             }
-        } else {
+        } else if (any_null) {
             valid_tmp.insert(valid_tmp.end(), nvals, 1);
         }
 
-        decode_parquet_page_payload(ph, se, wt, dict, val_ptr, val_len, nvals, non_null_cnt, &def_lvls, rc, dict_idxs);
+        decode_parquet_page_payload(ph, se, wt, dict, val_ptr, val_len, nvals, non_null_cnt, def_lvls.empty() ? nullptr : &def_lvls, rc, dict_idxs);
         vals_read += ph.num_values;
+    }
+
+    const size_t rows_after = rc.data.size() / item_sz;
+    if (vals_read != rg.num_rows || rows_after - rows_before != static_cast<size_t>(rg.num_rows)) {
+        throw std::runtime_error("Parquet column decoded row count mismatch (truncated column chunk)");
+    }
+    if (any_null && valid_tmp.size() != rows_after) {
+        throw std::runtime_error("Parquet column validity bitmap length mismatch");
     }
 }
 
@@ -1658,25 +1854,35 @@ void decode_parquet_leaf_dremel(
     out.max_def = max_def;
     out.max_rep = max_rep;
     out.vals.dtype = wt;
-    if (ci >= rg.cols.size()) return;
+    if (rg.num_rows < 0) throw std::runtime_error("Parquet negative row group num_rows");
+    if (rg.num_rows == 0) return;
+    if (ci >= rg.cols.size()) {
+        throw std::runtime_error("Parquet row group missing nested leaf column chunk");
+    }
     const PqColMeta& cm = rg.cols[ci];
+    if (cm.num_values < 0 || cm.num_values < rg.num_rows) {
+        throw std::runtime_error("Parquet nested leaf num_values smaller than row group num_rows");
+    }
     int64_t start_off = (cm.dict_page_offset >= 0 && cm.dict_page_offset < cm.data_page_offset)
                             ? cm.dict_page_offset
                             : cm.data_page_offset;
-    if (start_off < 0 || cm.total_compressed_size < 0 || static_cast<uint64_t>(start_off) > static_cast<uint64_t>(mp.fbytes)) {
-        throw std::runtime_error("Parquet column chunk offset out of bounds");
+    if (start_off < 0 || cm.total_compressed_size <= 0 ||
+        static_cast<uint64_t>(start_off) >= static_cast<uint64_t>(mp.fbytes)) {
+        throw std::runtime_error("Parquet column chunk offset/size out of bounds");
     }
-    int64_t end_off = start_off + cm.total_compressed_size;
-    if (end_off > static_cast<int64_t>(mp.fbytes)) end_off = static_cast<int64_t>(mp.fbytes);
-    if (end_off <= start_off) return;
+    uint64_t avail_file = static_cast<uint64_t>(mp.fbytes) - static_cast<uint64_t>(start_off);
+    uint64_t chunk_span = std::min<uint64_t>(static_cast<uint64_t>(cm.total_compressed_size), avail_file);
+    if (chunk_span == 0) {
+        throw std::runtime_error("Parquet empty nested column chunk for non-empty row group");
+    }
 
     std::vector<uint8_t> remote_chunk;
     const uint8_t* chunk_ptr = mp.base;
     size_t chunk_len = mp.fbytes;
     size_t cur_off = static_cast<size_t>(start_off);
-    size_t limit_off = static_cast<size_t>(end_off);
+    size_t limit_off = static_cast<size_t>(static_cast<uint64_t>(start_off) + chunk_span);
     if (mp.is_remote) {
-        size_t req_len = static_cast<size_t>(end_off - start_off);
+        size_t req_len = static_cast<size_t>(chunk_span);
         mp.remote.read_range(static_cast<uint64_t>(start_off), req_len, remote_chunk);
         chunk_ptr = remote_chunk.data();
         chunk_len = remote_chunk.size();
@@ -1706,6 +1912,9 @@ void decode_parquet_leaf_dremel(
         }
         if (ph.type != 0 && ph.type != 3) continue;
 
+        if (ph.num_values > cm.num_values - vals_read) {
+            throw std::runtime_error("Parquet nested page value count exceeds column num_values");
+        }
         size_t nvals = static_cast<size_t>(ph.num_values);
         const uint8_t* val_ptr = nullptr;
         size_t val_len = 0;
@@ -1761,13 +1970,22 @@ void decode_parquet_leaf_dremel(
             }
         }
 
-        if (p_reps.size() < nvals) p_reps.resize(nvals, 0);
-        if (p_defs.size() < nvals) p_defs.resize(nvals, static_cast<uint32_t>(max_def));
+        if (p_reps.empty()) p_reps.assign(nvals, 0);
+        if (p_defs.empty()) p_defs.assign(nvals, static_cast<uint32_t>(max_def));
+        if (p_reps.size() != nvals || p_defs.size() != nvals) {
+            throw std::runtime_error("Parquet Dremel rep/def level count mismatch");
+        }
         size_t non_null_cnt = 0;
         for (size_t k = 0; k < nvals; ++k) {
+            if (p_reps[k] > static_cast<uint32_t>(max_rep) || p_defs[k] > static_cast<uint32_t>(max_def)) {
+                throw std::runtime_error("Parquet Dremel rep/def level out of range");
+            }
             out.reps.push_back(p_reps[k]);
             out.defs.push_back(p_defs[k]);
             if (p_defs[k] == static_cast<uint32_t>(max_def)) {
+                if (next_v == std::numeric_limits<int32_t>::max()) {
+                    throw std::runtime_error("Parquet nested value count exceeds int32 limit");
+                }
                 out.val_idx.push_back(next_v++);
                 ++non_null_cnt;
             } else {
@@ -1780,9 +1998,20 @@ void decode_parquet_leaf_dremel(
         }
         vals_read += ph.num_values;
     }
+
+    if (vals_read != cm.num_values || vals_read < rg.num_rows) {
+        throw std::runtime_error("Parquet nested column decoded value count mismatch");
+    }
+    const size_t item_sz = warp_type_itemsize(wt);
+    if (out.vals.data.size() != static_cast<size_t>(next_v) * item_sz) {
+        throw std::runtime_error("Parquet nested leaf decoded value buffer mismatch");
+    }
 }
 
-void init_pq_result_col(ResultColumn& rc, const std::string& name, const TypeDesc& td) {
+void init_pq_result_col(ResultColumn& rc, const std::string& name, const TypeDesc& td, int depth = 0) {
+    if (depth > kMaxParquetSchemaDepth) {
+        throw std::runtime_error("Parquet schema nesting depth exceeds safety limit (64)");
+    }
     rc = ResultColumn{};
     rc.name = name;
     rc.dtype = td.dtype;
@@ -1794,7 +2023,7 @@ void init_pq_result_col(ResultColumn& rc, const std::string& name, const TypeDes
         append_pod<int32_t>(rc.data, 0);
         rc.children.resize(1);
         TypeDesc etd = td.children.empty() ? TypeDesc::scalar(WarpType::INT64) : td.children[0];
-        init_pq_result_col(rc.children[0], "item", etd);
+        init_pq_result_col(rc.children[0], "item", etd, depth + 1);
     } else if (td.dtype == WarpType::MAP) {
         append_pod<int32_t>(rc.data, 0);
         rc.children.resize(1);
@@ -1813,18 +2042,42 @@ void init_pq_result_col(ResultColumn& rc, const std::string& name, const TypeDes
             ktd = td.children[0];
             vtd = td.children[1];
         }
-        init_pq_result_col(ent.children[0], "key", ktd);
-        init_pq_result_col(ent.children[1], "value", vtd);
+        init_pq_result_col(ent.children[0], "key", ktd, depth + 1);
+        init_pq_result_col(ent.children[1], "value", vtd, depth + 1);
     } else if (td.dtype == WarpType::STRUCT) {
         rc.children.resize(td.children.size());
         for (size_t k = 0; k < td.children.size(); ++k) {
             std::string fn = !td.children[k].field_name.empty() ? td.children[k].field_name : ("f" + std::to_string(k));
-            init_pq_result_col(rc.children[k], fn, td.children[k]);
+            init_pq_result_col(rc.children[k], fn, td.children[k], depth + 1);
         }
     }
 }
 
-void finalize_pq_col_validity(ResultColumn& rc) {
+void append_pq_null_rows(ResultColumn& rc, int64_t count, int depth = 0) {
+    if (depth > kMaxParquetSchemaDepth) {
+        throw std::runtime_error("Parquet schema nesting depth exceeds safety limit (64)");
+    }
+    if (count <= 0) return;
+    rc.valid.insert(rc.valid.end(), static_cast<size_t>(count), 0);
+    rc.num_values += count;
+    if (rc.dtype == WarpType::LIST || rc.dtype == WarpType::MAP) {
+        int32_t cur_off = rc.children.empty() ? 0 : static_cast<int32_t>(rc.children[0].num_values);
+        for (int64_t i = 0; i < count; ++i) {
+            append_pod<int32_t>(rc.data, cur_off);
+        }
+    } else if (rc.dtype == WarpType::STRUCT) {
+        for (auto& ch : rc.children) {
+            append_pq_null_rows(ch, count, depth + 1);
+        }
+    } else {
+        rc.data.insert(rc.data.end(), static_cast<size_t>(count) * warp_type_itemsize(rc.dtype), 0);
+    }
+}
+
+void finalize_pq_col_validity(ResultColumn& rc, int depth = 0) {
+    if (depth > kMaxParquetSchemaDepth) {
+        throw std::runtime_error("Parquet schema nesting depth exceeds safety limit (64)");
+    }
     bool any_n = false;
     for (uint8_t v : rc.valid) { if (v == 0) { any_n = true; break; } }
     if (!any_n) {
@@ -1833,7 +2086,7 @@ void finalize_pq_col_validity(ResultColumn& rc) {
     } else {
         rc.nullable = true;
     }
-    for (auto& ch : rc.children) finalize_pq_col_validity(ch);
+    for (auto& ch : rc.children) finalize_pq_col_validity(ch, depth + 1);
 }
 
 void assemble_pq_node(
@@ -1843,7 +2096,11 @@ void assemble_pq_node(
     int64_t count,
     const std::unordered_map<int32_t, PqLeafStream>& streams,
     const std::unordered_map<int32_t, std::vector<size_t>>& active,
-    ResultColumn& dst) {
+    ResultColumn& dst,
+    int depth = 0) {
+    if (depth > kMaxParquetSchemaDepth) {
+        throw std::runtime_error("Parquet schema nesting depth exceeds safety limit (64)");
+    }
     const PqNode* rg_node = nullptr;
     const PqNode* el_node = nullptr;
     bool bare_rep = false;
@@ -1855,6 +2112,12 @@ void assemble_pq_node(
     bool is_map = !is_list && pq_is_map_node(node, kv_node, key_node, val_node);
 
     if (is_list || is_map) {
+        if (is_list && (dst.dtype != WarpType::LIST || dst.children.empty())) {
+            throw std::runtime_error("Parquet nested schema mismatch (expected LIST)");
+        }
+        if (is_map && (dst.dtype != WarpType::MAP || dst.children.empty() || dst.children[0].children.size() < 2)) {
+            throw std::runtime_error("Parquet nested schema mismatch (expected MAP)");
+        }
         int32_t list_def = bare_rep ? (node.max_def - 1) : node.max_def;
         int32_t rep_group_def = is_list ? rg_node->max_def : kv_node->max_def;
         int32_t rep_r = is_list ? rg_node->max_rep : kv_node->max_rep;
@@ -1863,11 +2126,17 @@ void assemble_pq_node(
         std::vector<const PqNode*> dleaves;
         if (is_list) collect_pq_leaves(*el_node, dleaves);
         else { collect_pq_leaves(*key_node, dleaves); collect_pq_leaves(*val_node, dleaves); }
-        if (dleaves.empty()) return;
+        if (dleaves.empty()) {
+            append_pq_null_rows(dst, count, depth + 1);
+            return;
+        }
 
         std::unordered_map<int32_t, size_t> cur;
         std::unordered_map<int32_t, std::vector<size_t>> child_act;
         for (const auto* ln : dleaves) {
+            if (!streams.contains(ln->leaf_idx) || !active.contains(ln->leaf_idx)) {
+                throw std::runtime_error("Parquet missing Dremel leaf stream");
+            }
             cur[ln->leaf_idx] = 0;
             child_act[ln->leaf_idx] = {};
         }
@@ -1912,7 +2181,15 @@ void assemble_pq_node(
             } else {
                 int32_t m = 1;
                 for (size_t idx = s0 + 1; idx < e0; ++idx) {
-                    if (static_cast<int32_t>(st0.reps[act0[idx]]) == rep_r) ++m;
+                    if (static_cast<int32_t>(st0.reps[act0[idx]]) == rep_r) {
+                        if (m == std::numeric_limits<int32_t>::max()) {
+                            throw std::runtime_error("Parquet list/map element count overflow");
+                        }
+                        ++m;
+                    }
+                }
+                if (m > std::numeric_limits<int32_t>::max() - cur_off) {
+                    throw std::runtime_error("Parquet list/map offset overflow");
                 }
                 dst.valid.push_back(1);
                 ++dst.num_values;
@@ -1930,12 +2207,12 @@ void assemble_pq_node(
         int64_t total_elems = static_cast<int64_t>(cur_off - start_off);
         if (total_elems > 0) {
             if (is_list) {
-                assemble_pq_node(*el_node, true, rep_r, total_elems, streams, child_act, dst.children[0]);
+                assemble_pq_node(*el_node, true, rep_r, total_elems, streams, child_act, dst.children[0], depth + 1);
             } else {
                 dst.children[0].valid.insert(dst.children[0].valid.end(), static_cast<size_t>(total_elems), 1);
                 dst.children[0].num_values += total_elems;
-                assemble_pq_node(*key_node, false, rep_r, total_elems, streams, child_act, dst.children[0].children[0]);
-                assemble_pq_node(*val_node, false, rep_r, total_elems, streams, child_act, dst.children[0].children[1]);
+                assemble_pq_node(*key_node, false, rep_r, total_elems, streams, child_act, dst.children[0].children[0], depth + 1);
+                assemble_pq_node(*val_node, false, rep_r, total_elems, streams, child_act, dst.children[0].children[1], depth + 1);
             }
         }
         return;
@@ -1943,10 +2220,19 @@ void assemble_pq_node(
 
     if (node.leaf_idx < 0 && !node.children.empty()) {
         // STRUCT
+        if (dst.dtype != WarpType::STRUCT) {
+            throw std::runtime_error("Parquet nested schema mismatch (expected STRUCT)");
+        }
         std::vector<const PqNode*> dleaves;
         collect_pq_leaves(node, dleaves);
-        if (dleaves.empty()) return;
+        if (dleaves.empty()) {
+            append_pq_null_rows(dst, count, depth + 1);
+            return;
+        }
         int32_t l0_id = dleaves[0]->leaf_idx;
+        if (!streams.contains(l0_id) || !active.contains(l0_id)) {
+            throw std::runtime_error("Parquet missing STRUCT leaf stream");
+        }
         const auto& st0 = streams.at(l0_id);
         const auto& act0 = active.at(l0_id);
         size_t pos = 0;
@@ -1962,16 +2248,36 @@ void assemble_pq_node(
             ++pos;
             while (pos < act0.size() && static_cast<int32_t>(st0.reps[act0[pos]]) > parent_rep) ++pos;
         }
-        for (size_t k = 0; k < node.children.size(); ++k) {
-            assemble_pq_node(node.children[k], false, parent_rep, count, streams, active, dst.children[k]);
+        // Match struct children by name so multi-file schema evolution NULL-fills missing subfields safely
+        for (size_t k = 0; k < dst.children.size(); ++k) {
+            std::string want_l = to_lower(dst.children[k].name);
+            const PqNode* match_ch = nullptr;
+            for (const auto& ch : node.children) {
+                if (to_lower(ch.elem.name) == want_l) { match_ch = &ch; break; }
+            }
+            if (match_ch) {
+                assemble_pq_node(*match_ch, false, parent_rep, count, streams, active, dst.children[k], depth + 1);
+            } else {
+                append_pq_null_rows(dst.children[k], count, depth + 1);
+            }
         }
         return;
     }
 
     // Scalar leaf
+    if (is_nested(dst.dtype)) {
+        throw std::runtime_error("Parquet schema mismatch (scalar leaf for nested target)");
+    }
+    if (!streams.contains(node.leaf_idx) || !active.contains(node.leaf_idx)) {
+        throw std::runtime_error("Parquet missing scalar leaf stream");
+    }
     const auto& st = streams.at(node.leaf_idx);
+    if (st.vals.dtype != dst.dtype) {
+        throw std::runtime_error("Parquet leaf dtype mismatch across files");
+    }
     const auto& act = active.at(node.leaf_idx);
     size_t isz = warp_type_itemsize(dst.dtype);
+    const size_t n_avail_vals = st.vals.data.size() / isz;
     for (int64_t i = 0; i < count; ++i) {
         int32_t vi = (static_cast<size_t>(i) < act.size()) ? st.val_idx[act[static_cast<size_t>(i)]] : -1;
         if (vi < 0) {
@@ -1982,6 +2288,9 @@ void assemble_pq_node(
             else if (isz == 4) append_pod(dst.data, int32_t(0));
             else append_pod(dst.data, int64_t(0));
         } else {
+            if (static_cast<size_t>(vi) >= n_avail_vals) {
+                throw std::runtime_error("Parquet Dremel value index out of bounds");
+            }
             dst.valid.push_back(1);
             if (dst.dtype == WarpType::GERMAN_STRING) {
                 const auto& g = reinterpret_cast<const GermanString*>(st.vals.data.data())[vi];
@@ -2387,7 +2696,7 @@ void write_nested_result_to_parquet(const ResultTable& rt, const std::string& pa
 }
 
 std::vector<HiveColSpec> infer_hive_specs(
-    const std::vector<std::map<std::string, std::string>>& file_hives,
+    const std::vector<HiveValMap>& file_hives,
     const std::set<std::string>& existing_cols_lower) {
     std::set<std::string> all_keys;
     for (const auto& m : file_hives) {
@@ -2402,12 +2711,12 @@ std::vector<HiveColSpec> infer_hive_specs(
         bool saw_any = false;
         for (const auto& m : file_hives) {
             auto it = m.find(k);
-            if (it == m.end()) continue;
+            if (it == m.end() || !it->second.has_value()) continue;
             saw_any = true;
             int64_t tmp_i = 0;
             int32_t tmp_d = 0;
-            if (!str_is_int64(it->second, tmp_i)) all_i64 = false;
-            if (!str_is_date32(it->second, tmp_d)) all_date = false;
+            if (!str_is_int64(*it->second, tmp_i)) all_i64 = false;
+            if (!str_is_date32(*it->second, tmp_d)) all_date = false;
         }
         WarpType dt = WarpType::GERMAN_STRING;
         if (saw_any && all_i64) dt = WarpType::INT64;
@@ -2420,116 +2729,51 @@ std::vector<HiveColSpec> infer_hive_specs(
 void append_hive_col_rows(
     ResultColumn& rc,
     const std::string& hive_name,
-    const std::map<std::string, std::string>& file_hive,
+    const HiveValMap& file_hive,
     int64_t rows,
     std::vector<uint8_t>& valid_out,
     bool* any_null_out) {
     auto hit = file_hive.find(hive_name);
-    if (hit == file_hive.end()) {
+    if (hit == file_hive.end() || !hit->second.has_value()) {
         if (any_null_out) *any_null_out = true;
         valid_out.insert(valid_out.end(), static_cast<size_t>(rows), 0);
         rc.data.insert(rc.data.end(), static_cast<size_t>(rows) * warp_type_itemsize(rc.dtype), 0);
     } else {
+        const std::string& val = *hit->second;
         valid_out.insert(valid_out.end(), static_cast<size_t>(rows), 1);
         if (rc.dtype == WarpType::INT64) {
-            int64_t v = 0; str_is_int64(hit->second, v);
+            int64_t v = 0; str_is_int64(val, v);
             for (int64_t r = 0; r < rows; ++r) append_pod(rc.data, v);
         } else if (rc.dtype == WarpType::DATE32) {
-            int32_t d = 0; str_is_date32(hit->second, d);
+            int32_t d = 0; str_is_date32(val, d);
             for (int64_t r = 0; r < rows; ++r) append_pod(rc.data, d);
         } else {
-            GermanString gs = gs_encode(hit->second, rc.blob);
+            GermanString gs = gs_encode(val, rc.blob);
             for (int64_t r = 0; r < rows; ++r) append_pod(rc.data, gs);
         }
     }
 }
 
-}  // namespace
-
-ResultTable read_parquet_schema_empty(
-    const std::string& file,
-    const std::map<std::string, std::string>& extra_partitions,
-    const std::set<std::string>& projected_cols_lower,
-    const HttpSessionContext* http_ctx) {
-    MappedParquet mp;
-    mp.open_file(file, http_ctx);
-    auto h = parse_hive_partitions(file);
-    for (const auto& kv : extra_partitions) h[to_lower(kv.first)] = kv.second;
-
-    std::set<std::string> base_cols_lower;
-    for (const auto& tc : mp.root.children) base_cols_lower.insert(to_lower(tc.elem.name));
-    std::vector<HiveColSpec> hive_specs = infer_hive_specs({h}, base_cols_lower);
-
-    std::vector<size_t> top_indices;
-    for (size_t ci = 0; ci < mp.root.children.size(); ++ci) {
-        if (projected_cols_lower.empty() || projected_cols_lower.contains(to_lower(mp.root.children[ci].elem.name))) {
-            top_indices.push_back(ci);
-        }
-    }
-    std::vector<HiveColSpec> active_hives;
-    for (const auto& hs : hive_specs) {
-        if (projected_cols_lower.empty() || projected_cols_lower.contains(hs.name)) active_hives.push_back(hs);
-    }
-    if (top_indices.empty() && active_hives.empty() && !mp.root.children.empty()) top_indices.push_back(0);
-
-    ResultTable rt;
-    rt.num_rows = 0;
-    rt.columns.resize(top_indices.size() + active_hives.size());
-    for (size_t out_ci = 0; out_ci < top_indices.size(); ++out_ci) {
-        const auto& tn = mp.root.children[top_indices[out_ci]];
-        TypeDesc td = pq_node_to_typedesc(tn, false);
-        init_pq_result_col(rt.columns[out_ci], tn.elem.name, td);
-        rt.columns[out_ci].nullable = false;
-    }
-    for (size_t hi = 0; hi < active_hives.size(); ++hi) {
-        init_pq_result_col(rt.columns[top_indices.size() + hi], active_hives[hi].name, TypeDesc::scalar(active_hives[hi].dtype));
-        rt.columns[top_indices.size() + hi].nullable = false;
-    }
-    return rt;
-}
-
-int64_t parquet_count_rows_fast(
-    const std::string& parquet_path_or_glob,
-    const std::vector<PqFilterPred>& preds,
-    const HttpSessionContext* http_ctx) {
-    std::vector<std::string> files = expand_file_glob(parquet_path_or_glob);
-    std::vector<std::map<std::string, std::string>> file_hives;
-    file_hives.reserve(files.size());
-    for (const auto& f : files) file_hives.push_back(parse_hive_partitions(f));
-    std::vector<HiveColSpec> hive_specs = infer_hive_specs(file_hives, {});
-
-    // Verify all predicates only target Hive partition keys (else caller must run full scan)
-    std::set<std::string> hive_keys;
-    for (const auto& hs : hive_specs) hive_keys.insert(hs.name);
-    for (const auto& pr : preds) {
-        if (!hive_keys.contains(pr.col_lower)) return -1;
-    }
-
-    int64_t total = 0;
-    for (size_t fi = 0; fi < files.size(); ++fi) {
-        if (!hive_file_matches_preds(file_hives[fi], hive_specs, preds)) continue;
-        MappedParquet mp;
-        mp.open_file(files[fi], http_ctx);
-        total += mp.fm.num_rows;
-    }
-    return total;
-}
-
-ResultTable read_parquet_files_to_result(
+ResultTable read_parquet_files_to_result_impl(
     const std::vector<std::string>& files,
     const std::vector<std::map<std::string, std::string>>& extra_partitions,
     const std::set<std::string>& projected_cols_lower,
     const std::vector<PqFilterPred>& preds,
     ParquetReadStats* out_stats,
-    const HttpSessionContext* http_ctx) {
+    const HttpSessionContext* http_ctx,
+    const std::filesystem::path& hive_root,
+    bool parse_hive_from_path) {
     if (files.empty()) {
         if (out_stats) *out_stats = ParquetReadStats{};
         return ResultTable{};
     }
-    std::vector<std::map<std::string, std::string>> file_hives;
+    std::vector<HiveValMap> file_hives;
     file_hives.reserve(files.size());
     for (size_t fi = 0; fi < files.size(); ++fi) {
-        auto h = parse_hive_partitions(files[fi]);
+        HiveValMap h;
+        if (parse_hive_from_path && !hive_root.empty()) {
+            h = parse_hive_partitions_under_root(files[fi], hive_root);
+        }
         if (fi < extra_partitions.size()) {
             for (const auto& kv : extra_partitions[fi]) {
                 h[to_lower(kv.first)] = kv.second;
@@ -2595,7 +2839,11 @@ ResultTable read_parquet_files_to_result(
                     for (const auto& cand : mp.root.children) {
                         if (to_lower(cand.elem.name) == target_l) { fnode = &cand; break; }
                     }
-                    if (!fnode) continue;
+                    if (!fnode) {
+                        // Missing scalar or nested column in this file -> properly NULL-fill with valid offsets & children
+                        append_pq_null_rows(rt.columns[out_ci], rg.num_rows);
+                        continue;
+                    }
                     std::vector<const PqNode*> dleaves;
                     collect_pq_leaves(*fnode, dleaves);
                     std::unordered_map<int32_t, PqLeafStream> streams;
@@ -2716,7 +2964,11 @@ ResultTable read_parquet_files_to_result(
                 auto& rc = rt.columns[out_ci];
                 if (fci < 0) {
                     // Missing column in this file -> NULL fill
-                    base_any_null[out_ci] = true;
+                    if (!base_any_null[out_ci]) {
+                        base_any_null[out_ci] = true;
+                        size_t prev_rows = rc.data.size() / warp_type_itemsize(rc.dtype);
+                        base_valids[out_ci].assign(prev_rows, 1);
+                    }
                     base_valids[out_ci].insert(base_valids[out_ci].end(), static_cast<size_t>(rg.num_rows), 0);
                     rc.data.insert(rc.data.end(), static_cast<size_t>(rg.num_rows) * warp_type_itemsize(rc.dtype), 0);
                     continue;
@@ -2757,6 +3009,97 @@ ResultTable read_parquet_files_to_result(
     return rt;
 }
 
+}  // namespace
+
+ResultTable read_parquet_schema_empty(
+    const std::string& file,
+    const std::map<std::string, std::string>& extra_partitions,
+    const std::set<std::string>& projected_cols_lower,
+    const HttpSessionContext* http_ctx) {
+    MappedParquet mp;
+    mp.open_file(file, http_ctx);
+    // Use explicit caller-provided partitions only (never walk ancestor directories up to '/')
+    HiveValMap h;
+    for (const auto& kv : extra_partitions) h[to_lower(kv.first)] = kv.second;
+
+    std::set<std::string> base_cols_lower;
+    for (const auto& tc : mp.root.children) base_cols_lower.insert(to_lower(tc.elem.name));
+    std::vector<HiveColSpec> hive_specs = infer_hive_specs({h}, base_cols_lower);
+
+    std::vector<size_t> top_indices;
+    for (size_t ci = 0; ci < mp.root.children.size(); ++ci) {
+        if (projected_cols_lower.empty() || projected_cols_lower.contains(to_lower(mp.root.children[ci].elem.name))) {
+            top_indices.push_back(ci);
+        }
+    }
+    std::vector<HiveColSpec> active_hives;
+    for (const auto& hs : hive_specs) {
+        if (projected_cols_lower.empty() || projected_cols_lower.contains(hs.name)) active_hives.push_back(hs);
+    }
+    if (top_indices.empty() && active_hives.empty() && !mp.root.children.empty()) top_indices.push_back(0);
+
+    ResultTable rt;
+    rt.num_rows = 0;
+    rt.columns.resize(top_indices.size() + active_hives.size());
+    for (size_t out_ci = 0; out_ci < top_indices.size(); ++out_ci) {
+        const auto& tn = mp.root.children[top_indices[out_ci]];
+        TypeDesc td = pq_node_to_typedesc(tn, false);
+        init_pq_result_col(rt.columns[out_ci], tn.elem.name, td);
+        rt.columns[out_ci].nullable = false;
+    }
+    for (size_t hi = 0; hi < active_hives.size(); ++hi) {
+        init_pq_result_col(rt.columns[top_indices.size() + hi], active_hives[hi].name, TypeDesc::scalar(active_hives[hi].dtype));
+        rt.columns[top_indices.size() + hi].nullable = false;
+    }
+    return rt;
+}
+
+int64_t parquet_count_rows_fast(
+    const std::string& parquet_path_or_glob,
+    const std::vector<PqFilterPred>& preds,
+    const HttpSessionContext* http_ctx) {
+    bool has_glob = false;
+    std::filesystem::path hive_root = compute_glob_hive_root(parquet_path_or_glob, has_glob);
+    std::vector<std::string> files = expand_file_glob(parquet_path_or_glob);
+    std::vector<HiveValMap> file_hives;
+    file_hives.reserve(files.size());
+    for (const auto& f : files) {
+        file_hives.push_back(has_glob ? parse_hive_partitions_under_root(f, hive_root) : HiveValMap{});
+    }
+    std::vector<HiveColSpec> hive_specs = infer_hive_specs(file_hives, {});
+
+    // Verify all predicates only target Hive partition keys (else caller must run full scan)
+    std::set<std::string> hive_keys;
+    for (const auto& hs : hive_specs) hive_keys.insert(hs.name);
+    for (const auto& pr : preds) {
+        if (!hive_keys.contains(pr.col_lower)) return -1;
+    }
+
+    int64_t total = 0;
+    for (size_t fi = 0; fi < files.size(); ++fi) {
+        if (!hive_file_matches_preds(file_hives[fi], hive_specs, preds)) continue;
+        MappedParquet mp;
+        mp.open_file(files[fi], http_ctx);
+        total += mp.fm.num_rows;
+    }
+    return total;
+}
+
+ResultTable read_parquet_files_to_result(
+    const std::vector<std::string>& files,
+    const std::vector<std::map<std::string, std::string>>& extra_partitions,
+    const std::set<std::string>& projected_cols_lower,
+    const std::vector<PqFilterPred>& preds,
+    ParquetReadStats* out_stats,
+    const HttpSessionContext* http_ctx) {
+    // When caller supplies explicit partition metadata (Delta/Iceberg), do not inject ancestor dirs.
+    // For multi-file direct calls without extra_partitions, scope strictly to longest common parent dir.
+    const bool parse_from_path = extra_partitions.empty() && files.size() > 1;
+    std::filesystem::path hive_root = parse_from_path ? compute_common_parent_dir(files) : std::filesystem::path{};
+    return read_parquet_files_to_result_impl(
+        files, extra_partitions, projected_cols_lower, preds, out_stats, http_ctx, hive_root, parse_from_path);
+}
+
 std::shared_ptr<TableMeta> import_parquet_files_to_warpdb(
     const std::vector<std::string>& files,
     const std::vector<std::map<std::string, std::string>>& extra_partitions,
@@ -2778,8 +3121,12 @@ std::shared_ptr<TableMeta> import_parquet_to_warpdb(
     const std::vector<PqFilterPred>& preds,
     ParquetReadStats* out_stats,
     const HttpSessionContext* http_ctx) {
+    bool has_glob = false;
+    std::filesystem::path hive_root = compute_glob_hive_root(parquet_path_or_glob, has_glob);
     std::vector<std::string> files = expand_file_glob(parquet_path_or_glob);
-    return import_parquet_files_to_warpdb(files, {}, dest_dir, table_name, projected_cols_lower, preds, out_stats, http_ctx);
+    ResultTable rt = read_parquet_files_to_result_impl(
+        files, {}, projected_cols_lower, preds, out_stats, http_ctx, hive_root, has_glob);
+    return write_result_as_table(rt, dest_dir, table_name);
 }
 
 void write_result_to_parquet(const ResultTable& rt, const std::string& parquet_path) {

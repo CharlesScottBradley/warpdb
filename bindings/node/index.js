@@ -3,6 +3,25 @@
 const path = require("node:path");
 const addon = require(path.join(__dirname, "build", "warpdb_node.node"));
 
+function normalizeParamValue(v) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "bigint") {
+    return { __warp_type__: "int64", v: v.toString() };
+  }
+  if (typeof v === "number") {
+    if (Number.isNaN(v)) return { __warp_type__: "float64", v: "nan" };
+    if (!Number.isFinite(v)) return { __warp_type__: "float64", v: v > 0 ? "inf" : "-inf" };
+    return v;
+  }
+  if (v instanceof Date) {
+    return { __warp_type__: "timestamptz", v: v.toISOString() };
+  }
+  if (Buffer.isBuffer(v) || v instanceof Uint8Array) {
+    return { __warp_type__: "bytes", hex: Buffer.from(v).toString("hex") };
+  }
+  return v;
+}
+
 class QueryResult {
   constructor(raw) {
     this.numRows = raw.numRows;
@@ -24,7 +43,12 @@ class QueryResult {
     return this._rows.map((r) => {
       const obj = {};
       for (let i = 0; i < cols.length; i++) {
-        obj[cols[i]] = r[i];
+        Object.defineProperty(obj, cols[i], {
+          value: r[i],
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
       }
       return obj;
     });
@@ -37,15 +61,49 @@ class QueryResult {
 
 class Connection {
   constructor(dbDir = "", options = {}) {
-    const backend = options.backend || "";
-    const cacheDir = options.cacheDir || "";
-    const threads = options.threads || 0;
-    const persistent = options.persistentWorkers === false ? 0 : 1;
-    this._handle = addon.open(dbDir || "", backend, cacheDir, threads, persistent);
+    if (typeof dbDir !== "string") {
+      throw new TypeError("dbDir must be a string");
+    }
+    const opts = options || {};
+    const backend = opts.backend || "";
+    const cacheDir = opts.cacheDir || "";
+    const threads = opts.threads || 0;
+    const persistent = opts.persistentWorkers === false ? 0 : 1;
+    const handle = addon.open(dbDir, backend, cacheDir, threads, persistent);
+    try {
+      if (opts.udfPolicy !== undefined && opts.udfPolicy !== null) {
+        addon.setUdfPolicy(handle, String(opts.udfPolicy));
+      }
+      if (opts.allowLocalIo !== undefined && opts.allowLocalIo !== null) {
+        addon.setAllowLocalIo(handle, Boolean(opts.allowLocalIo));
+      }
+    } catch (err) {
+      addon.close(handle);
+      throw err;
+    }
+    this._handle = handle;
   }
 
   defaultBackend() {
     return addon.defaultBackend(this._handle);
+  }
+
+  setUdfPolicy(policy) {
+    addon.setUdfPolicy(this._handle, policy);
+  }
+
+  setAllowLocalIo(allow) {
+    addon.setAllowLocalIo(this._handle, Boolean(allow));
+  }
+
+  allowLocalIo() {
+    return addon.getAllowLocalIo(this._handle);
+  }
+
+  cancel() {
+    if (this._handle) {
+      addon.cancel(this._handle);
+    }
   }
 
   registerTable(name, dirPath) {
@@ -57,14 +115,19 @@ class Connection {
   }
 
   sql(query, params = null) {
+    if (typeof query !== "string") {
+      throw new TypeError("SQL query must be a string");
+    }
     const opts = {};
-    if (params) {
+    if (params !== null && params !== undefined) {
       if (Array.isArray(params)) {
         const pm = {};
-        for (let i = 0; i < params.length; i++) pm[String(i + 1)] = params[i];
+        for (let i = 0; i < params.length; i++) pm[String(i + 1)] = normalizeParamValue(params[i]);
         opts.params = pm;
       } else {
-        opts.params = params;
+        const pm = {};
+        for (const [k, v] of Object.entries(params)) pm[k] = normalizeParamValue(v);
+        opts.params = pm;
       }
     }
     const raw = addon.execute(this._handle, query, JSON.stringify(opts));
