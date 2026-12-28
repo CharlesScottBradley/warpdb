@@ -144,13 +144,13 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
             title="Query Compile",
             subtitle="TPC-H 22q median",
             bars=[
-                BarSpec(COL_GOLD, min(1.0, min(wc_c_mac, ftlc_c_mac) / wc_c_mac)),
-                BarSpec(COL_TEAL, min(1.0, min(wc_c_mac, ftlc_c_mac) / ftlc_c_mac)),
-                BarSpec(COL_BLUE, min(wc_c_mac, ftlc_c_mac) / clang_c_mac, is_dot_min=True),
+                BarSpec(COL_GOLD, min(1.0, min(wc_c_lin, sf10_l["warpdb_ftlc_median_compile_ms"]) / wc_c_lin)),
+                BarSpec(COL_TEAL, min(1.0, min(wc_c_lin, sf10_l["warpdb_ftlc_median_compile_ms"]) / sf10_l["warpdb_ftlc_median_compile_ms"])),
+                BarSpec(COL_BLUE, min(wc_c_lin, sf10_l["warpdb_ftlc_median_compile_ms"]) / gcc_c_lin, is_dot_min=True),
             ],
-            headline_num=f"{comp_ratio_mac:.1f}x",
-            headline_rest="faster compile than Clang -O3",
-            detail=f"{wc_c_mac:.1f} vs {clang_c_mac:.0f} ms macOS \u00b7 {comp_ratio_lin:.1f}x vs GCC ({wc_c_lin:.1f} ms Linux)",
+            headline_num=f"{comp_ratio_lin:.1f}x",
+            headline_rest="faster compile than GCC -O3",
+            detail=f"{wc_c_lin:.1f} vs {gcc_c_lin:.0f} ms Linux \u00b7 {comp_ratio_mac:.1f}x vs Clang ({wc_c_mac:.1f} ms macOS)",
         ),
         RowSpec(
             title="TPC-H SF10 macOS",
@@ -172,7 +172,7 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
         ),
         RowSpec(
             title="TPC-H SF10 Linux",
-            subtitle="60M rows \u00b7 ARM64 20c e2e",
+            subtitle="60M rows \u00b7 ARM64 20c idle",
             bars=[
                 BarSpec(COL_GOLD, sf10_l["warpdb_warpcc_geomean_speedup"] / sf10_l_max),
                 BarSpec(COL_TEAL, sf10_l["warpdb_ftlc_geomean_speedup"] / sf10_l_max),
@@ -183,8 +183,8 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
             headline_num=f"{sf10_l['warpdb_warpcc_geomean_speedup']:.2f}x",
             headline_rest=f"warpcc e2e ({sf10_l['warpdb_warpcc_wins_count']}/22 sweep)",
             detail=(
-                f"FTLC {sf10_l['warpdb_ftlc_geomean_speedup']:.2f}x ({sf10_l['warpdb_ftlc_wins_count']}/22) \u00b7 "
-                f"{sf10_l['warpdb_warpcc_geomean_vs_polars']:.2f}x Polars \u00b7 beats GCC total"
+                f"{sf10_l['warpdb_warpcc_total_e2e_ms']:,.0f} vs {sf10_l_duck:,.0f} ms \u00b7 "
+                f"{sf10_l['warpdb_warpcc_geomean_vs_polars']:.2f}x Polars ({sf10_l['warpdb_warpcc_wins_vs_polars']}/22) \u00b7 beats GCC"
             ),
         ),
         RowSpec(

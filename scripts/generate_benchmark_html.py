@@ -293,6 +293,15 @@ def build_payload() -> dict:
                 "duckdb_ms": v1_3_lin["results"]["sf10"]["summary"]["duckdb_total_ms"],
                 "geomean": v1_3_lin["results"]["sf10"]["summary"]["warpdb_warpcc_geomean_speedup"],
             },
+            {
+                "ver": f"v{version}",
+                "note": "Full-LOC audit + symmetric e2e (22/22)",
+                "ftlc_ms": tpch_lin["results"]["sf10"]["summary"]["warpdb_ftlc_total_e2e_ms"],
+                "warpcc_ms": tpch_lin["results"]["sf10"]["summary"]["warpdb_warpcc_total_e2e_ms"],
+                "fb_ms": tpch_lin["results"]["sf10"]["summary"]["warpdb_gcc_total_e2e_ms"],
+                "duckdb_ms": tpch_lin["results"]["sf10"]["summary"]["duckdb_total_ms"],
+                "geomean": tpch_lin["results"]["sf10"]["summary"]["warpdb_warpcc_geomean_speedup"],
+            },
         ],
     }
 
@@ -538,7 +547,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="controls">
         <div class="seg" id="tpch-plat-seg">
           <button class="active" data-val="macos">Apple Silicon macOS (Idle)</button>
-          <button data-val="linux">ARM64 Linux (20c)</button>
+          <button data-val="linux">ARM64 Linux 20c (Idle)</button>
           <button data-val="x64">x86_64 Linux AVX2 (2c)</button>
         </div>
         <div class="seg" id="tpch-scale-seg">
@@ -782,10 +791,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       sub: `${fmtInt(mac10.warpcc_e2e_total_ms)} ms e2e (${fmtInt(mac10.warpcc_exec_total_ms)} exec) vs ${fmtInt(mac10.duckdb_total_ms)} ms DuckDB · ${fmt(mac10.warpcc_vs_polars)}x Polars (${mac10.warpcc_wins_polars}/22)`,
     },
     {
-      label: `TPC-H SF10 Linux (${lin10.warpcc_wins}/22)`,
+      label: `TPC-H SF10 Linux Idle (${lin10.warpcc_wins}/22)`,
       val: `${fmt(lin10.warpcc_geomean)}x`,
       color: COL.teal,
-      sub: `warpcc e2e · FTLC ${fmt(lin10.ftlc_geomean)}x (${lin10.ftlc_wins}/22) · ${fmt(lin10.warpcc_vs_polars)}x Polars · beats GCC total`,
+      sub: `${fmtInt(lin10.warpcc_e2e_total_ms)} ms e2e (${fmtInt(lin10.warpcc_exec_total_ms)} exec) vs ${fmtInt(lin10.duckdb_total_ms)} ms DuckDB · ${fmt(lin10.warpcc_vs_polars)}x Polars (${lin10.warpcc_wins_polars}/22) · beats GCC`,
     },
     {
       label: "TPC-H SF1 x86_64 AVX2",
@@ -795,9 +804,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     },
     {
       label: "Median Query Compile",
-      val: `${fmt(mac10.fb_compile_ms / mac10.warpcc_compile_ms, 1)}x`,
+      val: `${fmt(lin10.fb_compile_ms / lin10.warpcc_compile_ms, 1)}x`,
       color: COL.gold,
-      sub: `${fmt(mac10.warpcc_compile_ms, 1)} vs ${fmtInt(mac10.fb_compile_ms)} ms Clang · ${fmt(lin10.fb_compile_ms / lin10.warpcc_compile_ms, 1)}x vs GCC · ${fmt(x64_1.fb_compile_ms / x64_1.ftlc_compile_ms, 1)}x x64`,
+      sub: `${fmt(lin10.warpcc_compile_ms, 1)} vs ${fmtInt(lin10.fb_compile_ms)} ms GCC · ${fmt(mac10.fb_compile_ms / mac10.warpcc_compile_ms, 1)}x vs Clang · ${fmt(x64_1.fb_compile_ms / x64_1.ftlc_compile_ms, 1)}x x64`,
     },
     {
       label: "20M Inline C++23 UDAF",
@@ -822,8 +831,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div>DuckDB ${DATA.duckdb_version} tables live in RAM (<code>:memory:</code>) and Polars ${DATA.polars_version} DataFrames live in RAM before timing. All v${DATA.version} headline benchmarks time full <code>.fetchall()</code> materialization symmetrically for both WarpDB and DuckDB, alongside in-worker <code>exec_ms</code> and <code>.to_arrow_table()</code>. WarpDB scans compressed <code>.warpdb</code> v3 mmap tables (${fmt(mac10.storage_v3_mb / 1024, 2)} GiB at SF10, ${fmt(mac10.storage_ratio, 2)}x vs. uncompressed v2). Every query matches DuckDB to &le; 2.2e-16 relative numeric difference.</div>
     </div>
     <div class="s-box">
-      <div style="font-weight:700; color:var(--text-primary); margin-bottom:6px;">Idle macOS vs. Shared-Host ARM64 Linux</div>
-      <div>On idle Apple Silicon macOS (${DATA.tpch.macos.cpu_count}c), <code>warpcc</code> completes SF10 in ${fmt(mac10.warpcc_e2e_total_ms)} ms e2e (${fmt(mac10.warpcc_exec_total_ms)} ms exec), sweeping ${mac10.warpcc_wins}/22 over DuckDB (${fmt(mac10.duckdb_total_ms)} ms) and ${mac10.warpcc_wins_polars}/22 over Polars (${fmt(mac10.polars_total_ms)} ms) at ${fmt(mac10.fb_compile_ms / mac10.warpcc_compile_ms, 1)}x faster compile than Clang (${fmt(mac10.fb_e2e_total_ms)} ms e2e). On ARM64 Linux (${DATA.tpch.linux.cpu_count}c), v${DATA.version} ran alongside a unified-memory GPU job (shared by all engines; <code>warpcc</code> swept ${lin10.warpcc_wins}/22 at ${fmt(lin10.warpcc_geomean)}x e2e); locked idle v1.3.0 Linux exec sits at ${fmt(lin10Idle.warpcc_exec_total_ms)} ms vs. ${fmt(lin10Idle.duckdb_total_ms)} ms DuckDB (${fmt(lin10Idle.warpcc_geomean)}x).</div>
+      <div style="font-weight:700; color:var(--text-primary); margin-bottom:6px;">Idle Cross-Platform Verification (macOS &amp; ARM64 Linux)</div>
+      <div>On idle Apple Silicon macOS (${DATA.tpch.macos.cpu_count}c), <code>warpcc</code> completes SF10 in ${fmt(mac10.warpcc_e2e_total_ms)} ms e2e (${fmt(mac10.warpcc_exec_total_ms)} ms exec), sweeping ${mac10.warpcc_wins}/22 over DuckDB (${fmt(mac10.duckdb_total_ms)} ms) and ${mac10.warpcc_wins_polars}/22 over Polars (${fmt(mac10.polars_total_ms)} ms) at ${fmt(mac10.fb_compile_ms / mac10.warpcc_compile_ms, 1)}x faster compile than Clang (${fmt(mac10.fb_e2e_total_ms)} ms e2e). On idle ARM64 Linux (${DATA.tpch.linux.cpu_count}c), <code>warpcc</code> finishes in ${fmt(lin10.warpcc_e2e_total_ms)} ms e2e (${fmt(lin10.warpcc_exec_total_ms)} ms exec), sweeping ${lin10.warpcc_wins}/22 over DuckDB (${fmt(lin10.duckdb_total_ms)} ms) and ${lin10.warpcc_wins_polars}/22 over Polars (${fmt(lin10.polars_total_ms)} ms), beating <code>GCC -O3</code> (${fmt(lin10.fb_e2e_total_ms)} ms e2e) at ${fmt(lin10.fb_compile_ms / lin10.warpcc_compile_ms, 1)}x faster compile.</div>
     </div>
     <div class="s-box">
       <div style="font-weight:700; color:var(--text-primary); margin-bottom:6px;">Fair Single-Pass UDAF &amp; Native x86_64 AVX2</div>
@@ -856,13 +865,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       name: "Query Compile",
       sub: "TPC-H 22q median",
       bars: [
-        { color: COL.gold, ratio: Math.min(mac10.warpcc_compile_ms, mac10.ftlc_compile_ms) / mac10.warpcc_compile_ms },
-        { color: COL.teal, ratio: Math.min(mac10.warpcc_compile_ms, mac10.ftlc_compile_ms) / mac10.ftlc_compile_ms },
-        { color: COL.blue, ratio: Math.min(mac10.warpcc_compile_ms, mac10.ftlc_compile_ms) / mac10.fb_compile_ms },
+        { color: COL.gold, ratio: Math.min(lin10.warpcc_compile_ms, lin10.ftlc_compile_ms) / lin10.warpcc_compile_ms },
+        { color: COL.teal, ratio: Math.min(lin10.warpcc_compile_ms, lin10.ftlc_compile_ms) / lin10.ftlc_compile_ms },
+        { color: COL.blue, ratio: Math.min(lin10.warpcc_compile_ms, lin10.ftlc_compile_ms) / lin10.fb_compile_ms },
       ],
-      num: `${fmt(mac10.fb_compile_ms / mac10.warpcc_compile_ms, 1)}x`,
-      rest: "faster compile than Clang -O3",
-      det: `${fmt(mac10.warpcc_compile_ms, 1)} vs ${fmtInt(mac10.fb_compile_ms)} ms macOS · ${fmt(lin10.fb_compile_ms / lin10.warpcc_compile_ms, 1)}x vs GCC (${fmt(lin10.warpcc_compile_ms, 1)} ms Linux)`,
+      num: `${fmt(lin10.fb_compile_ms / lin10.warpcc_compile_ms, 1)}x`,
+      rest: "faster compile than GCC -O3",
+      det: `${fmt(lin10.warpcc_compile_ms, 1)} vs ${fmtInt(lin10.fb_compile_ms)} ms Linux · ${fmt(mac10.fb_compile_ms / mac10.warpcc_compile_ms, 1)}x vs Clang (${fmt(mac10.warpcc_compile_ms, 1)} ms macOS)`,
     },
     {
       name: "TPC-H SF10 macOS",
@@ -880,7 +889,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     },
     {
       name: "TPC-H SF10 Linux",
-      sub: `60M rows · ARM64 ${DATA.tpch.linux.cpu_count}c e2e`,
+      sub: `60M rows · ARM64 ${DATA.tpch.linux.cpu_count}c idle`,
       bars: [
         { color: COL.gold, ratio: lin10.warpcc_geomean / linMax },
         { color: COL.teal, ratio: lin10.ftlc_geomean / linMax },
@@ -890,7 +899,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       ],
       num: `${fmt(lin10.warpcc_geomean)}x`,
       rest: `warpcc e2e (${lin10.warpcc_wins}/22 sweep)`,
-      det: `FTLC ${fmt(lin10.ftlc_geomean)}x (${lin10.ftlc_wins}/22) · ${fmt(lin10.warpcc_vs_polars)}x Polars · beats GCC total`,
+      det: `${fmtInt(lin10.warpcc_e2e_total_ms)} vs ${fmtInt(lin10.duckdb_total_ms)} ms · ${fmt(lin10.warpcc_vs_polars)}x Polars (${lin10.warpcc_wins_polars}/22) · beats GCC`,
     },
     {
       name: "TPC-H SF1 x86_64",
@@ -1235,7 +1244,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const drop = first.ftlc_ms - bestLast;
     const pct = (drop / first.ftlc_ms) * 100;
     document.getElementById("prog-note").innerHTML =
-      `<strong>Shorter bar = lower total latency (ms).</strong> From <code>${first.ver}</code> to <code>${last.ver}</code> on idle ${state.progPlat === "linux" ? "ARM64 Linux" : "Apple Silicon macOS"}, SF10 total latency dropped by <strong>${fmt(drop, 1)} ms (-${fmt(pct, 1)}%)</strong> (with v${DATA.version} adding full symmetric <code>.fetchall()</code> timing on macOS).`;
+      `<strong>Shorter bar = lower total latency (ms).</strong> From <code>${first.ver}</code> to <code>${last.ver}</code> on idle ${state.progPlat === "linux" ? "ARM64 Linux" : "Apple Silicon macOS"}, SF10 total latency dropped by <strong>${fmt(drop, 1)} ms (-${fmt(pct, 1)}%)</strong> while upgrading from kernel-only <code>exec_ms</code> to full symmetric <code>.fetchall()</code> end-to-end timing.`;
   }
 
   // 6. NEON Table
