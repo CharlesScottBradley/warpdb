@@ -61,6 +61,10 @@ class PlatformAbiNoneWheel(_bdist_wheel):
 
     def get_tag(self) -> tuple[str, str, str]:
         _, _, plat = super().get_tag()
+        if platform.system() == "Darwin" and plat.endswith("_universal2"):
+            arch = platform.machine().lower()
+            if arch in ("arm64", "x86_64"):
+                plat = plat[: -len("universal2")] + arch
         return ("py3", "none", plat)
 
 
