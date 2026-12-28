@@ -547,7 +547,7 @@ def pgwire_server(tmp_path: Path):
     port = _free_port()
     db_dir = tmp_path / "pgdb"
     proc = subprocess.Popen(
-        [str(CLI_BIN), "serve", str(db_dir), "--host", "127.0.0.1", "--port", str(port), "--backend", "ftlc", "--threads", "4"],
+        [str(CLI_BIN), "serve", str(db_dir), "--host", "127.0.0.1", "--port", str(port), "--backend", default_backend(), "--threads", "4"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -578,7 +578,7 @@ def pgwire_server_cpp_udf(tmp_path: Path):
             "--port",
             str(port),
             "--backend",
-            "ftlc",
+            default_backend(),
             "--threads",
             "4",
             "--allow-cpp-udf",
@@ -1290,7 +1290,7 @@ def test_pgwire_persistent_catalog_across_server_restart(tmp_path: Path) -> None
     db_dir = tmp_path / "persist_pg"
     port1 = _free_port()
     p1 = subprocess.Popen(
-        [str(CLI_BIN), "serve", str(db_dir), "--host", "127.0.0.1", "--port", str(port1), "--backend", "ftlc"],
+        [str(CLI_BIN), "serve", str(db_dir), "--host", "127.0.0.1", "--port", str(port1), "--backend", default_backend()],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1307,7 +1307,7 @@ def test_pgwire_persistent_catalog_across_server_restart(tmp_path: Path) -> None
 
     port2 = _free_port()
     p2 = subprocess.Popen(
-        [str(CLI_BIN), "serve", str(db_dir), "--host", "127.0.0.1", "--port", str(port2), "--backend", "ftlc"],
+        [str(CLI_BIN), "serve", str(db_dir), "--host", "127.0.0.1", "--port", str(port2), "--backend", default_backend()],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
