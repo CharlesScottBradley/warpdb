@@ -6,7 +6,7 @@ on:
       ftlc_version:
         description: "FTLC release tag to benchmark on x86_64 Linux"
         required: false
-        default: "0.4.24"
+        default: "0.5.0"
       scales:
         description: "TPC-H scale factors (comma-separated)"
         required: false
@@ -37,7 +37,7 @@ jobs:
 
       - name: Install FTLC x64-linux binary
         env:
-          FTLC_VER: ${{ inputs.ftlc_version || '0.4.24' }}
+          FTLC_VER: ${{ inputs.ftlc_version || '0.5.0' }}
         run: |
           mkdir -p "$HOME/.ftlc/bin"
           curl -fsSL "https://github.com/rysana-os/ftlc/releases/download/${FTLC_VER}/ftlc-x64-linux" -o "$HOME/.ftlc/bin/ftlc"
@@ -60,11 +60,11 @@ jobs:
         env:
           SCALES: ${{ inputs.scales || '1,10' }}
         run: |
-          python bench/run_tpch_shootout.py --scales "$SCALES" --include-polars --out results/v1_5_tpch_linux_x64.json
+          python bench/run_tpch_shootout.py --scales "$SCALES" --include-polars --out results/v1_5_1_tpch_linux_x64.json
 
       - name: Upload locked x86_64 JSON artifact
         uses: actions/upload-artifact@v4
         with:
           name: warpdb-x64-avx2-bench
-          path: results/v1_5_tpch_linux_x64.json
+          path: results/v1_5_1_tpch_linux_x64.json
           retention-days: 30

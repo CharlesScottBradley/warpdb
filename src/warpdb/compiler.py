@@ -60,11 +60,15 @@ def resolve_compiler_binary(backend: str) -> str:
         found = shutil.which("warpcc")
         if found:
             return found
-        for cand in (Path.home() / ".local" / "bin" / "warpcc", Path.home() / "warpcc" / "warpcc"):
+        for cand in (
+            Path.home() / ".ftlc" / "bin" / "warpcc",
+            Path.home() / ".local" / "bin" / "warpcc",
+            Path.home() / "warpcc" / "warpcc",
+        ):
             if cand.is_file() and os.access(cand, os.X_OK):
                 return str(cand)
         raise FileNotFoundError(
-            "warpcc binary not found in $WARPCC_BIN, PATH, or ~/.local/bin/warpcc."
+            "warpcc binary not found in $WARPCC_BIN, PATH, ~/.ftlc/bin/warpcc, or ~/.local/bin/warpcc."
         )
     if b in ("clang", "clang++"):
         found = shutil.which("clang++")

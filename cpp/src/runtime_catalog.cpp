@@ -741,12 +741,12 @@ std::string Session::resolve_compiler(const std::string& backend) const {
         std::string f = find_in_path("warpcc");
         if (!f.empty()) return f;
         if (const char* h = std::getenv("HOME")) {
-            for (const char* rel : {"/.local/bin/warpcc", "/warpcc/warpcc"}) {
+            for (const char* rel : {"/.ftlc/bin/warpcc", "/.local/bin/warpcc", "/warpcc/warpcc"}) {
                 std::string hb = std::string(h) + rel;
                 if (::access(hb.c_str(), X_OK) == 0) return hb;
             }
         }
-        throw std::runtime_error("warpcc binary not found in $WARPCC_BIN, PATH, or ~/.local/bin/warpcc");
+        throw std::runtime_error("warpcc binary not found in $WARPCC_BIN, PATH, ~/.ftlc/bin/warpcc, or ~/.local/bin/warpcc");
     }
     if (b == "clang" || b == "clang++") {
         std::string f = find_in_path("clang++");

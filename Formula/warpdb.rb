@@ -1,8 +1,8 @@
 class Warpdb < Formula
   desc "Native C++23 compiled analytical SQL engine with FTLC and C++23 fallback"
   homepage "https://github.com/CharlesScottBradley/warpdb"
-  url "https://github.com/CharlesScottBradley/warpdb/archive/refs/tags/v1.5.0.tar.gz"
-  # Populated with the published GitHub release tarball SHA-256 when v1.5.0 is tagged publicly
+  url "https://github.com/CharlesScottBradley/warpdb/archive/refs/tags/v1.5.1.tar.gz"
+  # Populated with the published GitHub release tarball SHA-256 when v1.5.1 is tagged publicly
   sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
   # Source-available MITNC-1.0 (SPDX: LicenseRef-MITNC-1.0)
   license :cannot_represent
@@ -22,7 +22,7 @@ class Warpdb < Formula
   end
 
   test do
-    assert_match "warpdb 1.5.0", shell_output("#{bin}/warpdb --version")
+    assert_match "warpdb 1.5.1", shell_output("#{bin}/warpdb --version")
     out = shell_output("#{bin}/warpdb --format csv -c 'SELECT 20 + 22 AS ans'")
     assert_match "42", out
     assert_predicate include/"warpdb/warpdb_c.h", :exist?
