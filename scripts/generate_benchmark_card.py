@@ -69,14 +69,14 @@ def _read_version() -> str:
 
 def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
     version = _read_version()
-    audit = _load("v1_5_audit_meta.json")
-    tpch_mac = _load("v1_5_tpch_macos.json")
-    tpch_lin = _load("v1_5_tpch_linux_a64.json")
-    tpch_x64 = _load("v1_3_tpch_linux_x64.json")
-    plug_mac = _load("v1_5_plugins_macos.json")
-    plug_lin = _load("v1_5_plugins_linux_a64.json")
-    udaf_mac = _load("v1_5_udaf_macos.json")
-    udaf_lin = _load("v1_5_udaf_linux_a64.json")
+    audit = _load("v1_5_1_audit_meta.json")
+    tpch_mac = _load("v1_5_1_tpch_macos.json")
+    tpch_lin = _load("v1_5_1_tpch_linux_a64.json")
+    tpch_x64 = _load("v1_5_1_tpch_linux_x64.json")
+    plug_mac = _load("v1_5_1_plugins_macos.json")
+    plug_lin = _load("v1_5_1_plugins_linux_a64.json")
+    udaf_mac = _load("v1_5_1_udaf_macos.json")
+    udaf_lin = _load("v1_5_1_udaf_linux_a64.json")
     daily_mac = _load("v1_5_daily_driver_macos.json")
     daily_lin = _load("v1_5_daily_driver_linux_a64.json")
     m6_mac = _load("v1_5_usability_macos.json")
@@ -163,7 +163,10 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
                 BarSpec(COL_RED, sf10_m_pl_sp / sf10_m_max),
             ],
             headline_num=f"{sf10_m['warpdb_warpcc_geomean_speedup']:.2f}x",
-            headline_rest=f"warpcc e2e ({sf10_m['warpdb_warpcc_wins_count']}/22 sweep)",
+            headline_rest=(
+                f"warpcc e2e ({sf10_m['warpdb_warpcc_wins_count']}/22 "
+                f"{'sweep' if sf10_m['warpdb_warpcc_wins_count'] == 22 else 'wins'})"
+            ),
             detail=(
                 f"{sf10_m['warpdb_warpcc_total_e2e_ms']:,.0f} vs {sf10_m_duck:,.0f} ms \u00b7 "
                 f"{sf10_m['warpdb_warpcc_geomean_vs_polars']:.2f}x Polars ({sf10_m['warpdb_warpcc_wins_vs_polars']}/22) \u00b7 "
@@ -181,7 +184,10 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
                 BarSpec(COL_RED, sf10_l_pl_sp / sf10_l_max),
             ],
             headline_num=f"{sf10_l['warpdb_warpcc_geomean_speedup']:.2f}x",
-            headline_rest=f"warpcc e2e ({sf10_l['warpdb_warpcc_wins_count']}/22 sweep)",
+            headline_rest=(
+                f"warpcc e2e ({sf10_l['warpdb_warpcc_wins_count']}/22 "
+                f"{'sweep' if sf10_l['warpdb_warpcc_wins_count'] == 22 else 'wins'})"
+            ),
             detail=(
                 f"{sf10_l['warpdb_warpcc_total_e2e_ms']:,.0f} vs {sf10_l_duck:,.0f} ms \u00b7 "
                 f"{sf10_l['warpdb_warpcc_geomean_vs_polars']:.2f}x Polars ({sf10_l['warpdb_warpcc_wins_vs_polars']}/22) \u00b7 beats GCC"
@@ -189,7 +195,7 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
         ),
         RowSpec(
             title="TPC-H SF1 x86_64",
-            subtitle="6M rows \u00b7 AVX2 2c CI",
+            subtitle=f"6M rows \u00b7 AVX2 {tpch_x64['cpu_count']}c CI",
             bars=[
                 BarSpec(COL_TEAL, sf1_x["warpdb_ftlc_geomean_speedup"] / sf1_x_max),
                 BarSpec(COL_BLUE, sf1_x["warpdb_gcc_geomean_speedup"] / sf1_x_max),
@@ -197,9 +203,9 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
                 BarSpec(COL_RED, sf1_x_pl_sp / sf1_x_max),
             ],
             headline_num=f"{sf1_x['warpdb_ftlc_geomean_speedup']:.2f}x",
-            headline_rest=f"FTLC vs DuckDB ({sf1_x['warpdb_ftlc_geomean_vs_polars']:.2f}x Polars)",
+            headline_rest=f"FTLC e2e ({sf1_x['warpdb_ftlc_geomean_vs_polars']:.2f}x Polars)",
             detail=(
-                f"{sf1_x['warpdb_ftlc_total_warm_ms']:,.0f} vs {sf1_x_duck:,.0f} ms \u00b7 "
+                f"{sf1_x.get('warpdb_ftlc_total_e2e_ms', sf1_x['warpdb_ftlc_total_warm_ms']):,.0f} vs {sf1_x_duck:,.0f} ms \u00b7 "
                 f"GCC {sf1_x['warpdb_gcc_geomean_speedup']:.2f}x \u00b7 {x64_comp_ratio:.1f}x faster compile"
             ),
         ),
@@ -486,7 +492,7 @@ def main() -> int:
     left_rows, right_rows, meta = _build_rows()
     svg_txt = render_svg(left_rows, right_rows, meta)
 
-    ver_slug = "_".join(meta["version"].split(".")[:2])
+    ver_slug = meta["version"].replace(".", "_")
     svg_path = DOCS_DIR / f"warpdb_v{ver_slug}_benchmarks.svg"
     png_path = DOCS_DIR / f"warpdb_v{ver_slug}_benchmarks.png"
     svg_path.write_text(svg_txt, encoding="utf-8")

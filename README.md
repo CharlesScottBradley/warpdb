@@ -1,12 +1,12 @@
 # WarpDB
 
-WarpDB is a C++23 compiled analytical SQL engine built around Rysana's **FTLC** and **[warpcc](https://github.com/CharlesScottBradley/warpcc)** (an independent MIT fork of FTLC with ARM64 NEON, frequency-weighted register allocation, and compile-time plugins), with automatic `clang++` and `g++` fallback.
+WarpDB is a C++23 compiled analytical SQL engine built around Rysana's **FTLC** (`0.5.0`) and **[warpcc](https://github.com/CharlesScottBradley/warpcc)** (an independent MIT fork of FTLC `0.5.0` adding 10 built-in compile-time plugins including DFA regex and the `[[warpdb::udf]]` capability gate, OpenMP 4.5, and dynamic library linking), with automatic `clang++` and `g++` fallback.
 
-For fifteen years, analytical databases split along one trade-off: vectorized interpreters (`DuckDB`, `Polars`) avoid compile lag at the cost of intermediate vectors and slow Python/FFI UDF boundaries, while LLVM JIT engines (`HyPer`, `SingleStore`) fuse loops into CPU registers at the cost of `500` to `2,000 ms` compile times. A ~24 ms single-pass C++23 compiler breaks that trade-off: WarpDB emits plain, zero-dependency C++23 for each query and inline UDF, compiles it to native machine code without LLVM, and routes small tables (`<= 8,192` rows) to an in-process evaluator (`0.14 ms` cold, `0` compiles).
+For fifteen years, analytical databases split along one trade-off: vectorized interpreters (`DuckDB`, `Polars`) avoid compile lag at the cost of intermediate vectors and slow Python/FFI UDF boundaries, while LLVM JIT engines (`HyPer`, `SingleStore`) fuse loops into CPU registers at the cost of `500` to `2,000 ms` compile times. A ~20 ms single-pass C++23 compiler breaks that trade-off: WarpDB emits plain, zero-dependency C++23 for each query and inline UDF, compiles it to native machine code without LLVM, and routes small tables (`<= 8,192` rows) to an in-process evaluator (`0.13 ms` cold, `0` compiles).
 
-**Version:** `1.5.0` | **License:** `MITNC-1.0` (source-available, SPDX `LicenseRef-MITNC-1.0`) | **Author:** Charles Scott Bradley (Copyright 2026)
+**Version:** `1.5.1` | **License:** `MITNC-1.0` (source-available, SPDX `LicenseRef-MITNC-1.0`) | **Author:** Charles Scott Bradley (Copyright 2026)
 
-![WarpDB Benchmark Overview](docs/warpdb_v1_5_benchmarks.png)
+![WarpDB Benchmark Overview](docs/warpdb_v1_5_1_benchmarks.png)
 
 Interactive 3-architecture benchmark explorer (100% JSON-driven, with symmetric end-to-end and kernel `exec_ms` toggle): [docs/benchmarks.html](docs/benchmarks.html).
 
@@ -14,15 +14,15 @@ Interactive 3-architecture benchmark explorer (100% JSON-driven, with symmetric 
 
 ## Benchmarks (Symmetric End-to-End `.fetchall()`, Verified Parity vs. DuckDB 2.0.1 and Polars 2.2.0)
 
-All `v1.5.0` headline benchmarks time full end-to-end `.fetchall()` result materialization symmetrically for both WarpDB and warm in-memory `DuckDB 2.0.1` (`Polars 2.2.0` timed via `.collect()` in RAM), with in-worker `exec_ms` reported alongside. WarpDB scans compressed `.warpdb` v3 mmap tables (`3.67 GiB` at SF10, `3.04x` smaller than uncompressed v2), verified to `<= 2.2e-16` max relative numeric diff across all 22 TPC-H queries. All locked JSON artifacts live in [results/](results/).
+All `v1.5.1` headline benchmarks run on `FTLC 0.5.0` and `warpcc (0.5.0 base)` and time full end-to-end `.fetchall()` result materialization symmetrically for both WarpDB and warm in-memory `DuckDB 2.0.1` (`Polars 2.2.0` timed via `.collect()` in RAM), with in-worker `exec_ms` reported alongside. WarpDB scans compressed `.warpdb` v3 mmap tables (`3.67 GiB` at SF10, `3.04x` smaller than uncompressed v2), verified to `<= 2.2e-16` max relative numeric diff across all 22 TPC-H queries. All locked JSON artifacts live in [results/](results/).
 
 | Workload | Platform | WarpDB Warm E2E (Kernel Exec) | WarpDB Compile / Cold | DuckDB 2.0.1 | Polars 2.2.0 | Speedup (E2E) |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **TPC-H SF10 (60M rows, 22 queries)** | Apple Silicon M5 Max (18c, idle) | **421.5 ms** (`402.7 ms` exec, `warpcc`) / **442.4 ms** (`ftlc`) / **368.2 ms** (`clang`) | `23.9 ms` median compile (`28.5x` vs. Clang) | 829.1 ms | 1,221.6 ms | **2.05x** geomean vs. DuckDB (**22/22** sweep), **2.86x** vs. Polars (**22/22** sweep) |
-| **TPC-H SF10 (60M rows, 22 queries)** | ARM64 Linux (20c, idle) | **526.4 ms** (`499.6 ms` exec, `warpcc`) / **551.4 ms** (`ftlc`) / **550.8 ms** (`gcc`) | `27.1 ms` median compile (`36.8x` vs. GCC) | 1,394.3 ms | 2,055.1 ms | **3.02x** geomean vs. DuckDB (**22/22** sweep), **4.14x** vs. Polars (**22/22** sweep), beats GCC |
-| **TPC-H SF1 (6M rows, 22 queries)** | x86_64 Linux AVX2 (2c CI, locked v1.3.0 exec) | **505.0 ms** (`ftlc` exec) / **492.8 ms** (`gcc` exec) | `81.9 ms` median compile (`18.3x` vs. GCC) | 1,214.6 ms | 1,603.2 ms | **2.78x** vs. DuckDB (21/22), **3.35x** vs. Polars (**22/22** sweep) |
-| **20M-Row Inline C++23 UDAF `risk_wavg`** | Mac 18c / ARM64 Linux 20c (1-pass CTE, real 20M rows) | **5.05 ms** (`4.79 ms` exec, `3.96B rows/s`) / **6.70 ms** (`6.35 ms` exec) | `18.4 ms` / `15.4 ms` compile (`186.3` / `26.6 ms` cold e2e) | 9.26 ms SQL / 1,094 ms PyArrow / 1,316 ms Py (Mac) | N/A | **1.83x** / **1.76x** vs. 1-pass SQL, **216x** / **238x** vs. PyArrow, **260x** / **420x** vs. Python |
-| **10M-Row Compile-Time DFA Regex** | Mac 18c / ARM64 Linux 20c | **8.50 ms** (`8.29 ms` exec) / **13.65 ms** (`13.10 ms` exec, `warpcc` `re`) | `21.0 ms` / `28.0 ms` compile | 30.27 ms / 49.41 ms | 24.37 ms / 36.14 ms | **3.56x** / **3.62x** vs. DuckDB RE2, **2.87x** / **2.65x** vs. Polars, **17.1x** / **15.5x** vs. `std::regex` |
+| **TPC-H SF10 (60M rows, 22 queries)** | Apple Silicon M5 Max (18c, idle) | **384.9 ms** (`367.2 ms` exec, `warpcc`) / **394.0 ms** (`375.0 ms` exec, `FTLC 0.5.0`) / **349.8 ms** (`clang`) | `19.8 ms` FTLC (`30.6x` vs. Clang) / `21.1 ms` warpcc (`28.7x`) | 808.5 ms | 1,130.7 ms | **2.17x** geomean vs. DuckDB (`21/22` e2e; `22/22` FTLC exec), **2.91x** vs. Polars (`21/22`) |
+| **TPC-H SF10 (60M rows, 22 queries)** | ARM64 Linux (20c, idle) | **517.0 ms** (`490.8 ms` exec, `warpcc`) / **522.5 ms** (`493.3 ms` exec, `FTLC 0.5.0`) / **560.3 ms** (`gcc`) | `23.7 ms` warpcc (`42.5x` vs. GCC) / `25.2 ms` FTLC (`40.0x`) | 1,405.1 ms | 2,055.1 ms | **2.99x** geomean vs. DuckDB (**22/22** sweep), **4.04x** vs. Polars (**22/22** sweep), both beat GCC |
+| **TPC-H SF1 (6M rows, 22 queries)** | x86_64 Linux AVX2 (4c CI, `FTLC 0.5.0`) | **281.2 ms** (`254.0 ms` exec, `FTLC 0.5.0`) / **264.6 ms** (`236.8 ms` exec, `gcc`) | `53.8 ms` median compile (`26.6x` vs. GCC) | 606.4 ms | 689.4 ms | **2.44x** e2e (`2.97x` exec) vs. DuckDB (`21/22`), **2.74x** vs. Polars (`21/22`) |
+| **20M-Row Inline C++23 UDAF `risk_wavg`** | Mac 18c / ARM64 Linux 20c (1-pass CTE, real 20M rows) | **4.80 ms** (`4.50 ms` exec, `4.17B rows/s`) / **6.20 ms** (`5.98 ms` exec, `3.22B rows/s`) | `16.2 ms` / `15.8 ms` compile (`177.0` / `26.3 ms` cold e2e) | 8.87 ms SQL / 1,031 ms PyArrow / 1,322 ms Py (Mac) | N/A | **1.85x** / **1.89x** vs. 1-pass SQL, **215x** / **263x** vs. PyArrow, **276x** / **478x** vs. Python |
+| **10M-Row Compile-Time DFA Regex** | Mac 18c / ARM64 Linux 20c | **8.36 ms** (`8.18 ms` exec) / **11.50 ms** (`11.01 ms` exec, `warpcc` `re`) | `19.7 ms` / `16.6 ms` compile | 29.91 ms / 48.89 ms | 25.41 ms / 36.27 ms | **3.58x** / **4.25x** vs. DuckDB RE2, **3.04x** / **3.15x** vs. Polars, **17.2x** / **17.8x** vs. `std::regex` |
 | **10 Small-Table Cold Queries (`<= 4,096` rows)** | Mac 18c / ARM64 Linux 20c | **4.24 ms** / **4.41 ms** (`eval`, `0` compiles) | **4.24 ms** / **4.41 ms** cold e2e | 7.82 ms / 15.43 ms | N/A | **1.84x** macOS (9/10) / **3.50x** Linux (**10/10** sweep) cold vs. DuckDB |
 | **10M-Row Zero-Disk SHM Arrow Scan** | Mac 18c / ARM64 Linux 20c (`0 B` disk) | **1.51 ms** (`1.12 ms` exec) / **2.88 ms** (`2.59 ms` exec) | `0 B` written in `db_dir` | 8.61 ms / 16.61 ms | N/A | **5.70x** / **5.77x** wall e2e (**7.66x** / **6.41x** exec) vs. DuckDB |
 
@@ -155,7 +155,7 @@ WarpDB is engineered for analytical SQL, inline native C++23 UDFs/UDAFs, and sta
 
 - **Windows support:** WarpDB targets POSIX platforms (Apple Silicon macOS, ARM64 Linux, x86_64 Linux) and uses `mmap`, `posix_spawn`, `pthread`, and POSIX shared memory.
 - **Broad third-party extensions:** DuckDB has a mature extension ecosystem (spatial/PostGIS, Excel, MySQL/Postgres/SQLite scanners, full Iceberg delete-file merge-on-read). WarpDB explicitly rejects Delta `deletionVectors` / unsupported `readerFeatures` and Iceberg position/equality delete files rather than silently returning wrong rows.
-- **One-shot ad-hoc scans over multi-GB raw Parquet without pre-import:** If you run a single exploratory query over a cold multi-GB raw Parquet dataset and never touch it again, a vectorized interpreter avoids the `~24 ms` compile (and macOS `amfid` first-exec) step. WarpDB's `2.0x` to `4.1x` TPC-H advantage assumes warm or repeated queries over `.warpdb` v3 compressed storage (or heavy per-row compute such as custom UDAFs and regex).
+- **One-shot ad-hoc scans over multi-GB raw Parquet without pre-import:** If you run a single exploratory query over a cold multi-GB raw Parquet dataset and never touch it again, a vectorized interpreter avoids the `~20 ms` compile (and macOS `amfid` first-exec) step. WarpDB's `2.1x` to `4.0x` TPC-H advantage assumes warm or repeated queries over `.warpdb` v3 compressed storage (or heavy per-row compute such as custom UDAFs and regex).
 - **High-concurrency OLTP writes:** `.warpdb` v4 supports crash-safe multi-table DML and transactions with per-table MVCC file locking, not high-QPS row-level OLTP locking.
 - **OSI-approved licensing requirement:** WarpDB is licensed under `MITNC-1.0` (`LICENSE`), which is source-available rather than OSI-approved. (Its companion compiler fork [warpcc](https://github.com/CharlesScottBradley/warpcc) and `cpp/include/warpdb/adbc.h` remain MIT and Apache-2.0 respectively.)
 
@@ -163,10 +163,10 @@ WarpDB is engineered for analytical SQL, inline native C++23 UDFs/UDAFs, and sta
 
 ## Verification & Audit History
 
-- **`724` macOS / `723` ARM64 Linux automated tests passing** (`722` macOS / `721` Linux pytest across all `25` test modules + Rust `cargo test` + Node.js `node --test`) with `0` warnings under `-Wall -Wextra -Werror` across `ftlc`, `warpcc`, `clang++`, and `g++`.
+- **`724` macOS / `723` ARM64 Linux automated tests passing** (`722` macOS / `721` Linux pytest across all `25` test modules + Rust `cargo test` + Node.js `node --test`) with `0` warnings under `-Wall -Wextra -Werror` across `ftlc 0.5.0`, `warpcc (0.5.0 base)`, `clang++`, and `g++`.
 - **`2,100 / 2,100`** differential SQL fuzzer queries vs. DuckDB (`ftlc` + `warpcc`), **`260 / 260`** 3-way `eval == compiled == DuckDB` parity queries, **`200 / 200`** `sqllogictest` cases (both `eval` and compiled), and **`44 / 44`** TPC-H `--diff-opt` O0-vs-O3 checks.
 - **`0` sanitizer findings** across `11/11` audit targets under ARM64 Linux `ASan + UBSan + LSan` and macOS `UBSan`, with all 25 test modules enabled in 6-job cross-architecture CI (`ubuntu-latest`, `ubuntu-24.04-arm`, `macos-15`).
-- Full milestone and audit verdicts are archived in [docs/milestones/](docs/milestones/) (latest: [docs/milestones/V1_5_VERDICT.md](docs/milestones/V1_5_VERDICT.md)), and all reproducible benchmark scripts live in [bench/](bench/).
+- Full milestone and audit verdicts are archived in [docs/milestones/](docs/milestones/) (latest: [docs/milestones/V1_5_1_VERDICT.md](docs/milestones/V1_5_1_VERDICT.md)), and all reproducible benchmark scripts live in [bench/](bench/).
 
 ---
 

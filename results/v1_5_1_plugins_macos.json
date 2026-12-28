@@ -1,0 +1,139 @@
+{
+  "version": "1.5.1",
+  "timing_methodology": "symmetric_e2e_fetchall",
+  "platform": "macos_arm64",
+  "cpu_count": 18,
+  "rows": 10000000,
+  "queries": {
+    "regexp_matches_filter_10m": {
+      "duckdb_ms": 29.907,
+      "polars_ms": 25.408,
+      "expected": [
+        [
+          3000000
+        ]
+      ],
+      "backends": {
+        "warpcc": {
+          "compile_ms": 19.711,
+          "warm_e2e_ms": 8.363,
+          "warm_exec_ms": 8.176,
+          "warm_wall_ms": 8.195,
+          "speedup_vs_duckdb": 3.576,
+          "speedup_vs_polars": 3.038,
+          "speedup_exec_vs_duckdb": 3.658,
+          "speedup_exec_vs_polars": 3.108
+        },
+        "ftlc": {
+          "compile_ms": 20.657,
+          "warm_e2e_ms": 144.212,
+          "warm_exec_ms": 143.935,
+          "warm_wall_ms": 143.954,
+          "speedup_vs_duckdb": 0.207,
+          "speedup_vs_polars": 0.176,
+          "speedup_exec_vs_duckdb": 0.208,
+          "speedup_exec_vs_polars": 0.177
+        },
+        "clang": {
+          "compile_ms": 716.624,
+          "warm_e2e_ms": 1195.686,
+          "warm_exec_ms": 1195.31,
+          "warm_wall_ms": 1195.33,
+          "speedup_vs_duckdb": 0.025,
+          "speedup_vs_polars": 0.021,
+          "speedup_exec_vs_duckdb": 0.025,
+          "speedup_exec_vs_polars": 0.021
+        }
+      },
+      "warpcc_re_vs_ftlc_std_regex": 17.244,
+      "warpcc_compile_vs_ftlc_std_regex": 1.048
+    },
+    "regexp_matches_alt_latency_10m": {
+      "duckdb_ms": 62.431,
+      "polars_ms": 33.964,
+      "expected": [
+        [
+          3000000
+        ]
+      ],
+      "backends": {
+        "warpcc": {
+          "compile_ms": 21.918,
+          "warm_e2e_ms": 16.638,
+          "warm_exec_ms": 16.371,
+          "warm_wall_ms": 16.39,
+          "speedup_vs_duckdb": 3.752,
+          "speedup_vs_polars": 2.041,
+          "speedup_exec_vs_duckdb": 3.813,
+          "speedup_exec_vs_polars": 2.075
+        },
+        "ftlc": {
+          "compile_ms": 22.84,
+          "warm_e2e_ms": 291.492,
+          "warm_exec_ms": 291.146,
+          "warm_wall_ms": 291.17,
+          "speedup_vs_duckdb": 0.214,
+          "speedup_vs_polars": 0.117,
+          "speedup_exec_vs_duckdb": 0.214,
+          "speedup_exec_vs_polars": 0.117
+        },
+        "clang": {
+          "compile_ms": 731.068,
+          "warm_e2e_ms": 3259.035,
+          "warm_exec_ms": 3258.43,
+          "warm_wall_ms": 3258.44,
+          "speedup_vs_duckdb": 0.019,
+          "speedup_vs_polars": 0.01,
+          "speedup_exec_vs_duckdb": 0.019,
+          "speedup_exec_vs_polars": 0.01
+        }
+      },
+      "warpcc_re_vs_ftlc_std_regex": 17.52,
+      "warpcc_compile_vs_ftlc_std_regex": 1.042
+    },
+    "regexp_replace_selective_10m": {
+      "duckdb_ms": 35.8,
+      "polars_ms": 107.002,
+      "expected": [
+        [
+          1000000,
+          49000000
+        ]
+      ],
+      "backends": {
+        "warpcc": {
+          "compile_ms": 20.447,
+          "warm_e2e_ms": 7.343,
+          "warm_exec_ms": 7.039,
+          "warm_wall_ms": 7.054,
+          "speedup_vs_duckdb": 4.876,
+          "speedup_vs_polars": 14.573,
+          "speedup_exec_vs_duckdb": 5.086,
+          "speedup_exec_vs_polars": 15.201
+        },
+        "ftlc": {
+          "compile_ms": 22.592,
+          "warm_e2e_ms": 94.26,
+          "warm_exec_ms": 93.959,
+          "warm_wall_ms": 93.976,
+          "speedup_vs_duckdb": 0.38,
+          "speedup_vs_polars": 1.135,
+          "speedup_exec_vs_duckdb": 0.381,
+          "speedup_exec_vs_polars": 1.139
+        },
+        "clang": {
+          "compile_ms": 791.652,
+          "warm_e2e_ms": 1450.712,
+          "warm_exec_ms": 1450.09,
+          "warm_wall_ms": 1450.12,
+          "speedup_vs_duckdb": 0.025,
+          "speedup_vs_polars": 0.074,
+          "speedup_exec_vs_duckdb": 0.025,
+          "speedup_exec_vs_polars": 0.074
+        }
+      },
+      "warpcc_re_vs_ftlc_std_regex": 12.837,
+      "warpcc_compile_vs_ftlc_std_regex": 1.105
+    }
+  }
+}

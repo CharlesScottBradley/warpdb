@@ -28,16 +28,16 @@ def _read_version() -> str:
 
 def build_payload() -> dict:
     version = _read_version()
-    audit = _load("v1_5_audit_meta.json")
+    audit = _load("v1_5_1_audit_meta.json")
 
-    tpch_mac = _load("v1_5_tpch_macos.json")
-    tpch_lin = _load("v1_5_tpch_linux_a64.json")
-    tpch_x64 = _load("v1_3_tpch_linux_x64.json")
+    tpch_mac = _load("v1_5_1_tpch_macos.json")
+    tpch_lin = _load("v1_5_1_tpch_linux_a64.json")
+    tpch_x64 = _load("v1_5_1_tpch_linux_x64.json")
 
-    plug_mac = _load("v1_5_plugins_macos.json")
-    plug_lin = _load("v1_5_plugins_linux_a64.json")
-    udaf_mac = _load("v1_5_udaf_macos.json")
-    udaf_lin = _load("v1_5_udaf_linux_a64.json")
+    plug_mac = _load("v1_5_1_plugins_macos.json")
+    plug_lin = _load("v1_5_1_plugins_linux_a64.json")
+    udaf_mac = _load("v1_5_1_udaf_macos.json")
+    udaf_lin = _load("v1_5_1_udaf_linux_a64.json")
     daily_mac = _load("v1_5_daily_driver_macos.json")
     daily_lin = _load("v1_5_daily_driver_linux_a64.json")
     m6_mac = _load("v1_5_usability_macos.json")
@@ -54,12 +54,14 @@ def build_payload() -> dict:
     v1_fixd_lin = _load("v1_1_fixd_tpch_linux_a64.json")
     v1_2_lin = _load("v1_2_tpch_linux_a64.json")
     v1_3_lin = _load("v1_3_tpch_linux_a64.json")
+    v1_5_lin = _load("v1_5_tpch_linux_a64.json")
 
     v1_mac = _load("v1_tpch_macos.json")
     v1_1_mac = _load("v1_1_tpch_macos.json")
     v1_fixd_mac = _load("v1_1_fixd_tpch_macos.json")
     v1_2_mac = _load("v1_2_tpch_macos.json")
     v1_3_mac = _load("v1_3_tpch_macos.json")
+    v1_5_mac = _load("v1_5_tpch_macos.json")
 
     def extract_tpch(doc: dict, fb_key: str, fb_label: str) -> dict:
         has_wc = bool(doc.get("include_warpcc", False))
@@ -247,8 +249,17 @@ def build_payload() -> dict:
                 "geomean": v1_3_mac["results"]["sf10"]["summary"]["warpdb_warpcc_geomean_speedup"],
             },
             {
+                "ver": "v1.5.0",
+                "note": "Full-LOC audit + FTLC 0.4.24 (e2e)",
+                "ftlc_ms": v1_5_mac["results"]["sf10"]["summary"]["warpdb_ftlc_total_e2e_ms"],
+                "warpcc_ms": v1_5_mac["results"]["sf10"]["summary"]["warpdb_warpcc_total_e2e_ms"],
+                "fb_ms": v1_5_mac["results"]["sf10"]["summary"]["warpdb_clang_total_e2e_ms"],
+                "duckdb_ms": v1_5_mac["results"]["sf10"]["summary"]["duckdb_total_ms"],
+                "geomean": v1_5_mac["results"]["sf10"]["summary"]["warpdb_warpcc_geomean_speedup"],
+            },
+            {
                 "ver": f"v{version}",
-                "note": "Full-LOC audit + symmetric e2e (22/22)",
+                "note": "FTLC 0.5.0 + warpcc 0.5.0 (e2e)",
                 "ftlc_ms": tpch_mac["results"]["sf10"]["summary"]["warpdb_ftlc_total_e2e_ms"],
                 "warpcc_ms": tpch_mac["results"]["sf10"]["summary"]["warpdb_warpcc_total_e2e_ms"],
                 "fb_ms": tpch_mac["results"]["sf10"]["summary"]["warpdb_clang_total_e2e_ms"],
@@ -294,8 +305,17 @@ def build_payload() -> dict:
                 "geomean": v1_3_lin["results"]["sf10"]["summary"]["warpdb_warpcc_geomean_speedup"],
             },
             {
+                "ver": "v1.5.0",
+                "note": "Full-LOC audit + FTLC 0.4.24 (e2e)",
+                "ftlc_ms": v1_5_lin["results"]["sf10"]["summary"]["warpdb_ftlc_total_e2e_ms"],
+                "warpcc_ms": v1_5_lin["results"]["sf10"]["summary"]["warpdb_warpcc_total_e2e_ms"],
+                "fb_ms": v1_5_lin["results"]["sf10"]["summary"]["warpdb_gcc_total_e2e_ms"],
+                "duckdb_ms": v1_5_lin["results"]["sf10"]["summary"]["duckdb_total_ms"],
+                "geomean": v1_5_lin["results"]["sf10"]["summary"]["warpdb_warpcc_geomean_speedup"],
+            },
+            {
                 "ver": f"v{version}",
-                "note": "Full-LOC audit + symmetric e2e (22/22)",
+                "note": "FTLC 0.5.0 + warpcc 0.5.0 (22/22 e2e)",
                 "ftlc_ms": tpch_lin["results"]["sf10"]["summary"]["warpdb_ftlc_total_e2e_ms"],
                 "warpcc_ms": tpch_lin["results"]["sf10"]["summary"]["warpdb_warpcc_total_e2e_ms"],
                 "fb_ms": tpch_lin["results"]["sf10"]["summary"]["warpdb_gcc_total_e2e_ms"],
@@ -832,11 +852,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
     <div class="s-box">
       <div style="font-weight:700; color:var(--text-primary); margin-bottom:6px;">Idle Cross-Platform Verification (macOS &amp; ARM64 Linux)</div>
-      <div>On idle Apple Silicon macOS (${DATA.tpch.macos.cpu_count}c), <code>warpcc</code> completes SF10 in ${fmt(mac10.warpcc_e2e_total_ms)} ms e2e (${fmt(mac10.warpcc_exec_total_ms)} ms exec), sweeping ${mac10.warpcc_wins}/22 over DuckDB (${fmt(mac10.duckdb_total_ms)} ms) and ${mac10.warpcc_wins_polars}/22 over Polars (${fmt(mac10.polars_total_ms)} ms) at ${fmt(mac10.fb_compile_ms / mac10.warpcc_compile_ms, 1)}x faster compile than Clang (${fmt(mac10.fb_e2e_total_ms)} ms e2e). On idle ARM64 Linux (${DATA.tpch.linux.cpu_count}c), <code>warpcc</code> finishes in ${fmt(lin10.warpcc_e2e_total_ms)} ms e2e (${fmt(lin10.warpcc_exec_total_ms)} ms exec), sweeping ${lin10.warpcc_wins}/22 over DuckDB (${fmt(lin10.duckdb_total_ms)} ms) and ${lin10.warpcc_wins_polars}/22 over Polars (${fmt(lin10.polars_total_ms)} ms), beating <code>GCC -O3</code> (${fmt(lin10.fb_e2e_total_ms)} ms e2e) at ${fmt(lin10.fb_compile_ms / lin10.warpcc_compile_ms, 1)}x faster compile.</div>
+      <div>On idle Apple Silicon macOS (${DATA.tpch.macos.cpu_count}c), <code>warpcc</code> completes SF10 in ${fmt(mac10.warpcc_e2e_total_ms)} ms e2e (${fmt(mac10.warpcc_exec_total_ms)} ms exec), ${mac10.warpcc_wins === 22 ? "sweeping" : "winning"} ${mac10.warpcc_wins}/22 over DuckDB (${fmt(mac10.duckdb_total_ms)} ms) and ${mac10.warpcc_wins_polars}/22 over Polars (${fmt(mac10.polars_total_ms)} ms) at ${fmt(mac10.fb_compile_ms / mac10.warpcc_compile_ms, 1)}x faster compile than Clang (${fmt(mac10.fb_e2e_total_ms)} ms e2e); stock <code>FTLC ${A.stock_ftlc_version}</code> completes SF10 in ${fmt(mac10.ftlc_e2e_total_ms)} ms e2e (${fmt(mac10.ftlc_exec_total_ms)} ms exec, ${mac10.ftlc_exec_wins}/22 exec wins vs. DuckDB) at ${fmt(mac10.ftlc_compile_ms, 1)} ms median compile. On idle ARM64 Linux (${DATA.tpch.linux.cpu_count}c), <code>warpcc</code> finishes in ${fmt(lin10.warpcc_e2e_total_ms)} ms e2e (${fmt(lin10.warpcc_exec_total_ms)} ms exec), ${lin10.warpcc_wins === 22 ? "sweeping" : "winning"} ${lin10.warpcc_wins}/22 over DuckDB (${fmt(lin10.duckdb_total_ms)} ms) and ${lin10.warpcc_wins_polars}/22 over Polars (${fmt(lin10.polars_total_ms)} ms), beating <code>GCC -O3</code> (${fmt(lin10.fb_e2e_total_ms)} ms e2e) at ${fmt(lin10.fb_compile_ms / lin10.warpcc_compile_ms, 1)}x faster compile.</div>
     </div>
     <div class="s-box">
       <div style="font-weight:700; color:var(--text-primary); margin-bottom:6px;">Fair Single-Pass UDAF &amp; Native x86_64 AVX2</div>
-      <div>The 20M-row UDAF benchmark evaluates DuckDB's native SQL, PyArrow UDF, and Python scalar UDF through a fair single-pass CTE (computing <code>EXP(-2 * decay)</code> once per row) over all 20M rows with zero extrapolation (${fmt(udafMac.warpdb_warm_e2e_ms)} ms WarpDB e2e vs. ${fmt(udafMac.duckdb_sql_ms)} ms SQL, ${fmt(udafMac.duckdb_pyarrow_udf_ms)} ms PyArrow, ${fmt(udafMac.duckdb_python_scalar_udf_ms)} ms Python on macOS). Locked <code>results/v1_3_tpch_linux_x64.json</code> ran natively on a ${DATA.tpch.x64.cpu_count}-vCPU x86_64 AVX2 CI runner (${fmt(x64_1.ftlc_exec_total_ms)} ms SF1, ${fmt(x64_1.ftlc_geomean)}x vs. DuckDB ${x64_1.ftlc_wins}/22).</div>
+      <div>The 20M-row UDAF benchmark evaluates DuckDB's native SQL, PyArrow UDF, and Python scalar UDF through a fair single-pass CTE (computing <code>EXP(-2 * decay)</code> once per row) over all 20M rows with zero extrapolation (${fmt(udafMac.warpdb_warm_e2e_ms)} ms WarpDB e2e vs. ${fmt(udafMac.duckdb_sql_ms)} ms SQL, ${fmt(udafMac.duckdb_pyarrow_udf_ms)} ms PyArrow, ${fmt(udafMac.duckdb_python_scalar_udf_ms)} ms Python on macOS). Locked <code>results/v1_5_1_tpch_linux_x64.json</code> ran natively on a ${DATA.tpch.x64.cpu_count}-vCPU x86_64 AVX2 CI runner under FTLC ${A.stock_ftlc_version} (${fmt(x64_1.ftlc_e2e_total_ms)} ms SF1 e2e, ${fmt(x64_1.ftlc_geomean)}x vs. DuckDB ${x64_1.ftlc_wins}/22).</div>
     </div>
   `;
 
@@ -884,7 +904,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         { color: COL.red, ratio: (mac10.duckdb_total_ms / mac10.polars_total_ms) / macMax },
       ],
       num: `${fmt(mac10.warpcc_geomean)}x`,
-      rest: `warpcc e2e (${mac10.warpcc_wins}/22 sweep)`,
+      rest: `warpcc e2e (${mac10.warpcc_wins}/22 ${mac10.warpcc_wins === 22 ? "sweep" : "wins"})`,
       det: `${fmtInt(mac10.warpcc_e2e_total_ms)} vs ${fmtInt(mac10.duckdb_total_ms)} ms · ${fmt(mac10.warpcc_vs_polars)}x Polars (${mac10.warpcc_wins_polars}/22) · Clang ${fmtInt(mac10.fb_e2e_total_ms)} ms`,
     },
     {
@@ -898,7 +918,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         { color: COL.red, ratio: (lin10.duckdb_total_ms / lin10.polars_total_ms) / linMax },
       ],
       num: `${fmt(lin10.warpcc_geomean)}x`,
-      rest: `warpcc e2e (${lin10.warpcc_wins}/22 sweep)`,
+      rest: `warpcc e2e (${lin10.warpcc_wins}/22 ${lin10.warpcc_wins === 22 ? "sweep" : "wins"})`,
       det: `${fmtInt(lin10.warpcc_e2e_total_ms)} vs ${fmtInt(lin10.duckdb_total_ms)} ms · ${fmt(lin10.warpcc_vs_polars)}x Polars (${lin10.warpcc_wins_polars}/22) · beats GCC`,
     },
     {
@@ -911,8 +931,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         { color: COL.red, ratio: (x64_1.duckdb_total_ms / x64_1.polars_total_ms) / x64Max },
       ],
       num: `${fmt(x64_1.ftlc_geomean)}x`,
-      rest: `FTLC vs DuckDB (${fmt(x64_1.ftlc_vs_polars)}x Polars)`,
-      det: `${fmtInt(x64_1.ftlc_exec_total_ms)} vs ${fmtInt(x64_1.duckdb_total_ms)} ms · GCC ${fmt(x64_1.fb_geomean)}x · ${fmt(x64_1.fb_compile_ms / x64_1.ftlc_compile_ms, 1)}x faster compile`,
+      rest: `FTLC e2e (${fmt(x64_1.ftlc_vs_polars)}x Polars)`,
+      det: `${fmtInt(x64_1.ftlc_e2e_total_ms)} vs ${fmtInt(x64_1.duckdb_total_ms)} ms · GCC ${fmt(x64_1.fb_geomean)}x · ${fmt(x64_1.fb_compile_ms / x64_1.ftlc_compile_ms, 1)}x faster compile`,
     },
     {
       name: "TPC-H Q19 SF10",

@@ -2,6 +2,19 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [1.5.1] - 2026-12-28
+
+### FTLC 0.5.0 & `warpcc (0.5.0 base)` Upgrade and 3-Architecture Benchmark Refresh
+- **Compiler Discovery & Packaging (`cpp/include/warpdb/version.hpp`, `cpp/src/runtime_catalog.cpp`, `src/warpdb/{__init__,compiler}.py`, `pyproject.toml`, `bindings/rust/Cargo.{toml,lock}`, `bindings/node/package.json`, `Formula/warpdb.rb`, `.github/workflows/{x64_bench,release}.yml`):**
+  - Updated `warpcc` discovery across C++ (`runtime_catalog.cpp`) and Python (`compiler.py`) to check `~/.ftlc/bin/warpcc` alongside `PATH` and `~/.local/bin/warpcc`, matching the standard `~/.ftlc/bin/ftlc` installation layout.
+  - Bumped `WarpDB` to `1.5.1` across C++, Python, Rust (`warpdb-rs`), Node.js (`@warpdb/node`), Homebrew (`Formula/warpdb.rb`), and GitHub release notes; updated `.github/workflows/x64_bench.yml` default `ftlc_version` to `0.5.0` and verified `make all` compiles cleanly with `0` warnings under `-Wall -Wextra -Werror` across `ftlc 0.5.0`, `warpcc (0.5.0 base)`, `clang++`, and `g++`.
+  - Companion compiler fork `warpcc` merged upstream `rysana-os/ftlc 0.5.0` cleanly, dropping 17 superseded ARM64/IR backend files now covered upstream while preserving 10 built-in compile-time plugins (8 upstream `0.5.0` plugins plus WarpDB's `udf_guard` and `warpdb_schema`), OpenMP 4.5, and shared-library linking (`stage2 == stage3` bit-exact self-hosting on both Apple Silicon macOS and ARM64 Linux).
+- **Locked 3-Architecture `v1.5.1` Symmetric Benchmarks (`results/v1_5_1_*.json`, `docs/warpdb_v1_5_1_benchmarks.{svg,png}`, `docs/benchmarks.html`, `docs/milestones/V1_5_1_VERDICT.md`):**
+  - **Apple Silicon M5 Max (18c, idle, SF10 symmetric `.fetchall()` e2e):** Stock `FTLC 0.5.0` dropped from `442.42 ms` to **`394.01 ms`** (`-10.9%`, `374.96 ms` exec, `22/22` exec wins vs. DuckDB) at **`19.77 ms`** median compile (`30.6x` faster than Clang `605.57 ms`); `warpcc (0.5.0 base)` dropped from `421.49 ms` to **`384.87 ms`** (`-8.7%`, `367.15 ms` exec, `2.168x` geomean vs. DuckDB `21/22` e2e, `2.905x` vs. Polars `21/22`, `21.09 ms` median compile = `28.7x` faster than Clang). 20M-row inline C++23 UDAF dropped to **`4.80 ms`** e2e (`4.17B rows/s`, `16.17 ms` compile, `1.85x` vs. SQL, `215.1x` vs. PyArrow, `275.6x` vs. Python). 10M-row compile-time DFA regex dropped to **`8.36 ms`** e2e (`3.58x` vs. DuckDB RE2, `17.24x` vs. `std::regex`).
+  - **ARM64 Linux (20c, idle, SF10 symmetric `.fetchall()` e2e):** Stock `FTLC 0.5.0` dropped from `551.37 ms` to **`522.54 ms`** (`-5.2%`, `493.26 ms` exec, `25.21 ms` compile) and `warpcc (0.5.0 base)` dropped from `526.36 ms` to **`517.04 ms`** (`490.79 ms` exec, `23.74 ms` compile = **`42.5x`** faster than GCC `1,009.62 ms`). Both sweep **`22/22`** against DuckDB (`1,405.12 ms`, `2.989x` geomean) and Polars (`2,055.10 ms`, `4.038x` geomean) and beat `GCC -O3` (`560.26 ms` e2e / `501.99 ms` exec). 20M-row UDAF dropped to **`6.20 ms`** e2e (`1.89x` SQL, `262.6x` PyArrow, `477.9x` Python); 10M-row compile-time DFA regex dropped from `13.65 ms` to **`11.50 ms`** e2e (`4.25x` vs. DuckDB RE2, `16.6 ms` compile).
+  - **x86_64 Linux AVX2 (4c GitHub Actions CI, SF1 symmetric `.fetchall()` e2e):** `FTLC 0.5.0` finishes SF1 in **`281.24 ms`** e2e (`253.97 ms` exec, `2.443x` geomean e2e / `2.966x` exec vs. DuckDB `606.43 ms`, `2.743x` vs. Polars `689.39 ms`) at **`53.79 ms`** median compile (**`26.6x`** faster than GCC `1,432.62 ms`, within `6.3%` of `GCC -O3` `264.60 ms` e2e).
+  - Full zero-regression verification across macOS (`722/722` pytest + Rust + Node.js = `724` tests), ARM64 Linux (`721/721` applicable pytest), and 6-job cross-architecture CI + 4-job GitHub Release.
+
 ## [1.5.0] - 2026-12-27
 
 ### Full-LOC Audit Remediation, Security & Correctness Hardening, and Architecture Cleanup (Run 1)
