@@ -777,3 +777,106 @@ def test_m7_ftlc_diff_opt_tombstone_and_spill(tmp_path: Path) -> None:
         ok2, msg2 = warpdb.verify_ftlc_diff_opt(p, ["--quiet"])
         assert ok2, f"ftlc --diff-opt UB mismatch on {tag} spill:\n{msg2}"
     con.close()
+
+
+def test_v2_1_1_projected_v4_delete_correctness_and_rollback(tmp_path: Path) -> None:
+    """Verify column-projected v4 DELETE across wide tables, composite PKs, multi-segment + WAL + tombstones,
+    subquery IN/EXISTS predicates, ALTER TABLE schema evolution, self-referential subqueries, and ROLLBACK."""
+    db_dir = tmp_path / "db"
+    con = warpdb.connect(db_dir=db_dir, backend=default_backend())
+    dcon = duckdb.connect()
+
+    n = 10_000
+    rng = np.random.default_rng(42)
+    base = pa.table({
+        "pk0": pa.array(np.arange(n, dtype=np.int64)),
+        "pk1": pa.array(np.arange(n, dtype=np.int64) % 7),
+        "v1": pa.array(rng.integers(0, 1000, size=n, dtype=np.int64)),
+        "v2": pa.array(np.round(rng.uniform(0.0, 500.0, size=n), 2)),
+        "payload": pa.array([f"row_payload_text_{i:06d}" for i in range(n)]),
+        "tag": pa.array(["alpha" if i % 2 == 0 else "beta" for i in range(n)]),
+    })
+    con.register_arrow("src", base)
+    dcon.register("src", base)
+    con.sql("CREATE TABLE wide AS SELECT * FROM src")
+    dcon.sql("CREATE TABLE wide AS SELECT * FROM src")
+
+    # Append a second flushed segment (>= 4096 rows) + a small WAL batch so all storage tiers are exercised
+    seg2 = pa.table({
+        "pk0": pa.array(np.arange(n, n + 4500, dtype=np.int64)),
+        "pk1": pa.array(np.arange(n, n + 4500, dtype=np.int64) % 7),
+        "v1": pa.array(rng.integers(0, 1000, size=4500, dtype=np.int64)),
+        "v2": pa.array(np.round(rng.uniform(0.0, 500.0, size=4500), 2)),
+        "payload": pa.array([f"seg2_payload_{i:06d}" for i in range(4500)]),
+        "tag": pa.array(["gamma" if i % 3 == 0 else "delta" for i in range(4500)]),
+    })
+    con.register_arrow("seg2", seg2)
+    dcon.register("seg2", seg2)
+    con.sql("INSERT INTO wide SELECT * FROM seg2")
+    dcon.sql("INSERT INTO wide SELECT * FROM seg2")
+
+    # Small WAL batch
+    wal_sql = (
+        "INSERT INTO wide VALUES "
+        "(20001, 1, 77, 12.5, 'wal_one', 'alpha'), "
+        "(20002, 2, 88, 22.5, 'wal_two', 'beta'), "
+        "(20003, 3, 99, 32.5, 'wal_three', 'gamma')"
+    )
+    con.sql(wal_sql)
+    dcon.sql(wal_sql)
+
+    # Schema evolution: add column with default before projected DELETE
+    con.sql("ALTER TABLE wide ADD COLUMN extra BIGINT DEFAULT 42")
+    dcon.sql("ALTER TABLE wide ADD COLUMN extra BIGINT DEFAULT 42")
+
+    # 1. Single-column PK IN-list DELETE spanning seg0, seg1, and WAL
+    del1 = "DELETE FROM wide WHERE pk0 IN (0, 5, 5000, 10001, 14499, 20002)"
+    con.sql(del1)
+    dcon.sql(del1)
+
+    # 2. Composite PK DELETE via external Arrow staging table + EXISTS (exact pg_warp pattern)
+    del_keys = pa.table({
+        "k0": pa.array([10, 100, 10500, 20001, 999999], type=pa.int64()),
+        "k1": pa.array([10 % 7, 100 % 7, 10500 % 7, 1, 0], type=pa.int64()),
+    })
+    con.register_arrow("__del_keys", del_keys)
+    dcon.register("__del_keys", del_keys)
+    del2 = (
+        "DELETE FROM wide WHERE EXISTS ("
+        "SELECT 1 FROM __del_keys d WHERE d.k0 = wide.pk0 AND d.k1 = wide.pk1)"
+    )
+    con.sql(del2)
+    dcon.sql(del2)
+
+    # 3. Single-column IN subquery DELETE (exact pg_warp single-PK pattern)
+    del_keys_1 = pa.table({"k0": pa.array([11, 22, 10002, 20003], type=pa.int64())})
+    con.register_arrow("__del_keys_1", del_keys_1)
+    dcon.register("__del_keys_1", del_keys_1)
+    del3 = "DELETE FROM wide WHERE pk0 IN (SELECT k0 FROM __del_keys_1)"
+    con.sql(del3)
+    dcon.sql(del3)
+
+    # 4. Self-referential subquery DELETE (must cleanly fall back to full columns)
+    del4 = "DELETE FROM wide WHERE pk0 IN (SELECT pk0 FROM wide WHERE pk0 BETWEEN 30 AND 35)"
+    con.sql(del4)
+    dcon.sql(del4)
+
+    # 5. Transaction ROLLBACK after projected DELETE must preserve all surviving rows
+    con.sql("BEGIN")
+    con.sql("DELETE FROM wide WHERE pk0 BETWEEN 1000 AND 2000")
+    assert con.sql("SELECT COUNT(*) FROM wide WHERE pk0 BETWEEN 1000 AND 2000").fetchall() == [(0,)]
+    con.sql("ROLLBACK")
+
+    # 6. Subsequent UPDATE and full-table parity check across all columns including unprojected payload & extra
+    upd = "UPDATE wide SET v1 = v1 + 10 WHERE pk0 IN (1, 2, 10005)"
+    con.sql(upd)
+    dcon.sql(upd)
+
+    q_agg = "SELECT COUNT(*), SUM(pk0), SUM(v1), ROUND(SUM(v2), 2), SUM(extra) FROM wide"
+    _assert_close(con.sql(q_agg).fetchall(), dcon.sql(q_agg).fetchall(), tol=1e-4)
+
+    q_sample = "SELECT pk0, pk1, v1, v2, payload, tag, extra FROM wide WHERE pk0 < 50 OR pk0 >= 14490 ORDER BY pk0"
+    _assert_close(con.sql(q_sample).fetchall(), dcon.sql(q_sample).fetchall(), tol=1e-6)
+
+    con.close()
+    dcon.close()

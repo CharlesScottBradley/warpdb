@@ -13,6 +13,151 @@ using namespace runtime_detail;
 
 namespace {
 
+void collect_delete_cols_query(
+    const QueryStmt& qs,
+    const std::string& target_lower,
+    const TableMeta& tm,
+    std::unordered_set<std::string>& cols_out,
+    bool& can_project);
+
+void collect_delete_cols_expr(
+    const ExprAstPtr& e,
+    const std::string& target_lower,
+    const TableMeta& tm,
+    bool in_subquery,
+    std::unordered_set<std::string>& cols_out,
+    bool& can_project) {
+    if (!e || !can_project) return;
+    switch (e->kind) {
+        case ExprAst::Kind::Star:
+            can_project = false;
+            return;
+        case ExprAst::Kind::Column: {
+            std::string col_l = to_lower(e->sval);
+            if (e->table_name.empty()) {
+                int ci = tm.find_col(col_l);
+                if (ci >= 0) {
+                    if (is_nested(tm.columns[static_cast<size_t>(ci)].dtype)) {
+                        can_project = false;
+                        return;
+                    }
+                    cols_out.insert(col_l);
+                } else if (!in_subquery && col_l != "__warp_rowid__") {
+                    can_project = false;
+                    return;
+                }
+            } else if (to_lower(e->table_name) == target_lower) {
+                int ci = tm.find_col(col_l);
+                if (ci < 0 || is_nested(tm.columns[static_cast<size_t>(ci)].dtype)) {
+                    can_project = false;
+                    return;
+                }
+                cols_out.insert(col_l);
+            }
+            return;
+        }
+        case ExprAst::Kind::FieldAccess:
+            can_project = false;
+            return;
+        default:
+            break;
+    }
+    collect_delete_cols_expr(e->left, target_lower, tm, in_subquery, cols_out, can_project);
+    collect_delete_cols_expr(e->right, target_lower, tm, in_subquery, cols_out, can_project);
+    collect_delete_cols_expr(e->third, target_lower, tm, in_subquery, cols_out, can_project);
+    collect_delete_cols_expr(e->filter_expr, target_lower, tm, in_subquery, cols_out, can_project);
+    for (const auto& a : e->args) {
+        collect_delete_cols_expr(a, target_lower, tm, in_subquery, cols_out, can_project);
+    }
+    for (const auto& wp : e->whens) {
+        collect_delete_cols_expr(wp.first, target_lower, tm, in_subquery, cols_out, can_project);
+        collect_delete_cols_expr(wp.second, target_lower, tm, in_subquery, cols_out, can_project);
+    }
+    if (e->window.has_value()) {
+        for (const auto& pe : e->window->partition_by) {
+            collect_delete_cols_expr(pe, target_lower, tm, in_subquery, cols_out, can_project);
+        }
+        for (const auto& oe : e->window->order_by) {
+            collect_delete_cols_expr(oe.expr, target_lower, tm, in_subquery, cols_out, can_project);
+        }
+    }
+    if (e->subquery) {
+        collect_delete_cols_query(*e->subquery, target_lower, tm, cols_out, can_project);
+    }
+}
+
+void collect_delete_cols_source(
+    const TableSourceAst& src,
+    const std::string& target_lower,
+    const TableMeta& tm,
+    std::unordered_set<std::string>& cols_out,
+    bool& can_project) {
+    if (!can_project) return;
+    if (!src.table_name.empty() && to_lower(src.table_name) == target_lower) {
+        // Self-referential subquery over the DELETE target table: fall back to full columns.
+        can_project = false;
+        return;
+    }
+    if (src.subquery) {
+        collect_delete_cols_query(*src.subquery, target_lower, tm, cols_out, can_project);
+    }
+    collect_delete_cols_expr(src.unnest_expr, target_lower, tm, true, cols_out, can_project);
+    for (const auto& row : src.values_rows) {
+        for (const auto& ve : row) {
+            collect_delete_cols_expr(ve, target_lower, tm, true, cols_out, can_project);
+        }
+    }
+    for (const auto& ta : src.tvf_args) {
+        collect_delete_cols_expr(ta, target_lower, tm, true, cols_out, can_project);
+    }
+}
+
+void collect_delete_cols_query(
+    const QueryStmt& qs,
+    const std::string& target_lower,
+    const TableMeta& tm,
+    std::unordered_set<std::string>& cols_out,
+    bool& can_project) {
+    if (!can_project) return;
+    if (qs.pivot.has_value() || qs.unpivot.has_value()) {
+        can_project = false;
+        return;
+    }
+    for (const auto& cte : qs.ctes) {
+        if (cte.query) collect_delete_cols_query(*cte.query, target_lower, tm, cols_out, can_project);
+    }
+    for (const auto& br : qs.branches) {
+        if (!br) continue;
+        if (br->has_from) {
+            collect_delete_cols_source(br->from, target_lower, tm, cols_out, can_project);
+        }
+        for (const auto& j : br->joins) {
+            collect_delete_cols_source(j.right, target_lower, tm, cols_out, can_project);
+            collect_delete_cols_expr(j.on_expr, target_lower, tm, true, cols_out, can_project);
+        }
+        for (const auto& it : br->items) {
+            collect_delete_cols_expr(it.expr, target_lower, tm, true, cols_out, can_project);
+        }
+        collect_delete_cols_expr(br->where_expr, target_lower, tm, true, cols_out, can_project);
+        for (const auto& ge : br->group_by) {
+            collect_delete_cols_expr(ge, target_lower, tm, true, cols_out, can_project);
+        }
+        for (const auto& gs : br->grouping_sets) {
+            for (const auto& ge : gs) {
+                collect_delete_cols_expr(ge, target_lower, tm, true, cols_out, can_project);
+            }
+        }
+        collect_delete_cols_expr(br->having_expr, target_lower, tm, true, cols_out, can_project);
+        collect_delete_cols_expr(br->qualify_expr, target_lower, tm, true, cols_out, can_project);
+        for (const auto& oe : br->order_by) {
+            collect_delete_cols_expr(oe.expr, target_lower, tm, true, cols_out, can_project);
+        }
+    }
+    for (const auto& oe : qs.outer_order_by) {
+        collect_delete_cols_expr(oe.expr, target_lower, tm, true, cols_out, can_project);
+    }
+}
+
 std::string readable_sql_type(const ResultColumn& rc) {
     switch (rc.dtype) {
         case WarpType::BOOL: return "BOOLEAN";
@@ -438,7 +583,19 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
             tables_[lname] = v4_truncate(root_dir, /*preserve_segments=*/in_tx_);
         } else {
             uint64_t snap_epoch = 0;
-            ResultTable live = v4_read_live_table(root_dir, /*include_rowid=*/true, &snap_epoch);
+            auto cur_meta = open_v4_table_meta(root_dir, tm->name);
+            std::unordered_set<std::string> ref_cols;
+            bool can_project = (cur_meta != nullptr && !cur_meta->columns.empty());
+            if (can_project) {
+                collect_delete_cols_expr(parsed.delete_stmt.where_expr, lname, *cur_meta, false, ref_cols, can_project);
+            }
+            std::vector<std::string> proj_vec;
+            const std::vector<std::string>* proj_ptr = nullptr;
+            if (can_project && ref_cols.size() < cur_meta->columns.size()) {
+                proj_vec.assign(ref_cols.begin(), ref_cols.end());
+                proj_ptr = &proj_vec;
+            }
+            ResultTable live = v4_read_live_table(root_dir, /*include_rowid=*/true, &snap_epoch, proj_ptr);
             if (live.num_rows > 0) {
                 auto src_shm = pack_result_to_shm("__dml_src", live);
                 std::unordered_map<std::string, std::shared_ptr<TableMeta>> dml_scope = tables_;

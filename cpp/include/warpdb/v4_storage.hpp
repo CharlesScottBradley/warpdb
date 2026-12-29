@@ -45,10 +45,13 @@ std::shared_ptr<TableMeta> open_v4_table_meta(const std::string& dir_path, const
 // Read all live (non-tombstoned) rows of a v4 table (all segments + valid WAL frames),
 // optionally attaching a synthetic __warp_rowid__ int64 column (stable seg_id << 36 | local_row,
 // or (1LL << 62) | wal_global_row for WAL rows) when include_rowid == true (used by DELETE / UPDATE).
+// When projected_cols != nullptr, reads only the requested column subset (plus __warp_rowid__ if
+// requested), falling back to the full manifest schema if any requested column is absent.
 ResultTable v4_read_live_table(
     const std::string& dir_path,
     bool include_rowid = false,
-    uint64_t* out_epoch = nullptr);
+    uint64_t* out_epoch = nullptr,
+    const std::vector<std::string>* projected_cols = nullptr);
 
 // Read a single .warpdb v1/v2/v3 segment directory into a ResultTable (skipping optional tombstone)
 ResultTable read_segment_as_result(

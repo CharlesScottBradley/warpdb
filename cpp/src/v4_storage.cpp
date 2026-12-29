@@ -1066,15 +1066,32 @@ bool is_v4_table_dir(const std::string& dir_path) {
     return std::filesystem::exists(dir_path + "/manifest.json");
 }
 
-ResultTable read_segment_as_result(
+namespace {
+
+struct SegmentColFilter {
+    std::unordered_set<int64_t> col_ids;
+    std::unordered_set<std::string> lower_names;
+};
+
+ResultTable read_segment_as_result_impl(
     const TableMeta& seg_tm,
     const std::string& tombstone_path,
-    int32_t rowid_seg_idx) {
+    int32_t rowid_seg_idx,
+    const SegmentColFilter* col_filter) {
+    auto want_col = [&](const ColumnMeta& cm) -> bool {
+        if (!col_filter) return true;
+        if (cm.col_id > 0) {
+            return col_filter->col_ids.contains(cm.col_id);
+        }
+        return col_filter->lower_names.contains(to_lower(cm.name));
+    };
+
     ResultTable out;
     int64_t n = seg_tm.num_rows;
     if (n <= 0) {
         out.num_rows = 0;
         for (const auto& cm : seg_tm.columns) {
+            if (!want_col(cm)) continue;
             ResultColumn rc;
             rc.name = cm.name;
             rc.col_id = cm.col_id;
@@ -1119,6 +1136,7 @@ ResultTable read_segment_as_result(
     out.columns.reserve(seg_tm.columns.size() + (rowid_seg_idx >= 0 ? 1 : 0));
 
     for (const auto& cm : seg_tm.columns) {
+        if (!want_col(cm)) continue;
         ResultColumn rc;
         rc.name = cm.name;
         rc.col_id = cm.col_id;
@@ -1346,6 +1364,15 @@ ResultTable read_segment_as_result(
     return out;
 }
 
+} // namespace
+
+ResultTable read_segment_as_result(
+    const TableMeta& seg_tm,
+    const std::string& tombstone_path,
+    int32_t rowid_seg_idx) {
+    return read_segment_as_result_impl(seg_tm, tombstone_path, rowid_seg_idx, nullptr);
+}
+
 std::shared_ptr<TableMeta> open_v4_table_meta(const std::string& dir_path, const std::string& name_override) {
     DirFileLock lk(dir_path, /*shared=*/true);
     V4Manifest m = parse_manifest_file(dir_path);
@@ -1479,17 +1506,47 @@ std::shared_ptr<TableMeta> open_v4_table_meta(const std::string& dir_path, const
 ResultTable v4_read_live_table(
     const std::string& dir_path,
     bool include_rowid,
-    uint64_t* out_epoch) {
+    uint64_t* out_epoch,
+    const std::vector<std::string>* projected_cols) {
     DirFileLock lk(dir_path, /*shared=*/true);
     V4Manifest m = parse_manifest_file(dir_path);
     if (out_epoch) *out_epoch = m.epoch;
 
+    std::vector<V4ColSchema> active_schema = m.schema;
+    SegmentColFilter col_filter;
+    bool use_filter = false;
+    if (projected_cols != nullptr) {
+        std::unordered_set<std::string> wanted_lower;
+        for (const auto& cn : *projected_cols) {
+            wanted_lower.insert(to_lower(cn));
+        }
+        std::vector<V4ColSchema> filtered;
+        filtered.reserve(wanted_lower.size());
+        size_t matched = 0;
+        for (const auto& sc : m.schema) {
+            std::string ln = to_lower(sc.name);
+            if (wanted_lower.contains(ln)) {
+                filtered.push_back(sc);
+                if (sc.col_id > 0) col_filter.col_ids.insert(sc.col_id);
+                col_filter.lower_names.insert(ln);
+                if (!sc.source_name.empty()) col_filter.lower_names.insert(to_lower(sc.source_name));
+                ++matched;
+            }
+        }
+        // Only apply projection when every requested column resolved cleanly in the manifest schema
+        // and at least one column (or __warp_rowid__) will exist in the output table.
+        if (matched == wanted_lower.size() && (!filtered.empty() || include_rowid)) {
+            active_schema = std::move(filtered);
+            use_filter = true;
+        }
+    }
+
     ResultTable merged;
-    // Initialize empty columns matching manifest schema (plus __warp_rowid__ if requested)
+    // Initialize empty columns matching active schema (plus __warp_rowid__ if requested)
     auto init_empty = [&]() {
         merged.num_rows = 0;
         merged.columns.clear();
-        for (const auto& sc : m.schema) {
+        for (const auto& sc : active_schema) {
             ResultColumn rc;
             rc.name = sc.name;
             rc.col_id = sc.col_id;
@@ -1514,8 +1571,9 @@ ResultTable v4_read_live_table(
         std::string seg_dir = dir_path + "/" + sref.rel_dir;
         auto seg_tm = open_table_meta(seg_dir, m.name);
         std::string tpath = sref.tombstone_file.empty() ? "" : (seg_dir + "/" + sref.tombstone_file);
-        auto raw_seg = read_segment_as_result(*seg_tm, tpath, include_rowid ? sref.seg_id : -1);
-        auto aligned = align_result_to_schema(raw_seg, m.schema, include_rowid);
+        auto raw_seg = read_segment_as_result_impl(
+            *seg_tm, tpath, include_rowid ? sref.seg_id : -1, use_filter ? &col_filter : nullptr);
+        auto aligned = align_result_to_schema(raw_seg, active_schema, include_rowid);
         append_result_into(merged, aligned);
     }
 
@@ -1536,7 +1594,7 @@ ResultTable v4_read_live_table(
         } else {
             wal_global_row += fr.num_rows;
         }
-        auto aligned = align_result_to_schema(fr, m.schema, include_rowid);
+        auto aligned = align_result_to_schema(fr, active_schema, include_rowid);
         append_result_into(merged, aligned);
     }
     // Tighten nullability on merged live rows (e.g. if tombstones deleted all NULL rows)

@@ -2,6 +2,15 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.1.1] - 2026-12-29
+
+### Column-Projected `.warpdb` v4 `DELETE`
+- **Column projection in `v4_read_live_table()` and `DELETE` (`cpp/include/warpdb/v4_storage.hpp`, `cpp/src/v4_storage.cpp`, `cpp/src/runtime_dml.cpp`):**
+  - Added an optional `projected_cols` subset filter to `v4_read_live_table()` and internal segment reader (`read_segment_as_result_impl`), matching columns by immutable `col_id` first with legacy name/source-name fallback and falling back cleanly to the full manifest schema if any requested column is absent.
+  - Updated `Session` `DELETE` execution to collect columns referenced by `WHERE` on the target table (including `IN` and correlated `EXISTS` against external staging tables, while falling back to full columns for `*`, nested columns, `FieldAccess`, and self-referential subqueries) so primary-key deletes on wide `.warpdb` v4 tables read only key columns plus `__warp_rowid__`.
+  - Zero C ABI changes and zero `.warpdb` on-disk format changes.
+  - Added regression coverage in `tests/test_m7_dml_wal_spill_cancel.py` (`test_v2_1_1_projected_v4_delete_correctness_and_rollback`) spanning multi-segment + WAL + tombstone tables, `ALTER TABLE ADD COLUMN`, composite-key `EXISTS`, single-key `IN` subqueries, self-referential subqueries, and `ROLLBACK`.
+
 ## [2.1.0] - 2026-12-29
 
 ### FTLC 0.5.5 / `warpcc v0.3.0` Native Performance Architecture: Zero-Header WJIT Codegen, `WarpHostCtx` ABI v2 Scratch Arenas, & GNU-Vector NEON/SSE2 Scans
