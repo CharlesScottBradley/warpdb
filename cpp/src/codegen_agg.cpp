@@ -135,7 +135,7 @@ void Codegen::emit_agg_structs() {
     for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
         const auto& a = p_.aggregates[ai];
         if (is_distinct_vec_agg(a)) {
-            out_ << "    std::vector<" << cpp_type_name(a.arg->dtype) << "> a" << ai << "_dvals;\n";
+            out_ << "    WarpVec<" << cpp_type_name(a.arg->dtype) << "> a" << ai << "_dvals;\n";
         }
         if (a.func == "COUNT_STAR" || a.func == "COUNT") {
             if (agg_has_own_cnt(ai)) out_ << "    int64_t a" << ai << " = 0;\n";
@@ -167,12 +167,12 @@ void Codegen::emit_agg_structs() {
         } else if (a.func == "COUNT_DISTINCT") {
             std::string cd_ct = cpp_type_name(a.arg->dtype);
             if (a.arg->dtype == WarpType::GERMAN_STRING || is_nested(a.arg->dtype)) {
-                out_ << "    std::vector<" << cd_ct << "> a" << ai << "_vals;\n    int64_t a" << ai << " = 0;\n";
+                out_ << "    WarpVec<" << cd_ct << "> a" << ai << "_vals;\n    int64_t a" << ai << " = 0;\n";
             } else {
                 std::string eq_inl = eq_expr("a" + std::to_string(ai) + "_inl[_k]", "v", a.arg->dtype);
                 out_ << "    " << cd_ct << " a" << ai << "_inl[8]{};\n"
                      << "    uint32_t a" << ai << "_in = 0;\n"
-                     << "    std::vector<" << cd_ct << "> a" << ai << "_vals;\n"
+                     << "    WarpVec<" << cd_ct << "> a" << ai << "_vals;\n"
                      << "    int64_t a" << ai << " = 0;\n"
                      << "    inline void a" << ai << "_add(" << cd_ct << " v) {\n"
                      << "        if (a" << ai << "_vals.empty()) [[likely]] {\n"
@@ -185,13 +185,13 @@ void Codegen::emit_agg_structs() {
                      << "    }\n";
             }
         } else if (a.func == "STRING_AGG") {
-            out_ << "    std::vector<GSView> a" << ai << "_parts;\n    GSView a" << ai << "_sep{};\n    GSView a" << ai << "{};\n    int32_t a" << ai << "_has = 0;\n";
+            out_ << "    WarpVec<GSView> a" << ai << "_parts;\n    GSView a" << ai << "_sep{};\n    GSView a" << ai << "{};\n    int32_t a" << ai << "_has = 0;\n";
         } else if (a.func == "ARRAY_AGG") {
-            out_ << "    std::vector<WarpNested> a" << ai << "_items;\n    WarpNested a" << ai << "{};\n    int32_t a" << ai << "_has = 0;\n";
+            out_ << "    WarpVec<WarpNested> a" << ai << "_items;\n    WarpNested a" << ai << "{};\n    int32_t a" << ai << "_has = 0;\n";
         } else if (a.func == "STDDEV_SAMP" || a.func == "STDDEV_POP" || a.func == "VAR_SAMP" || a.func == "VAR_POP") {
             out_ << "    int64_t a" << ai << "_cnt = 0;\n    double a" << ai << "_mean = 0.0;\n    double a" << ai << "_m2 = 0.0;\n";
         } else if (a.func == "QUANTILE") {
-            out_ << "    std::vector<double> a" << ai << "_vals;\n    double a" << ai << " = 0.0;\n    int32_t a" << ai << "_has = 0;\n";
+            out_ << "    WarpVec<double> a" << ai << "_vals;\n    double a" << ai << " = 0.0;\n    int32_t a" << ai << "_has = 0;\n";
         } else if (a.func == "ARG_MAX" || a.func == "ARG_MIN") {
             out_ << "    " << cpp_type_name(a.dtype) << " a" << ai << "{};\n    " << cpp_type_name(a.arg2->dtype) << " a" << ai << "_ord{};\n    int32_t a" << ai << "_has = 0;\n";
         } else if (a.func == "FIRST" || a.func == "LAST") {
@@ -292,20 +292,20 @@ void Codegen::emit_agg_structs() {
                 out_ << "        {\n"
                      << "            auto& dv = a" << ai << "_dvals;\n";
                 if (adt == WarpType::GERMAN_STRING) {
-                    out_ << "            std::sort(dv.begin(), dv.end(), [](const GSView& x, const GSView& y){ return gs_cmp(x, y) < 0; });\n"
-                         << "            auto dend = std::unique(dv.begin(), dv.end(), [](const GSView& x, const GSView& y){ return gs_eq(x, y); });\n";
+                    out_ << "            warp_sort(dv.begin(), dv.end(), [](const GSView& x, const GSView& y){ return gs_cmp(x, y) < 0; });\n"
+                         << "            auto dend = warp_unique(dv.begin(), dv.end(), [](const GSView& x, const GSView& y){ return gs_eq(x, y); });\n";
                 } else if (is_nested(adt)) {
-                    out_ << "            std::sort(dv.begin(), dv.end(), [](const WarpNested& x, const WarpNested& y){ return wn_lt(x, y); });\n"
-                         << "            auto dend = std::unique(dv.begin(), dv.end(), [](const WarpNested& x, const WarpNested& y){ return wn_eq(x, y); });\n";
+                    out_ << "            warp_sort(dv.begin(), dv.end(), [](const WarpNested& x, const WarpNested& y){ return wn_lt(x, y); });\n"
+                         << "            auto dend = warp_unique(dv.begin(), dv.end(), [](const WarpNested& x, const WarpNested& y){ return wn_eq(x, y); });\n";
                 } else if (adt == WarpType::FLOAT64) {
-                    out_ << "            std::sort(dv.begin(), dv.end(), [](double x, double y){ return warp_f64_lt(x, y); });\n"
-                         << "            auto dend = std::unique(dv.begin(), dv.end(), [](double x, double y){ return warp_f64_eq(x, y); });\n";
+                    out_ << "            warp_sort(dv.begin(), dv.end(), [](double x, double y){ return warp_f64_lt(x, y); });\n"
+                         << "            auto dend = warp_unique(dv.begin(), dv.end(), [](double x, double y){ return warp_f64_eq(x, y); });\n";
                 } else if (adt == WarpType::FLOAT32) {
-                    out_ << "            std::sort(dv.begin(), dv.end(), [](float x, float y){ return warp_f32_lt(x, y); });\n"
-                         << "            auto dend = std::unique(dv.begin(), dv.end(), [](float x, float y){ return warp_f32_eq(x, y); });\n";
+                    out_ << "            warp_sort(dv.begin(), dv.end(), [](float x, float y){ return warp_f32_lt(x, y); });\n"
+                         << "            auto dend = warp_unique(dv.begin(), dv.end(), [](float x, float y){ return warp_f32_eq(x, y); });\n";
                 } else {
-                    out_ << "            std::sort(dv.begin(), dv.end());\n"
-                         << "            auto dend = std::unique(dv.begin(), dv.end());\n";
+                    out_ << "            warp_sort(dv.begin(), dv.end());\n"
+                         << "            auto dend = warp_unique(dv.begin(), dv.end());\n";
                 }
                 if (a.func == "COUNT") {
                     out_ << "            a" << ai << " = static_cast<int64_t>(dend - dv.begin());\n";
@@ -336,12 +336,12 @@ void Codegen::emit_agg_structs() {
             } else if (a.func == "COUNT_DISTINCT") {
                 if (a.arg->dtype == WarpType::GERMAN_STRING) {
                     out_ << "        auto& v" << ai << " = a" << ai << "_vals;\n";
-                    out_ << "        std::sort(v" << ai << ".begin(), v" << ai << ".end(), [](const GSView& x, const GSView& y){ return gs_cmp(x,y) < 0; });\n";
-                    out_ << "        a" << ai << " = static_cast<int64_t>(std::unique(v" << ai << ".begin(), v" << ai << ".end(), [](const GSView& x, const GSView& y){ return gs_eq(x,y); }) - v" << ai << ".begin());\n";
+                    out_ << "        warp_sort(v" << ai << ".begin(), v" << ai << ".end(), [](const GSView& x, const GSView& y){ return gs_cmp(x,y) < 0; });\n";
+                    out_ << "        a" << ai << " = static_cast<int64_t>(warp_unique(v" << ai << ".begin(), v" << ai << ".end(), [](const GSView& x, const GSView& y){ return gs_eq(x,y); }) - v" << ai << ".begin());\n";
                 } else if (is_nested(a.arg->dtype)) {
                     out_ << "        auto& v" << ai << " = a" << ai << "_vals;\n";
-                    out_ << "        std::sort(v" << ai << ".begin(), v" << ai << ".end(), [](const WarpNested& x, const WarpNested& y){ return wn_lt(x,y); });\n";
-                    out_ << "        a" << ai << " = static_cast<int64_t>(std::unique(v" << ai << ".begin(), v" << ai << ".end(), [](const WarpNested& x, const WarpNested& y){ return wn_eq(x,y); }) - v" << ai << ".begin());\n";
+                    out_ << "        warp_sort(v" << ai << ".begin(), v" << ai << ".end(), [](const WarpNested& x, const WarpNested& y){ return wn_lt(x,y); });\n";
+                    out_ << "        a" << ai << " = static_cast<int64_t>(warp_unique(v" << ai << ".begin(), v" << ai << ".end(), [](const WarpNested& x, const WarpNested& y){ return wn_eq(x,y); }) - v" << ai << ".begin());\n";
                 } else if (is_float(a.arg->dtype)) {
                     std::string cd_ct = cpp_type_name(a.arg->dtype);
                     std::string flt = (a.arg->dtype == WarpType::FLOAT32) ? "warp_f32_lt" : "warp_f64_lt";
@@ -350,27 +350,27 @@ void Codegen::emit_agg_structs() {
                          << "            a" << ai << " = static_cast<int64_t>(a" << ai << "_in);\n"
                          << "        } else {\n"
                          << "            auto& v" << ai << " = a" << ai << "_vals;\n"
-                         << "            std::sort(v" << ai << ".begin(), v" << ai << ".end(), [](" << cd_ct << " x, " << cd_ct << " y){ return " << flt << "(x, y); });\n"
-                         << "            a" << ai << " = static_cast<int64_t>(std::unique(v" << ai << ".begin(), v" << ai << ".end(), [](" << cd_ct << " x, " << cd_ct << " y){ return " << feq << "(x, y); }) - v" << ai << ".begin());\n"
+                         << "            warp_sort(v" << ai << ".begin(), v" << ai << ".end(), [](" << cd_ct << " x, " << cd_ct << " y){ return " << flt << "(x, y); });\n"
+                         << "            a" << ai << " = static_cast<int64_t>(warp_unique(v" << ai << ".begin(), v" << ai << ".end(), [](" << cd_ct << " x, " << cd_ct << " y){ return " << feq << "(x, y); }) - v" << ai << ".begin());\n"
                          << "        }\n";
                 } else {
                     out_ << "        if (a" << ai << "_vals.empty()) {\n"
                          << "            a" << ai << " = static_cast<int64_t>(a" << ai << "_in);\n"
                          << "        } else {\n"
                          << "            auto& v" << ai << " = a" << ai << "_vals;\n"
-                         << "            std::sort(v" << ai << ".begin(), v" << ai << ".end());\n"
-                         << "            a" << ai << " = static_cast<int64_t>(std::unique(v" << ai << ".begin(), v" << ai << ".end()) - v" << ai << ".begin());\n"
+                         << "            warp_sort(v" << ai << ".begin(), v" << ai << ".end());\n"
+                         << "            a" << ai << " = static_cast<int64_t>(warp_unique(v" << ai << ".begin(), v" << ai << ".end()) - v" << ai << ".begin());\n"
                          << "        }\n";
                 }
             } else if (a.func == "STRING_AGG") {
                 out_ << "        if (!a" << ai << "_parts.empty()) {\n";
                 if (a.distinct) {
-                    out_ << "            std::sort(a" << ai << "_parts.begin(), a" << ai << "_parts.end(), [](const GSView& x, const GSView& y){ return gs_cmp(x, y) < 0; });\n"
-                         << "            a" << ai << "_parts.erase(std::unique(a" << ai << "_parts.begin(), a" << ai << "_parts.end(), [](const GSView& x, const GSView& y){ return gs_eq(x, y); }), a" << ai << "_parts.end());\n";
+                    out_ << "            warp_sort(a" << ai << "_parts.begin(), a" << ai << "_parts.end(), [](const GSView& x, const GSView& y){ return gs_cmp(x, y) < 0; });\n"
+                         << "            a" << ai << "_parts.erase(warp_unique(a" << ai << "_parts.begin(), a" << ai << "_parts.end(), [](const GSView& x, const GSView& y){ return gs_eq(x, y); }), a" << ai << "_parts.end());\n";
                 }
                 out_ << "            size_t tot = (a" << ai << "_parts.size() - 1) * a" << ai << "_sep.len;\n"
                      << "            for (const auto& pt : a" << ai << "_parts) tot += pt.len;\n"
-                     << "            std::vector<char> buf; buf.reserve(tot);\n"
+                     << "            WarpVec<char> buf; buf.reserve(tot);\n"
                      << "            char tsep[12]; const char* sp = gs_bytes(a" << ai << "_sep, tsep);\n"
                      << "            for (size_t k = 0; k < a" << ai << "_parts.size(); ++k) {\n"
                      << "                if (k > 0 && a" << ai << "_sep.len > 0) buf.insert(buf.end(), sp, sp + a" << ai << "_sep.len);\n"
@@ -383,18 +383,18 @@ void Codegen::emit_agg_structs() {
             } else if (a.func == "ARRAY_AGG") {
                 out_ << "        if (a" << ai << "_has) {\n";
                 if (a.distinct) {
-                    out_ << "            std::sort(a" << ai << "_items.begin(), a" << ai << "_items.end(), [](const WarpNested& x, const WarpNested& y){ return wn_lt(x, y); });\n"
-                         << "            a" << ai << "_items.erase(std::unique(a" << ai << "_items.begin(), a" << ai << "_items.end(), [](const WarpNested& x, const WarpNested& y){ return wn_eq(x, y); }), a" << ai << "_items.end());\n";
+                    out_ << "            warp_sort(a" << ai << "_items.begin(), a" << ai << "_items.end(), [](const WarpNested& x, const WarpNested& y){ return wn_lt(x, y); });\n"
+                         << "            a" << ai << "_items.erase(warp_unique(a" << ai << "_items.begin(), a" << ai << "_items.end(), [](const WarpNested& x, const WarpNested& y){ return wn_eq(x, y); }), a" << ai << "_items.end());\n";
                 }
                 out_ << "            a" << ai << ".tag = 5; a" << ai << ".elems = a" << ai << "_items;\n"
                      << "        }\n";
             } else if (a.func == "QUANTILE") {
                 out_ << "        auto& qv" << ai << " = a" << ai << "_vals;\n"
                      << "        if (!qv" << ai << ".empty()) {\n"
-                     << "            std::sort(qv" << ai << ".begin(), qv" << ai << ".end(), [](double x, double y){ return "
+                     << "            warp_sort(qv" << ai << ".begin(), qv" << ai << ".end(), [](double x, double y){ return "
                      << (a.quantile_desc ? "warp_f64_lt(y, x)" : "warp_f64_lt(x, y)") << "; });\n";
                 if (a.distinct) {
-                    out_ << "            qv" << ai << ".erase(std::unique(qv" << ai << ".begin(), qv" << ai << ".end(), [](double x, double y){ return warp_f64_eq(x, y); }), qv" << ai << ".end());\n";
+                    out_ << "            qv" << ai << ".erase(warp_unique(qv" << ai << ".begin(), qv" << ai << ".end(), [](double x, double y){ return warp_f64_eq(x, y); }), qv" << ai << ".end());\n";
                 }
                 out_ << "            double pos = " << cpp_double_lit(a.quantile_p) << " * double(qv" << ai << ".size() - 1);\n"
                      << "            size_t lo = static_cast<size_t>(std::floor(pos));\n"
@@ -413,7 +413,8 @@ void Codegen::emit_agg_structs() {
         bool all_z = agg_is_all_zero_init();
         out_ << "struct FlatGroupMap {\n"
              << "struct Entry { uint64_t hash = 0; GroupKey key{}; AggState val{}; };\n"
-             << "std::vector<Entry> slots;\n"
+             << "WarpVec<Entry> slots;\n"
+             << "Entry* slots_p = nullptr;\n"
              << "size_t count = 0;\n"
              << "size_t mask = 0;\n"
              << "size_t cur_cap = 0;\n\n"
@@ -425,40 +426,45 @@ void Codegen::emit_agg_structs() {
              << "    while (cap < init_cap) cap <<= 1;\n";
         if (all_z) {
             out_ << "    if (slots.size() < cap) slots.resize(cap);\n"
-                 << "    std::memset(slots.data(), 0, cap * sizeof(Entry));\n";
+                 << "    warp_memset(slots.data(), 0, cap * sizeof(Entry));\n";
         } else {
             out_ << "    slots.assign(cap, Entry{});\n";
         }
-        out_ << "    count = 0;\n"
+        out_ << "    slots_p = slots.data();\n"
+             << "    count = 0;\n"
              << "    mask = cap - 1;\n"
              << "    cur_cap = cap;\n"
              << "}\n"
              << "__attribute__((noinline)) void grow() {\n"
              << "    size_t ncap = cur_cap * 2;\n"
-             << "    std::vector<Entry> ns(ncap);\n"
+             << "    WarpVec<Entry> ns(ncap);\n"
+             << "    Entry* __restrict nsp = ns.data();\n"
+             << "    Entry* __restrict osp = slots_p;\n"
              << "    size_t nmask = ncap - 1;\n"
              << "    for (size_t i = 0; i < cur_cap; ++i) {\n"
-             << "        auto& e = slots[i];\n"
+             << "        auto& e = osp[i];\n"
              << "        if (!e.hash) continue;\n"
              << "        size_t idx = e.hash & nmask;\n"
-             << "        while (ns[idx].hash) idx = (idx + 1) & nmask;\n"
-             << "        ns[idx] = std::move(e);\n"
+             << "        while (nsp[idx].hash) idx = (idx + 1) & nmask;\n"
+             << "        nsp[idx] = warp_move(e);\n"
              << "    }\n"
              << "    slots.swap(ns);\n"
+             << "    slots_p = slots.data();\n"
              << "    mask = nmask;\n"
              << "    cur_cap = ncap;\n"
              << "}\n"
              << "inline AggState& get_or_insert(const GroupKey& k, uint64_t h) {\n"
              << "    if ((count + 1) * 10 >= cur_cap * 7) [[unlikely]] grow();\n"
+             << "    Entry* __restrict sp = slots_p;\n"
              << "    size_t idx = h & mask;\n"
              << "    while (true) {\n"
-             << "        if (!slots[idx].hash) {\n"
-             << "            slots[idx].hash = h;\n"
-             << "            slots[idx].key = k;\n"
+             << "        if (!sp[idx].hash) {\n"
+             << "            sp[idx].hash = h;\n"
+             << "            sp[idx].key = k;\n"
              << "            ++count;\n"
-             << "            return slots[idx].val;\n"
+             << "            return sp[idx].val;\n"
              << "        }\n"
-             << "        if (slots[idx].hash == h && slots[idx].key == k) [[likely]] return slots[idx].val;\n"
+             << "        if (sp[idx].hash == h && sp[idx].key == k) [[likely]] return sp[idx].val;\n"
              << "        idx = (idx + 1) & mask;\n"
              << "    }\n"
              << "}\n"
@@ -762,8 +768,8 @@ void Codegen::emit_thread_launch() {
 
 void Codegen::emit_fast_4way_global_agg() {
     out_ << "    struct alignas(64) PadAgg { AggState st; };\n"
-         << "    std::vector<PadAgg> locals(nthreads);\n"
-         << "    std::atomic<size_t> next_rg{0};\n"
+         << "    WarpVec<PadAgg> locals(nthreads);\n"
+         << "    WarpAtomic<size_t> next_rg{0};\n"
          << "    auto worker = [&](unsigned tid) {\n"
          << "        AggState st{};\n";
     emit_hoist_worker_ptrs("        ", true);
@@ -795,10 +801,10 @@ void Codegen::emit_fast_4way_global_agg() {
     }
     out_ << "        for (;;) {\n"
          << "            if (WARP_CANCELLED()) break;\n"
-         << "            size_t pos = next_rg.fetch_add(1, std::memory_order_relaxed);\n"
+         << "            size_t pos = next_rg.fetch_add(1, WARP_MO_RELAXED);\n"
          << "            if (pos >= _ar_n) break;\n"
          << "            int64_t lo = static_cast<int64_t>(_ar_p[pos]) * _rgsz;\n"
-         << "            int64_t hi = std::min(_tr0, lo + _rgsz);\n";
+         << "            int64_t hi = warp_min(_tr0, lo + _rgsz);\n";
     for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
         const auto& a = p_.aggregates[ai];
         if ((a.func == "SUM" || a.func == "AVG") && agg_has_own_sum(ai) && is_scaled_morsel_i64_agg(ai)) {
@@ -953,7 +959,7 @@ void Codegen::emit_fast_4way_global_agg() {
             if (agg_has_own_cnt(ai)) out_ << "        st.a" << ai << "_cnt = c" << ai << "_0+c" << ai << "_1+c" << ai << "_2+c" << ai << "_3;\n";
         }
     }
-    out_ << "        locals[tid].st = std::move(st);\n    };\n";
+    out_ << "        locals[tid].st = warp_move(st);\n    };\n";
     emit_thread_launch();
     out_ << "    AggState final_st{};\n    for (unsigned tid = 0; tid < nthreads; ++tid) final_st.merge(locals[tid].st);\n";
     emit_global_agg_to_rows();
@@ -983,8 +989,8 @@ void Codegen::emit_general_global_agg() {
     bool has_outer = has_full_or_right_join();
     if (has_outer) any_morsel_i64 = false;
     out_ << "    struct alignas(64) PadAgg { AggState st; };\n"
-         << "    std::vector<PadAgg> locals(nthreads);\n"
-         << "    std::atomic<size_t> next_rg{0};\n"
+         << "    WarpVec<PadAgg> locals(nthreads);\n"
+         << "    WarpAtomic<size_t> next_rg{0};\n"
          << "    auto worker = [&](unsigned tid) {\n"
          << "        AggState st{};\n";
     emit_hoist_worker_ptrs("        ", true);
@@ -1093,7 +1099,7 @@ void Codegen::emit_general_global_agg() {
         emit_agg_update_lines(body, "st", "");
     }
     emit_morsel_scan(body, false, m_init, m_flush);
-    out_ << "        locals[tid].st = std::move(st);\n    };\n";
+    out_ << "        locals[tid].st = warp_move(st);\n    };\n";
     emit_thread_launch();
     out_ << "    AggState final_st{};\n    for (unsigned tid = 0; tid < nthreads; ++tid) final_st.merge(locals[tid].st);\n";
     if (has_full_or_right_join()) {
@@ -1107,7 +1113,7 @@ void Codegen::emit_general_global_agg() {
 }
 
 void Codegen::emit_global_agg_to_rows() {
-    out_ << "    std::vector<OutputRow> rows;\n";
+    out_ << "    WarpVec<OutputRow> rows;\n";
     std::string ind = "    ";
     if (p_.having) {
         std::vector<std::string> hs;
@@ -1161,9 +1167,9 @@ void Codegen::emit_group_entry_to_row(const std::string& ind, int64_t topk_push)
     if (topk_push > 0) {
         out_ << ind << "if (rows.size() < " << topk_push << "ULL) {\n"
              << ind << "    rows.push_back(row);\n"
-             << ind << "    if (rows.size() == " << topk_push << "ULL) std::make_heap(rows.begin(), rows.end(), _tk_cmp);\n"
+             << ind << "    if (rows.size() == " << topk_push << "ULL) warp_make_heap(rows.begin(), rows.end(), _tk_cmp);\n"
              << ind << "} else if (_tk_cmp(row, rows.front())) {\n"
-             << ind << "    std::pop_heap(rows.begin(), rows.end(), _tk_cmp); rows.back() = row; std::push_heap(rows.begin(), rows.end(), _tk_cmp);\n"
+             << ind << "    warp_pop_heap(rows.begin(), rows.end(), _tk_cmp); rows.back() = row; warp_push_heap(rows.begin(), rows.end(), _tk_cmp);\n"
              << ind << "}\n";
     } else {
         out_ << ind << "rows.push_back(row);\n";
@@ -1268,10 +1274,19 @@ void Codegen::emit_dense_array_group_agg() {
     if (use_shared_atomic_i64) {
         // Shared L2/L3-resident atomic int64_t accumulator + 1-bit seen bitset:
         // shrinks 100K-slot working set by >80x vs per-thread __int128 tables and eliminates T-way merge.
-        out_ << "    std::vector<std::atomic<int64_t>> sh_sum(kDenseSpan);\n"
-             << "    constexpr size_t kSeenWords = (kDenseSpan + 63ULL) / 64ULL;\n"
-             << "    std::vector<std::atomic<uint64_t>> sh_seen(kSeenWords);\n"
-             << "    std::atomic<size_t> next_rg{0};\n"
+        out_ << "    constexpr size_t kSeenWords = (kDenseSpan + 63ULL) / 64ULL;\n";
+        if (opts_.emit_jit_entry) {
+            out_ << "    WarpVec<WarpAtomic<int64_t>> sh_sum_fb;\n"
+                 << "    WarpVec<WarpAtomic<uint64_t>> sh_seen_fb;\n"
+                 << "    WarpAtomic<int64_t>* __restrict sh_sum = static_cast<WarpAtomic<int64_t>*>(warpdb_host_scratch_calloc(ctx->out_handle, 0U, kDenseSpan * sizeof(WarpAtomic<int64_t>), 64ULL));\n"
+                 << "    if (!sh_sum) [[unlikely]] { sh_sum_fb.resize(kDenseSpan); sh_sum = sh_sum_fb.data(); }\n"
+                 << "    WarpAtomic<uint64_t>* __restrict sh_seen = static_cast<WarpAtomic<uint64_t>*>(warpdb_host_scratch_calloc(ctx->out_handle, 0U, kSeenWords * sizeof(WarpAtomic<uint64_t>), 64ULL));\n"
+                 << "    if (!sh_seen) [[unlikely]] { sh_seen_fb.resize(kSeenWords); sh_seen = sh_seen_fb.data(); }\n";
+        } else {
+            out_ << "    WarpVec<WarpAtomic<int64_t>> sh_sum(kDenseSpan);\n"
+                 << "    WarpVec<WarpAtomic<uint64_t>> sh_seen(kSeenWords);\n";
+        }
+        out_ << "    WarpAtomic<size_t> next_rg{0};\n"
              << "    auto worker = [&](unsigned tid) {\n"
              << "        (void)tid;\n";
         emit_hoist_worker_ptrs("        ", true);
@@ -1282,35 +1297,35 @@ void Codegen::emit_dense_array_group_agg() {
         body.push_back("if (!(" + in_rng + ")) continue;");
         body.push_back("size_t _slot = " + raw_slot + ";");
         std::string sv = emit_scaled_i128_expr(p_.aggregates[0].arg, scaled_agg_scale_[0], body, "i", false);
-        body.push_back("sh_sum[_slot].fetch_add(static_cast<int64_t>(" + sv + "), std::memory_order_relaxed);");
+        body.push_back("sh_sum[_slot].fetch_add(static_cast<int64_t>(" + sv + "), WARP_MO_RELAXED);");
         body.push_back("uint64_t _sbit = 1ULL << (_slot & 63ULL);");
-        body.push_back("if ((sh_seen[_slot >> 6].load(std::memory_order_relaxed) & _sbit) == 0ULL) sh_seen[_slot >> 6].fetch_or(_sbit, std::memory_order_relaxed);");
+        body.push_back("if ((sh_seen[_slot >> 6].load(WARP_MO_RELAXED) & _sbit) == 0ULL) sh_seen[_slot >> 6].fetch_or(_sbit, WARP_MO_RELAXED);");
         emit_morsel_scan(body, false);
         out_ << "    };\n";
         emit_thread_launch();
-        out_ << "    unsigned mt = static_cast<unsigned>(std::max<size_t>(1ULL, std::min<size_t>(nthreads, (kDenseSpan + 4095ULL) / 4096ULL)));\n"
-             << "    std::vector<std::vector<OutputRow>> m_rows(mt);\n"
+        out_ << "    unsigned mt = static_cast<unsigned>(warp_max<size_t>(1ULL, warp_min<size_t>(nthreads, (kDenseSpan + 4095ULL) / 4096ULL)));\n"
+             << "    WarpVec<WarpVec<OutputRow>> m_rows(mt);\n"
              << "    auto m_worker = [&](unsigned tid) {\n"
              << "        size_t wlo = (kSeenWords * tid) / mt;\n"
              << "        size_t whi = (kSeenWords * (tid + 1)) / mt;\n"
              << "        auto& rows = m_rows[tid];\n";
         if (dense_topk > 0) out_ << "        rows.reserve(" << dense_topk << "ULL); OutputRowLess _tk_cmp{};\n";
         out_ << "        for (size_t w = wlo; w < whi; ++w) {\n"
-             << "            uint64_t bits = sh_seen[w].load(std::memory_order_relaxed);\n"
+             << "            uint64_t bits = sh_seen[w].load(WARP_MO_RELAXED);\n"
              << "            while (bits) {\n"
              << "                unsigned b = static_cast<unsigned>(__builtin_ctzll(bits));\n"
              << "                bits &= (bits - 1ULL);\n"
              << "                size_t s = (w << 6) | b;\n"
              << "                if (s >= kDenseSpan) break;\n"
              << "                AggState st{};\n"
-             << "                st.a0 = static_cast<__int128>(sh_sum[s].load(std::memory_order_relaxed));\n"
-             << "                st.a0_has = 1;\n";
+             << "                st.a0 = static_cast<__int128>(sh_sum[s].load(WARP_MO_RELAXED));\n";
+        if (!agg_elides_has(0)) out_ << "                st.a0_has = 1;\n";
         emit_unpack_gk("                ");
         emit_group_entry_to_row("                ", dense_topk);
         out_ << "            }\n        }\n    };\n"
              << "    warp_parallel(mt, m_worker);\n"
              << "    size_t total_out = 0; for (auto& v : m_rows) total_out += v.size();\n"
-             << "    std::vector<OutputRow> rows; rows.reserve(total_out);\n"
+             << "    WarpVec<OutputRow> rows; rows.reserve(total_out);\n"
              << "    for (auto& v : m_rows) rows.insert(rows.end(), v.begin(), v.end());\n";
         return;
     }
@@ -1340,19 +1355,31 @@ void Codegen::emit_dense_array_group_agg() {
         if (!any_mi64) use_morsel_i64_dense = false;
     }
 
-    out_ << "    std::vector<std::vector<AggState>> d_aggs(nthreads);\n"
-         << "    std::vector<std::vector<int32_t>> d_seen(nthreads);\n"
-         << "    std::atomic<size_t> next_rg{0};\n"
-         << "    auto worker = [&](unsigned tid) {\n"
-         << "        d_aggs[tid].resize(" << alloc_span << "ULL);\n"
-         << "        d_seen[tid].assign(" << alloc_span << "ULL, 0);\n"
-         << "        AggState* __restrict my_a = d_aggs[tid].data();\n"
-         << "        int32_t* __restrict my_s = d_seen[tid].data();\n";
+    const bool use_scratch_dense = (opts_.emit_jit_entry && agg_is_all_zero_init());
+    out_ << "    WarpVec<WarpVec<AggState>> d_aggs(nthreads);\n"
+         << "    WarpVec<WarpVec<uint8_t>> d_seen(nthreads);\n"
+         << "    WarpVec<AggState*> d_aggs_p(nthreads, nullptr);\n"
+         << "    WarpVec<uint8_t*> d_seen_p(nthreads, nullptr);\n"
+         << "    WarpAtomic<size_t> next_rg{0};\n"
+         << "    auto worker = [&](unsigned tid) {\n";
+    if (use_scratch_dense) {
+        out_ << "        AggState* __restrict my_a = static_cast<AggState*>(warpdb_host_scratch_calloc(ctx->out_handle, tid, " << alloc_span << "ULL * sizeof(AggState), 64ULL));\n"
+             << "        if (!my_a) [[unlikely]] { d_aggs[tid].resize(" << alloc_span << "ULL); my_a = d_aggs[tid].data(); }\n"
+             << "        uint8_t* __restrict my_s = static_cast<uint8_t*>(warpdb_host_scratch_calloc(ctx->out_handle, tid, " << alloc_span << "ULL, 64ULL));\n"
+             << "        if (!my_s) [[unlikely]] { d_seen[tid].assign(" << alloc_span << "ULL, uint8_t(0)); my_s = d_seen[tid].data(); }\n"
+             << "        d_aggs_p[tid] = my_a; d_seen_p[tid] = my_s;\n";
+    } else {
+        out_ << "        d_aggs[tid].resize(" << alloc_span << "ULL);\n"
+             << "        d_seen[tid].assign(" << alloc_span << "ULL, uint8_t(0));\n"
+             << "        AggState* __restrict my_a = d_aggs[tid].data();\n"
+             << "        uint8_t* __restrict my_s = d_seen[tid].data();\n"
+             << "        d_aggs_p[tid] = my_a; d_seen_p[tid] = my_s;\n";
+    }
     emit_hoist_worker_ptrs("        ", true);
     emit_probe_lz4_decls("        ");
     if (use_morsel_i64_dense) {
         out_ << "        struct MorselDense {\n"
-             << "            int32_t seen = 0;\n";
+             << "            uint8_t seen = 0;\n";
         for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
             const auto& a = p_.aggregates[ai];
             if (a.func == "COUNT_STAR" || a.func == "COUNT") {
@@ -1458,10 +1485,10 @@ void Codegen::emit_dense_array_group_agg() {
         if (use_sink) {
             out_ << "        for (;;) {\n"
                  << "            if (WARP_CANCELLED()) break;\n"
-                 << "            size_t pos = next_rg.fetch_add(1, std::memory_order_relaxed);\n"
+                 << "            size_t pos = next_rg.fetch_add(1, WARP_MO_RELAXED);\n"
                  << "            if (pos >= _ar_n) break;\n"
                  << "            int64_t lo = static_cast<int64_t>(_ar_p[pos]) * _rgsz;\n"
-                 << "            int64_t hi = std::min(_tr0, lo + _rgsz);\n"
+                 << "            int64_t hi = warp_min(_tr0, lo + _rgsz);\n"
                  << "            MorselDense ma[" << alloc_span << "ULL]{};\n"
                  << "            for (int64_t i = lo; i < hi; ++i) {\n";
             std::vector<std::string> pfs, ks, agb;
@@ -1493,10 +1520,10 @@ void Codegen::emit_dense_array_group_agg() {
     } else if (use_sink) {
         out_ << "        for (;;) {\n"
              << "            if (WARP_CANCELLED()) break;\n"
-             << "            size_t pos = next_rg.fetch_add(1, std::memory_order_relaxed);\n"
+             << "            size_t pos = next_rg.fetch_add(1, WARP_MO_RELAXED);\n"
              << "            if (pos >= _ar_n) break;\n"
              << "            int64_t lo = static_cast<int64_t>(_ar_p[pos]) * _rgsz;\n"
-             << "            int64_t hi = std::min(_tr0, lo + _rgsz);\n"
+             << "            int64_t hi = warp_min(_tr0, lo + _rgsz);\n"
              << "            for (int64_t i = lo; i < hi; ++i) {\n";
         std::vector<std::string> pfs, ks, agb;
         auto [pv, _1] = emit_expr(p_.probe_filter, pfs, "i", "st", "gk", "wr", nullptr, true);
@@ -1528,7 +1555,7 @@ void Codegen::emit_dense_array_group_agg() {
     }
     emit_thread_launch();
     if (has_full_or_right_join()) {
-        out_ << "    { AggState* __restrict my_a = d_aggs[0].data(); int32_t* __restrict my_s = d_seen[0].data();\n";
+        out_ << "    { AggState* __restrict my_a = d_aggs_p[0]; uint8_t* __restrict my_s = d_seen_p[0];\n";
         std::vector<std::string> obody, oks;
         auto [raw_slot, in_rng] = emit_slot_checked(oks, false);
         for (const auto& s : oks) obody.push_back(s);
@@ -1542,8 +1569,8 @@ void Codegen::emit_dense_array_group_agg() {
     }
 
     if (span >= 4096) {
-        out_ << "    unsigned mt = static_cast<unsigned>(std::max<size_t>(1ULL, std::min<size_t>(nthreads, (kDenseSpan + 4095ULL) / 4096ULL)));\n"
-             << "    std::vector<std::vector<OutputRow>> m_rows(mt);\n"
+        out_ << "    unsigned mt = static_cast<unsigned>(warp_max<size_t>(1ULL, warp_min<size_t>(nthreads, (kDenseSpan + 4095ULL) / 4096ULL)));\n"
+             << "    WarpVec<WarpVec<OutputRow>> m_rows(mt);\n"
              << "    auto m_worker = [&](unsigned tid) {\n"
              << "        size_t slo = (kDenseSpan * tid) / mt;\n"
              << "        size_t shi = (kDenseSpan * (tid + 1)) / mt;\n"
@@ -1551,7 +1578,7 @@ void Codegen::emit_dense_array_group_agg() {
         if (dense_topk > 0) out_ << "        rows.reserve(" << dense_topk << "ULL); OutputRowLess _tk_cmp{};\n";
         out_ << "        for (size_t s = slo; s < shi; ++s) {\n"
              << "            uint8_t any = 0; AggState st{};\n"
-             << "            for (unsigned t = 0; t < nthreads; ++t) if (d_seen[t][s]) { st.merge(d_aggs[t][s]); any = 1; }\n"
+             << "            for (unsigned t = 0; t < nthreads; ++t) if (d_seen_p[t][s]) { st.merge(d_aggs_p[t][s]); any = 1; }\n"
              << "            if (!any) continue;\n";
         if (has_cd) out_ << "            st.finalize();\n";
         emit_unpack_gk("            ");
@@ -1559,13 +1586,13 @@ void Codegen::emit_dense_array_group_agg() {
         out_ << "        }\n    };\n"
              << "    warp_parallel(mt, m_worker);\n"
              << "    size_t total_out = 0; for (auto& v : m_rows) total_out += v.size();\n"
-             << "    std::vector<OutputRow> rows; rows.reserve(total_out);\n"
+             << "    WarpVec<OutputRow> rows; rows.reserve(total_out);\n"
              << "    for (auto& v : m_rows) rows.insert(rows.end(), v.begin(), v.end());\n";
     } else {
-        out_ << "    std::vector<OutputRow> rows; rows.reserve(kDenseSpan);\n"
+        out_ << "    WarpVec<OutputRow> rows; rows.reserve(kDenseSpan);\n"
              << "    for (size_t s = 0; s < kDenseSpan; ++s) {\n"
              << "        uint8_t any = 0; AggState st{};\n"
-             << "        for (unsigned t = 0; t < nthreads; ++t) if (d_seen[t][s]) { st.merge(d_aggs[t][s]); any = 1; }\n"
+             << "        for (unsigned t = 0; t < nthreads; ++t) if (d_seen_p[t][s]) { st.merge(d_aggs_p[t][s]); any = 1; }\n"
              << "        if (!any) continue;\n";
         if (has_cd) out_ << "        st.finalize();\n";
         emit_unpack_gk("        ");
@@ -1593,9 +1620,9 @@ void Codegen::emit_group_key_extract(std::vector<std::string>& stmts) {
 void Codegen::emit_thread_local_group_agg() {
     bool has_cd = agg_needs_finalize();
     int64_t init_cap = std::max<int64_t>(256, std::min<int64_t>(32768, p_.est_groups * 2));
-    out_ << "    std::vector<FlatGroupMap> maps; maps.reserve(nthreads);\n"
+    out_ << "    WarpVec<FlatGroupMap> maps; maps.reserve(nthreads);\n"
          << "    for (unsigned t = 0; t < nthreads; ++t) maps.emplace_back(" << init_cap << ");\n"
-         << "    std::atomic<size_t> next_rg{0};\n"
+         << "    WarpAtomic<size_t> next_rg{0};\n"
          << "    auto worker = [&](unsigned tid) {\n"
          << "        FlatGroupMap& gm = maps[tid];\n";
     emit_hoist_worker_ptrs("        ", true);
@@ -1627,7 +1654,7 @@ void Codegen::emit_thread_local_group_agg() {
          << "                if (!e.hash) continue;\n"
          << "                dm.get_or_insert(e.key, e.hash).merge(e.val);\n"
          << "            }\n"
-         << (uses_spill_ ? "            std::vector<FlatGroupMap::Entry>().swap(maps[src].slots);\n"
+         << (uses_spill_ ? "            WarpVec<FlatGroupMap::Entry>().swap(maps[src].slots);\n"
                          : "            maps[src].slots.clear();\n")
          << "        };\n"
          << "        warp_parallel(npairs, m_fn);\n"
@@ -1656,7 +1683,7 @@ void Codegen::emit_thread_local_group_agg() {
              << "        }\n"
              << "    }\n";
     }
-    out_ << "    std::vector<OutputRow> rows; rows.reserve(merged.count);\n"
+    out_ << "    WarpVec<OutputRow> rows; rows.reserve(merged.count);\n"
          << "    for (size_t _si = 0; _si < merged.cur_cap; ++_si) {\n"
          << "        auto& e = merged.slots[_si];\n"
          << "        if (!e.hash) continue;\n"
@@ -1672,9 +1699,9 @@ void Codegen::emit_sorted_streaming_agg() {
          << "        bool has_first = false, has_last = false;\n"
          << "        GroupKey first_k{}, last_k{};\n"
          << "        AggState first_st{}, last_st{};\n"
-         << "        std::vector<OutputRow> mid_rows;\n"
+         << "        WarpVec<OutputRow> mid_rows;\n"
          << "    };\n"
-         << "    std::vector<StreamChunk> s_chunks(nthreads);\n"
+         << "    WarpVec<StreamChunk> s_chunks(nthreads);\n"
          << "    auto worker = [&](unsigned tid) {\n"
          << "        size_t rg_lo = (active_rgs.size() * tid) / nthreads;\n"
          << "        size_t rg_hi = (active_rgs.size() * (tid + 1)) / nthreads;\n"
@@ -1727,7 +1754,7 @@ void Codegen::emit_sorted_streaming_agg() {
          << "        };\n"
          << "        for (size_t pos = rg_lo; pos < rg_hi; ++pos) {\n"
          << "            int64_t lo = static_cast<int64_t>(_ar_p[pos]) * _rgsz;\n"
-         << "            int64_t hi = std::min(_tr0, lo + _rgsz);\n";
+         << "            int64_t hi = warp_min(_tr0, lo + _rgsz);\n";
     emit_probe_lz4_decode("            ");
     if (p_.joins.empty()) {
         out_ << "            for (int64_t i = lo; i < hi; ++i) {\n";
@@ -1774,7 +1801,7 @@ void Codegen::emit_sorted_streaming_agg() {
          << "        }\n    };\n";
     emit_thread_launch();
     out_ << "    size_t total_out = 0; for (const auto& ch : s_chunks) total_out += ch.mid_rows.size();\n"
-         << "    std::vector<OutputRow> rows; rows.reserve(total_out + static_cast<size_t>(nthreads) * 2ULL);\n"
+         << "    WarpVec<OutputRow> rows; rows.reserve(total_out + static_cast<size_t>(nthreads) * 2ULL);\n"
          << "    bool has_b = false; GroupKey b_gk{}; AggState b_st{};\n"
          << "    auto flush_b = [&]() {\n"
          << "        if (!has_b) return;\n"
@@ -1846,7 +1873,7 @@ void Codegen::emit_radix_group_agg() {
     bool rle = use_radix_rle();
     bool spill = can_spill_radix();
     out_ << "    constexpr size_t kParts = 64;\n"
-         << "    std::vector<std::vector<std::vector<RadixItem>>> t_parts(nthreads);\n";
+         << "    WarpVec<WarpVec<WarpVec<RadixItem>>> t_parts(nthreads);\n";
     if (spill) {
         out_ << "    std::string sp_paths[kParts];\n"
              << "    int sp_fds[kParts];\n"
@@ -1854,16 +1881,16 @@ void Codegen::emit_radix_group_agg() {
              << "    pthread_mutex_t sp_mtx[kParts];\n"
              << "    for (size_t p = 0; p < kParts; ++p) { sp_fds[p] = -1; ::pthread_mutex_init(&sp_mtx[p], nullptr); }\n"
              << "    long sp_pid = static_cast<long>(::getpid());\n"
-             << "    uint64_t sp_seq = g_spill_seq.fetch_add(1, std::memory_order_relaxed);\n"
-             << "    size_t sp_thresh = std::max<size_t>(256ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(nthreads) * kParts * sizeof(RadixItem) + 1ULL));\n"
-             << "    for (unsigned t = 0; t < nthreads; ++t) { t_parts[t].resize(kParts); for (size_t p = 0; p < kParts; ++p) t_parts[t][p].reserve(std::min<size_t>(sp_thresh, 2048ULL)); }\n";
+             << "    uint64_t sp_seq = g_spill_seq.fetch_add(1, WARP_MO_RELAXED);\n"
+             << "    size_t sp_thresh = warp_max<size_t>(256ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(nthreads) * kParts * sizeof(RadixItem) + 1ULL));\n"
+             << "    for (unsigned t = 0; t < nthreads; ++t) { t_parts[t].resize(kParts); for (size_t p = 0; p < kParts; ++p) t_parts[t][p].reserve(warp_min<size_t>(sp_thresh, 2048ULL)); }\n";
     } else {
-        out_ << "    size_t res_p = (t_rows[0] >= 65536) ? std::min<size_t>(" << (rle ? "4096ULL" : "8192ULL")
-             << ", std::max<size_t>(" << (rle ? "256ULL" : "512ULL") << ", static_cast<size_t>(t_rows[0]) / (static_cast<size_t>(nthreads) * "
+        out_ << "    size_t res_p = (t_rows[0] >= 65536) ? warp_min<size_t>(" << (rle ? "4096ULL" : "8192ULL")
+             << ", warp_max<size_t>(" << (rle ? "256ULL" : "512ULL") << ", static_cast<size_t>(t_rows[0]) / (static_cast<size_t>(nthreads) * "
              << (rle ? "256ULL" : "128ULL") << " + 1ULL))) : 0ULL;\n"
              << "    for (unsigned t = 0; t < nthreads; ++t) { t_parts[t].resize(kParts); if (res_p) for (size_t p = 0; p < kParts; ++p) t_parts[t][p].reserve(res_p); }\n";
     }
-    out_ << "    std::atomic<size_t> next_rg{0};\n"
+    out_ << "    WarpAtomic<size_t> next_rg{0};\n"
          << "    auto worker = [&](unsigned tid) {\n"
          << "        auto& my_p = t_parts[tid];\n";
     emit_hoist_worker_ptrs("        ", true);
@@ -1984,7 +2011,7 @@ void Codegen::emit_radix_group_agg() {
             body.push_back("{ size_t _sp = static_cast<size_t>(gh >> 58); if (my_p[_sp].size() >= sp_thresh) { "
                            "::pthread_mutex_lock(&sp_mtx[_sp]); "
                            "if (!warp_has_io_error()) { "
-                           "if (sp_fds[_sp] < 0) { char _p[1024]; std::snprintf(_p, sizeof(_p), \"%s/warp_agg_%ld_%llu_%zu.spill\", g_spill_dir, sp_pid, static_cast<unsigned long long>(sp_seq), _sp); sp_paths[_sp] = _p; sp_fds[_sp] = ::open(_p, O_CREAT | O_WRONLY | O_TRUNC, 0600); if (sp_fds[_sp] >= 0) g_spill_files.fetch_add(1, std::memory_order_relaxed); else warp_report_io_error(\"warpdb: radix agg spill open error\"); } "
+                           "if (sp_fds[_sp] < 0) { char _p[1024]; std::snprintf(_p, sizeof(_p), \"%s/warp_agg_%ld_%llu_%zu.spill\", g_spill_dir, sp_pid, static_cast<unsigned long long>(sp_seq), _sp); sp_paths[_sp] = _p; sp_fds[_sp] = ::open(_p, O_CREAT | O_WRONLY | O_TRUNC, 0600); if (sp_fds[_sp] >= 0) g_spill_files.fetch_add(1, WARP_MO_RELAXED); else warp_report_io_error(\"warpdb: radix agg spill open error\"); } "
                            "if (sp_fds[_sp] >= 0) { if (warp_spill_write_all(sp_fds[_sp], my_p[_sp].data(), my_p[_sp].size() * sizeof(RadixItem))) sp_counts[_sp] += static_cast<int64_t>(my_p[_sp].size()); else warp_report_io_error(\"warpdb: radix agg spill write error\"); } "
                            "} ::pthread_mutex_unlock(&sp_mtx[_sp]); my_p[_sp].clear(); } }");
         }
@@ -2003,23 +2030,23 @@ void Codegen::emit_radix_group_agg() {
     }
 
     int64_t est_pp = std::max<int64_t>(256, (p_.est_groups / 64) * 2 + 256);
-    out_ << "    std::vector<std::vector<OutputRow>> part_rows(kParts);\n"
-         << "    std::atomic<size_t> next_p{0};\n"
+    out_ << "    WarpVec<WarpVec<OutputRow>> part_rows(kParts);\n"
+         << "    WarpAtomic<size_t> next_p{0};\n"
          << "    auto p_worker = [&](unsigned) {\n"
          << "        FlatGroupMap gm(64);\n"
          << "        for (;;) {\n"
          << "            if (WARP_CANCELLED()" << (spill ? " || warp_has_io_error()" : "") << ") break;\n"
-         << "            size_t pid = next_p.fetch_add(1, std::memory_order_relaxed);\n"
+         << "            size_t pid = next_p.fetch_add(1, WARP_MO_RELAXED);\n"
          << "            if (pid >= kParts) break;\n"
          << "            size_t p_cnt = 0;\n"
          << "            for (unsigned t = 0; t < nthreads; ++t) p_cnt += t_parts[t][pid].size();\n";
     if (spill) {
         out_ << "            bool has_sp = !sp_paths[pid].empty();\n"
              << "            if (p_cnt == 0 && !has_sp) continue;\n"
-             << "            size_t p_cap = std::max<size_t>(256ULL, std::min<size_t>((p_cnt + (has_sp ? 8192ULL : 0ULL)) * 2ULL, " << est_pp << "ULL));\n";
+             << "            size_t p_cap = warp_max<size_t>(256ULL, warp_min<size_t>((p_cnt + (has_sp ? 8192ULL : 0ULL)) * 2ULL, " << est_pp << "ULL));\n";
     } else {
         out_ << "            if (p_cnt == 0) continue;\n"
-             << "            size_t p_cap = std::max<size_t>(64ULL, std::min<size_t>(p_cnt * 2ULL, " << est_pp << "ULL));\n";
+             << "            size_t p_cap = warp_max<size_t>(64ULL, warp_min<size_t>(p_cnt * 2ULL, " << est_pp << "ULL));\n";
     }
     out_ << "            gm.reset(p_cap);\n"
          << "            auto ingest_ri = [&](const RadixItem& ri) {\n";
@@ -2076,7 +2103,7 @@ void Codegen::emit_radix_group_agg() {
     out_ << "            };\n"
          << "            for (unsigned t = 0; t < nthreads; ++t) {\n"
          << "                for (const auto& ri : t_parts[t][pid]) ingest_ri(ri);\n"
-         << (spill ? "                std::vector<RadixItem>().swap(t_parts[t][pid]);\n"
+         << (spill ? "                WarpVec<RadixItem>().swap(t_parts[t][pid]);\n"
                    : "                t_parts[t][pid].clear();\n")
          << "            }\n";
     if (spill) {
@@ -2086,7 +2113,7 @@ void Codegen::emit_radix_group_agg() {
              << "                    warp_report_io_error(\"warpdb: radix agg spill read open error\");\n"
              << "                    break;\n"
              << "                }\n"
-             << "                std::vector<RadixItem> rbuf(16384);\n"
+             << "                WarpVec<RadixItem> rbuf(16384);\n"
              << "                int64_t total_rd = 0;\n"
              << "                for (;;) {\n"
              << "                    if (WARP_CANCELLED() || warp_has_io_error()) break;\n"
@@ -2124,15 +2151,15 @@ void Codegen::emit_radix_group_agg() {
     emit_group_entry_to_row("                ", radix_topk);
     out_ << "            }\n        }\n    };\n";
     if (spill) {
-        out_ << "    unsigned sp_wt = static_cast<unsigned>(std::max<uint64_t>(1ULL, std::min<uint64_t>(nthreads, g_mem_limit / (16ULL * 1024ULL * 1024ULL) + 1ULL)));\n"
+        out_ << "    unsigned sp_wt = static_cast<unsigned>(warp_max<uint64_t>(1ULL, warp_min<uint64_t>(nthreads, g_mem_limit / (16ULL * 1024ULL * 1024ULL) + 1ULL)));\n"
              << "    warp_parallel(sp_wt, p_worker);\n"
              << "    for (size_t p = 0; p < kParts; ++p) if (!sp_paths[p].empty()) ::unlink(sp_paths[p].c_str());\n";
     } else {
-        out_ << "    unsigned pt = static_cast<unsigned>(std::max<int64_t>(1LL, std::min<int64_t>(nthreads, (t_rows[0] + 4095LL) / 4096LL)));\n"
+        out_ << "    unsigned pt = static_cast<unsigned>(warp_max<int64_t>(1LL, warp_min<int64_t>(nthreads, (t_rows[0] + 4095LL) / 4096LL)));\n"
              << "    warp_parallel(pt, p_worker);\n";
     }
     out_ << "    size_t total_out = 0; for (auto& pr : part_rows) total_out += pr.size();\n"
-         << "    std::vector<OutputRow> rows; rows.reserve(total_out);\n"
+         << "    WarpVec<OutputRow> rows; rows.reserve(total_out);\n"
          << "    for (auto& pr : part_rows) rows.insert(rows.end(), pr.begin(), pr.end());\n";
 }
 
@@ -2241,7 +2268,7 @@ void Codegen::emit_window_pipeline() {
         out_ << "    constexpr int64_t kDWLo = " << cpp_i64_lit(dw_lo) << ";\n"
              << "    constexpr size_t kWParts = " << wspan << "ULL;\n"
              << "    unsigned wbt = (t_rows[0] >= 65536) ? nthreads : 1U;\n"
-             << "    std::vector<std::vector<uint32_t>> dw_cnt(wbt, std::vector<uint32_t>(kWParts, 0U));\n"
+             << "    WarpVec<WarpVec<uint32_t>> dw_cnt(wbt, WarpVec<uint32_t>(kWParts, 0U));\n"
              << "    auto dw_cnt_fn = [&](unsigned tid) {\n"
              << "        int64_t rlo = (t_rows[0] * tid) / wbt;\n"
              << "        int64_t rhi = (t_rows[0] * (tid + 1)) / wbt;\n"
@@ -2251,14 +2278,14 @@ void Codegen::emit_window_pipeline() {
              << "            if (u < kWParts) ++c[u];\n"
              << "        }\n    };\n"
              << "    warp_parallel(wbt, dw_cnt_fn);\n"
-             << "    std::vector<size_t> dw_off(kWParts + 1, 0);\n"
+             << "    WarpVec<size_t> dw_off(kWParts + 1, 0);\n"
              << "    size_t dw_tot = 0;\n"
              << "    for (size_t b = 0; b < kWParts; ++b) {\n"
              << "        dw_off[b] = dw_tot;\n"
              << "        for (unsigned t = 0; t < wbt; ++t) { uint32_t cnt = dw_cnt[t][b]; dw_cnt[t][b] = static_cast<uint32_t>(dw_tot); dw_tot += cnt; }\n"
              << "    }\n"
              << "    dw_off[kWParts] = dw_tot;\n"
-             << "    int32_t* dw_rows = dw_tot ? static_cast<int32_t*>(std::malloc(dw_tot * sizeof(int32_t))) : nullptr;\n"
+             << "    int32_t* dw_rows = dw_tot ? static_cast<int32_t*>(warp_malloc(dw_tot * sizeof(int32_t))) : nullptr;\n"
              << "    auto dw_scat_fn = [&](unsigned tid) {\n"
              << "        int64_t rlo = (t_rows[0] * tid) / wbt;\n"
              << "        int64_t rhi = (t_rows[0] * (tid + 1)) / wbt;\n"
@@ -2269,12 +2296,12 @@ void Codegen::emit_window_pipeline() {
              << "            if (u < kWParts) dst[pos[u]++] = static_cast<int32_t>(i);\n"
              << "        }\n    };\n"
              << "    warp_parallel(wbt, dw_scat_fn);\n"
-             << "    std::vector<std::vector<OutputRow>> wp_out(kWParts);\n"
-             << "    std::atomic<size_t> next_wp{0};\n"
+             << "    WarpVec<WarpVec<OutputRow>> wp_out(kWParts);\n"
+             << "    WarpAtomic<size_t> next_wp{0};\n"
              << "    auto w_worker = [&](unsigned) {\n"
-             << "        std::vector<WinRow> buf_vec;\n"
+             << "        WarpVec<WinRow> buf_vec;\n"
              << "        for (;;) {\n"
-             << "            size_t pid = next_wp.fetch_add(1, std::memory_order_relaxed);\n"
+             << "            size_t pid = next_wp.fetch_add(1, WARP_MO_RELAXED);\n"
              << "            if (pid >= kWParts) break;\n"
              << "            size_t b_lo = dw_off[pid], b_hi = dw_off[pid + 1];\n"
              << "            size_t b_sz = b_hi - b_lo;\n"
@@ -2291,17 +2318,17 @@ void Codegen::emit_window_pipeline() {
     } else {
         size_t n_parts = can_hash_part ? 64 : 1;
         out_ << "    constexpr size_t kWParts = " << n_parts << ";\n"
-             << "    std::vector<std::vector<std::vector<WinRow>>> tw_parts(nthreads);\n"
+             << "    WarpVec<WarpVec<WarpVec<WinRow>>> tw_parts(nthreads);\n"
              << "    size_t wres_p = (t_rows[0] >= 65536) ? 256ULL : 0ULL;\n"
              << "    for (unsigned t = 0; t < nthreads; ++t) { tw_parts[t].resize(kWParts); if (wres_p) for (size_t p = 0; p < kWParts; ++p) tw_parts[t][p].reserve(wres_p); }\n"
-             << "    std::atomic<size_t> next_rg{0};\n"
+             << "    WarpAtomic<size_t> next_rg{0};\n"
              << "    auto worker = [&](unsigned tid) {\n"
              << "        auto& my_p = tw_parts[tid];\n"
              << "        for (;;) {\n"
-             << "            size_t pos = next_rg.fetch_add(1, std::memory_order_relaxed);\n"
+             << "            size_t pos = next_rg.fetch_add(1, WARP_MO_RELAXED);\n"
              << "            if (pos >= active_rgs.size()) break;\n"
              << "            int64_t lo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"
-             << "            int64_t hi = std::min(t_rows[0], lo + rg_size);\n"
+             << "            int64_t hi = warp_min(t_rows[0], lo + rg_size);\n"
              << "            for (int64_t i = lo; i < hi; ++i) {\n";
         std::vector<std::string> body;
         emit_winrow_fill(body);
@@ -2335,18 +2362,18 @@ void Codegen::emit_window_pipeline() {
             out_ << "    }\n";
         }
 
-        out_ << "    std::vector<std::vector<OutputRow>> wp_out(kWParts);\n"
-             << "    std::atomic<size_t> next_wp{0};\n"
+        out_ << "    WarpVec<WarpVec<OutputRow>> wp_out(kWParts);\n"
+             << "    WarpAtomic<size_t> next_wp{0};\n"
              << "    auto w_worker = [&](unsigned) {\n"
              << "        for (;;) {\n"
-             << "            size_t pid = next_wp.fetch_add(1, std::memory_order_relaxed);\n"
+             << "            size_t pid = next_wp.fetch_add(1, WARP_MO_RELAXED);\n"
              << "            if (pid >= kWParts) break;\n"
              << "            size_t tot = 0; for (unsigned t = 0; t < nthreads; ++t) tot += tw_parts[t][pid].size();\n"
              << "            if (tot == 0) continue;\n"
-             << "            std::vector<WinRow> buf_vec; buf_vec.reserve(tot);\n"
+             << "            WarpVec<WinRow> buf_vec; buf_vec.reserve(tot);\n"
              << "            for (unsigned t = 0; t < nthreads; ++t) {\n"
              << "                buf_vec.insert(buf_vec.end(), tw_parts[t][pid].begin(), tw_parts[t][pid].end());\n"
-             << "                std::vector<WinRow>().swap(tw_parts[t][pid]);\n"
+             << "                WarpVec<WinRow>().swap(tw_parts[t][pid]);\n"
              << "            }\n"
              << "            WinRow* buf = buf_vec.data();\n"
              << "            size_t b_sz = buf_vec.size();\n";
@@ -2382,7 +2409,7 @@ void Codegen::emit_window_pipeline() {
                 std::string kh = emit_u64_key("buf[k].wp" + w + "_0", ws.partition_by[0]->dtype, false);
                 std::string kl = emit_u64_key("buf[k].wo" + w + "_0", ws.order_by[0].expr->dtype, ws.order_by[0].desc);
                 out_ << "                struct RRec { uint64_t hi; uint64_t lo; uint32_t idx; };\n"
-                     << "                std::vector<RRec> rsrc(b_sz), rtmp(b_sz);\n"
+                     << "                WarpVec<RRec> rsrc(b_sz), rtmp(b_sz);\n"
                      << "                uint64_t f_hi = 0, f_lo = 0, d_hi = 0, d_lo = 0;\n"
                      << "                for (size_t k = 0; k < b_sz; ++k) {\n"
                      << "                    uint64_t kh = " << kh << ";\n"
@@ -2401,15 +2428,15 @@ void Codegen::emit_window_pipeline() {
                      << "                };\n"
                      << "                for (int sh = 0; sh < 64; sh += 8) if ((d_lo >> sh) & 0xFFULL) rpass(sh, false);\n"
                      << "                for (int sh = 0; sh < 64; sh += 8) if ((d_hi >> sh) & 0xFFULL) rpass(sh, true);\n"
-                     << "                std::vector<WinRow> sbuf(b_sz);\n"
-                     << "                for (size_t k = 0; k < b_sz; ++k) sbuf[k] = std::move(buf[rsrc[k].idx]);\n"
+                     << "                WarpVec<WinRow> sbuf(b_sz);\n"
+                     << "                for (size_t k = 0; k < b_sz; ++k) sbuf[k] = warp_move(buf[rsrc[k].idx]);\n"
                      << "                buf_vec.swap(sbuf); buf = buf_vec.data();\n";
             } else {
                 std::string k1 = need_part_sort
                                      ? emit_u64_key("buf[k].wp" + w + "_0", ws.partition_by[0]->dtype, false)
                                      : emit_u64_key("buf[k].wo" + w + "_0", ws.order_by[0].expr->dtype, ws.order_by[0].desc);
                 out_ << "                struct RRec { uint64_t key; uint32_t idx; };\n"
-                     << "                std::vector<RRec> rsrc(b_sz), rtmp(b_sz);\n"
+                     << "                WarpVec<RRec> rsrc(b_sz), rtmp(b_sz);\n"
                      << "                uint64_t f_k = 0, d_k = 0;\n"
                      << "                for (size_t k = 0; k < b_sz; ++k) {\n"
                      << "                    uint64_t kv = " << k1 << ";\n"
@@ -2424,14 +2451,14 @@ void Codegen::emit_window_pipeline() {
                      << "                    for (size_t k = 0; k < b_sz; ++k) rtmp[cnt[(rsrc[k].key >> sh) & 0xFFU]++] = rsrc[k];\n"
                      << "                    rsrc.swap(rtmp);\n"
                      << "                }\n"
-                     << "                std::vector<WinRow> sbuf(b_sz);\n"
-                     << "                for (size_t k = 0; k < b_sz; ++k) sbuf[k] = std::move(buf[rsrc[k].idx]);\n"
+                     << "                WarpVec<WinRow> sbuf(b_sz);\n"
+                     << "                for (size_t k = 0; k < b_sz; ++k) sbuf[k] = warp_move(buf[rsrc[k].idx]);\n"
                      << "                buf_vec.swap(sbuf); buf = buf_vec.data();\n";
             }
             out_ << "            } else {\n";
         }
         if (!skip_sort && (need_part_sort || need_ord_sort)) {
-            out_ << "            std::sort(buf, buf + b_sz, [](const WinRow& a, const WinRow& b) {\n";
+            out_ << "            warp_sort(buf, buf + b_sz, [](const WinRow& a, const WinRow& b) {\n";
             if (need_part_sort) {
                 for (size_t pi = 0; pi < ws.partition_by.size(); ++pi) {
                     std::string f = "wp" + w + "_" + std::to_string(pi);
@@ -2544,9 +2571,9 @@ void Codegen::emit_window_pipeline() {
                 const std::string ovfld = "wov" + w + "_0";
                 const std::string vtype = ofloat ? "double" : "__int128";
                 auto valid_ord = [&](const std::string& ix) -> std::string {
-                    if (onull && ofloat) return "(buf[" + ix + "]." + ovfld + " != 0 && !std::isnan(buf[" + ix + "]." + ofld + "))";
+                    if (onull && ofloat) return "(buf[" + ix + "]." + ovfld + " != 0 && !warp_isnan(buf[" + ix + "]." + ofld + "))";
                     if (onull) return "(buf[" + ix + "]." + ovfld + " != 0)";
-                    if (ofloat) return "(!std::isnan(buf[" + ix + "]." + ofld + "))";
+                    if (ofloat) return "(!warp_isnan(buf[" + ix + "]." + ofld + "))";
                     return "true";
                 };
                 auto ord_val = [&](const std::string& ix) -> std::string {
@@ -2724,8 +2751,8 @@ void Codegen::emit_window_pipeline() {
                     return "static_cast<int64_t>(k)";
                 };
                 out_ << "                for (size_t k = p_lo; k < p_hi; ++k) {\n"
-                     << "                    int64_t flo = std::max<int64_t>(static_cast<int64_t>(p_lo), " << bound_expr(ws.frame_start) << ");\n"
-                     << "                    int64_t fhi = std::min<int64_t>(static_cast<int64_t>(p_hi) - 1, " << bound_expr(ws.frame_end) << ");\n";
+                     << "                    int64_t flo = warp_max<int64_t>(static_cast<int64_t>(p_lo), " << bound_expr(ws.frame_start) << ");\n"
+                     << "                    int64_t fhi = warp_min<int64_t>(static_cast<int64_t>(p_hi) - 1, " << bound_expr(ws.frame_end) << ");\n";
                 emit_pick("                    ", "k", "flo", "fhi");
                 out_ << "                }\n";
             }
@@ -2848,8 +2875,8 @@ void Codegen::emit_window_pipeline() {
                     return "static_cast<int64_t>(k)";
                 };
                 out_ << "                for (size_t k = p_lo; k < p_hi; ++k) {\n"
-                     << "                    int64_t flo = std::max<int64_t>(static_cast<int64_t>(p_lo), " << bound_expr(ws.frame_start) << ");\n"
-                     << "                    int64_t fhi = std::min<int64_t>(static_cast<int64_t>(p_hi) - 1, " << bound_expr(ws.frame_end) << ");\n";
+                     << "                    int64_t flo = warp_max<int64_t>(static_cast<int64_t>(p_lo), " << bound_expr(ws.frame_start) << ");\n"
+                     << "                    int64_t fhi = warp_min<int64_t>(static_cast<int64_t>(p_hi) - 1, " << bound_expr(ws.frame_end) << ");\n";
                 emit_frame_agg_reduce("                    ", "k", "", false);
                 out_ << "                }\n";
             }
@@ -2885,17 +2912,17 @@ void Codegen::emit_window_pipeline() {
     if (can_topn_push) {
         out_ << "                if (outv.size() < " << topk << "ULL) {\n"
              << "                    outv.push_back(row);\n"
-             << "                    if (outv.size() == " << topk << "ULL) std::make_heap(outv.begin(), outv.end(), wcmp);\n"
+             << "                    if (outv.size() == " << topk << "ULL) warp_make_heap(outv.begin(), outv.end(), wcmp);\n"
              << "                } else if (wcmp(row, outv.front())) {\n"
-             << "                    std::pop_heap(outv.begin(), outv.end(), wcmp); outv.back() = row; std::push_heap(outv.begin(), outv.end(), wcmp);\n"
+             << "                    warp_pop_heap(outv.begin(), outv.end(), wcmp); outv.back() = row; warp_push_heap(outv.begin(), outv.end(), wcmp);\n"
              << "                }\n            }\n        }\n    };\n";
     } else {
         out_ << "                outv.push_back(row);\n            }\n        }\n    };\n";
     }
     out_ << "    warp_parallel(kWParts == 1 ? 1U : nthreads, w_worker);\n";
-    if (dense_win_csr) out_ << "    std::free(dw_rows);\n";
+    if (dense_win_csr) out_ << "    warp_free(dw_rows);\n";
     out_ << "    size_t total_out = 0; for (auto& v : wp_out) total_out += v.size();\n"
-         << "    std::vector<OutputRow> rows; rows.reserve(total_out);\n"
+         << "    WarpVec<OutputRow> rows; rows.reserve(total_out);\n"
          << "    for (auto& v : wp_out) rows.insert(rows.end(), v.begin(), v.end());\n";
 }
 
@@ -2909,22 +2936,22 @@ void Codegen::emit_unaggregated_scan() {
     bool by_tid = fuse_topk || p_.witness.enabled || is_inverted_semi() || has_late_build_inverted() || use_grace_spill_join();
     if (sub_morsel_topk) {
         out_ << "    struct _TkSpan { int64_t lo; int64_t hi; };\n"
-             << "    std::vector<_TkSpan> _tk_spans;\n"
+             << "    WarpVec<_TkSpan> _tk_spans;\n"
              << "    constexpr int64_t _tk_step = 4096LL;\n"
              << "    for (int32_t _g : active_rgs) {\n"
              << "        int64_t _glo = static_cast<int64_t>(_g) * rg_size;\n"
-             << "        int64_t _ghi = std::min(t_rows[0], _glo + rg_size);\n"
-             << "        for (int64_t _p = _glo; _p < _ghi; _p += _tk_step) _tk_spans.push_back({_p, std::min(_ghi, _p + _tk_step)});\n"
+             << "        int64_t _ghi = warp_min(t_rows[0], _glo + rg_size);\n"
+             << "        for (int64_t _p = _glo; _p < _ghi; _p += _tk_step) _tk_spans.push_back({_p, warp_min(_ghi, _p + _tk_step)});\n"
              << "    }\n"
-             << "    unsigned _tk_nt = std::min<unsigned>(req_threads > 0U ? req_threads : nthreads, std::max<unsigned>(1U, static_cast<unsigned>(_tk_spans.size())));\n"
+             << "    unsigned _tk_nt = warp_min<unsigned>(req_threads > 0U ? req_threads : nthreads, warp_max<unsigned>(1U, static_cast<unsigned>(_tk_spans.size())));\n"
              << "    if (_tk_nt == 0U) _tk_nt = 1U;\n"
-             << "    std::vector<std::vector<OutputRow>> rg_rows(_tk_nt);\n"
-             << "    std::atomic<size_t> next_rg{0};\n"
+             << "    WarpVec<WarpVec<OutputRow>> rg_rows(_tk_nt);\n"
+             << "    WarpAtomic<size_t> next_rg{0};\n"
              << "    auto worker = [&](unsigned tid) {\n"
              << "        (void)tid;\n";
     } else {
-        out_ << "    std::vector<std::vector<OutputRow>> rg_rows(" << (by_tid ? "nthreads" : "active_rgs.size()") << ");\n"
-             << "    std::atomic<size_t> next_rg{0};\n"
+        out_ << "    WarpVec<WarpVec<OutputRow>> rg_rows(" << (by_tid ? "nthreads" : "active_rgs.size()") << ");\n"
+             << "    WarpAtomic<size_t> next_rg{0};\n"
              << "    auto worker = [&](unsigned tid) {\n"
              << "        (void)tid;\n";
     }
@@ -2966,25 +2993,25 @@ void Codegen::emit_unaggregated_scan() {
             emit_out_col(oi, rest);
         }
         for (const auto& s : rest) body.push_back("    " + s);
-        body.push_back("    if (out_vec.size() < _tk_k) { out_vec.push_back(std::move(row)); if (out_vec.size() == _tk_k) std::make_heap(out_vec.begin(), out_vec.end(), _tk_cmp); }");
-        body.push_back("    else { std::pop_heap(out_vec.begin(), out_vec.end(), _tk_cmp); out_vec.back() = std::move(row); std::push_heap(out_vec.begin(), out_vec.end(), _tk_cmp); }");
+        body.push_back("    if (out_vec.size() < _tk_k) { out_vec.push_back(warp_move(row)); if (out_vec.size() == _tk_k) warp_make_heap(out_vec.begin(), out_vec.end(), _tk_cmp); }");
+        body.push_back("    else { warp_pop_heap(out_vec.begin(), out_vec.end(), _tk_cmp); out_vec.back() = warp_move(row); warp_push_heap(out_vec.begin(), out_vec.end(), _tk_cmp); }");
         body.push_back("}");
     } else {
         for (size_t oi = 0; oi < p_.outputs.size(); ++oi) {
             emit_out_col(oi, body);
         }
         if (fuse_topk) {
-            body.push_back("if (out_vec.size() < _tk_k) { out_vec.push_back(std::move(row)); if (out_vec.size() == _tk_k) std::make_heap(out_vec.begin(), out_vec.end(), _tk_cmp); }");
-            body.push_back("else if (_tk_cmp(row, out_vec.front())) { std::pop_heap(out_vec.begin(), out_vec.end(), _tk_cmp); out_vec.back() = std::move(row); std::push_heap(out_vec.begin(), out_vec.end(), _tk_cmp); }");
+            body.push_back("if (out_vec.size() < _tk_k) { out_vec.push_back(warp_move(row)); if (out_vec.size() == _tk_k) warp_make_heap(out_vec.begin(), out_vec.end(), _tk_cmp); }");
+            body.push_back("else if (_tk_cmp(row, out_vec.front())) { warp_pop_heap(out_vec.begin(), out_vec.end(), _tk_cmp); out_vec.back() = warp_move(row); warp_push_heap(out_vec.begin(), out_vec.end(), _tk_cmp); }");
         } else {
-            body.push_back("out_vec.push_back(std::move(row));");
+            body.push_back("out_vec.push_back(warp_move(row));");
         }
     }
     if (sub_morsel_topk) {
         out_ << "        const size_t _sp_n = _tk_spans.size();\n"
              << "        for (;;) {\n"
              << "            if (WARP_CANCELLED()) break;\n"
-             << "            size_t _sp_i = next_rg.fetch_add(1, std::memory_order_relaxed);\n"
+             << "            size_t _sp_i = next_rg.fetch_add(1, WARP_MO_RELAXED);\n"
              << "            if (_sp_i >= _sp_n) break;\n"
              << "            int64_t lo = _tk_spans[_sp_i].lo;\n"
              << "            int64_t hi = _tk_spans[_sp_i].hi;\n"
@@ -3000,8 +3027,8 @@ void Codegen::emit_unaggregated_scan() {
         emit_thread_launch();
     }
     out_ << "    size_t total_out = 0; for (auto& v : rg_rows) total_out += v.size();\n"
-         << "    std::vector<OutputRow> rows; rows.reserve(total_out);\n"
-         << "    for (auto& v : rg_rows) rows.insert(rows.end(), std::make_move_iterator(v.begin()), std::make_move_iterator(v.end()));\n";
+         << "    WarpVec<OutputRow> rows; rows.reserve(total_out);\n"
+         << "    for (auto& v : rg_rows) for (auto& _r : v) rows.push_back(warp_move(_r));\n";
     if (has_full_or_right_join()) {
         out_ << "    { auto& out_vec = rows;\n";
         emit_unmatched_outer_joins(body, "    ");

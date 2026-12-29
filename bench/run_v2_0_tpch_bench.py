@@ -268,8 +268,14 @@ def run_scale_factor(
     if run_fallback:
         _ = wcon.sql("SELECT COUNT(*) FROM region WHERE r_regionkey >= 0", backend=fallback, use_cache=False, use_worker=False).fetchall()
 
-    # Pre-warm OS page cache for all 8 WarpDB tables so warm comparisons match in-memory DuckDB/Polars
+    # Pre-warm OS page cache for all 8 WarpDB tables so warm and cold-compile comparisons
+    # match in-memory DuckDB and Polars (instead of measuring SSD page-faults on first mmap).
     for t in TPCH_TABLES:
+        tdir = warp_dir / t
+        for fpath in sorted(tdir.glob("*.bin")):
+            with open(fpath, "rb") as f:
+                while f.read(4 * 1024 * 1024):
+                    pass
         _ = wcon.sql(f"SELECT COUNT(*) FROM {t}", backend="warpcc-jit").fetchall()
 
     per_query: Dict[str, Any] = {}

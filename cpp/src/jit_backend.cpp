@@ -18,6 +18,128 @@
 
 namespace warpdb {
 
+struct InProcJitBackend::ScratchPool {
+    static constexpr size_t kLanes = 64;
+    static constexpr size_t kMaxRetainPerLane = 16ULL * 1024ULL * 1024ULL;
+
+    struct alignas(64) Lane {
+        uint8_t* base = nullptr;
+        size_t cap = 0;
+        size_t pos = 0;
+        size_t peak = 0;
+        std::vector<void*> overflow;
+    };
+
+    Lane lanes[kLanes];
+    std::atomic<bool> busy{false};
+    std::atomic<uint64_t> used_bytes{0};
+    uint64_t mem_limit_bytes = 0;
+
+    ScratchPool() = default;
+    ~ScratchPool() { release_all(); }
+    ScratchPool(const ScratchPool&) = delete;
+    ScratchPool& operator=(const ScratchPool&) = delete;
+
+    void release_all() {
+        for (size_t i = 0; i < kLanes; ++i) {
+            std::free(lanes[i].base);
+            lanes[i].base = nullptr;
+            lanes[i].cap = 0;
+            lanes[i].pos = 0;
+            lanes[i].peak = 0;
+            for (void* p : lanes[i].overflow) std::free(p);
+            lanes[i].overflow.clear();
+        }
+        used_bytes.store(0, std::memory_order_relaxed);
+    }
+
+    void begin_query(uint64_t limit_bytes) {
+        mem_limit_bytes = limit_bytes;
+        used_bytes.store(0, std::memory_order_relaxed);
+    }
+
+    void reset_after_query() {
+        for (size_t i = 0; i < kLanes; ++i) {
+            Lane& ln = lanes[i];
+            if (!ln.overflow.empty()) {
+                for (void* p : ln.overflow) std::free(p);
+                ln.overflow.clear();
+                size_t want = ln.peak;
+                if (want > ln.cap && want <= kMaxRetainPerLane) {
+                    size_t next_cap = ln.cap ? ln.cap : 4096ULL;
+                    while (next_cap < want && next_cap < kMaxRetainPerLane) next_cap <<= 1;
+                    if (next_cap < want) next_cap = want;
+                    void* np = nullptr;
+                    if (::posix_memalign(&np, 64, next_cap) == 0 && np) {
+                        std::free(ln.base);
+                        ln.base = static_cast<uint8_t*>(np);
+                        ln.cap = next_cap;
+                    }
+                }
+            } else if (ln.cap > kMaxRetainPerLane) {
+                std::free(ln.base);
+                ln.base = nullptr;
+                ln.cap = 0;
+            }
+            ln.pos = 0;
+            ln.peak = 0;
+        }
+        used_bytes.store(0, std::memory_order_relaxed);
+        mem_limit_bytes = 0;
+    }
+
+    void* alloc(uint32_t tid, size_t bytes, size_t align, bool zero_init) {
+        if (tid >= kLanes || bytes == 0) return nullptr;
+        size_t al = (align < 8U) ? 8U : align;
+        if (al > 64U) al = 64U;
+        if ((al & (al - 1U)) != 0U) {
+            size_t p2 = 8U;
+            while (p2 < al) p2 <<= 1;
+            al = p2;
+        }
+        if (mem_limit_bytes > 0) {
+            uint64_t next_u = used_bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+            if (next_u > mem_limit_bytes) {
+                used_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+                return nullptr;
+            }
+        }
+        Lane& ln = lanes[tid];
+        size_t start = (ln.pos + (al - 1U)) & ~(al - 1U);
+        if (ln.base && start <= ln.cap && bytes <= (ln.cap - start)) {
+            void* ptr = ln.base + start;
+            ln.pos = start + bytes;
+            if (ln.pos > ln.peak) ln.peak = ln.pos;
+            if (zero_init) std::memset(ptr, 0, bytes);
+            return ptr;
+        }
+        if (!ln.base && bytes <= kMaxRetainPerLane) {
+            size_t init_cap = 65536ULL;
+            while (init_cap < bytes) init_cap <<= 1;
+            if (init_cap > kMaxRetainPerLane) init_cap = bytes;
+            void* np = nullptr;
+            if (::posix_memalign(&np, 64, init_cap) == 0 && np) {
+                ln.base = static_cast<uint8_t*>(np);
+                ln.cap = init_cap;
+                ln.pos = bytes;
+                ln.peak = bytes;
+                if (zero_init) std::memset(np, 0, bytes);
+                return np;
+            }
+        }
+        // Keep existing primary slab stable for earlier pointers in this query; allocate overflow slab.
+        void* ov = nullptr;
+        if (::posix_memalign(&ov, al < sizeof(void*) ? sizeof(void*) : al, bytes) != 0 || !ov) {
+            if (mem_limit_bytes > 0) used_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+            return nullptr;
+        }
+        ln.overflow.push_back(ov);
+        ln.peak += bytes + al;
+        if (zero_init) std::memset(ov, 0, bytes);
+        return ov;
+    }
+};
+
 namespace {
 
 #if defined(__APPLE__)
@@ -126,6 +248,7 @@ struct JitOutputCollector {
     std::string error_msg;
     int32_t spill_files = 0;
     bool meta_set = false;
+    InProcJitBackend::ScratchPool* scratch = nullptr;
 };
 
 extern "C" [[maybe_unused]] void warpdb_jit_set_meta_cb(void* h, int64_t num_rows, double exec_ms, int64_t spilled_bytes, int32_t spill_files) {
@@ -412,6 +535,18 @@ extern "C" [[maybe_unused]] void warpdb_jit_parallel_cb(uint32_t n, void* task) 
     g_warp_host_worker_tid = prev;
 }
 
+extern "C" [[maybe_unused]] double warpdb_jit_now_ms_cb() {
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration<double, std::milli>(now).count();
+}
+extern "C" [[maybe_unused]] void* warpdb_jit_scratch_alloc_cb(void* h, uint32_t tid, size_t bytes, size_t align) {
+    auto* c = static_cast<JitOutputCollector*>(h);
+    return (c && c->scratch) ? c->scratch->alloc(tid, bytes, align, false) : nullptr;
+}
+extern "C" [[maybe_unused]] void* warpdb_jit_scratch_calloc_cb(void* h, uint32_t tid, size_t bytes, size_t align) {
+    auto* c = static_cast<JitOutputCollector*>(h);
+    return (c && c->scratch) ? c->scratch->alloc(tid, bytes, align, true) : nullptr;
+}
 extern "C" [[maybe_unused]] void* warpdb_jit_malloc_cb(size_t n) { return std::malloc(n); }
 extern "C" [[maybe_unused]] void warpdb_jit_free_cb(void* p) { std::free(p); }
 extern "C" [[maybe_unused]] void* warpdb_jit_calloc_cb(size_t nm, size_t sz) { return std::calloc(nm, sz); }
@@ -433,6 +568,9 @@ const WarpccHostSym* warpdb_jit_host_syms(size_t& out_n) {
         {"warpdb_host_set_error", reinterpret_cast<void*>(&warpdb_jit_set_error_cb)},
         {"warpdb_host_parallel", reinterpret_cast<void*>(&warpdb_jit_parallel_cb)},
         {"warpdb_host_worker_tid", reinterpret_cast<void*>(&warpdb_jit_worker_tid_cb)},
+        {"warpdb_host_now_ms", reinterpret_cast<void*>(&warpdb_jit_now_ms_cb)},
+        {"warpdb_host_scratch_alloc", reinterpret_cast<void*>(&warpdb_jit_scratch_alloc_cb)},
+        {"warpdb_host_scratch_calloc", reinterpret_cast<void*>(&warpdb_jit_scratch_calloc_cb)},
         {"warpdb_host_malloc", reinterpret_cast<void*>(&warpdb_jit_malloc_cb)},
         {"warpdb_host_free", reinterpret_cast<void*>(&warpdb_jit_free_cb)},
         {"warpdb_host_calloc", reinterpret_cast<void*>(&warpdb_jit_calloc_cb)},
@@ -617,7 +755,8 @@ bool InProcJitBackend::is_available(const std::string& warpcc_bin) {
 InProcJitBackend::InProcJitBackend(std::string warpcc_bin, std::string cache_dir, size_t max_loaded_mods)
     : warpcc_bin_(std::move(warpcc_bin)),
       cache_dir_(std::move(cache_dir)),
-      max_loaded_mods_(max_loaded_mods > 0 ? max_loaded_mods : 16) {}
+      max_loaded_mods_(max_loaded_mods > 0 ? max_loaded_mods : 16),
+      scratch_pool_(std::make_unique<ScratchPool>()) {}
 
 InProcJitBackend::~InProcJitBackend() {
     std::lock_guard<std::mutex> lk(mu_);
@@ -663,6 +802,7 @@ void InProcJitBackend::ensure_ctx_locked() {
     opts.allow_host_includes = 0;
     opts.compile_timeout_ms = 30000;
     opts.max_workers = 4;
+    opts.language = WARPCC_LANG_CXX23;
 
     char* err = nullptr;
     jit_ctx_ = api_.create(&opts, &err);
@@ -926,6 +1066,28 @@ JitRunOutcome InProcJitBackend::execute(
 
     // Prepare output collector pre-populated with column metadata
     JitOutputCollector collector;
+    std::unique_ptr<ScratchPool> local_scratch;
+    ScratchPool* active_scratch = nullptr;
+    bool owns_shared_scratch = false;
+    if (scratch_pool_ && !scratch_pool_->busy.exchange(true, std::memory_order_acquire)) {
+        active_scratch = scratch_pool_.get();
+        owns_shared_scratch = true;
+    } else {
+        local_scratch = std::make_unique<ScratchPool>();
+        active_scratch = local_scratch.get();
+    }
+    active_scratch->begin_query(memory_limit_bytes);
+    struct ScratchGuard {
+        ScratchPool* pool;
+        bool release_busy;
+        ~ScratchGuard() {
+            if (pool) {
+                pool->reset_after_query();
+                if (release_busy) pool->busy.store(false, std::memory_order_release);
+            }
+        }
+    } scratch_guard{active_scratch, owns_shared_scratch};
+    collector.scratch = active_scratch;
     collector.plan = &output_plan;
     for (size_t oi = 0; oi < output_plan.outputs.size(); ++oi) {
         const auto& oc = output_plan.outputs[oi];
@@ -946,7 +1108,9 @@ JitRunOutcome InProcJitBackend::execute(
 
     WarpHostCtx ctx{};
     ctx.abi_version = kWarpHostAbiVersion;
-    ctx.threads = threads > 0 ? static_cast<uint32_t>(threads) : 0U;
+    uint32_t eff_threads = threads > 0 ? static_cast<uint32_t>(threads)
+                                       : static_cast<uint32_t>(std::max<unsigned>(1U, std::min<unsigned>(256U, std::thread::hardware_concurrency())));
+    ctx.threads = eff_threads;
     ctx.memory_limit_bytes = memory_limit_bytes;
     ctx.spill_dir = sp_dir.c_str();
     ctx.cancel_flag = cancel_flag;

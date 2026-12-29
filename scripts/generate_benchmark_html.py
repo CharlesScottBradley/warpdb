@@ -32,22 +32,25 @@ def build_payload() -> dict:
     audit = dict(audit_base)
     audit.update({
         "version": version,
-        "test_modules": 29,
-        "pytest_macos": 753,
-        "pytest_linux_a64": 752,
-        "total_tests_macos": 755,
-        "total_tests_linux_a64": 754,
+        "stock_ftlc_version": "0.5.5",
+        "test_modules": 30,
+        "pytest_macos": 757,
+        "pytest_linux_a64": 756,
+        "total_tests_macos": 759,
+        "total_tests_linux_a64": 758,
         "udf_vectors_blocked": 45,
     })
 
-    tpch_mac = _load("v2_0_tpch_macos.json")
-    tpch_lin = _load("v2_0_tpch_linux_a64.json")
+    tpch_mac = _load("v2_1_tpch_macos.json")
+    tpch_lin = _load("v2_1_tpch_linux_a64.json")
     tpch_x64 = _load("v1_5_1_tpch_linux_x64.json")
     vec_mac = _load("v2_0_vec_topk_macos.json")
     vec_lin = _load("v2_0_vec_topk_linux_a64.json")
 
     v1_5_1_mac = _load("v1_5_1_tpch_macos.json")
     v1_5_1_lin = _load("v1_5_1_tpch_linux_a64.json")
+    v2_0_mac = _load("v2_0_tpch_macos.json")
+    v2_0_lin = _load("v2_0_tpch_linux_a64.json")
 
     plug_mac = _load("v1_5_1_plugins_macos.json")
     plug_lin = _load("v1_5_1_plugins_linux_a64.json")
@@ -337,8 +340,17 @@ def build_payload() -> dict:
                 "geomean": v1_5_1_mac["results"]["sf10"]["summary"]["warpdb_warpcc_geomean_speedup"],
             },
             {
-                "ver": f"v{version}",
+                "ver": "v2.0.0",
                 "note": "In-process warpcc-jit + MmapCache (e2e)",
+                "ftlc_ms": v2_0_mac["results"]["sf10"]["summary"]["warpdb_ftlc_total_warm_e2e_ms"],
+                "warpcc_ms": v2_0_mac["results"]["sf10"]["summary"]["warpdb_jit_total_warm_e2e_ms"],
+                "fb_ms": v2_0_mac["results"]["sf10"]["summary"]["warpdb_clang_total_warm_e2e_ms"],
+                "duckdb_ms": v2_0_mac["results"]["sf10"]["summary"]["duckdb_total_ms"],
+                "geomean": v2_0_mac["results"]["sf10"]["summary"]["warpdb_jit_geomean_speedup_vs_duckdb"],
+            },
+            {
+                "ver": f"v{version}",
+                "note": "FTLC 0.5.5 + zero-header WJIT + ScratchPool (e2e)",
                 "ftlc_ms": tpch_mac["results"]["sf10"]["summary"]["warpdb_ftlc_total_warm_e2e_ms"],
                 "warpcc_ms": tpch_mac["results"]["sf10"]["summary"]["warpdb_jit_total_warm_e2e_ms"],
                 "fb_ms": tpch_mac["results"]["sf10"]["summary"]["warpdb_clang_total_warm_e2e_ms"],
@@ -402,8 +414,17 @@ def build_payload() -> dict:
                 "geomean": v1_5_1_lin["results"]["sf10"]["summary"]["warpdb_warpcc_geomean_speedup"],
             },
             {
-                "ver": f"v{version}",
+                "ver": "v2.0.0",
                 "note": "In-process warpcc-jit + MmapCache (22/22)",
+                "ftlc_ms": v2_0_lin["results"]["sf10"]["summary"]["warpdb_ftlc_total_warm_e2e_ms"],
+                "warpcc_ms": v2_0_lin["results"]["sf10"]["summary"]["warpdb_jit_total_warm_e2e_ms"],
+                "fb_ms": v2_0_lin["results"]["sf10"]["summary"]["warpdb_gcc_total_warm_e2e_ms"],
+                "duckdb_ms": v2_0_lin["results"]["sf10"]["summary"]["duckdb_total_ms"],
+                "geomean": v2_0_lin["results"]["sf10"]["summary"]["warpdb_jit_geomean_speedup_vs_duckdb"],
+            },
+            {
+                "ver": f"v{version}",
+                "note": "FTLC 0.5.5 + zero-header WJIT + LSE (22/22)",
                 "ftlc_ms": tpch_lin["results"]["sf10"]["summary"]["warpdb_ftlc_total_warm_e2e_ms"],
                 "warpcc_ms": tpch_lin["results"]["sf10"]["summary"]["warpdb_jit_total_warm_e2e_ms"],
                 "fb_ms": tpch_lin["results"]["sf10"]["summary"]["warpdb_gcc_total_warm_e2e_ms"],
@@ -878,7 +899,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   ].map(b => `<span class="badge">${b}</span>`).join("");
 
   document.getElementById("legend").innerHTML = [
-    [COL.gold, "WarpDB v2.0 (warpcc-jit)"],
+    [COL.gold, `WarpDB v${DATA.version} (warpcc-jit)`],
     [COL.teal, `WarpDB (FTLC ${A.stock_ftlc_version} subproc)`],
     [COL.blue, "WarpDB (Clang / GCC -O3)"],
     [COL.red, `Polars ${DATA.polars_version}`],
@@ -1340,11 +1361,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const noteEl = document.getElementById("tpch-note");
     const hostNote = platObj.host_note ? ` (${platObj.host_note}).` : ".";
     if (state.tpchPlat === "x64") {
-      noteEl.innerHTML = `<strong>Native x86_64 Linux AVX2 (${platObj.cpu_count}c CI, locked v1.5.1 e2e):</strong> Stock <code>FTLC ${A.stock_ftlc_version}</code> runs all 22 SF1 queries in <strong>${fmt(s.ftlc_e2e_total_ms)} ms</strong> e2e (<strong>${fmt(s.ftlc_exec_total_ms)} ms</strong> exec, <strong>${fmt(s.ftlc_geomean)}x</strong> geomean vs. DuckDB ${s.ftlc_wins}/22, <strong>${fmt(s.ftlc_vs_polars)}x</strong> vs. Polars ${s.ftlc_wins_polars}/22) while compiling <strong>${fmt(s.fb_compile_ms / s.ftlc_compile_ms, 1)}x faster</strong> than <code>GCC -O3</code>.`;
+      noteEl.innerHTML = `<strong>Native x86_64 Linux AVX2 (${platObj.cpu_count}c CI, locked v1.5.1 e2e):</strong> Stock <code>FTLC 0.5.0</code> runs all 22 SF1 queries in <strong>${fmt(s.ftlc_e2e_total_ms)} ms</strong> e2e (<strong>${fmt(s.ftlc_exec_total_ms)} ms</strong> exec, <strong>${fmt(s.ftlc_geomean)}x</strong> geomean vs. DuckDB ${s.ftlc_wins}/22, <strong>${fmt(s.ftlc_vs_polars)}x</strong> vs. Polars ${s.ftlc_wins_polars}/22) while compiling <strong>${fmt(s.fb_compile_ms / s.ftlc_compile_ms, 1)}x faster</strong> than <code>GCC -O3</code>.`;
     } else if (state.tpchPlat === "macos") {
-      noteEl.innerHTML = `<strong>Apple Silicon macOS (${platObj.cpu_count}c, ${state.tpchScale.toUpperCase()}):</strong> <code>WarpDB v2.0 (warpcc-jit)</code> finishes warm in <strong>${fmt(s.warpcc_e2e_total_ms)} ms</strong> symmetric e2e (<strong>${fmt(s.warpcc_exec_total_ms)} ms</strong> exec, <strong>${fmt(s.warpcc_geomean)}x</strong> vs. DuckDB ${s.warpcc_wins}/22 e2e / ${s.warpcc_exec_wins}/22 exec, <strong>${fmt(s.warpcc_vs_polars)}x</strong> vs. Polars) and <strong>${fmt(s.warpcc_cold_total_ms)} ms</strong> cold from an empty cache (<strong>${fmt(s.cold_geomean_vs_ftlc)}x</strong> faster cold than FTLC subprocess ${fmt(s.ftlc_cold_total_ms)} ms)${hostNote}`;
+      noteEl.innerHTML = `<strong>Apple Silicon macOS (${platObj.cpu_count}c, ${state.tpchScale.toUpperCase()}):</strong> <code>WarpDB v${DATA.version} (warpcc-jit)</code> finishes warm in <strong>${fmt(s.warpcc_e2e_total_ms)} ms</strong> symmetric e2e (<strong>${fmt(s.warpcc_exec_total_ms)} ms</strong> exec, <strong>${fmt(s.warpcc_geomean)}x</strong> vs. DuckDB ${s.warpcc_wins}/22 e2e / ${s.warpcc_exec_wins}/22 exec, <strong>${fmt(s.warpcc_vs_polars)}x</strong> vs. Polars) and <strong>${fmt(s.warpcc_cold_total_ms)} ms</strong> cold from an empty cache (<strong>${fmt(s.cold_geomean_vs_ftlc)}x</strong> faster cold than FTLC subprocess ${fmt(s.ftlc_cold_total_ms)} ms)${hostNote}`;
     } else {
-      noteEl.innerHTML = `<strong>ARM64 Linux (${platObj.cpu_count}c, ${state.tpchScale.toUpperCase()}):</strong> <code>WarpDB v2.0 (warpcc-jit)</code> finishes warm in <strong>${fmt(s.warpcc_e2e_total_ms)} ms</strong> symmetric e2e (<strong>${fmt(s.warpcc_exec_total_ms)} ms</strong> exec, <strong>${fmt(s.warpcc_geomean)}x</strong> vs. DuckDB ${s.warpcc_wins}/22 sweep, <strong>${fmt(s.warpcc_vs_polars)}x</strong> vs. Polars ${s.warpcc_wins_polars}/22 sweep) and <strong>${fmt(s.warpcc_cold_total_ms)} ms</strong> cold from an empty cache (faster cold than warm DuckDB ${fmt(s.duckdb_total_ms)} ms)${hostNote}`;
+      noteEl.innerHTML = `<strong>ARM64 Linux (${platObj.cpu_count}c, ${state.tpchScale.toUpperCase()}):</strong> <code>WarpDB v${DATA.version} (warpcc-jit)</code> finishes warm in <strong>${fmt(s.warpcc_e2e_total_ms)} ms</strong> symmetric e2e (<strong>${fmt(s.warpcc_exec_total_ms)} ms</strong> exec, <strong>${fmt(s.warpcc_geomean)}x</strong> vs. DuckDB ${s.warpcc_wins}/22 sweep, <strong>${fmt(s.warpcc_vs_polars)}x</strong> vs. Polars ${s.warpcc_wins_polars}/22 sweep) and <strong>${fmt(s.warpcc_cold_total_ms)} ms</strong> cold from an empty cache (faster cold than warm DuckDB ${fmt(s.duckdb_total_ms)} ms)${hostNote}`;
     }
   }
 

@@ -1,4 +1,4 @@
-"""Generate the WarpDB v2.0 dark-mode benchmark summary graphic (SVG + 2x retina PNG)
+"""Generate the WarpDB v2.1 dark-mode benchmark summary graphic (SVG + 2x retina PNG)
 directly from locked cross-platform results JSON files and version metadata.
 """
 
@@ -29,7 +29,7 @@ TEXT_LEGEND = "#c4cbd8"
 TEXT_MUTED = "#767d8e"
 TEXT_SECTION = "#737b8c"
 
-COL_MINT = "#9de6bd"       # warpdb v2.0 (warpcc-jit / FTLC 0.5.0)
+COL_MINT = "#9de6bd"       # warpdb v2.1 (warpcc-jit / FTLC 0.5.5)
 COL_BLUE = "#9fc2f7"       # warpdb (Clang / GCC -O3)
 COL_ROSE = "#efa6b0"       # Polars 2.2.0
 COL_SLATE = "#6c7487"      # DuckDB 2.0.1 / baseline
@@ -72,15 +72,16 @@ def _build_rows() -> Tuple[List[RowSpec], List[RowSpec], dict]:
     audit = dict(audit_base)
     audit.update({
         "version": version,
-        "test_modules": 29,
-        "pytest_macos": 753,
-        "pytest_linux_a64": 752,
-        "total_tests_macos": 755,
-        "total_tests_linux_a64": 754,
+        "stock_ftlc_version": "0.5.5",
+        "test_modules": 30,
+        "pytest_macos": 757,
+        "pytest_linux_a64": 756,
+        "total_tests_macos": 759,
+        "total_tests_linux_a64": 758,
     })
 
-    tpch_mac = _load("v2_0_tpch_macos.json")
-    tpch_lin = _load("v2_0_tpch_linux_a64.json")
+    tpch_mac = _load("v2_1_tpch_macos.json")
+    tpch_lin = _load("v2_1_tpch_linux_a64.json")
     tpch_x64 = _load("v1_5_1_tpch_linux_x64.json")
     vec_mac = _load("v2_0_vec_topk_macos.json")
     vec_lin = _load("v2_0_vec_topk_linux_a64.json")
@@ -409,8 +410,9 @@ def render_svg(left_rows: List[RowSpec], right_rows: List[RowSpec], meta: dict) 
     ]
 
     # 4-swatch flat square legend
+    ver_short = ".".join(meta["version"].split(".")[:2])
     legend_items = [
-        (pad_x, COL_MINT, f'warpdb v2.0 (warpcc-jit / FTLC {meta["stock_ftlc"]})'),
+        (pad_x, COL_MINT, f'warpdb v{ver_short} (warpcc-jit / FTLC {meta["stock_ftlc"]})'),
         (pad_x + 415, COL_BLUE, "warpdb (Clang / GCC -O3)"),
         (pad_x + 715, COL_ROSE, f'Polars {meta["polars_version"]}'),
         (pad_x + 920, COL_SLATE, f'DuckDB {meta["duckdb_version"]} / baseline'),

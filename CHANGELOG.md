@@ -2,6 +2,23 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.1.0] - 2026-12-29
+
+### FTLC 0.5.5 / `warpcc v0.3.0` Native Performance Architecture: Zero-Header WJIT Codegen, `WarpHostCtx` ABI v2 Scratch Arenas, & GNU-Vector NEON/SSE2 Scans
+- **`WarpHostCtx` ABI v2 & Lock-Free 64-Lane `ScratchPool` (`cpp/include/warpdb/{host_ctx,exec_backend,warpcc_jit}.h*`, `cpp/src/jit_backend.cpp`):**
+  - Synced vendored MIT `cpp/include/warpdb/warpcc_jit.h` from `warpcc v0.3.0` (`WARPCC_LANG_C23` support and FTLC `-Wpadding` pragma).
+  - Bumped `kWarpHostAbiVersion` to `2` with host-provided `warpdb_host_now_ms`, `warpdb_host_scratch_alloc`, and `warpdb_host_scratch_calloc`, eliminating dead stdlib allocation shims in zero-header WJIT kernels.
+  - Added 64-lane 64-byte-aligned `InProcJitBackend::ScratchPool` with `O(1)` reset between queries, 16 MiB per-lane cap, `memory_limit_bytes` enforcement, and safe stack-local fallback under concurrent sessions.
+- **Zero-Header Demand-Driven WJIT Codegen & FTLC-Native Hot Loops (`cpp/include/warpdb/codegen_internal.hpp`, `cpp/src/codegen_{core,expr,agg,join,stage}.cpp`):**
+  - Added `CodegenNeeds` feature tracking across single-stage and multi-stage queries so all 22 TPC-H queries compile in `warpcc-jit` mode with `0` `#include` directives, substituting inline `WarpVec<T>`, compile-time-tag-dispatched `WarpAtomic<T>`, `warp_vec_grow_raw`, demand-gated helpers, and `WarpVec<GSArena>`.
+  - Replaced 8-row scalar SWAR-8/16 range filters in `try_emit_swar_rg_loop()` with 16-row zero-header portable GNU-vector NEON/SSE2 (`wv16u8`/`wv8u16`) with hoisted vector bounds and zero-mask early exits.
+  - Hoisted raw `__restrict` hash-table pointers across `FlatGroupMap`, `JoinBuildTable`, `LateProbeHashTable`, and `WitnessCandMap`; shrunk dense `seen` flags from `int32_t` to `uint8_t`; backed dense `GROUP BY` and shared-atomic `int64_t` accumulators with `ScratchPool`; elided redundant `a*_has` flags on non-null `GROUP BY` `SUM` aggregates; and added a 0-division 69-entry `kYearStartDay` lookup table for `EXTRACT(YEAR FROM date)` across 1970 through 2038.
+  - Paired with `warpcc v0.3.0`'s pre-fork `libimage` CoW snapshot, standby forked child pool, wildcard `core.hpp` preloading, and ARM64 `-march=native` LSE parsing fix (emitting single-instruction `ldadd` in Linux ARM64 WJIT blobs instead of LL/SC fallback loops).
+- **Locked Dual-Platform `v2.1.0` Benchmarks & Verification (`results/v2_1_tpch_{macos,linux_a64}.json`, `docs/warpdb_v2_1_benchmarks.{svg,png}`, `docs/benchmarks.html`, `docs/milestones/V2_1_VERDICT.md`, `tests/test_v2_1_ftlc_native_perf.py`):**
+  - **Apple Silicon M5 Max (18c, SF10 symmetric `.fetchall()` e2e):** `warpcc-jit` finishes warm in **`341.32 ms`** (`323.09 ms` exec, `2.277x` geomean e2e `21/22` / `2.481x` exec **`22/22`** vs. DuckDB `758.92 ms`, `2.849x` vs. Polars `1,036.35 ms`) and **`609.00 ms`** cold from an empty cache (`-18.6%` vs. `v2.0.0`, **`8.61 ms`** median compile = **`-44.6%`** vs. `v2.0.0` and **`76.6x`** faster than Clang `659.54 ms`, **`8.01x`** geomean faster cold and **`14.84x`** less cold overhead than FTLC subprocess `4,341.16 ms`). SF1 finishes in **`75.81 ms`** warm / **`296.95 ms`** cold (`8.39 ms` median compile, `12.85x` faster cold than FTLC subprocess).
+  - **ARM64 Linux (20c, idle, SF10 symmetric `.fetchall()` e2e):** `warpcc-jit` finishes warm in **`440.10 ms`** (`413.49 ms` exec, **`3.294x`** geomean **`22/22`** sweep vs. DuckDB `1,343.76 ms`, **`4.668x`** **`22/22`** sweep vs. Polars `2,050.49 ms`, `26.5%` faster than `GCC -O3` `556.57 ms`) and **`786.23 ms`** cold from an empty cache (`-20.1%` vs. `v2.0.0`, **`13.04 ms`** median compile = **`-35.9%`** vs. `v2.0.0` and **`84.8x`** faster than GCC `1,106.39 ms`). SF1 finishes in **`120.00 ms`** warm / **`420.42 ms`** cold (`11.78 ms` median compile).
+  - Added `tests/test_v2_1_ftlc_native_perf.py` (`4/4` tests covering scratch-arena reuse and 4-thread concurrency, `warp_date_year` leap/boundary parity, GNU-vector NEON/SSE2 edge lengths across all 4 compilers, and `GROUP BY` `a*_has` elision); verified `759` macOS / `758` ARM64 Linux total tests passing, `0` warnings under `-Wall -Wextra -Werror` across `ftlc 0.5.5`, `warpcc v0.3.0`, `clang++`, and `g++`, and `0` macOS `UBSan` / Linux `ASan + UBSan + LSan` findings.
+
 ## [2.0.0] - 2026-12-28
 
 ### In-Process `libwarpcc` JIT Architecture, Fused SIMD `VEC_TOPK`, & Full Waves 1A-4 Security/Correctness Hardening

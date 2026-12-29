@@ -14,7 +14,7 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
     emit_output_row_struct();
     emit_output_writer_fn(is_final);
     if (!is_final) {
-        out_ << "static __attribute__((noinline)) void pack_stage_out(const std::vector<OutputRow>& rows, StageOut_" << sid << "& dst";
+        out_ << "static __attribute__((noinline)) void pack_stage_out(const WarpVec<OutputRow>& rows, StageOut_" << sid << "& dst";
         if (!lazy_out_lz4_cols_.empty()) out_ << ", const LazyLz4Ctx& lzc";
         out_ << ") {\n";
         if (st.is_scalar) {
@@ -33,9 +33,9 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
                     int32_t ls = lzit->second.first, lci = lzit->second.second;
                     int64_t lrgs = (ls == 0 ? p_.probe_table : p_.joins[static_cast<size_t>(ls - 1)].build_table)->row_group_size;
                     std::string lf = "s" + std::to_string(ls) + "_c" + std::to_string(lci);
-                    out_ << "    { StrLz4Rg dec; GSView g = dec.decode_single(lzc." << lf << "_raw, rows[0].c" << oi0 << ", " << lrgs << "LL, lzc.rows_" << ls << "); char tb[12]; const char* p = gs_bytes(g, tb); dst.val_str.assign(p, g.len); }\n";
+                    out_ << "    { StrLz4Rg dec; GSView g = dec.decode_single(lzc." << lf << "_raw, rows[0].c" << oi0 << ", " << lrgs << "LL, lzc.rows_" << ls << "); char tb[12]; const char* p = gs_bytes(g, tb); dst.val_str.assign(p, p + g.len); }\n";
                 } else {
-                    out_ << "    { char tb[12]; const char* p = gs_bytes(rows[0].c" << oi0 << ", tb); dst.val_str.assign(p, rows[0].c" << oi0 << ".len); }\n";
+                    out_ << "    { char tb[12]; const char* p = gs_bytes(rows[0].c" << oi0 << ", tb); dst.val_str.assign(p, p + rows[0].c" << oi0 << ".len); }\n";
                 }
             } else {
                 out_ << "    dst.val = static_cast<" << cpp_type_name(st.scalar_type) << ">(rows[0].c" << oi0 << ");\n";
@@ -54,14 +54,15 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
                     int64_t lrgs = (ls == 0 ? p_.probe_table : p_.joins[static_cast<size_t>(ls - 1)].build_table)->row_group_size;
                     std::string lf = "s" + std::to_string(ls) + "_c" + std::to_string(lci);
                     out_ << "    { StrLz4Rg dec; dst.c" << vi << ".resize(n_out); dst.c" << vi << "_b.clear();\n"
-                         << "      std::vector<std::pair<int32_t, size_t>> ord(n_out);\n"
+                         << "      struct _LzOrd { int32_t first; size_t second; bool operator<(const _LzOrd& o) const { return first < o.first || (first == o.first && second < o.second); } };\n"
+                         << "      WarpVec<_LzOrd> ord(n_out);\n"
                          << "      for (size_t i = 0; i < n_out; ++i) ord[i] = {rows[i].c" << oi << ", i};\n"
-                         << "      std::sort(ord.begin(), ord.end());\n"
+                         << "      warp_sort(ord.begin(), ord.end());\n"
                          << "      for (const auto& pr : ord) {\n"
                          << "          size_t i = pr.second;\n"
                          << "          GSView g = dec.decode_single(lzc." << lf << "_raw, pr.first, " << lrgs << "LL, lzc.rows_" << ls << ");\n"
                          << "          dst.c" << vi << "[i].len = g.len; dst.c" << vi << "[i].prefix = g.prefix;\n"
-                         << "          if (g.len <= 12) { dst.c" << vi << "[i].offset = 0; std::memcpy(dst.c" << vi << "[i].inline_tail, g.inline_tail, 8); }\n"
+                         << "          if (g.len <= 12) { dst.c" << vi << "[i].offset = 0; warp_memcpy(dst.c" << vi << "[i].inline_tail, g.inline_tail, 8); }\n"
                          << "          else { dst.c" << vi << "[i].offset = dst.c" << vi << "_b.size(); dst.c" << vi << "_b.insert(dst.c" << vi << "_b.end(), g.ptr, g.ptr + g.len); }\n"
                          << "      } }\n";
                 } else if (oc.expr->dtype == WarpType::GERMAN_STRING) {
@@ -69,7 +70,7 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
                          << "    for (size_t i = 0; i < n_out; ++i) {\n"
                          << "        const GSView& g = rows[i].c" << oi << ";\n"
                          << "        dst.c" << vi << "[i].len = g.len; dst.c" << vi << "[i].prefix = g.prefix;\n"
-                         << "        if (g.len <= 12) { dst.c" << vi << "[i].offset = 0; std::memcpy(dst.c" << vi << "[i].inline_tail, g.inline_tail, 8); }\n"
+                         << "        if (g.len <= 12) { dst.c" << vi << "[i].offset = 0; warp_memcpy(dst.c" << vi << "[i].inline_tail, g.inline_tail, 8); }\n"
                          << "        else { dst.c" << vi << "[i].offset = dst.c" << vi << "_b.size(); dst.c" << vi << "_b.insert(dst.c" << vi << "_b.end(), g.ptr, g.ptr + g.len); }\n"
                          << "    }\n";
                 } else {
@@ -196,20 +197,20 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
     if (opts_.emit_jit_entry) {
         if (bake_static_rgs_ && !st.slot_inputs[0].is_stage && p_.zone_maps.pruned_row_groups > 0 && msp.params.empty()) {
             if (p_.zone_maps.active_rg_indices.empty()) {
-                out_ << "    std::vector<int32_t> active_rgs = " << (is_final ? "(ctx->has_active_rgs ? load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, true, t_rows[0], rg_size) : std::vector<int32_t>{})" : "std::vector<int32_t>{}") << ";\n";
+                out_ << "    WarpVec<int32_t> active_rgs = " << (is_final ? "(ctx->has_active_rgs ? load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, true, t_rows[0], rg_size) : WarpVec<int32_t>{})" : "WarpVec<int32_t>{}") << ";\n";
             } else {
                 out_ << "    static const int32_t kStaticRgs[] = {";
                 for (size_t ri = 0; ri < p_.zone_maps.active_rg_indices.size(); ++ri) {
                     if (ri) out_ << ",";
                     out_ << p_.zone_maps.active_rg_indices[ri];
                 }
-                out_ << "};\n    std::vector<int32_t> active_rgs = " << (is_final ? "ctx->has_active_rgs ? load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, true, t_rows[0], rg_size) : " : "")
-                     << "std::vector<int32_t>(kStaticRgs, kStaticRgs + " << p_.zone_maps.active_rg_indices.size() << "ULL);\n";
+                out_ << "};\n    WarpVec<int32_t> active_rgs = " << (is_final ? "ctx->has_active_rgs ? load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, true, t_rows[0], rg_size) : " : "")
+                     << "WarpVec<int32_t>(kStaticRgs, kStaticRgs + " << p_.zone_maps.active_rg_indices.size() << "ULL);\n";
             }
         } else if (!st.slot_inputs[0].is_stage && is_final) {
-            out_ << "    std::vector<int32_t> active_rgs = load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, ctx->has_active_rgs != 0U, t_rows[0], rg_size);\n";
+            out_ << "    WarpVec<int32_t> active_rgs = load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, ctx->has_active_rgs != 0U, t_rows[0], rg_size);\n";
         } else {
-            out_ << "    std::vector<int32_t> active_rgs = load_active_rgs_jit(nullptr, 0, false, t_rows[0], rg_size);\n";
+            out_ << "    WarpVec<int32_t> active_rgs = load_active_rgs_jit(nullptr, 0, false, t_rows[0], rg_size);\n";
         }
     } else if (bake_static_rgs_ && !st.slot_inputs[0].is_stage && p_.zone_maps.pruned_row_groups > 0 && msp.params.empty()) {
         if (p_.zone_maps.active_rg_indices.empty()) {
@@ -277,19 +278,19 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         return generate_query_cpp(msp.stages[0].plan, bake_table_paths, bake_static_rgs, cg_opts);
     }
 
-    bool any_gs = false, any_date = false, any_lz4 = false, any_json = false, any_regex = false, any_re_plugin = false, any_spill = (msp.memory_limit_bytes > 0), any_nested = false;
+    codegen_detail::CodegenNeeds all_needs{};
+    all_needs.uses_spill = (msp.memory_limit_bytes > 0);
     std::map<std::string, std::shared_ptr<UdfSpec>> all_udfs;
     size_t n_disk = msp.disk_tables.size();
     std::vector<std::map<int32_t, ColumnMeta>> disk_cols(n_disk);
-    for (const auto& st : msp.stages) {
-        if (codegen_detail::plan_uses_german_strings(st.plan) || st.scalar_type == WarpType::GERMAN_STRING) any_gs = true;
-        if (codegen_detail::plan_uses_date_funcs(st.plan)) any_date = true;
-        if (codegen_detail::plan_uses_str_lz4(st.plan)) any_lz4 = true;
-        if (codegen_detail::plan_uses_json_funcs(st.plan)) any_json = true;
-        if (codegen_detail::plan_needs_std_regex(st.plan, cg_opts.use_re_plugin)) any_regex = true;
-        if (codegen_detail::plan_uses_re_plugin(st.plan, cg_opts.use_re_plugin)) any_re_plugin = true;
-        if (codegen_detail::plan_uses_nested_types(st.plan)) any_nested = true;
-        if (st.plan.memory_limit_bytes > 0) any_spill = true;
+    std::vector<std::string> stage_bodies;
+    stage_bodies.reserve(msp.stages.size());
+    for (size_t si = 0; si < msp.stages.size(); ++si) {
+        const auto& st = msp.stages[si];
+        codegen_detail::Codegen st_cg(st.plan, bake_table_paths, bake_static_rgs, cg_opts);
+        all_needs.merge_from(st_cg.needs());
+        if (st.scalar_type == WarpType::GERMAN_STRING) all_needs.uses_gs = true;
+        if (st.plan.memory_limit_bytes > 0) all_needs.uses_spill = true;
         for (const auto& u : st.plan.udfs_used) all_udfs[u->cpp_fn_name] = u;
         for (size_t s = 0; s < st.slot_inputs.size() && s < st.plan.cols_used_per_slot.size(); ++s) {
             if (!st.slot_inputs[s].is_stage) {
@@ -303,11 +304,15 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         }
     }
     for (const auto& kv : msp.params) {
-        if (kv.second == WarpType::GERMAN_STRING) any_gs = true;
+        if (kv.second == WarpType::GERMAN_STRING) all_needs.uses_gs = true;
+        if (is_decimal(kv.second)) all_needs.needs_dec128_helpers = true;
     }
+    bool any_gs = all_needs.uses_gs;
+    bool any_regex = all_needs.uses_regex;
+    bool any_spill = all_needs.uses_spill;
 
     std::ostringstream out;
-    out << codegen_detail::Codegen(msp.stages.back().plan, bake_table_paths, bake_static_rgs, cg_opts).generate_preamble_only(any_gs, any_date, any_lz4, any_json, any_regex, any_spill, any_nested, any_re_plugin);
+    out << codegen_detail::Codegen(msp.stages.back().plan, bake_table_paths, bake_static_rgs, cg_opts).generate_preamble_only(all_needs);
     for (const auto& kv : all_udfs) {
         out << kv.second->emit_cpp(cg_opts.checked_udf_attr) << "\n\n";
     }
@@ -365,7 +370,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         out << "struct StageOut_" << st.stage_id << " {\n";
         if (st.is_scalar) {
             if (st.scalar_type == WarpType::GERMAN_STRING) {
-                out << "    std::string val_str;\n    uint8_t ok = 0;\n";
+                out << "    WarpVec<char> val_str;\n    uint8_t ok = 0;\n";
             } else {
                 out << "    " << cpp_type_name(st.scalar_type) << " val{};\n    uint8_t ok = 0;\n";
             }
@@ -377,13 +382,13 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
             for (const auto& oc : st.plan.outputs) {
                 if (oc.hidden_order_col) continue;
                 if (oc.expr->dtype == WarpType::GERMAN_STRING) {
-                    out << "    std::vector<DiskGS> c" << vi << ";\n"
-                        << "    std::vector<char> c" << vi << "_b;\n";
+                    out << "    WarpVec<DiskGS> c" << vi << ";\n"
+                        << "    WarpVec<char> c" << vi << "_b;\n";
                 } else {
-                    out << "    std::vector<" << cpp_type_name(oc.expr->dtype) << "> c" << vi << ";\n";
+                    out << "    WarpVec<" << cpp_type_name(oc.expr->dtype) << "> c" << vi << ";\n";
                 }
                 if (oc.expr->nullable) {
-                    out << "    std::vector<uint8_t> v" << vi << ";\n";
+                    out << "    WarpVec<uint8_t> v" << vi << ";\n";
                 }
                 ++vi;
             }
@@ -429,9 +434,9 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
             << "    WarpCallState _call_state{};\n"
             << "    _call_state.cancel_ptr = ctx->cancel_flag;\n"
             << "    _call_state.out_handle = ctx->out_handle;\n";
-        if (any_gs) {
-            out << "    struct _GsArrGuard { GSArena* p; ~_GsArrGuard() { delete[] p; } } _call_str_arenas{new GSArena[256]};\n"
-                << "    _call_state.str_arenas = _call_str_arenas.p;\n";
+        if (all_needs.needs_gs_arena) {
+            out << "    WarpVec<GSArena> _call_str_arenas(256);\n"
+                << "    _call_state.str_arenas = _call_str_arenas.data();\n";
         }
         if (any_regex) {
             out << "    struct _RxArrGuard { std::unordered_map<std::string, WarpCachedRx>* p; ~_RxArrGuard() { delete[] p; } } _call_regex_caches{new std::unordered_map<std::string, WarpCachedRx>[256]};\n"

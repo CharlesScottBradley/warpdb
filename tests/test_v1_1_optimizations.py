@@ -236,7 +236,7 @@ def test_swar8_edge_lengths_inlist_and_outer_join_probe(tmp_path: Path) -> None:
             "WHERE f.c1 IN (1, 4, 9) AND f.c2 >= 2 AND f.c2 <= 6"
         )
         cpp_j = wcon.generate_cpp(q_join)
-        assert "_m8" in cpp_j, "Expected outer SWAR-8 filter before join on >= 1M-row probe"
+        assert ("_vm8" in cpp_j or "_m8" in cpp_j), "Expected outer SIMD/SWAR-8 filter before join on >= 1M-row probe"
         _assert_rows_close(wcon.sql(q_join).fetchall(), dcon.execute(q_join).fetchall())
     finally:
         wcon.close()

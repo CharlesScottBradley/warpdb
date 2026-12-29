@@ -19,15 +19,16 @@ std::string Codegen::generate() {
     return out_.str();
 }
 
-std::string Codegen::generate_preamble_only(bool u_gs, bool u_date, bool u_lz4, bool u_json, bool u_regex, bool u_spill, bool u_nested, bool u_re_plugin) {
-    uses_gs_ = u_gs;
-    uses_date_ = u_date;
-    uses_str_lz4_ = u_lz4;
-    uses_json_ = u_json;
-    uses_regex_ = u_regex;
-    uses_spill_ = u_spill;
-    uses_nested_ = u_nested;
-    uses_re_plugin_ = u_re_plugin;
+std::string Codegen::generate_preamble_only(const CodegenNeeds& cn) {
+    needs_ = cn;
+    uses_gs_ = cn.uses_gs;
+    uses_date_ = cn.uses_date;
+    uses_str_lz4_ = cn.uses_str_lz4;
+    uses_json_ = cn.uses_json;
+    uses_regex_ = cn.uses_regex;
+    uses_spill_ = cn.uses_spill;
+    uses_nested_ = cn.uses_nested;
+    uses_re_plugin_ = cn.uses_re_plugin;
     emit_headers_and_runtime();
     return out_.str();
 }
@@ -155,7 +156,95 @@ void Codegen::init_streaming_lz4_cols() {
 }
 
 void Codegen::emit_headers_and_runtime() {
-    out_ << R"(#include <algorithm>
+    const bool zero_hdr = emit_zero_hdr();
+    if (zero_hdr) {
+        if (needs_.needs_math) out_ << "#include <cmath>\n";
+        if (needs_.needs_gs_fmt_parse || needs_.uses_json) {
+            out_ << "#include <cerrno>\n#include <cstdio>\n#include <cstdlib>\n";
+        }
+        if (needs_.needs_current_date) out_ << "#include <time.h>\n";
+        out_ << R"(
+typedef __INT8_TYPE__ int8_t;
+typedef __UINT8_TYPE__ uint8_t;
+typedef __INT16_TYPE__ int16_t;
+typedef __UINT16_TYPE__ uint16_t;
+typedef __INT32_TYPE__ int32_t;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __INT64_TYPE__ int64_t;
+typedef __UINT64_TYPE__ uint64_t;
+typedef __SIZE_TYPE__ size_t;
+typedef __PTRDIFF_TYPE__ ptrdiff_t;
+#ifndef INT32_MIN
+#define INT32_MIN (-2147483647 - 1)
+#endif
+#ifndef INT32_MAX
+#define INT32_MAX 2147483647
+#endif
+#ifndef UINT32_MAX
+#define UINT32_MAX 4294967295U
+#endif
+#ifndef INT64_MIN
+#define INT64_MIN (-9223372036854775807LL - 1)
+#endif
+#ifndef INT64_MAX
+#define INT64_MAX 9223372036854775807LL
+#endif
+extern "C" void* memchr(const void*, int, size_t);
+inline void* operator new(size_t, void* p) noexcept { return p; }
+struct WarpMoRelaxed {};
+struct WarpMoAcquire {};
+struct WarpMoAcqRel {};
+#define WARP_MO_RELAXED WarpMoRelaxed{}
+#define WARP_MO_ACQUIRE WarpMoAcquire{}
+#define WARP_MO_ACQ_REL WarpMoAcqRel{}
+#define warp_memcpy __builtin_memcpy
+#define warp_memset __builtin_memset
+#define warp_memcmp __builtin_memcmp
+#define warp_strlen __builtin_strlen
+#define warp_memchr memchr
+#define warp_isnan __builtin_isnan
+#define warp_isinf __builtin_isinf
+#define warp_isfinite __builtin_isfinite
+#define warp_malloc warpdb_host_malloc
+#define warp_calloc warpdb_host_calloc
+#define warp_free warpdb_host_free
+)";
+    } else if (opts_.emit_jit_entry) {
+        out_ << R"(#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <vector>
+)";
+        if (uses_spill_) out_ << "#include <fcntl.h>\n#include <pthread.h>\n#include <unistd.h>\n";
+        if (needs_.needs_current_date) out_ << "#include <time.h>\n";
+        if (uses_re_plugin_ || uses_spill_ || uses_nested_ || uses_regex_) out_ << "#include <string>\n";
+        if (uses_re_plugin_) out_ << "#include <string_view>\n";
+        out_ << R"(
+#define WARP_MO_RELAXED std::memory_order_relaxed
+#define WARP_MO_ACQUIRE std::memory_order_acquire
+#define WARP_MO_ACQ_REL std::memory_order_acq_rel
+#define warp_memcpy std::memcpy
+#define warp_memset std::memset
+#define warp_memcmp std::memcmp
+#define warp_strlen std::strlen
+#define warp_memchr std::memchr
+#define warp_isnan std::isnan
+#define warp_isinf std::isinf
+#define warp_isfinite std::isfinite
+#define warp_malloc warpdb_host_malloc
+#define warp_calloc warpdb_host_calloc
+#define warp_free warpdb_host_free
+)";
+    } else {
+        out_ << R"(#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -174,8 +263,26 @@ void Codegen::emit_headers_and_runtime() {
 #include <unistd.h>
 #include <vector>
 )";
-    if (bake_paths_ || uses_re_plugin_) out_ << "#include <string>\n";
-    if (uses_re_plugin_) out_ << "#include <string_view>\n";
+        if (bake_paths_ || uses_re_plugin_) out_ << "#include <string>\n";
+        if (uses_re_plugin_) out_ << "#include <string_view>\n";
+        out_ << R"(
+#define WARP_MO_RELAXED std::memory_order_relaxed
+#define WARP_MO_ACQUIRE std::memory_order_acquire
+#define WARP_MO_ACQ_REL std::memory_order_acq_rel
+#define warp_memcpy std::memcpy
+#define warp_memset std::memset
+#define warp_memcmp std::memcmp
+#define warp_strlen std::strlen
+#define warp_memchr std::memchr
+#define warp_isnan std::isnan
+#define warp_isinf std::isinf
+#define warp_isfinite std::isfinite
+#define warp_malloc std::malloc
+#define warp_calloc std::calloc
+#define warp_free std::free
+)";
+    }
+
     out_ << R"(
 #if defined(__FTLC__)
 #define WARP_PREFETCH(p) __builtin_ftl_vprefetch((p), 3)
@@ -184,25 +291,390 @@ void Codegen::emit_headers_and_runtime() {
 #else
 #define WARP_PREFETCH(p) ((void)0)
 #endif
+)";
 
-static inline double warp_now_ms() {
+    if (opts_.emit_jit_entry) {
+        out_ << warp_host_ctx_kernel_decl(!zero_hdr);
+        out_ << "static inline double warp_now_ms() { return warpdb_host_now_ms(); }\n";
+    } else {
+        out_ << R"(static inline double warp_now_ms() {
 struct timespec ts{};
 ::clock_gettime(CLOCK_MONOTONIC, &ts);
 return static_cast<double>(ts.tv_sec) * 1000.0 + static_cast<double>(ts.tv_nsec) * 1e-6;
 }
 )";
-    if (opts_.emit_jit_entry) {
-        out_ << warp_host_ctx_kernel_decl();
+    }
+
+    if (zero_hdr) {
         out_ << R"(
+template <class T> struct WarpRemRef { using type = T; };
+template <class T> struct WarpRemRef<T&> { using type = T; };
+template <class T> struct WarpRemRef<T&&> { using type = T; };
+template <class T> static inline typename WarpRemRef<T>::type&& warp_move(T&& x) noexcept {
+    return static_cast<typename WarpRemRef<T>::type&&>(x);
+}
+template <class T> static inline T warp_min(const T& a, const T& b) { return (b < a) ? b : a; }
+template <class T> static inline T warp_max(const T& a, const T& b) { return (a < b) ? b : a; }
+template <class T> static inline void warp_swap(T& a, T& b) { T t = warp_move(a); a = warp_move(b); b = warp_move(t); }
+
+template <class T> struct WarpAtomic {
+    T v;
+    WarpAtomic() : v{} {}
+    explicit WarpAtomic(T x) : v(x) {}
+    WarpAtomic(WarpAtomic&& o) noexcept : v(__atomic_load_n(&o.v, __ATOMIC_RELAXED)) {}
+    inline T load(WarpMoRelaxed) const { return __atomic_load_n(&v, __ATOMIC_RELAXED); }
+    inline T load(WarpMoAcquire) const { return __atomic_load_n(&v, __ATOMIC_ACQUIRE); }
+    inline T load(WarpMoAcqRel) const { return __atomic_load_n(&v, __ATOMIC_ACQUIRE); }
+    inline T load() const { return __atomic_load_n(&v, __ATOMIC_SEQ_CST); }
+    inline void store(T x, WarpMoRelaxed) { __atomic_store_n(&v, x, __ATOMIC_RELAXED); }
+    inline void store(T x, WarpMoAcquire) { __atomic_store_n(&v, x, __ATOMIC_RELEASE); }
+    inline void store(T x, WarpMoAcqRel) { __atomic_store_n(&v, x, __ATOMIC_RELEASE); }
+    inline void store(T x) { __atomic_store_n(&v, x, __ATOMIC_SEQ_CST); }
+    inline T fetch_add(T x, WarpMoRelaxed) { return __atomic_fetch_add(&v, x, __ATOMIC_RELAXED); }
+    inline T fetch_add(T x, WarpMoAcquire) { return __atomic_fetch_add(&v, x, __ATOMIC_ACQUIRE); }
+    inline T fetch_add(T x, WarpMoAcqRel) { return __atomic_fetch_add(&v, x, __ATOMIC_ACQ_REL); }
+    inline T fetch_add(T x) { return __atomic_fetch_add(&v, x, __ATOMIC_SEQ_CST); }
+    inline T fetch_or(T x, WarpMoRelaxed) { return __atomic_fetch_or(&v, x, __ATOMIC_RELAXED); }
+    inline T fetch_or(T x, WarpMoAcquire) { return __atomic_fetch_or(&v, x, __ATOMIC_ACQUIRE); }
+    inline T fetch_or(T x, WarpMoAcqRel) { return __atomic_fetch_or(&v, x, __ATOMIC_ACQ_REL); }
+    inline T fetch_or(T x) { return __atomic_fetch_or(&v, x, __ATOMIC_SEQ_CST); }
+    inline T exchange(T x, WarpMoRelaxed) { return __atomic_exchange_n(&v, x, __ATOMIC_RELAXED); }
+    inline T exchange(T x, WarpMoAcquire) { return __atomic_exchange_n(&v, x, __ATOMIC_ACQUIRE); }
+    inline T exchange(T x, WarpMoAcqRel) { return __atomic_exchange_n(&v, x, __ATOMIC_ACQ_REL); }
+    inline T exchange(T x) { return __atomic_exchange_n(&v, x, __ATOMIC_SEQ_CST); }
+    inline bool compare_exchange_weak(T& exp, T des, WarpMoRelaxed) {
+        return __atomic_compare_exchange_n(&v, &exp, des, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    }
+    inline bool compare_exchange_weak(T& exp, T des, WarpMoAcqRel) {
+        return __atomic_compare_exchange_n(&v, &exp, des, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
+    inline bool compare_exchange_weak(T& exp, T des) {
+        return __atomic_compare_exchange_n(&v, &exp, des, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+    }
+};
+
+static __attribute__((noinline)) void* warp_vec_grow_raw(void* d, size_t& c, size_t nc, size_t esz) {
+    size_t cap = c ? (c * 2ULL) : 16ULL;
+    if (cap < nc) cap = nc;
+    c = cap;
+    return warpdb_host_realloc(d, cap * esz);
+}
+
+template <class T> struct WarpVec {
+    T* d_ = nullptr;
+    size_t n_ = 0;
+    size_t c_ = 0;
+    WarpVec() = default;
+    explicit WarpVec(size_t n) {
+        if (n > 0) {
+            d_ = static_cast<T*>(warpdb_host_malloc(n * sizeof(T)));
+            c_ = n; n_ = n;
+            for (size_t i = 0; i < n; ++i) new (d_ + i) T();
+        }
+    }
+    WarpVec(size_t n, const T& val) {
+        if (n > 0) {
+            d_ = static_cast<T*>(warpdb_host_malloc(n * sizeof(T)));
+            c_ = n; n_ = n;
+            for (size_t i = 0; i < n; ++i) new (d_ + i) T(val);
+        }
+    }
+    WarpVec(const T* first, const T* last) {
+        size_t n = static_cast<size_t>(last - first);
+        if (n > 0) {
+            d_ = static_cast<T*>(warpdb_host_malloc(n * sizeof(T)));
+            c_ = n; n_ = n;
+            if constexpr (__is_trivially_copyable(T)) __builtin_memcpy(d_, first, n * sizeof(T));
+            else for (size_t i = 0; i < n; ++i) new (d_ + i) T(first[i]);
+        }
+    }
+    WarpVec(const WarpVec& o) {
+        if (o.n_ > 0) {
+            d_ = static_cast<T*>(warpdb_host_malloc(o.n_ * sizeof(T)));
+            c_ = o.n_; n_ = o.n_;
+            if constexpr (__is_trivially_copyable(T)) __builtin_memcpy(d_, o.d_, o.n_ * sizeof(T));
+            else for (size_t i = 0; i < o.n_; ++i) new (d_ + i) T(o.d_[i]);
+        }
+    }
+    WarpVec(WarpVec&& o) noexcept : d_(o.d_), n_(o.n_), c_(o.c_) { o.d_ = nullptr; o.n_ = 0; o.c_ = 0; }
+    WarpVec& operator=(const WarpVec& o) {
+        if (this == &o) return *this;
+        clear();
+        if (o.n_ > c_) { warpdb_host_free(d_); d_ = static_cast<T*>(warpdb_host_malloc(o.n_ * sizeof(T))); c_ = o.n_; }
+        n_ = o.n_;
+        if (n_ > 0) {
+            if constexpr (__is_trivially_copyable(T)) __builtin_memcpy(d_, o.d_, n_ * sizeof(T));
+            else for (size_t i = 0; i < n_; ++i) new (d_ + i) T(o.d_[i]);
+        }
+        return *this;
+    }
+    WarpVec& operator=(WarpVec&& o) noexcept {
+        if (this == &o) return *this;
+        clear(); warpdb_host_free(d_);
+        d_ = o.d_; n_ = o.n_; c_ = o.c_; o.d_ = nullptr; o.n_ = 0; o.c_ = 0;
+        return *this;
+    }
+    ~WarpVec() { clear(); warpdb_host_free(d_); }
+    void clear() {
+        if constexpr (!__is_trivially_destructible(T)) { for (size_t i = 0; i < n_; ++i) d_[i].~T(); }
+        n_ = 0;
+    }
+    void reserve(size_t nc) {
+        if (nc <= c_) return;
+        if constexpr (__is_trivially_copyable(T)) {
+            d_ = static_cast<T*>(warp_vec_grow_raw(d_, c_, nc, sizeof(T)));
+        } else {
+            size_t cap = c_ ? (c_ * 2ULL) : 16ULL;
+            if (cap < nc) cap = nc;
+            T* nd = static_cast<T*>(warpdb_host_malloc(cap * sizeof(T)));
+            for (size_t i = 0; i < n_; ++i) { new (nd + i) T(warp_move(d_[i])); d_[i].~T(); }
+            warpdb_host_free(d_); d_ = nd; c_ = cap;
+        }
+    }
+    void resize(size_t nn) {
+        if (nn > c_) reserve(nn);
+        if (nn > n_) { for (size_t i = n_; i < nn; ++i) new (d_ + i) T(); }
+        else if (nn < n_) { if constexpr (!__is_trivially_destructible(T)) { for (size_t i = nn; i < n_; ++i) d_[i].~T(); } }
+        n_ = nn;
+    }
+    void assign(size_t nn, const T& val) {
+        clear();
+        if (nn > c_) { warpdb_host_free(d_); d_ = static_cast<T*>(warpdb_host_malloc(nn * sizeof(T))); c_ = nn; }
+        for (size_t i = 0; i < nn; ++i) new (d_ + i) T(val);
+        n_ = nn;
+    }
+    void assign(const T* first, const T* last) {
+        clear();
+        size_t nn = static_cast<size_t>(last - first);
+        if (nn > c_) { warpdb_host_free(d_); d_ = static_cast<T*>(warpdb_host_malloc(nn * sizeof(T))); c_ = nn; }
+        if (nn > 0) {
+            if constexpr (__is_trivially_copyable(T)) __builtin_memcpy(d_, first, nn * sizeof(T));
+            else for (size_t i = 0; i < nn; ++i) new (d_ + i) T(first[i]);
+        }
+        n_ = nn;
+    }
+    void push_back(const T& v) { if (n_ == c_) [[unlikely]] reserve(n_ + 1); new (d_ + n_) T(v); ++n_; }
+    void push_back(T&& v) { if (n_ == c_) [[unlikely]] reserve(n_ + 1); new (d_ + n_) T(warp_move(v)); ++n_; }
+    template <class... Args> T& emplace_back(Args&&... args) {
+        if (n_ == c_) [[unlikely]] reserve(n_ + 1);
+        T* p = new (d_ + n_) T(static_cast<Args&&>(args)...);
+        ++n_;
+        return *p;
+    }
+    void pop_back() { --n_; if constexpr (!__is_trivially_destructible(T)) d_[n_].~T(); }
+    void insert(T* pos, const T* first, const T* last) {
+        size_t add = static_cast<size_t>(last - first);
+        if (add == 0) return;
+        size_t idx = static_cast<size_t>(pos - d_);
+        if (n_ + add > c_) reserve(n_ + add);
+        if (idx == n_) {
+            if constexpr (__is_trivially_copyable(T)) __builtin_memcpy(d_ + n_, first, add * sizeof(T));
+            else for (size_t i = 0; i < add; ++i) new (d_ + n_ + i) T(first[i]);
+            n_ += add; return;
+        }
+        for (size_t i = n_; i > idx; --i) { new (d_ + i + add - 1) T(warp_move(d_[i - 1])); d_[i - 1].~T(); }
+        for (size_t i = 0; i < add; ++i) new (d_ + idx + i) T(first[i]);
+        n_ += add;
+    }
+    void erase(T* first, T* last) {
+        size_t rm = static_cast<size_t>(last - first);
+        if (rm == 0) return;
+        size_t idx = static_cast<size_t>(first - d_);
+        size_t tail = n_ - (idx + rm);
+        if constexpr (__is_trivially_copyable(T)) { if (tail > 0) __builtin_memmove(d_ + idx, d_ + idx + rm, tail * sizeof(T)); }
+        else {
+            for (size_t i = 0; i < tail; ++i) d_[idx + i] = warp_move(d_[idx + rm + i]);
+            for (size_t i = idx + tail; i < n_; ++i) d_[i].~T();
+        }
+        n_ -= rm;
+    }
+    void swap(WarpVec& o) noexcept { warp_swap(d_, o.d_); warp_swap(n_, o.n_); warp_swap(c_, o.c_); }
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    T* data() { return d_; }
+    const T* data() const { return d_; }
+    T* begin() { return d_; }
+    T* end() { return d_ + n_; }
+    const T* begin() const { return d_; }
+    const T* end() const { return d_ + n_; }
+    T& front() { return d_[0]; }
+    const T& front() const { return d_[0]; }
+    T& back() { return d_[n_ - 1]; }
+    const T& back() const { return d_[n_ - 1]; }
+    T& operator[](size_t i) { return d_[i]; }
+    const T& operator[](size_t i) const { return d_[i]; }
+};
+)";
+        if (needs_.needs_heap || needs_.needs_sort) {
+            out_ << R"(
+template <class T, class Cmp>
+static inline void warp_sift_down(T* a, size_t n, size_t i, Cmp& cmp) {
+    while (true) {
+        size_t l = (i << 1) + 1;
+        if (l >= n) break;
+        size_t best = l;
+        if (l + 1 < n && cmp(a[l], a[l + 1])) best = l + 1;
+        if (!cmp(a[i], a[best])) break;
+        warp_swap(a[i], a[best]);
+        i = best;
+    }
+}
+)";
+        }
+        if (needs_.needs_heap) {
+            out_ << R"(
+template <class T, class Cmp>
+static inline void warp_make_heap(T* first, T* last, Cmp cmp) {
+    size_t n = static_cast<size_t>(last - first);
+    for (size_t i = n >> 1; i > 0; --i) warp_sift_down(first, n, i - 1, cmp);
+}
+template <class T, class Cmp>
+static inline void warp_push_heap(T* first, T* last, Cmp cmp) {
+    size_t i = static_cast<size_t>(last - first);
+    if (i <= 1) return;
+    --i;
+    while (i > 0) {
+        size_t p = (i - 1) >> 1;
+        if (!cmp(first[p], first[i])) break;
+        warp_swap(first[p], first[i]);
+        i = p;
+    }
+}
+template <class T, class Cmp>
+static inline void warp_pop_heap(T* first, T* last, Cmp cmp) {
+    size_t n = static_cast<size_t>(last - first);
+    if (n <= 1) return;
+    warp_swap(first[0], first[n - 1]);
+    warp_sift_down(first, n - 1, 0, cmp);
+}
+)";
+        }
+        if (needs_.needs_sort) {
+            out_ << R"(
+template <class T, class Cmp>
+static void warp_sort_impl(T* a, size_t n, int depth, Cmp& cmp) {
+    while (n > 16) {
+        if (depth == 0) {
+            for (size_t i = n >> 1; i > 0; --i) warp_sift_down(a, n, i - 1, cmp);
+            for (size_t i = n; i > 1; --i) { warp_swap(a[0], a[i - 1]); warp_sift_down(a, i - 1, 0, cmp); }
+            return;
+        }
+        --depth;
+        size_t m = n >> 1;
+        if (cmp(a[m], a[0])) warp_swap(a[m], a[0]);
+        if (cmp(a[n - 1], a[0])) warp_swap(a[n - 1], a[0]);
+        if (cmp(a[n - 1], a[m])) warp_swap(a[n - 1], a[m]);
+        T piv = a[m];
+        size_t i = 0, j = n - 1;
+        for (;;) {
+            while (cmp(a[i], piv)) ++i;
+            while (cmp(piv, a[j])) --j;
+            if (i >= j) break;
+            warp_swap(a[i], a[j]);
+            ++i; --j;
+        }
+        size_t left_n = j + 1;
+        if (left_n < n - left_n) { warp_sort_impl(a, left_n, depth, cmp); a += left_n; n -= left_n; }
+        else { warp_sort_impl(a + left_n, n - left_n, depth, cmp); n = left_n; }
+    }
+    for (size_t i = 1; i < n; ++i) {
+        T key = warp_move(a[i]);
+        size_t j = i;
+        while (j > 0 && cmp(key, a[j - 1])) { a[j] = warp_move(a[j - 1]); --j; }
+        a[j] = warp_move(key);
+    }
+}
+template <class T, class Cmp>
+static inline void warp_sort(T* first, T* last, Cmp cmp) {
+    size_t n = static_cast<size_t>(last - first);
+    if (n <= 1) return;
+    int depth = 0;
+    for (size_t t = n; t > 1; t >>= 1) depth += 2;
+    warp_sort_impl(first, n, depth, cmp);
+}
+template <class T>
+static inline void warp_sort(T* first, T* last) {
+    warp_sort(first, last, [](const T& a, const T& b) { return a < b; });
+}
+)";
+        }
+        if (needs_.needs_unique) {
+            out_ << R"(
+template <class T, class Eq>
+static inline T* warp_unique(T* first, T* last, Eq eq) {
+    if (first == last) return last;
+    T* out = first;
+    for (T* it = first + 1; it != last; ++it) {
+        if (!eq(*out, *it)) { ++out; if (out != it) *out = warp_move(*it); }
+    }
+    return out + 1;
+}
+template <class T>
+static inline T* warp_unique(T* first, T* last) {
+    return warp_unique(first, last, [](const T& a, const T& b) { return a == b; });
+}
+)";
+        }
+        if (needs_.needs_is_sorted) {
+            out_ << R"(
+template <class T, class Cmp>
+static inline bool warp_is_sorted(const T* first, const T* last, Cmp cmp) {
+    for (const T* it = first; it + 1 < last; ++it) if (cmp(*(it + 1), *it)) return false;
+    return true;
+}
+)";
+        }
+    } else {
+        out_ << R"(
+template <class T> using WarpVec = std::vector<T>;
+template <class T> using WarpAtomic = std::atomic<T>;
+template <class T> static inline T warp_min(const T& a, const T& b) { return (b < a) ? b : a; }
+template <class T> static inline T warp_max(const T& a, const T& b) { return (a < b) ? b : a; }
+#define warp_move std::move
+template <class It> static inline void warp_sort(It a, It b) { std::sort(a, b); }
+template <class It, class Cmp> static inline void warp_sort(It a, It b, Cmp c) { std::sort(a, b, c); }
+template <class It> static inline It warp_unique(It a, It b) { return std::unique(a, b); }
+template <class It, class Eq> static inline It warp_unique(It a, It b, Eq e) { return std::unique(a, b, e); }
+template <class It, class Cmp> static inline void warp_make_heap(It a, It b, Cmp c) { std::make_heap(a, b, c); }
+template <class It, class Cmp> static inline void warp_push_heap(It a, It b, Cmp c) { std::push_heap(a, b, c); }
+template <class It, class Cmp> static inline void warp_pop_heap(It a, It b, Cmp c) { std::pop_heap(a, b, c); }
+template <class It, class Cmp> static inline bool warp_is_sorted(It a, It b, Cmp c) { return std::is_sorted(a, b, c); }
+)";
+    }
+
+    if (opts_.emit_jit_entry) {
+        if (zero_hdr) {
+            out_ << "\nstruct GSArena;\nstruct WarpCallState {\n"
+                 << "    volatile uint32_t* cancel_ptr = nullptr;\n"
+                 << "    void* out_handle = nullptr;\n";
+            if (needs_.needs_gs_arena) out_ << "    GSArena* str_arenas = nullptr;\n";
+            out_ << R"(};
+static thread_local WarpCallState* g_cur_call_state = nullptr;
+static thread_local uint32_t g_cur_worker_tid = 0U;
+struct WarpCallGuard {
+    WarpCallState* prev_state;
+    uint32_t prev_tid;
+    WarpCallGuard(WarpCallState* st, uint32_t tid) : prev_state(g_cur_call_state), prev_tid(g_cur_worker_tid) {
+        g_cur_call_state = st;
+        g_cur_worker_tid = tid;
+    }
+    ~WarpCallGuard() {
+        g_cur_call_state = prev_state;
+        g_cur_worker_tid = prev_tid;
+    }
+};
+)";
+        } else {
+            out_ << R"(
 struct GSArena;
 struct WarpCallState {
     volatile uint32_t* cancel_ptr = nullptr;
     void* out_handle = nullptr;
     uint64_t mem_limit = 0;
     const char* spill_dir = "/tmp";
-    std::atomic<int64_t> spill_bytes{0};
-    std::atomic<int32_t> spill_files{0};
-    std::atomic<int32_t> io_error{0};
+    WarpAtomic<int64_t> spill_bytes{0};
+    WarpAtomic<int32_t> spill_files{0};
+    WarpAtomic<int32_t> io_error{0};
     GSArena* str_arenas = nullptr;
     void* regex_caches = nullptr;
 };
@@ -231,16 +703,15 @@ struct WarpCallGuard {
         g_cur_worker_tid = prev_tid;
     }
 };
-static inline bool warp_is_cancelled() {
+)";
+        }
+        out_ << R"(static inline bool warp_is_cancelled() {
     WarpCallState* st = g_cur_call_state;
     return st && st->cancel_ptr && __atomic_load_n(st->cancel_ptr, __ATOMIC_ACQUIRE) != 0U;
 }
 #define WARP_CANCELLED() warp_is_cancelled()
 
-static inline unsigned warp_hw_threads() {
-long n = ::sysconf(_SC_NPROCESSORS_ONLN);
-return (n > 0 && n <= 256) ? static_cast<unsigned>(n) : 8U;
-}
+static inline unsigned warp_hw_threads() { return 8U; }
 
 struct WarpParTask {
 void (*fn)(void*, uint32_t);
@@ -263,8 +734,8 @@ WarpParTask task{&warp_par_call<Fn>, static_cast<void*>(&fn), g_cur_call_state};
 warpdb_host_parallel(n, static_cast<void*>(&task));
 }
 
-static __attribute__((noinline)) std::vector<int32_t> load_active_rgs_jit(const int32_t* ptr, size_t len, bool has_ptr, int64_t total_rows, int64_t rg_size) {
-    std::vector<int32_t> active_rgs;
+static __attribute__((noinline)) WarpVec<int32_t> load_active_rgs_jit(const int32_t* ptr, size_t len, bool has_ptr, int64_t total_rows, int64_t rg_size) {
+    WarpVec<int32_t> active_rgs;
     if (has_ptr) {
         if (ptr && len > 0) active_rgs.assign(ptr, ptr + len);
     } else {
@@ -274,34 +745,32 @@ static __attribute__((noinline)) std::vector<int32_t> load_active_rgs_jit(const 
     }
     return active_rgs;
 }
-
+)";
+        if (needs_.needs_hash_mix) {
+            out_ << R"(
 static inline uint64_t warp_mix64(uint64_t x) {
 x += 0x9e3779b97f4a7c15ULL;
 x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
 x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
 return x ^ (x >> 31);
 }
-
 static inline uint64_t warp_mix_i64_raw(uint64_t k) {
 uint64_t h = k * 0x9e3779b97f4a7c15ULL;
 return h ^ (h >> 32);
 }
-
 static inline uint64_t warp_mix_i64(uint64_t k) {
 uint64_t h = warp_mix_i64_raw(k);
 return h ? h : 1ULL;
 }
-
+)";
+        }
+        if (uses_str_lz4_) {
+            out_ << R"(
 static __attribute__((noinline)) void warp_cold_memcpy(void* dst, const void* src, size_t n) {
-std::memcpy(dst, src, n);
-}
-
-static inline __int128 warp_round_div_i128(__int128 v, __int128 d) {
-    if (d <= 1) return v;
-    if (v >= 0) return (v + d / 2) / d;
-    return (v - d / 2) / d;
+warp_memcpy(dst, src, n);
 }
 )";
+        }
     } else {
         out_ << R"(static volatile uint32_t* g_warp_cancel_ptr = nullptr;
 static inline bool warp_is_cancelled() {
@@ -341,8 +810,8 @@ static inline void warp_print_json_str(const char* s, size_t len) {
             case '\n': std::fputs("\\n", stdout); break;
             case '\r': std::fputs("\\r", stdout); break;
             case '\t': std::fputs("\\t", stdout); break;
-            default:
-                if (c < 0x20U) std::printf("\\u%04x", static_cast<unsigned>(c));
+            [[likely]] default:
+                if (c < 0x20U) [[unlikely]] std::printf("\\u%04x", static_cast<unsigned>(c));
                 else std::putchar(static_cast<int>(c));
                 break;
         }
@@ -537,7 +1006,8 @@ std::fclose(f);
 }
 )";
     }
-    out_ << R"(
+    if (needs_.needs_tombstone || !opts_.emit_jit_entry) {
+        out_ << R"(
 static inline bool warp_is_row_tombstoned(const uint64_t* __restrict words, size_t n_words, int64_t row_idx) {
     if (!words || row_idx < 0) return false;
     uint64_t u = static_cast<uint64_t>(row_idx);
@@ -545,20 +1015,24 @@ static inline bool warp_is_row_tombstoned(const uint64_t* __restrict words, size
     if (wi >= n_words) return false;
     return ((words[wi] >> (u & 63ULL)) & 1ULL) != 0ULL;
 }
+)";
+    }
+    if (needs_.needs_float_helpers || !opts_.emit_jit_entry) {
+        out_ << R"(
 static inline double warp_f64_canon(double x) {
-    if (std::isnan(x)) {
+    if (warp_isnan(x)) {
         uint64_t q = 0x7ff8000000000000ULL;
         double r = 0.0;
-        std::memcpy(&r, &q, 8);
+        warp_memcpy(&r, &q, 8);
         return r;
     }
     return (x == 0.0) ? 0.0 : x;
 }
 static inline float warp_f32_canon(float x) {
-    if (std::isnan(x)) {
+    if (warp_isnan(x)) {
         uint32_t q = 0x7fc00000U;
         float r = 0.0f;
-        std::memcpy(&r, &q, 4);
+        warp_memcpy(&r, &q, 4);
         return r;
     }
     return (x == 0.0f) ? 0.0f : x;
@@ -566,24 +1040,41 @@ static inline float warp_f32_canon(float x) {
 static inline uint64_t warp_f64_bits_canon(double x) {
     double c = warp_f64_canon(x);
     uint64_t b = 0;
-    std::memcpy(&b, &c, 8);
+    warp_memcpy(&b, &c, 8);
     return b;
 }
-static inline bool warp_f64_eq(double a, double b) { return (std::isnan(a) && std::isnan(b)) || (a == b); }
-static inline bool warp_f32_eq(float a, float b) { return (std::isnan(a) && std::isnan(b)) || (a == b); }
-static inline bool warp_f64_lt(double a, double b) { if (std::isnan(a)) return false; if (std::isnan(b)) return true; return a < b; }
-static inline bool warp_f32_lt(float a, float b) { if (std::isnan(a)) return false; if (std::isnan(b)) return true; return a < b; }
+static inline bool warp_f64_eq(double a, double b) { return (warp_isnan(a) && warp_isnan(b)) || (a == b); }
+static inline bool warp_f32_eq(float a, float b) { return (warp_isnan(a) && warp_isnan(b)) || (a == b); }
+static inline bool warp_f64_lt(double a, double b) { if (warp_isnan(a)) return false; if (warp_isnan(b)) return true; return a < b; }
+static inline bool warp_f32_lt(float a, float b) { if (warp_isnan(a)) return false; if (warp_isnan(b)) return true; return a < b; }
 static inline uint64_t warp_f64_radix_key(double x) {
     uint64_t b = warp_f64_bits_canon(x);
     uint64_t m = (b >> 63) ? ~0ULL : (1ULL << 63);
     return b ^ m;
 }
+)";
+    }
+    if (needs_.needs_int_neg_abs || !opts_.emit_jit_entry) {
+        out_ << R"(
 static inline int32_t warp_neg_i32(int32_t v) { return static_cast<int32_t>(0U - static_cast<uint32_t>(v)); }
 static inline int64_t warp_neg_i64(int64_t v) { return static_cast<int64_t>(0ULL - static_cast<uint64_t>(v)); }
 static inline __int128 warp_neg_i128(__int128 v) { return static_cast<__int128>(static_cast<unsigned __int128>(0) - static_cast<unsigned __int128>(v)); }
 static inline int32_t warp_abs_i32(int32_t v) { return (v < 0) ? warp_neg_i32(v) : v; }
 static inline int64_t warp_abs_i64(int64_t v) { return (v < 0) ? warp_neg_i64(v) : v; }
 static inline __int128 warp_abs_i128(__int128 v) { return (v < 0) ? warp_neg_i128(v) : v; }
+)";
+    }
+    if (needs_.needs_dec128_helpers || !opts_.emit_jit_entry) {
+        if (opts_.emit_jit_entry) {
+            out_ << R"(
+static inline __int128 warp_round_div_i128(__int128 v, __int128 d) {
+    if (d <= 1) return v;
+    if (v >= 0) return (v + d / 2) / d;
+    return (v - d / 2) / d;
+}
+)";
+        }
+        out_ << R"(
 static inline __int128 warp_parse_i128_cstr(const char* s) {
     if (!s) return 0;
     while (*s == ' ' || *s == '\t') ++s;
@@ -662,35 +1153,40 @@ static inline __int128 warp_mul_dec128_scaled(__int128 a, __int128 b, int32_t dr
     unsigned __int128 res = (static_cast<unsigned __int128>(limb[1]) << 64) | limb[0];
     return neg ? warp_neg_i128(static_cast<__int128>(res)) : static_cast<__int128>(res);
 }
+)";
+    }
+    if (needs_.needs_try_f64_cast || !opts_.emit_jit_entry) {
+        out_ << R"(
 static inline int64_t warp_try_f64_to_i64(double v, bool& ok) {
-    if (!std::isfinite(v)) { ok = false; return 0; }
+    if (!warp_isfinite(v)) { ok = false; return 0; }
     double r = std::rint(v);
     if (r < -9223372036854775808.0 || r >= 9223372036854775808.0) { ok = false; return 0; }
     ok = true;
     return static_cast<int64_t>(r);
 }
 static inline int32_t warp_try_f64_to_i32(double v, bool& ok) {
-    if (!std::isfinite(v)) { ok = false; return 0; }
+    if (!warp_isfinite(v)) { ok = false; return 0; }
     double r = std::rint(v);
     if (r < -2147483648.0 || r > 2147483647.0) { ok = false; return 0; }
     ok = true;
     return static_cast<int32_t>(r);
 }
 static inline __int128 warp_try_f64_to_dec128(double v, double p10, bool& ok) {
-    if (!std::isfinite(v)) { ok = false; return 0; }
+    if (!warp_isfinite(v)) { ok = false; return 0; }
     double r = std::rint(v * p10);
-    if (!std::isfinite(r) || r < -1.701411834604692e38 || r > 1.701411834604692e38) { ok = false; return 0; }
+    if (!warp_isfinite(r) || r < -1.701411834604692e38 || r > 1.701411834604692e38) { ok = false; return 0; }
     ok = true;
     return static_cast<__int128>(r);
 }
 static inline int64_t warp_try_f64_to_dec64(double v, double p10, bool& ok) {
-    if (!std::isfinite(v)) { ok = false; return 0; }
+    if (!warp_isfinite(v)) { ok = false; return 0; }
     double r = std::rint(v * p10);
-    if (!std::isfinite(r) || r < -9223372036854775808.0 || r >= 9223372036854775808.0) { ok = false; return 0; }
+    if (!warp_isfinite(r) || r < -9223372036854775808.0 || r >= 9223372036854775808.0) { ok = false; return 0; }
     ok = true;
     return static_cast<int64_t>(r);
 }
 )";
+    }
     if (uses_spill_) {
         out_ << "#include <string>\n"
              << "static std::atomic<uint64_t> g_spill_seq{0};\n";
@@ -755,7 +1251,7 @@ static size_t warp_spill_read_some(int fd, void* buf, size_t nbytes) {
 }
 )";
     }
-    if (uses_date_) {
+    if (needs_.needs_date_year_only || needs_.needs_date_civil || !opts_.emit_jit_entry) {
         out_ << R"(
 static inline void warp_civil_from_days(int32_t z, int32_t& y, uint32_t& m, uint32_t& d) {
 z += 719468;
@@ -769,6 +1265,28 @@ d = doy - (153 * mp + 2) / 5 + 1;
 m = mp + (mp < 10 ? 3 : static_cast<uint32_t>(-9));
 y += (m <= 2) ? 1 : 0;
 }
+static inline int32_t warp_date_year(int32_t z) {
+    static constexpr int32_t kYearStartDay[69] = {
+        0, 365, 730, 1096, 1461, 1826, 2191, 2557, 2922, 3287,
+        3652, 4018, 4383, 4748, 5113, 5479, 5844, 6209, 6574, 6940,
+        7305, 7670, 8035, 8401, 8766, 9131, 9496, 9862, 10227, 10592,
+        10957, 11323, 11688, 12053, 12418, 12784, 13149, 13514, 13879, 14245,
+        14610, 14975, 15340, 15706, 16071, 16436, 16801, 17167, 17532, 17897,
+        18262, 18628, 18993, 19358, 19723, 20089, 20454, 20819, 21184, 21550,
+        21915, 22280, 22645, 23011, 23376, 23741, 24106, 24472, 24837
+    };
+    if (static_cast<uint32_t>(z) < 24837U) [[likely]] {
+        uint32_t idx = static_cast<uint32_t>((static_cast<uint64_t>(static_cast<uint32_t>(z)) * 183738ULL) >> 26);
+        if (idx > 67U) idx = 67U;
+        if (z >= kYearStartDay[idx + 1]) ++idx;
+        else if (z < kYearStartDay[idx]) --idx;
+        return 1970 + static_cast<int32_t>(idx);
+    }
+    int32_t y; uint32_t m, d; warp_civil_from_days(z, y, m, d); return y;
+}
+)";
+        if (needs_.needs_date_civil || !opts_.emit_jit_entry) {
+            out_ << R"(
 static inline int32_t warp_days_from_civil(int32_t y, uint32_t m, uint32_t d) {
 y -= (m <= 2) ? 1 : 0;
 int32_t era = (y >= 0 ? y : y - 399) / 400;
@@ -777,7 +1295,6 @@ uint32_t doy = (153 * (m + (m > 2 ? static_cast<uint32_t>(-3) : 9)) + 2) / 5 + d
 uint32_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
 return era * 146097 + static_cast<int32_t>(doe) - 719468;
 }
-static inline int32_t warp_date_year(int32_t z) { int32_t y; uint32_t m, d; warp_civil_from_days(z, y, m, d); return y; }
 static inline int32_t warp_date_month(int32_t z) { int32_t y; uint32_t m, d; warp_civil_from_days(z, y, m, d); return static_cast<int32_t>(m); }
 static inline int32_t warp_date_day(int32_t z) { int32_t y; uint32_t m, d; warp_civil_from_days(z, y, m, d); return static_cast<int32_t>(d); }
 static inline int32_t warp_date_dow(int32_t z) { int32_t r = (z + 4) % 7; return r < 0 ? r + 7 : r; }
@@ -826,6 +1343,10 @@ static inline int64_t warp_floor_div(int64_t a, int64_t b) {
     if (a < 0 && (a % b) != 0) --q;
     return q;
 }
+)";
+        }
+        if (needs_.needs_current_date || !opts_.emit_jit_entry) {
+            out_ << R"(
 static inline int64_t warp_now_us() {
     struct timespec ts{};
     ::clock_gettime(CLOCK_REALTIME, &ts);
@@ -835,6 +1356,7 @@ static inline int32_t warp_current_date() {
     return warp_ts_days(warp_now_us());
 }
 )";
+        }
     }
     if (uses_gs_) {
         out_ << R"(
@@ -852,15 +1374,16 @@ uint32_t prefix = 0;
 union { char inline_tail[8]; const char* ptr; };
 GSView() : len(0), prefix(0), ptr(nullptr) {}
 };
-static std::atomic<uint64_t> g_arena_epoch{0};
 )";
-        if (opts_.checked_udf_attr) {
-            out_ << "struct [[warpdb::arena]] GSArena {\n";
-        } else {
-            out_ << "struct GSArena {\n";
-        }
-        out_ << R"(std::vector<char*> chunks;
-std::vector<char*> big_chunks;
+        if (needs_.needs_gs_arena || !opts_.emit_jit_entry) {
+            out_ << "static WarpAtomic<uint64_t> g_arena_epoch{0};\n";
+            if (opts_.checked_udf_attr) {
+                out_ << "struct [[warpdb::arena]] GSArena {\n";
+            } else {
+                out_ << "struct GSArena {\n";
+            }
+            out_ << R"(WarpVec<char*> chunks;
+WarpVec<char*> big_chunks;
 size_t pos = 0;
 uint64_t epoch = 0;
 static constexpr size_t kChunk = 1 << 20;
@@ -869,25 +1392,25 @@ GSArena(const GSArena&) = delete;
 GSArena& operator=(const GSArena&) = delete;
 ~GSArena() { reset(); }
 void reset() {
-    for (char* p : chunks) std::free(p);
-    for (char* p : big_chunks) std::free(p);
+    for (char* p : chunks) warp_free(p);
+    for (char* p : big_chunks) warp_free(p);
     chunks.clear();
     big_chunks.clear();
     pos = 0;
 }
 char* alloc(size_t n) {
-    uint64_t cur = g_arena_epoch.load(std::memory_order_relaxed);
+    uint64_t cur = g_arena_epoch.load(WARP_MO_RELAXED);
     if (cur != epoch) { reset(); epoch = cur; }
     if (n == 0) n = 1;
     if (n > kChunk) {
-        char* p = static_cast<char*>(std::malloc(n));
-        if (!p) std::abort();
+        char* p = static_cast<char*>(warp_malloc(n));
+        if (!p) __builtin_trap();
         big_chunks.push_back(p);
         return p;
     }
     if (chunks.empty() || pos + n > kChunk) {
-        char* p = static_cast<char*>(std::malloc(kChunk));
-        if (!p) std::abort();
+        char* p = static_cast<char*>(warp_malloc(kChunk));
+        if (!p) __builtin_trap();
         chunks.push_back(p);
         pos = 0;
     }
@@ -895,12 +1418,13 @@ char* alloc(size_t n) {
 }
 };
 )";
-        if (opts_.emit_jit_entry) {
-            out_ << R"(static inline GSArena& warp_str_arena() { return g_cur_call_state->str_arenas[g_cur_worker_tid & 255U]; }
+            if (opts_.emit_jit_entry) {
+                out_ << R"(static inline GSArena& warp_str_arena() { return g_cur_call_state->str_arenas[g_cur_worker_tid & 255U]; }
 #define g_str_arena (warp_str_arena())
 )";
-        } else {
-            out_ << "static thread_local GSArena g_str_arena;\n";
+            } else {
+                out_ << "static thread_local GSArena g_str_arena;\n";
+            }
         }
         out_ << R"(static inline uint32_t gs_pack4(const char* d, size_t n) {
 uint32_t p = 0;
@@ -912,11 +1436,13 @@ return p;
 }
 static inline GSView gs_lit(const char* s, uint32_t n) {
 GSView g; g.len = n; g.prefix = gs_pack4(s, n);
-if (n <= 12) { g.ptr = nullptr; if (n > 4) std::memcpy(g.inline_tail, s + 4, n - 4); }
+if (n <= 12) { g.ptr = nullptr; if (n > 4) warp_memcpy(g.inline_tail, s + 4, n - 4); }
 else { g.ptr = s; }
 return g;
 }
-static inline GSView gs_from_wire_param_buf(const char* s, std::vector<char>& storage) {
+)";
+        if (!opts_.emit_jit_entry) {
+            out_ << R"(static inline GSView gs_from_wire_param_buf(const char* s, std::vector<char>& storage) {
     storage.clear();
     if (!s) return GSView{};
     if (std::strncmp(s, "@hex:", 5) == 0) {
@@ -938,12 +1464,14 @@ static inline GSView gs_from_wire_param_buf(const char* s, std::vector<char>& st
     storage.assign(s, s + slen);
     return gs_lit(storage.empty() ? "" : storage.data(), static_cast<uint32_t>(storage.size()));
 }
-static inline GSView gs_from_cstr(const char* s) {
-    return gs_lit(s ? s : "", s ? static_cast<uint32_t>(std::strlen(s)) : 0U);
+)";
+        }
+        out_ << R"(static inline GSView gs_from_cstr(const char* s) {
+    return gs_lit(s ? s : "", s ? static_cast<uint32_t>(warp_strlen(s)) : 0U);
 }
 static inline GSView gs_from_disk(const DiskGS& d, const char* blob) {
 GSView g; g.len = d.len; g.prefix = d.prefix;
-if (d.len <= 12) { std::memcpy(g.inline_tail, d.inline_tail, 8); }
+if (d.len <= 12) { warp_memcpy(g.inline_tail, d.inline_tail, 8); }
 else { g.ptr = blob + d.offset; }
 return g;
 }
@@ -953,7 +1481,7 @@ tmp12[0] = static_cast<char>((g.prefix >> 24) & 0xFFU);
 tmp12[1] = static_cast<char>((g.prefix >> 16) & 0xFFU);
 tmp12[2] = static_cast<char>((g.prefix >> 8) & 0xFFU);
 tmp12[3] = static_cast<char>(g.prefix & 0xFFU);
-if (g.len > 4) std::memcpy(tmp12 + 4, g.inline_tail, g.len - 4);
+if (g.len > 4) warp_memcpy(tmp12 + 4, g.inline_tail, g.len - 4);
 return tmp12;
 }
 static inline bool gs_eq(const GSView& a, const GSView& b) {
@@ -961,7 +1489,7 @@ if (a.len != b.len || a.prefix != b.prefix) return false;
 if (a.len <= 4) return true;
 if (a.len <= 12) {
     uint64_t ta = 0, tb = 0;
-    std::memcpy(&ta, a.inline_tail, 8); std::memcpy(&tb, b.inline_tail, 8);
+    warp_memcpy(&ta, a.inline_tail, 8); warp_memcpy(&tb, b.inline_tail, 8);
     return ta == tb;
 }
 if (a.ptr == b.ptr) return true;
@@ -971,33 +1499,33 @@ uint32_t rem = a.len - 4;
 if (rem <= 32) {
     while (rem >= 8) {
         uint64_t wa = 0, wb = 0;
-        std::memcpy(&wa, pa, 8); std::memcpy(&wb, pb, 8);
+        warp_memcpy(&wa, pa, 8); warp_memcpy(&wb, pb, 8);
         if (wa != wb) return false;
         pa += 8; pb += 8; rem -= 8;
     }
     if (rem >= 4) {
         uint32_t wa = 0, wb = 0;
-        std::memcpy(&wa, pa, 4); std::memcpy(&wb, pb, 4);
+        warp_memcpy(&wa, pa, 4); warp_memcpy(&wb, pb, 4);
         if (wa != wb) return false;
         pa += 4; pb += 4; rem -= 4;
     }
     while (rem > 0) { if (*pa++ != *pb++) return false; --rem; }
     return true;
 }
-return std::memcmp(pa, pb, rem) == 0;
+return warp_memcmp(pa, pb, rem) == 0;
 }
 static inline int gs_cmp(const GSView& a, const GSView& b) {
 if (a.prefix != b.prefix) return (a.prefix < b.prefix) ? -1 : 1;
 uint32_t mlen = a.len < b.len ? a.len : b.len;
 if (mlen > 4) {
     if (a.len <= 12 && b.len <= 12) {
-        int c = std::memcmp(a.inline_tail, b.inline_tail, mlen - 4);
+        int c = warp_memcmp(a.inline_tail, b.inline_tail, mlen - 4);
         if (c != 0) return c;
     } else {
         char ta[12], tb[12];
         const char* pa = gs_bytes(a, ta);
         const char* pb = gs_bytes(b, tb);
-        int c = std::memcmp(pa + 4, pb + 4, mlen - 4);
+        int c = warp_memcmp(pa + 4, pb + 4, mlen - 4);
         if (c != 0) return c;
     }
 }
@@ -1007,36 +1535,43 @@ static inline uint64_t gs_hash(const GSView& g) {
 uint64_t h = warp_mix64((static_cast<uint64_t>(g.len) << 32) | static_cast<uint64_t>(g.prefix));
 if (g.len <= 4) return h ? h : 1ULL;
 if (g.len <= 12) {
-    uint64_t t = 0; std::memcpy(&t, g.inline_tail, 8);
+    uint64_t t = 0; warp_memcpy(&t, g.inline_tail, 8);
     h = warp_mix64(h ^ t);
     return h ? h : 1ULL;
 }
-// Fast unrolled head+tail hash over long German string bytes (handles 13..32B strings in 2-3 ops)
 const uint8_t* p = reinterpret_cast<const uint8_t*>(g.ptr + 4);
 size_t rem = g.len - 4;
 if (rem <= 16) {
     uint64_t w0 = 0, w1 = 0;
-    if (rem >= 8) { std::memcpy(&w0, p, 8); std::memcpy(&w1, p + rem - 8, 8); }
-    else { std::memcpy(&w0, p, rem); }
+    if (rem >= 8) { warp_memcpy(&w0, p, 8); warp_memcpy(&w1, p + rem - 8, 8); }
+    else { warp_memcpy(&w0, p, rem); }
     h = warp_mix64(h ^ w0 ^ (w1 * 0x9e3779b97f4a7c15ULL));
     return h ? h : 1ULL;
 }
 while (rem >= 8) {
-    uint64_t w = 0; std::memcpy(&w, p, 8);
+    uint64_t w = 0; warp_memcpy(&w, p, 8);
     h = warp_mix64(h ^ w);
     p += 8; rem -= 8;
 }
 if (rem > 0) {
-    uint64_t w = 0; std::memcpy(&w, p, rem);
+    uint64_t w = 0; warp_memcpy(&w, p, rem);
     h = warp_mix64(h ^ w);
 }
 return h ? h : 1ULL;
 }
-static inline bool gs_starts_with(const GSView& g, const char* pfx, uint32_t plen, uint32_t pword, uint32_t pmask) {
+)";
+        if (needs_.needs_gs_like || needs_.needs_gs_basic || !opts_.emit_jit_entry) {
+            out_ << R"(static inline char warp_ascii_tolower(unsigned char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : static_cast<char>(c); }
+static inline char warp_ascii_toupper(unsigned char c) { return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : static_cast<char>(c); }
+static inline bool warp_ascii_isspace(unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; }
+)";
+        }
+        if (needs_.needs_gs_like || !opts_.emit_jit_entry) {
+            out_ << R"(static inline bool gs_starts_with(const GSView& g, const char* pfx, uint32_t plen, uint32_t pword, uint32_t pmask) {
 if (g.len < plen || ((g.prefix & pmask) != pword)) return false;
 if (plen <= 4) return true;
-if (g.len <= 12) return std::memcmp(g.inline_tail, pfx + 4, plen - 4) == 0;
-return std::memcmp(g.ptr + 4, pfx + 4, plen - 4) == 0;
+if (g.len <= 12) return warp_memcmp(g.inline_tail, pfx + 4, plen - 4) == 0;
+return warp_memcmp(g.ptr + 4, pfx + 4, plen - 4) == 0;
 }
 static inline bool gs_disk_starts_with(const DiskGS& d, const char* blob, const char* pfx, uint32_t plen, uint32_t pword, uint32_t pmask) {
 if (d.len < plen || ((d.prefix & pmask) != pword)) return false;
@@ -1048,12 +1583,12 @@ if (rem <= 8) {
     for (uint32_t i = 0; i < rem; ++i) if (tail[i] != pfx[4 + i]) return false;
     return true;
 }
-return std::memcmp(tail, pfx + 4, rem) == 0;
+return warp_memcmp(tail, pfx + 4, rem) == 0;
 }
 static inline const char* warp_memmem(const char* h, size_t hl, const char* n, size_t nl) {
 if (nl == 0) return h;
 if (hl < nl) return nullptr;
-if (nl == 1) return static_cast<const char*>(std::memchr(h, static_cast<unsigned char>(n[0]), hl));
+if (nl == 1) return static_cast<const char*>(warp_memchr(h, static_cast<unsigned char>(n[0]), hl));
 const char* cur = h;
 const char* end = h + (hl - nl + 1);
 constexpr uint64_t kU8 = 0x0101010101010101ULL;
@@ -1064,22 +1599,22 @@ const uint64_t cl = static_cast<uint64_t>(static_cast<uint8_t>(n[nl - 1])) * kU8
 const size_t last_off = nl - 1;
 while (cur + 8 <= end) {
     uint64_t w0, wl;
-    std::memcpy(&w0, cur, 8);
-    std::memcpy(&wl, cur + last_off, 8);
+    warp_memcpy(&w0, cur, 8);
+    warp_memcpy(&wl, cur + last_off, 8);
     uint64_t x0 = w0 ^ c0;
     uint64_t xl = wl ^ cl;
     uint64_t m = (~(x0 | ((x0 & kM8) + kM8))) & (~(xl | ((xl & kM8) + kM8))) & kH8;
     while (m) {
         unsigned bit = static_cast<unsigned>(__builtin_ctzll(m));
         const char* p = cur + (bit >> 3);
-        if (nl == 2 || std::memcmp(p + 1, n + 1, nl - 2) == 0) return p;
+        if (nl == 2 || warp_memcmp(p + 1, n + 1, nl - 2) == 0) return p;
         m &= (m - 1ULL);
     }
     cur += 8;
 }
 char ch0 = n[0];
 while (cur < end) {
-    if (*cur == ch0 && std::memcmp(cur + 1, n + 1, nl - 1) == 0) return cur;
+    if (*cur == ch0 && warp_memcmp(cur + 1, n + 1, nl - 1) == 0) return cur;
     ++cur;
 }
 return nullptr;
@@ -1106,50 +1641,56 @@ uint32_t slen = g.len;
 uint32_t si = 0, pi = 0, star_pi = UINT32_MAX, star_si = 0;
 while (si < slen) {
     if (pi < plen && pat[pi] == '%') { star_pi = pi++; star_si = si; }
-    else if (pi < plen && (pat[pi] == '_' || (ci ? std::tolower(static_cast<unsigned char>(pat[pi])) == std::tolower(static_cast<unsigned char>(s[si])) : pat[pi] == s[si]))) { ++si; ++pi; }
+    else if (pi < plen && (pat[pi] == '_' || (ci ? warp_ascii_tolower(static_cast<unsigned char>(pat[pi])) == warp_ascii_tolower(static_cast<unsigned char>(s[si])) : pat[pi] == s[si]))) { ++si; ++pi; }
     else if (star_pi != UINT32_MAX) { pi = star_pi + 1; si = ++star_si; }
     else return false;
 }
 while (pi < plen && pat[pi] == '%') ++pi;
 return pi == plen;
 }
-static inline GSView gs_make_owned(const char* src, uint32_t n) {
+)";
+        }
+        if (needs_.needs_gs_arena || !opts_.emit_jit_entry) {
+            out_ << R"(static inline GSView gs_make_owned(const char* src, uint32_t n) {
 GSView g; g.len = n; g.prefix = gs_pack4(src, n);
-if (n <= 12) { g.ptr = nullptr; if (n > 4) std::memcpy(g.inline_tail, src + 4, n - 4); }
-else { char* p = g_str_arena.alloc(n); std::memcpy(p, src, n); g.ptr = p; }
+if (n <= 12) { g.ptr = nullptr; if (n > 4) warp_memcpy(g.inline_tail, src + 4, n - 4); }
+else { char* p = g_str_arena.alloc(n); warp_memcpy(p, src, n); g.ptr = p; }
 return g;
 }
-static inline GSView gs_lower(const GSView& g) {
+)";
+        }
+        if (needs_.needs_gs_basic || !opts_.emit_jit_entry) {
+            out_ << R"(static inline GSView gs_lower(const GSView& g) {
 char tbuf[12]; const char* s = gs_bytes(g, tbuf);
 char* p = (g.len <= 12) ? nullptr : g_str_arena.alloc(g.len);
 char loc[12]; char* dst = p ? p : loc;
-for (uint32_t i = 0; i < g.len; ++i) dst[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
+for (uint32_t i = 0; i < g.len; ++i) dst[i] = warp_ascii_tolower(static_cast<unsigned char>(s[i]));
 return gs_lit(dst, g.len);
 }
 static inline GSView gs_upper(const GSView& g) {
 char tbuf[12]; const char* s = gs_bytes(g, tbuf);
 char* p = (g.len <= 12) ? nullptr : g_str_arena.alloc(g.len);
 char loc[12]; char* dst = p ? p : loc;
-for (uint32_t i = 0; i < g.len; ++i) dst[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[i])));
+for (uint32_t i = 0; i < g.len; ++i) dst[i] = warp_ascii_toupper(static_cast<unsigned char>(s[i]));
 return gs_lit(dst, g.len);
 }
 static inline GSView gs_trim(const GSView& g) {
 char tbuf[12]; const char* s = gs_bytes(g, tbuf);
 uint32_t lo = 0, hi = g.len;
-while (lo < hi && std::isspace(static_cast<unsigned char>(s[lo]))) ++lo;
-while (hi > lo && std::isspace(static_cast<unsigned char>(s[hi - 1]))) --hi;
+while (lo < hi && warp_ascii_isspace(static_cast<unsigned char>(s[lo]))) ++lo;
+while (hi > lo && warp_ascii_isspace(static_cast<unsigned char>(s[hi - 1]))) --hi;
 return gs_make_owned(s + lo, hi - lo);
 }
 static inline GSView gs_ltrim(const GSView& g) {
 char tbuf[12]; const char* s = gs_bytes(g, tbuf);
 uint32_t lo = 0, hi = g.len;
-while (lo < hi && std::isspace(static_cast<unsigned char>(s[lo]))) ++lo;
+while (lo < hi && warp_ascii_isspace(static_cast<unsigned char>(s[lo]))) ++lo;
 return gs_make_owned(s + lo, hi - lo);
 }
 static inline GSView gs_rtrim(const GSView& g) {
 char tbuf[12]; const char* s = gs_bytes(g, tbuf);
 uint32_t lo = 0, hi = g.len;
-while (hi > lo && std::isspace(static_cast<unsigned char>(s[hi - 1]))) --hi;
+while (hi > lo && warp_ascii_isspace(static_cast<unsigned char>(s[hi - 1]))) --hi;
 return gs_make_owned(s + lo, hi - lo);
 }
 static inline GSView gs_trim_chars(const GSView& g, const GSView& chars, bool do_l, bool do_r) {
@@ -1182,24 +1723,9 @@ const char* pa = gs_bytes(a, ta);
 const char* pb = gs_bytes(b, tb);
 char loc[12];
 char* dst = (n <= 12) ? loc : g_str_arena.alloc(n);
-std::memcpy(dst, pa, a.len);
-std::memcpy(dst + a.len, pb, b.len);
+warp_memcpy(dst, pa, a.len);
+warp_memcpy(dst + a.len, pb, b.len);
 return gs_lit(dst, n);
-}
-static inline GSView gs_from_num(double v) {
-char buf[64]; int n = std::snprintf(buf, sizeof(buf), "%.15g", v);
-return gs_make_owned(buf, n > 0 ? static_cast<uint32_t>(n) : 0U);
-}
-static inline GSView gs_from_i64(int64_t v) {
-char buf[32]; int n = std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(v));
-return gs_make_owned(buf, n > 0 ? static_cast<uint32_t>(n) : 0U);
-}
-static inline GSView gs_from_bool(uint8_t v) {
-return v ? gs_lit("true", 4U) : gs_lit("false", 5U);
-}
-static inline GSView gs_from_dec128(__int128 v, int32_t scale) {
-char buf[64]; int n = warp_fmt_dec128_buf(v, scale, buf);
-return gs_make_owned(buf, n > 0 ? static_cast<uint32_t>(n) : 0U);
 }
 static inline int32_t gs_utf8_len(const GSView& g) {
 char tbuf[12]; const char* s = gs_bytes(g, tbuf);
@@ -1209,7 +1735,52 @@ for (uint32_t i = 0; i < g.len; ++i) {
 }
 return cnt;
 }
-static inline int32_t gs_strpos(const GSView& h, const GSView& n) {
+static inline GSView gs_left(const GSView& s, int32_t n) {
+    int64_t take = (n < 0) ? (static_cast<int64_t>(s.len) + n) : static_cast<int64_t>(n);
+    if (take <= 0) return GSView{};
+    if (take >= static_cast<int64_t>(s.len)) return s;
+    char ts[12]; const char* sp = gs_bytes(s, ts);
+    return gs_make_owned(sp, static_cast<uint32_t>(take));
+}
+static inline GSView gs_right(const GSView& s, int32_t n) {
+    int64_t take = (n < 0) ? (static_cast<int64_t>(s.len) + n) : static_cast<int64_t>(n);
+    if (take <= 0) return GSView{};
+    if (take >= static_cast<int64_t>(s.len)) return s;
+    char ts[12]; const char* sp = gs_bytes(s, ts);
+    return gs_make_owned(sp + (s.len - static_cast<uint32_t>(take)), static_cast<uint32_t>(take));
+}
+static inline GSView gs_lpad(const GSView& s, int32_t target, const GSView& pad) {
+    if (target <= 0) return GSView{};
+    uint32_t tlen = static_cast<uint32_t>(target);
+    char ts[12], tp[12];
+    const char* sp = gs_bytes(s, ts);
+    if (s.len >= tlen) return gs_make_owned(sp, tlen);
+    if (pad.len == 0) return s;
+    const char* pp = gs_bytes(pad, tp);
+    uint32_t need = tlen - s.len;
+    char* out = (tlen <= 12) ? nullptr : g_str_arena.alloc(tlen);
+    char loc[12]; char* dst = out ? out : loc;
+    for (uint32_t i = 0; i < need; ++i) dst[i] = pp[i % pad.len];
+    warp_memcpy(dst + need, sp, s.len);
+    return gs_lit(dst, tlen);
+}
+static inline GSView gs_rpad(const GSView& s, int32_t target, const GSView& pad) {
+    if (target <= 0) return GSView{};
+    uint32_t tlen = static_cast<uint32_t>(target);
+    char ts[12], tp[12];
+    const char* sp = gs_bytes(s, ts);
+    if (s.len >= tlen) return gs_make_owned(sp, tlen);
+    if (pad.len == 0) return s;
+    const char* pp = gs_bytes(pad, tp);
+    char* out = (tlen <= 12) ? nullptr : g_str_arena.alloc(tlen);
+    char loc[12]; char* dst = out ? out : loc;
+    warp_memcpy(dst, sp, s.len);
+    for (uint32_t i = 0; i < tlen - s.len; ++i) dst[s.len + i] = pp[i % pad.len];
+    return gs_lit(dst, tlen);
+}
+)";
+            if (needs_.needs_gs_like || !opts_.emit_jit_entry) {
+                out_ << R"(static inline int32_t gs_strpos(const GSView& h, const GSView& n) {
     if (n.len == 0) return 1;
     if (h.len < n.len) return 0;
     char th[12], tn[12];
@@ -1224,7 +1795,7 @@ static inline GSView gs_replace(const GSView& s, const GSView& from, const GSVie
     const char* sp = gs_bytes(s, ts);
     const char* fp = gs_bytes(from, tf);
     const char* tp = gs_bytes(to, tt);
-    std::vector<char> out;
+    WarpVec<char> out;
     out.reserve(s.len);
     size_t pos = 0;
     while (pos < s.len) {
@@ -1253,54 +1824,30 @@ static inline GSView gs_split_part(const GSView& s, const GSView& delim, int32_t
         ++cur;
     }
 }
-static inline GSView gs_left(const GSView& s, int32_t n) {
-    int64_t take = (n < 0) ? (static_cast<int64_t>(s.len) + n) : static_cast<int64_t>(n);
-    if (take <= 0) return GSView{};
-    if (take >= static_cast<int64_t>(s.len)) return s;
-    char ts[12]; const char* sp = gs_bytes(s, ts);
-    return gs_make_owned(sp, static_cast<uint32_t>(take));
+)";
+            }
+        }
+        if (needs_.needs_gs_fmt_parse || !opts_.emit_jit_entry) {
+            out_ << R"(static inline GSView gs_from_num(double v) {
+char buf[64]; int n = std::snprintf(buf, sizeof(buf), "%.15g", v);
+return gs_make_owned(buf, n > 0 ? static_cast<uint32_t>(n) : 0U);
 }
-static inline GSView gs_right(const GSView& s, int32_t n) {
-    int64_t take = (n < 0) ? (static_cast<int64_t>(s.len) + n) : static_cast<int64_t>(n);
-    if (take <= 0) return GSView{};
-    if (take >= static_cast<int64_t>(s.len)) return s;
-    char ts[12]; const char* sp = gs_bytes(s, ts);
-    return gs_make_owned(sp + (s.len - static_cast<uint32_t>(take)), static_cast<uint32_t>(take));
+static inline GSView gs_from_i64(int64_t v) {
+char buf[32]; int n = std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(v));
+return gs_make_owned(buf, n > 0 ? static_cast<uint32_t>(n) : 0U);
 }
-static inline GSView gs_lpad(const GSView& s, int32_t target, const GSView& pad) {
-    if (target <= 0) return GSView{};
-    uint32_t tlen = static_cast<uint32_t>(target);
-    char ts[12], tp[12];
-    const char* sp = gs_bytes(s, ts);
-    if (s.len >= tlen) return gs_make_owned(sp, tlen);
-    if (pad.len == 0) return s;
-    const char* pp = gs_bytes(pad, tp);
-    uint32_t need = tlen - s.len;
-    char* out = (tlen <= 12) ? nullptr : g_str_arena.alloc(tlen);
-    char loc[12]; char* dst = out ? out : loc;
-    for (uint32_t i = 0; i < need; ++i) dst[i] = pp[i % pad.len];
-    std::memcpy(dst + need, sp, s.len);
-    return gs_lit(dst, tlen);
+static inline GSView gs_from_bool(uint8_t v) {
+return v ? gs_lit("true", 4U) : gs_lit("false", 5U);
 }
-static inline GSView gs_rpad(const GSView& s, int32_t target, const GSView& pad) {
-    if (target <= 0) return GSView{};
-    uint32_t tlen = static_cast<uint32_t>(target);
-    char ts[12], tp[12];
-    const char* sp = gs_bytes(s, ts);
-    if (s.len >= tlen) return gs_make_owned(sp, tlen);
-    if (pad.len == 0) return s;
-    const char* pp = gs_bytes(pad, tp);
-    char* out = (tlen <= 12) ? nullptr : g_str_arena.alloc(tlen);
-    char loc[12]; char* dst = out ? out : loc;
-    std::memcpy(dst, sp, s.len);
-    for (uint32_t i = 0; i < tlen - s.len; ++i) dst[s.len + i] = pp[i % pad.len];
-    return gs_lit(dst, tlen);
+static inline GSView gs_from_dec128(__int128 v, int32_t scale) {
+char buf[64]; int n = warp_fmt_dec128_buf(v, scale, buf);
+return gs_make_owned(buf, n > 0 ? static_cast<uint32_t>(n) : 0U);
 }
 static inline int64_t warp_try_parse_i64(const GSView& g, bool& ok) {
     if (g.len == 0 || g.len >= 127) { ok = false; return 0; }
     char tb[12]; const char* p = gs_bytes(g, tb);
     char buf[128]; size_t n = g.len;
-    std::memcpy(buf, p, n); buf[n] = '\0';
+    warp_memcpy(buf, p, n); buf[n] = '\0';
     char* ep = nullptr;
     errno = 0;
     long long v = std::strtoll(buf, &ep, 10);
@@ -1314,7 +1861,7 @@ static inline int64_t warp_try_parse_i64(const GSView& g, bool& ok) {
     errno = 0;
     double dv = std::strtod(buf, &ep);
     while (ep && (*ep == ' ' || *ep == '\t' || *ep == '\r' || *ep == '\n')) ++ep;
-    if (errno == ERANGE || ep == buf || (ep && *ep != '\0') || !std::isfinite(dv)) {
+    if (errno == ERANGE || ep == buf || (ep && *ep != '\0') || !warp_isfinite(dv)) {
         ok = false;
         return 0;
     }
@@ -1335,24 +1882,24 @@ static inline double warp_try_parse_f64(const GSView& g, bool& ok) {
     if (g.len == 0 || g.len >= 127) { ok = false; return 0.0; }
     char tb[12]; const char* p = gs_bytes(g, tb);
     char buf[128]; size_t n = g.len;
-    std::memcpy(buf, p, n); buf[n] = '\0';
+    warp_memcpy(buf, p, n); buf[n] = '\0';
     char* ep = nullptr;
     errno = 0;
     double v = std::strtod(buf, &ep);
     while (ep && (*ep == ' ' || *ep == '\t' || *ep == '\r' || *ep == '\n')) ++ep;
-    if (errno == ERANGE || ep == buf || (ep && *ep != '\0') || !std::isfinite(v)) { ok = false; return 0.0; }
+    if (errno == ERANGE || ep == buf || (ep && *ep != '\0') || !warp_isfinite(v)) { ok = false; return 0.0; }
     ok = true;
     return v;
 }
 static inline uint8_t warp_try_parse_bool(const GSView& g, bool& ok) {
     char tb[12]; const char* p = gs_bytes(g, tb);
     size_t lo = 0, hi = g.len;
-    while (lo < hi && std::isspace(static_cast<unsigned char>(p[lo]))) ++lo;
-    while (hi > lo && std::isspace(static_cast<unsigned char>(p[hi - 1]))) --hi;
+    while (lo < hi && warp_ascii_isspace(static_cast<unsigned char>(p[lo]))) ++lo;
+    while (hi > lo && warp_ascii_isspace(static_cast<unsigned char>(p[hi - 1]))) --hi;
     size_t n = hi - lo;
     auto eqi = [&](const char* lit) {
-        if (std::strlen(lit) != n) return false;
-        for (size_t i = 0; i < n; ++i) if (std::tolower(static_cast<unsigned char>(p[lo + i])) != lit[i]) return false;
+        if (warp_strlen(lit) != n) return false;
+        for (size_t i = 0; i < n; ++i) if (warp_ascii_tolower(static_cast<unsigned char>(p[lo + i])) != lit[i]) return false;
         return true;
     };
     if (eqi("true") || eqi("1") || eqi("t") || eqi("yes")) { ok = true; return 1; }
@@ -1362,8 +1909,8 @@ static inline uint8_t warp_try_parse_bool(const GSView& g, bool& ok) {
 static inline __int128 warp_try_parse_dec128(const GSView& g, int32_t scale, bool& ok) {
     char tb[12]; const char* p = gs_bytes(g, tb);
     size_t lo = 0, hi = g.len;
-    while (lo < hi && std::isspace(static_cast<unsigned char>(p[lo]))) ++lo;
-    while (hi > lo && std::isspace(static_cast<unsigned char>(p[hi - 1]))) --hi;
+    while (lo < hi && warp_ascii_isspace(static_cast<unsigned char>(p[lo]))) ++lo;
+    while (hi > lo && warp_ascii_isspace(static_cast<unsigned char>(p[hi - 1]))) --hi;
     if (lo >= hi) { ok = false; return 0; }
     bool neg = false;
     if (p[lo] == '-' || p[lo] == '+') { neg = (p[lo] == '-'); ++lo; }
@@ -1405,8 +1952,9 @@ static inline int64_t warp_try_parse_dec64(const GSView& g, int32_t scale, bool&
     return static_cast<int64_t>(v);
 }
 )";
+        }
     }
-    if (uses_gs_ && uses_date_) {
+    if ((uses_gs_ && needs_.needs_gs_fmt_parse && needs_.needs_date_civil) || (uses_gs_ && uses_date_ && !opts_.emit_jit_entry)) {
         out_ << R"(
 static inline GSView gs_from_date32(int32_t days) {
     int32_t y = 0; uint32_t m = 0, d = 0;
@@ -1461,7 +2009,7 @@ static inline GSView gs_from_timestamp(int64_t us, bool with_tz) {
 static inline int32_t warp_try_parse_date(const GSView& g, bool& ok) {
     char tb[12]; const char* p = gs_bytes(g, tb);
     char buf[64]; size_t n = (g.len < 63) ? g.len : 63;
-    std::memcpy(buf, p, n); buf[n] = '\0';
+    warp_memcpy(buf, p, n); buf[n] = '\0';
     int y = 0, m = 0, d = 0; char extra = 0;
     if (std::sscanf(buf, " %d-%d-%d %c", &y, &m, &d, &extra) != 3 || m < 1 || m > 12 || d < 1 || d > 31) { ok = false; return 0; }
     ok = true;
@@ -1470,8 +2018,8 @@ static inline int32_t warp_try_parse_date(const GSView& g, bool& ok) {
 static inline int64_t warp_try_parse_ts(const GSView& g, bool& ok) {
     char tb[12]; const char* p = gs_bytes(g, tb);
     size_t lo = 0, hi = g.len;
-    while (lo < hi && std::isspace(static_cast<unsigned char>(p[lo]))) ++lo;
-    while (hi > lo && std::isspace(static_cast<unsigned char>(p[hi - 1]))) --hi;
+    while (lo < hi && warp_ascii_isspace(static_cast<unsigned char>(p[lo]))) ++lo;
+    while (hi > lo && warp_ascii_isspace(static_cast<unsigned char>(p[hi - 1]))) --hi;
     if (lo >= hi) { ok = false; return 0; }
     size_t pos = lo;
     auto rd = [&](int& out, int max_d) -> bool {
@@ -1541,14 +2089,14 @@ static inline int64_t warp_try_parse_ts(const GSView& g, bool& ok) {
 static inline int64_t warp_try_parse_time(const GSView& g, bool& ok) {
     char tb[12]; const char* p = gs_bytes(g, tb);
     char buf[64]; size_t n = (g.len < 63) ? g.len : 63;
-    std::memcpy(buf, p, n); buf[n] = '\0';
+    warp_memcpy(buf, p, n); buf[n] = '\0';
     int hh = 0, mi = 0, ss = 0;
     const char* cur = buf;
     while (*cur == ' ' || *cur == '\t') ++cur;
     int cnt = std::sscanf(cur, "%d:%d:%d", &hh, &mi, &ss);
     if (cnt < 2 || hh < 0 || hh > 23 || mi < 0 || mi > 59 || ss < 0 || ss > 59) { ok = false; return 0; }
     int64_t frac = 0;
-    const char* dot = std::strchr(cur, '.');
+    const char* dot = static_cast<const char*>(warp_memchr(cur, '.', warp_strlen(cur)));
     if (dot) {
         int64_t mul = 100000;
         for (const char* q = dot + 1; *q >= '0' && *q <= '9' && mul > 0; ++q) { frac += (*q - '0') * mul; mul /= 10; }
@@ -1569,7 +2117,7 @@ static inline GSView warp_strftime(int64_t val, bool is_ts, const GSView& fmt) {
     static const char* kMon[12] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
     static const char* kDay[7] = {"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
     char tf[12]; const char* fp = gs_bytes(fmt, tf);
-    std::vector<char> out; out.reserve(fmt.len + 16);
+    WarpVec<char> out; out.reserve(fmt.len + 16);
     auto app = [&](const char* s) { while (*s) out.push_back(*s++); };
     char nb[32];
     for (uint32_t i = 0; i < fmt.len; ++i) {
@@ -1827,7 +2375,7 @@ static inline bool warp_json_walk(const char* doc, size_t dlen, const char* path
                 ++i;
                 size_t vs = 0, ve = 0;
                 if (!warp_jskip(doc, ce, i, vs, ve)) return false;
-                if (klen == kl && std::memcmp(doc + k0, path + ks, kl) == 0) {
+                if (klen == kl && warp_memcmp(doc + k0, path + ks, kl) == 0) {
                     cs = vs; ce = ve; found = true; break;
                 }
             }
@@ -1844,7 +2392,7 @@ static inline GSView warp_json_extract(const GSView& doc, const GSView& path, bo
     size_t vs = 0, ve = 0;
     if (!warp_json_walk(d, doc.len, p, path.len, vs, ve)) { ok = false; return GSView{}; }
     size_t vlen = ve - vs;
-    if (vlen == 4 && std::memcmp(d + vs, "null", 4) == 0) { ok = false; return GSView{}; }
+    if (vlen == 4 && warp_memcmp(d + vs, "null", 4) == 0) { ok = false; return GSView{}; }
     ok = true;
     if (unquote && vlen >= 2 && d[vs] == '"' && d[ve - 1] == '"') {
         size_t inner_len = vlen - 2;
@@ -1925,7 +2473,7 @@ static inline double warp_json_extract_dbl(const GSView& doc, const GSView& path
     if (!ok || s.len == 0) { ok = false; return 0.0; }
     char tb[12]; const char* p = gs_bytes(s, tb);
     char buf[128]; size_t n = (s.len < 127) ? s.len : 127;
-    std::memcpy(buf, p, n); buf[n] = '\0';
+    warp_memcpy(buf, p, n); buf[n] = '\0';
     char* ep = nullptr;
     double v = std::strtod(buf, &ep);
     if (ep == buf || (*ep != '\0' && *ep != ' ')) { ok = false; return 0.0; }
@@ -1936,7 +2484,7 @@ static inline int64_t warp_json_extract_i64(const GSView& doc, const GSView& pat
     if (!ok || s.len == 0) { ok = false; return 0; }
     char tb[12]; const char* p = gs_bytes(s, tb);
     char buf[128]; size_t n = (s.len < 127) ? s.len : 127;
-    std::memcpy(buf, p, n); buf[n] = '\0';
+    warp_memcpy(buf, p, n); buf[n] = '\0';
     char* ep = nullptr;
     long long v = std::strtoll(buf, &ep, 10);
     if (ep == buf || (*ep != '\0' && *ep != ' ')) { ok = false; return 0; }
@@ -1965,12 +2513,12 @@ while (ip < src_len && op < stop_at) {
     if (lit_len > 0) {
         if (lit_len <= 16 && ip + 16 <= src_len) {
             uint64_t v0;
-            std::memcpy(&v0, src + ip, 8);
-            std::memcpy(dst + op, &v0, 8);
+            warp_memcpy(&v0, src + ip, 8);
+            warp_memcpy(dst + op, &v0, 8);
             if (lit_len > 8) {
                 uint64_t v1;
-                std::memcpy(&v1, src + ip + 8, 8);
-                std::memcpy(dst + op + 8, &v1, 8);
+                warp_memcpy(&v1, src + ip + 8, 8);
+                warp_memcpy(dst + op + 8, &v1, 8);
             }
         } else {
             warp_cold_memcpy(dst + op, src + ip, lit_len);
@@ -1995,13 +2543,13 @@ while (ip < src_len && op < stop_at) {
         size_t rem = mlen;
         while (rem > 8) {
             uint64_t v;
-            std::memcpy(&v, mp, 8);
-            std::memcpy(dp, &v, 8);
+            warp_memcpy(&v, mp, 8);
+            warp_memcpy(dp, &v, 8);
             mp += 8; dp += 8; rem -= 8;
         }
         uint64_t v;
-        std::memcpy(&v, mp, 8);
-        std::memcpy(dp, &v, 8);
+        warp_memcpy(&v, mp, 8);
+        warp_memcpy(dp, &v, 8);
         op += mlen;
     } else {
         for (size_t k = 0; k < mlen; ++k) dst[op + k] = dst[mpos + k];
@@ -2020,10 +2568,10 @@ struct LikeSlot {
     int32_t rg = -1;
     const char* t1 = nullptr;
     const char* t2 = nullptr;
-    std::vector<uint8_t> mask;
+    WarpVec<uint8_t> mask;
 };
-std::vector<uint8_t> buf;
-std::vector<uint32_t> offs_vec;
+WarpVec<uint8_t> buf;
+WarpVec<uint32_t> offs_vec;
 LikeSlot lcache[4];
 int lcache_used = 0;
 const uint32_t* offs = nullptr;
@@ -2035,8 +2583,8 @@ __attribute__((noinline)) void decode_rg(const uint8_t* raw_file, int32_t rg_id,
     const uint64_t* rg_offs = reinterpret_cast<const uint64_t*>(raw_file + 8);
     uint64_t bo = rg_offs[static_cast<size_t>(rg_id)];
     uint32_t raw_hdr = 0, comp_b = 0;
-    std::memcpy(&raw_hdr, raw_file + bo, 4);
-    std::memcpy(&comp_b, raw_file + bo + 4, 4);
+    warp_memcpy(&raw_hdr, raw_file + bo, 4);
+    warp_memcpy(&comp_b, raw_file + bo + 4, 4);
     bool is_u8 = (raw_hdr & 0x80000000U) != 0U;
     uint32_t raw_b = raw_hdr & 0x7FFFFFFFU;
     const uint8_t* payload = nullptr;
@@ -2072,8 +2620,8 @@ __attribute__((noinline)) void decode_rg_until(const uint8_t* raw_file, int32_t 
     const uint64_t* rg_offs = reinterpret_cast<const uint64_t*>(raw_file + 8);
     uint64_t bo = rg_offs[static_cast<size_t>(rg_id)];
     uint32_t raw_hdr = 0, comp_b = 0;
-    std::memcpy(&raw_hdr, raw_file + bo, 4);
-    std::memcpy(&comp_b, raw_file + bo + 4, 4);
+    warp_memcpy(&raw_hdr, raw_file + bo, 4);
+    warp_memcpy(&comp_b, raw_file + bo + 4, 4);
     bool is_u8 = (raw_hdr & 0x80000000U) != 0U;
     uint32_t raw_b = raw_hdr & 0x7FFFFFFFU;
     size_t meta_b = is_u8 ? rcnt : ((rcnt + 1) * sizeof(uint32_t));
@@ -2126,7 +2674,7 @@ __attribute__((noinline)) void decode_rg_until(const uint8_t* raw_file, int32_t 
     lcache_used = 0;
     for (int s = 0; s < 4; ++s) lcache[s].rg = -1;
 }
-__attribute__((noinline)) void build_contains_mask(std::vector<uint8_t>& out_mask, const char* s1, uint32_t l1, const char* s2, uint32_t l2) const {
+__attribute__((noinline)) void build_contains_mask(WarpVec<uint8_t>& out_mask, const char* s1, uint32_t l1, const char* s2, uint32_t l2) const {
     out_mask.assign(cur_rcnt, 0);
     if (cur_rcnt == 0 || cur_chars_len < l1 + l2) return;
     const char* cur_p = chars;
@@ -2200,33 +2748,35 @@ inline GSView decode_single(const uint8_t* raw_file, int64_t row_idx, int64_t rg
     int32_t g = static_cast<int32_t>(row_idx / rg_size);
     if (g != cur_rg) {
         int64_t lo = static_cast<int64_t>(g) * rg_size;
-        int64_t hi = std::min(total_rows, lo + rg_size);
+        int64_t hi = warp_min(total_rows, lo + rg_size);
         decode_rg(raw_file, g, static_cast<size_t>(hi - lo));
     }
     return view(static_cast<size_t>(row_idx - static_cast<int64_t>(g) * rg_size));
 }
 };
-
+)";
+        if (needs_.needs_str_lz4_full || !opts_.emit_jit_entry) {
+            out_ << R"(
 struct StrLz4Decompressed {
-std::vector<DiskGS> dgs;
-std::vector<char> blob;
+WarpVec<DiskGS> dgs;
+WarpVec<char> blob;
 __attribute__((noinline)) void load_parallel(const uint8_t* raw_file, int64_t n_rows, int64_t rg_size, unsigned nthreads) {
     dgs.resize(static_cast<size_t>(n_rows));
     blob.clear();
     if (n_rows <= 0) return;
     uint64_t n_rg = 0;
-    std::memcpy(&n_rg, raw_file, 8);
-    std::vector<std::vector<char>> rg_blobs(static_cast<size_t>(n_rg));
-    std::atomic<uint64_t> next_g{0};
+    warp_memcpy(&n_rg, raw_file, 8);
+    WarpVec<WarpVec<char>> rg_blobs(static_cast<size_t>(n_rg));
+    WarpAtomic<uint64_t> next_g{0};
     unsigned nt = (n_rg < nthreads) ? static_cast<unsigned>(n_rg) : nthreads;
     if (nt == 0) nt = 1;
     auto fn = [&](unsigned) {
         StrLz4Rg dec;
         for (;;) {
-            uint64_t g = next_g.fetch_add(1, std::memory_order_relaxed);
+            uint64_t g = next_g.fetch_add(1, WARP_MO_RELAXED);
             if (g >= n_rg) break;
             int64_t lo = static_cast<int64_t>(g) * rg_size;
-            int64_t hi = std::min(n_rows, lo + rg_size);
+            int64_t hi = warp_min(n_rows, lo + rg_size);
             size_t rcnt = static_cast<size_t>(hi - lo);
             dec.decode_rg(raw_file, static_cast<int32_t>(g), rcnt);
             auto& lb = rg_blobs[static_cast<size_t>(g)];
@@ -2239,7 +2789,7 @@ __attribute__((noinline)) void load_parallel(const uint8_t* raw_file, int64_t n_
                 d.prefix = gs_pack4(s, ln);
                 if (ln <= 12) {
                     d.offset = 0;
-                    if (ln > 4) std::memcpy(d.inline_tail, s + 4, ln - 4);
+                    if (ln > 4) warp_memcpy(d.inline_tail, s + 4, ln - 4);
                 } else {
                     d.offset = lb.size();
                     lb.insert(lb.end(), s, s + ln);
@@ -2248,18 +2798,18 @@ __attribute__((noinline)) void load_parallel(const uint8_t* raw_file, int64_t n_
         }
     };
     warp_parallel(nt, fn);
-    std::vector<uint64_t> base_off(static_cast<size_t>(n_rg), 0ULL);
+    WarpVec<uint64_t> base_off(static_cast<size_t>(n_rg), 0ULL);
     uint64_t tot_b = 0;
     for (uint64_t g = 0; g < n_rg; ++g) { base_off[static_cast<size_t>(g)] = tot_b; tot_b += rg_blobs[static_cast<size_t>(g)].size(); }
     blob.resize(tot_b);
     for (uint64_t g = 0; g < n_rg; ++g) {
         if (!rg_blobs[static_cast<size_t>(g)].empty()) {
-            std::memcpy(blob.data() + base_off[static_cast<size_t>(g)], rg_blobs[static_cast<size_t>(g)].data(), rg_blobs[static_cast<size_t>(g)].size());
-            std::vector<char>().swap(rg_blobs[static_cast<size_t>(g)]);
+            warp_memcpy(blob.data() + base_off[static_cast<size_t>(g)], rg_blobs[static_cast<size_t>(g)].data(), rg_blobs[static_cast<size_t>(g)].size());
+            WarpVec<char>().swap(rg_blobs[static_cast<size_t>(g)]);
         }
         if (base_off[static_cast<size_t>(g)] != 0) {
             int64_t lo = static_cast<int64_t>(g) * rg_size;
-            int64_t hi = std::min(n_rows, lo + rg_size);
+            int64_t hi = warp_min(n_rows, lo + rg_size);
             uint64_t bo = base_off[static_cast<size_t>(g)];
             for (int64_t i = lo; i < hi; ++i) {
                 if (dgs[static_cast<size_t>(i)].len > 12) dgs[static_cast<size_t>(i)].offset += bo;
@@ -2269,6 +2819,7 @@ __attribute__((noinline)) void load_parallel(const uint8_t* raw_file, int64_t n_
 }
 };
 )";
+        }
     }
     if (uses_nested_) {
         out_ << R"(
@@ -2854,7 +3405,7 @@ void Codegen::emit_output_row_struct() {
                 out_ << ind << "if (wn_lt(a.c" << ci << ", b.c" << ci << ")) return " << (o.desc ? "false" : "true") << ";\n";
                 out_ << ind << "if (wn_lt(b.c" << ci << ", a.c" << ci << ")) return " << (o.desc ? "true" : "false") << ";\n";
             } else if (is_float(col.expr->dtype)) {
-                out_ << ind << "bool _an_" << ci << " = std::isnan(a.c" << ci << "), _bn_" << ci << " = std::isnan(b.c" << ci << ");\n";
+                out_ << ind << "bool _an_" << ci << " = warp_isnan(a.c" << ci << "), _bn_" << ci << " = warp_isnan(b.c" << ci << ");\n";
                 out_ << ind << "if (_an_" << ci << " != _bn_" << ci << ") return " << (o.desc ? ("_an_" + std::to_string(ci)) : ("_bn_" + std::to_string(ci))) << ";\n";
                 out_ << ind << "if (!_an_" << ci << " && a.c" << ci << " != b.c" << ci << ") return a.c" << ci << " " << (o.desc ? ">" : "<") << " b.c" << ci << ";\n";
             } else {
@@ -2880,8 +3431,8 @@ void Codegen::emit_post_sort_limit() {
     if (p_.distinct) {
         out_ << R"(    {
     size_t cap = 64; while (cap < rows.size() * 2 + 64) cap <<= 1;
-    std::vector<uint64_t> hs(cap, 0); std::vector<size_t> idxs(cap, 0); size_t mask = cap - 1;
-    std::vector<OutputRow> dedup; dedup.reserve(rows.size());
+    WarpVec<uint64_t> hs(cap, 0); WarpVec<size_t> idxs(cap, 0); size_t mask = cap - 1;
+    WarpVec<OutputRow> dedup; dedup.reserve(rows.size());
     for (const auto& r : rows) {
         uint64_t h = out_row_hash(r); size_t slot = h & mask; bool found = false;
         while (hs[slot]) { if (hs[slot] == h && out_row_eq(dedup[idxs[slot]], r)) { found = true; break; } slot = (slot + 1) & mask; }
@@ -2900,14 +3451,14 @@ void Codegen::emit_post_sort_limit() {
             int64_t k = *p_.limit + p_.offset;
             out_ << "    if (rows.size() > " << k << "ULL) {\n"
                  << "        OutputRowLess cmp{};\n"
-                 << "        std::vector<OutputRow> heap(rows.begin(), rows.begin() + " << k << ");\n"
-                 << "        std::make_heap(heap.begin(), heap.end(), cmp);\n"
+                 << "        WarpVec<OutputRow> heap(rows.begin(), rows.begin() + " << k << ");\n"
+                 << "        warp_make_heap(heap.begin(), heap.end(), cmp);\n"
                  << "        for (size_t i = " << k << "; i < rows.size(); ++i) {\n"
                  << "            if (cmp(rows[i], heap.front())) {\n"
-                 << "                std::pop_heap(heap.begin(), heap.end(), cmp); heap.back() = rows[i]; std::push_heap(heap.begin(), heap.end(), cmp);\n"
+                 << "                warp_pop_heap(heap.begin(), heap.end(), cmp); heap.back() = rows[i]; warp_push_heap(heap.begin(), heap.end(), cmp);\n"
                  << "            }\n        }\n"
-                 << "        std::sort(heap.begin(), heap.end(), cmp); rows.swap(heap);\n"
-                 << "    } else { std::sort(rows.begin(), rows.end(), OutputRowLess{}); }\n";
+                 << "        warp_sort(heap.begin(), heap.end(), cmp); rows.swap(heap);\n"
+                 << "    } else { warp_sort(rows.begin(), rows.end(), OutputRowLess{}); }\n";
         } else if (can_spill_external_sort()) {
             out_ << R"(    {
         size_t run_cap = std::max<size_t>(4096ULL, (g_mem_limit / 4ULL) / (sizeof(OutputRow) + 1ULL));
@@ -3099,7 +3650,7 @@ void Codegen::emit_post_sort_limit() {
     }
 )";
         } else {
-            out_ << "    std::sort(rows.begin(), rows.end(), OutputRowLess{});\n";
+            out_ << "    warp_sort(rows.begin(), rows.end(), OutputRowLess{});\n";
         }
     }
     if (p_.offset > 0) {
@@ -3111,12 +3662,12 @@ void Codegen::emit_post_sort_limit() {
 }
 
 void Codegen::emit_output_writer_fn(bool emit_writer) {
-    out_ << "static __attribute__((noinline)) void post_sort_limit(std::vector<OutputRow>& rows) {\n";
+    out_ << "static __attribute__((noinline)) void post_sort_limit(WarpVec<OutputRow>& rows) {\n";
     emit_post_sort_limit();
     out_ << "}\n\n";
     if (!emit_writer) return;
     if (opts_.emit_jit_entry) {
-        out_ << "static __attribute__((noinline)) void write_output_rows_jit(const std::vector<OutputRow>& rows, WarpHostCtx* ctx, double exec_ms, unsigned nthreads";
+        out_ << "static __attribute__((noinline)) void write_output_rows_jit(const WarpVec<OutputRow>& rows, WarpHostCtx* ctx, double exec_ms, unsigned nthreads";
         if (!lazy_out_lz4_cols_.empty()) out_ << ", const LazyLz4Ctx& lzc";
         out_ << ") {\n    (void)nthreads;\n    const size_t n_out = rows.size();\n";
         if (!lazy_out_col_.empty()) {
@@ -3124,9 +3675,9 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                  << "    struct LzOutItem { size_t loc; size_t out_idx; };\n"
                  << "    struct LzOrdItem { int32_t row_id; size_t out_idx; };\n"
                  << "    struct LzCell { uint32_t tidx = 0; uint32_t off = 0; uint32_t len = 0; };\n"
-                 << "    struct LzOutTask { int col_slot; int32_t rg_id; size_t max_loc; const uint8_t* raw; int64_t rg_sz; int64_t tot_rows; std::vector<LzOutItem> items; std::vector<char> tbuf; };\n"
-                 << "    std::vector<LzOutTask> lz_tasks;\n"
-                 << "    std::vector<std::vector<LzCell>> lz_cells(" << visible_out_indices_.size() << "ULL);\n";
+                 << "    struct LzOutTask { int col_slot; int32_t rg_id; size_t max_loc; const uint8_t* raw; int64_t rg_sz; int64_t tot_rows; WarpVec<LzOutItem> items; WarpVec<char> tbuf; };\n"
+                 << "    WarpVec<LzOutTask> lz_tasks;\n"
+                 << "    WarpVec<WarpVec<LzCell>> lz_cells(" << visible_out_indices_.size() << "ULL);\n";
             for (size_t vi = 0; vi < visible_out_indices_.size(); ++vi) {
                 size_t oi = visible_out_indices_[vi];
                 auto lzit = lazy_out_col_.find(oi);
@@ -3136,9 +3687,9 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                 std::string lf = "s" + std::to_string(ls) + "_c" + std::to_string(lci);
                 out_ << "    {\n"
                      << "        lz_cells[" << vi << "].resize(n_out);\n"
-                     << "        std::vector<LzOrdItem> ord; ord.reserve(n_out);\n"
+                     << "        WarpVec<LzOrdItem> ord; ord.reserve(n_out);\n"
                      << "        for (size_t i = 0; i < n_out; ++i) { if (rows[i].c" << oi << " >= 0) ord.push_back({rows[i].c" << oi << ", i}); }\n"
-                     << "        std::sort(ord.begin(), ord.end(), [](const LzOrdItem& a, const LzOrdItem& b){ return a.row_id < b.row_id; });\n"
+                     << "        warp_sort(ord.begin(), ord.end(), [](const LzOrdItem& a, const LzOrdItem& b){ return a.row_id < b.row_id; });\n"
                      << "        for (size_t k = 0; k < ord.size(); ) {\n"
                      << "            int32_t g = static_cast<int32_t>(ord[k].row_id / " << lrgs << "LL);\n"
                      << "            LzOutTask tsk{" << vi << ", g, 0, lzc." << lf << "_raw, " << lrgs << "LL, lzc.rows_" << ls << ", {}, {}};\n"
@@ -3148,22 +3699,22 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                      << "                tsk.items.push_back({loc, ord[k].out_idx});\n"
                      << "                ++k;\n"
                      << "            }\n"
-                     << "            lz_tasks.push_back(std::move(tsk));\n"
+                     << "            lz_tasks.push_back(warp_move(tsk));\n"
                      << "        }\n"
                      << "    }\n";
             }
             out_ << "    if (!lz_tasks.empty()) {\n"
-                 << "        std::atomic<size_t> next_lt{0};\n"
+                 << "        WarpAtomic<size_t> next_lt{0};\n"
                  << "        unsigned lnt = (lz_tasks.size() < nthreads) ? static_cast<unsigned>(lz_tasks.size()) : nthreads;\n"
                  << "        if (lnt == 0) lnt = 1;\n"
                  << "        auto lz_fn = [&](unsigned) {\n"
                  << "            StrLz4Rg dec;\n"
                  << "            for (;;) {\n"
-                 << "                size_t ti = next_lt.fetch_add(1, std::memory_order_relaxed);\n"
+                 << "                size_t ti = next_lt.fetch_add(1, WARP_MO_RELAXED);\n"
                  << "                if (ti >= lz_tasks.size()) break;\n"
                  << "                auto& tsk = lz_tasks[ti];\n"
                  << "                int64_t lo = static_cast<int64_t>(tsk.rg_id) * tsk.rg_sz;\n"
-                 << "                int64_t hi = std::min(tsk.tot_rows, lo + tsk.rg_sz);\n"
+                 << "                int64_t hi = warp_min(tsk.tot_rows, lo + tsk.rg_sz);\n"
                  << "                dec.decode_rg_until(tsk.raw, tsk.rg_id, static_cast<size_t>(hi - lo), tsk.max_loc);\n"
                  << "                size_t tot_c = 0;\n"
                  << "                for (const auto& pr : tsk.items) tot_c += (dec.offs[pr.loc + 1] - dec.offs[pr.loc]);\n"
@@ -3181,7 +3732,7 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                  << "    exec_ms += (warp_now_ms() - _lz_t0);\n";
         }
         if (uses_spill_) {
-            out_ << "    warpdb_host_set_meta(ctx->out_handle, static_cast<int64_t>(n_out), exec_ms, g_spill_bytes.load(std::memory_order_relaxed), g_spill_files.load(std::memory_order_relaxed));\n";
+            out_ << "    warpdb_host_set_meta(ctx->out_handle, static_cast<int64_t>(n_out), exec_ms, g_spill_bytes.load(WARP_MO_RELAXED), g_spill_files.load(WARP_MO_RELAXED));\n";
         } else {
             out_ << "    warpdb_host_set_meta(ctx->out_handle, static_cast<int64_t>(n_out), exec_ms, 0LL, 0);\n";
         }
@@ -3191,35 +3742,35 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
             bool is_lz = lazy_out_col_.contains(oi);
             out_ << "    {\n";
             if (oc.expr->nullable && !is_nested(oc.expr->dtype)) {
-                out_ << "        std::vector<uint8_t> _vb(n_out);\n"
+                out_ << "        WarpVec<uint8_t> _vb(n_out);\n"
                      << "        for (size_t i = 0; i < n_out; ++i) _vb[i] = rows[i].v" << oi << ";\n";
             }
             if (is_lz) {
-                out_ << "        std::vector<DiskGS> _dgs(n_out); std::vector<char> _blob;\n"
+                out_ << "        WarpVec<DiskGS> _dgs(n_out); WarpVec<char> _blob;\n"
                      << "        for (size_t i = 0; i < n_out; ++i) {\n"
                      << "            const auto& c = lz_cells[" << vi << "][i];\n"
                      << "            uint32_t ln = c.len;\n"
                      << "            const char* sp = (ln > 0) ? (lz_tasks[c.tidx].tbuf.data() + c.off) : \"\";\n"
                      << "            _dgs[i].len = ln; _dgs[i].prefix = gs_pack4(sp, ln);\n"
-                     << "            if (ln <= 12U) { _dgs[i].offset = 0; if (ln > 4U) std::memcpy(_dgs[i].inline_tail, sp + 4, ln - 4U); }\n"
+                     << "            if (ln <= 12U) { _dgs[i].offset = 0; if (ln > 4U) warp_memcpy(_dgs[i].inline_tail, sp + 4, ln - 4U); }\n"
                      << "            else { _dgs[i].offset = _blob.size(); _blob.insert(_blob.end(), sp, sp + ln); }\n"
                      << "        }\n"
                      << "        warpdb_host_emit_col(ctx->out_handle, " << vi << ", _dgs.data(), _dgs.size() * sizeof(DiskGS), "
                      << (oc.expr->nullable ? "_vb.data(), _vb.size()" : "nullptr, 0")
                      << ", _blob.data(), _blob.size());\n";
             } else if (oc.expr->dtype == WarpType::GERMAN_STRING) {
-                out_ << "        std::vector<DiskGS> _dgs(n_out); std::vector<char> _blob;\n"
+                out_ << "        WarpVec<DiskGS> _dgs(n_out); WarpVec<char> _blob;\n"
                      << "        for (size_t i = 0; i < n_out; ++i) {\n"
                      << "            const GSView& g = rows[i].c" << oi << ";\n"
                      << "            _dgs[i].len = g.len; _dgs[i].prefix = g.prefix;\n"
-                     << "            if (g.len <= 12U) { _dgs[i].offset = 0; std::memcpy(_dgs[i].inline_tail, g.inline_tail, 8); }\n"
+                     << "            if (g.len <= 12U) { _dgs[i].offset = 0; warp_memcpy(_dgs[i].inline_tail, g.inline_tail, 8); }\n"
                      << "            else { _dgs[i].offset = _blob.size(); _blob.insert(_blob.end(), g.ptr, g.ptr + g.len); }\n"
                      << "        }\n"
                      << "        warpdb_host_emit_col(ctx->out_handle, " << vi << ", _dgs.data(), _dgs.size() * sizeof(DiskGS), "
                      << (oc.expr->nullable ? "_vb.data(), _vb.size()" : "nullptr, 0")
                      << ", _blob.data(), _blob.size());\n";
             } else if (is_nested(oc.expr->dtype)) {
-                out_ << "        std::vector<uint8_t> _nbuf;\n"
+                out_ << "        WarpVec<uint8_t> _nbuf;\n"
                      << "        for (size_t i = 0; i < n_out; ++i) {\n"
                      << "            if (" << (oc.expr->nullable ? ("!rows[i].v" + std::to_string(oi)) : "false") << ") wn_pack(_nbuf, wn_null());\n"
                      << "            else wn_pack(_nbuf, rows[i].c" << oi << ");\n"
@@ -3227,7 +3778,7 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                      << "        warpdb_host_emit_nested_col(ctx->out_handle, " << vi << ", _nbuf.data(), _nbuf.size());\n";
             } else {
                 std::string ct = cpp_type_name(oc.expr->dtype);
-                out_ << "        std::vector<" << ct << "> _buf(n_out);\n"
+                out_ << "        WarpVec<" << ct << "> _buf(n_out);\n"
                      << "        for (size_t i = 0; i < n_out; ++i) _buf[i] = rows[i].c" << oi << ";\n"
                      << "        warpdb_host_emit_col(ctx->out_handle, " << vi << ", _buf.data(), _buf.size() * sizeof(" << ct << "), "
                      << (oc.expr->nullable ? "_vb.data(), _vb.size()" : "nullptr, 0")
@@ -4218,9 +4769,9 @@ void Codegen::emit_jit_entry_fn() {
          << "    WarpCallState _call_state{};\n"
          << "    _call_state.cancel_ptr = ctx->cancel_flag;\n"
          << "    _call_state.out_handle = ctx->out_handle;\n";
-    if (uses_gs_) {
-        out_ << "    struct _GsArrGuard { GSArena* p; ~_GsArrGuard() { delete[] p; } } _call_str_arenas{new GSArena[256]};\n"
-             << "    _call_state.str_arenas = _call_str_arenas.p;\n";
+    if (needs_.needs_gs_arena) {
+        out_ << "    WarpVec<GSArena> _call_str_arenas(256);\n"
+             << "    _call_state.str_arenas = _call_str_arenas.data();\n";
     }
     if (uses_regex_) {
         out_ << "    struct _RxArrGuard { std::unordered_map<std::string, WarpCachedRx>* p; ~_RxArrGuard() { delete[] p; } } _call_regex_caches{new std::unordered_map<std::string, WarpCachedRx>[256]};\n"
@@ -4320,17 +4871,17 @@ void Codegen::emit_jit_entry_fn() {
 
     if (bake_static_rgs_ && p_.zone_maps.pruned_row_groups > 0 && p_.params.empty()) {
         if (p_.zone_maps.active_rg_indices.empty()) {
-            out_ << "    std::vector<int32_t> active_rgs = ctx->has_active_rgs ? load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, true, t_rows[0], rg_size) : std::vector<int32_t>{};\n";
+            out_ << "    WarpVec<int32_t> active_rgs = ctx->has_active_rgs ? load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, true, t_rows[0], rg_size) : WarpVec<int32_t>{};\n";
         } else {
             out_ << "    static const int32_t kStaticRgs[] = {";
             for (size_t ri = 0; ri < p_.zone_maps.active_rg_indices.size(); ++ri) {
                 if (ri) out_ << ",";
                 out_ << p_.zone_maps.active_rg_indices[ri];
             }
-            out_ << "};\n    std::vector<int32_t> active_rgs = ctx->has_active_rgs ? load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, true, t_rows[0], rg_size) : std::vector<int32_t>(kStaticRgs, kStaticRgs + " << p_.zone_maps.active_rg_indices.size() << "ULL);\n";
+            out_ << "};\n    WarpVec<int32_t> active_rgs = ctx->has_active_rgs ? load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, true, t_rows[0], rg_size) : WarpVec<int32_t>(kStaticRgs, kStaticRgs + " << p_.zone_maps.active_rg_indices.size() << "ULL);\n";
         }
     } else {
-        out_ << "    std::vector<int32_t> active_rgs = load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, ctx->has_active_rgs != 0U, t_rows[0], rg_size);\n";
+        out_ << "    WarpVec<int32_t> active_rgs = load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, ctx->has_active_rgs != 0U, t_rows[0], rg_size);\n";
     }
     out_ << "    [[maybe_unused]] unsigned req_threads = nthreads;\n"
          << "    if (active_rgs.size() < nthreads && !active_rgs.empty()) nthreads = static_cast<unsigned>(active_rgs.size());\n"

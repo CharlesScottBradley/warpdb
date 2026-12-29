@@ -1,6 +1,6 @@
 #pragma once
 
-#define WARPDB_VERSION "2.0.0"
+#define WARPDB_VERSION "2.1.0"
 #define WARPDB_VERSION_MAJOR 2
-#define WARPDB_VERSION_MINOR 0
+#define WARPDB_VERSION_MINOR 1
 #define WARPDB_VERSION_PATCH 0

@@ -161,13 +161,12 @@ void Codegen::init_agg_cse() {
         }
     }
 
-    // 4. Elide per-row `a*_has` writes on unfiltered non-nullable SUMs when canon_cnt tracks non-empty groups!
-    if (canon_cnt >= 0) {
-        for (size_t ai = 0; ai < na; ++ai) {
-            const auto& a = p_.aggregates[ai];
-            if (a.func == "SUM" && a.filter == nullptr && !a.distinct && a.arg && !a.arg->nullable) {
-                agg_has_elided_cnt_[ai] = canon_cnt;
-            }
+    // 4. Elide per-row `a*_has` writes on unfiltered non-nullable SUMs when canon_cnt OR GROUP BY guarantees non-empty groups!
+    for (size_t ai = 0; ai < na; ++ai) {
+        const auto& a = p_.aggregates[ai];
+        if (a.func == "SUM" && a.filter == nullptr && !a.distinct && a.arg && !a.arg->nullable) {
+            if (canon_cnt >= 0) agg_has_elided_cnt_[ai] = canon_cnt;
+            else if (!p_.group_keys.empty()) agg_has_elided_cnt_[ai] = -2;
         }
     }
 }
@@ -950,7 +949,9 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                                    : ref_i;
                 std::string sai = std::to_string(s_own);
                 std::string ok = agg_elides_has(s_own)
-                                     ? ("(" + agg_cnt_field(static_cast<size_t>(agg_has_elided_cnt_[s_own]), agg_var) + " > 0)")
+                                     ? (agg_has_elided_cnt_[s_own] == -2
+                                            ? "true"
+                                            : ("(" + agg_cnt_field(static_cast<size_t>(agg_has_elided_cnt_[s_own]), agg_var) + " > 0)"))
                                      : ("(" + agg_var + ".a" + sai + "_has != 0)");
                 if (is_scaled_i128_agg(ref_i)) {
                     int32_t sc = scaled_agg_scale_[ref_i];

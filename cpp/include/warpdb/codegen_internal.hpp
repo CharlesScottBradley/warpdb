@@ -61,10 +61,10 @@ inline std::string csv_escape_field(std::string_view s) {
 }
 
 inline std::string cpp_double_lit(double d) {
-    if (std::isnan(d)) return "std::numeric_limits<double>::quiet_NaN()";
+    if (std::isnan(d)) return "__builtin_nan(\"\")";
     if (std::isinf(d)) {
-        return std::signbit(d) ? "(-std::numeric_limits<double>::infinity())"
-                               : "std::numeric_limits<double>::infinity()";
+        return std::signbit(d) ? "(-__builtin_huge_val())"
+                               : "__builtin_huge_val()";
     }
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%.17g", d);
@@ -132,8 +132,8 @@ inline std::string init_min_val(WarpType dt) {
         case WarpType::TIME:
         case WarpType::DECIMAL64: return "INT64_MAX";
         case WarpType::DECIMAL128: return "((static_cast<__int128>(0x7FFFFFFFFFFFFFFFLL) << 64) | static_cast<__int128>(0xFFFFFFFFFFFFFFFFULL))";
-        case WarpType::FLOAT32: return "std::numeric_limits<float>::infinity()";
-        case WarpType::FLOAT64: return "std::numeric_limits<double>::infinity()";
+        case WarpType::FLOAT32: return "__builtin_huge_valf()";
+        case WarpType::FLOAT64: return "__builtin_huge_val()";
         case WarpType::BOOL: return "uint8_t(1)";
         case WarpType::GERMAN_STRING: return "GSView{}";
         case WarpType::LIST:
@@ -154,8 +154,8 @@ inline std::string init_max_val(WarpType dt) {
         case WarpType::TIME:
         case WarpType::DECIMAL64: return "INT64_MIN";
         case WarpType::DECIMAL128: return "(-((static_cast<__int128>(0x7FFFFFFFFFFFFFFFLL) << 64) | static_cast<__int128>(0xFFFFFFFFFFFFFFFFULL)) - 1)";
-        case WarpType::FLOAT32: return "-std::numeric_limits<float>::infinity()";
-        case WarpType::FLOAT64: return "-std::numeric_limits<double>::infinity()";
+        case WarpType::FLOAT32: return "(-__builtin_huge_valf())";
+        case WarpType::FLOAT64: return "(-__builtin_huge_val())";
         case WarpType::BOOL: return "uint8_t(0)";
         case WarpType::GERMAN_STRING: return "GSView{}";
         case WarpType::LIST:
@@ -406,6 +406,283 @@ inline std::string cpp_pow10_i128_lit(int32_t s) {
     return "((static_cast<__int128>(" + std::to_string(hi) + "LL) << 64) | static_cast<__int128>(" + std::to_string(lo) + "ULL))";
 }
 
+struct CodegenNeeds {
+    bool uses_gs = false;
+    bool uses_date = false;
+    bool uses_str_lz4 = false;
+    bool needs_str_lz4_full = false;
+    bool uses_json = false;
+    bool uses_regex = false;
+    bool uses_re_plugin = false;
+    bool uses_spill = false;
+    bool uses_nested = false;
+    bool needs_udfs = false;
+    bool needs_math = false;
+    bool needs_tombstone = false;
+    bool needs_hash_mix = false;
+    bool needs_int_neg_abs = false;
+    bool needs_float_helpers = false;
+    bool needs_dec128_helpers = false;
+    bool needs_try_f64_cast = false;
+    bool needs_date_year_only = false;
+    bool needs_date_civil = false;
+    bool needs_current_date = false;
+    bool needs_gs_arena = false;
+    bool needs_gs_like = false;
+    bool needs_gs_basic = false;
+    bool needs_gs_fmt_parse = false;
+    bool needs_sort = false;
+    bool needs_heap = false;
+    bool needs_unique = false;
+    bool needs_is_sorted = false;
+
+    void merge_from(const CodegenNeeds& o) {
+        uses_gs |= o.uses_gs;
+        uses_date |= o.uses_date;
+        uses_str_lz4 |= o.uses_str_lz4;
+        needs_str_lz4_full |= o.needs_str_lz4_full;
+        uses_json |= o.uses_json;
+        uses_regex |= o.uses_regex;
+        uses_re_plugin |= o.uses_re_plugin;
+        uses_spill |= o.uses_spill;
+        uses_nested |= o.uses_nested;
+        needs_udfs |= o.needs_udfs;
+        needs_math |= o.needs_math;
+        needs_tombstone |= o.needs_tombstone;
+        needs_hash_mix |= o.needs_hash_mix;
+        needs_int_neg_abs |= o.needs_int_neg_abs;
+        needs_float_helpers |= o.needs_float_helpers;
+        needs_dec128_helpers |= o.needs_dec128_helpers;
+        needs_try_f64_cast |= o.needs_try_f64_cast;
+        needs_date_year_only |= o.needs_date_year_only;
+        needs_date_civil |= o.needs_date_civil;
+        needs_current_date |= o.needs_current_date;
+        needs_gs_arena |= o.needs_gs_arena;
+        needs_gs_like |= o.needs_gs_like;
+        needs_gs_basic |= o.needs_gs_basic;
+        needs_gs_fmt_parse |= o.needs_gs_fmt_parse;
+        needs_sort |= o.needs_sort;
+        needs_heap |= o.needs_heap;
+        needs_unique |= o.needs_unique;
+        needs_is_sorted |= o.needs_is_sorted;
+    }
+
+    bool needs_std_containers() const {
+        return needs_udfs || uses_nested || uses_regex || uses_re_plugin || uses_spill;
+    }
+};
+
+inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptions& opts, bool has_lazy_lz4 = false, bool has_full_lz4 = false) {
+    CodegenNeeds n{};
+    n.uses_gs = plan_uses_german_strings(p);
+    n.uses_date = plan_uses_date_funcs(p);
+    n.uses_str_lz4 = plan_uses_str_lz4(p);
+    n.needs_str_lz4_full = has_full_lz4;
+    n.uses_json = plan_uses_json_funcs(p);
+    n.uses_regex = plan_needs_std_regex(p, opts.use_re_plugin);
+    n.uses_re_plugin = plan_uses_re_plugin(p, opts.use_re_plugin);
+    n.uses_spill = (p.memory_limit_bytes > 0);
+    n.uses_nested = plan_uses_nested_types(p);
+    n.needs_udfs = !p.udfs_used.empty();
+    for (const auto& kv : p.params) {
+        if (kv.second == WarpType::GERMAN_STRING) n.uses_gs = true;
+        if (is_decimal(kv.second)) n.needs_dec128_helpers = true;
+    }
+    if (p.probe_table && !p.probe_table->tombstone_file.empty() && !p.probe_table->is_virtual) n.needs_tombstone = true;
+    for (const auto& j : p.joins) {
+        if (j.build_table && !j.build_table->tombstone_file.empty() && !j.build_table->is_virtual) n.needs_tombstone = true;
+        if (j.join_type == "ASOF" || j.join_type == "LEFT_ASOF") { n.needs_sort = true; n.needs_is_sorted = true; }
+        for (WarpType kt : j.key_types) {
+            if (is_float(kt)) n.needs_float_helpers = true;
+            if (is_decimal(kt)) n.needs_dec128_helpers = true;
+        }
+        if (is_float(j.asof_type)) n.needs_float_helpers = true;
+    }
+    for (const auto& gk : p.group_keys) {
+        if (is_float(std::get<1>(gk)->dtype)) n.needs_float_helpers = true;
+    }
+    if (!p.joins.empty() || !p.group_keys.empty() || p.distinct || p.has_windows || n.uses_gs || n.uses_nested) {
+        n.needs_hash_mix = true;
+    }
+    for (const auto& ag : p.aggregates) {
+        if (ag.func == "CPP_UDAF") n.needs_udfs = true;
+        if (ag.func == "STDDEV_SAMP" || ag.func == "STDDEV_POP" || ag.func == "QUANTILE") n.needs_math = true;
+        if (ag.func == "STRING_AGG") {
+            n.uses_gs = true;
+            n.needs_gs_arena = true;
+            n.needs_gs_basic = true;
+            if (ag.arg && !is_string(ag.arg->dtype)) {
+                n.needs_gs_fmt_parse = true;
+                if (is_temporal(ag.arg->dtype)) n.needs_date_civil = true;
+                if (is_decimal(ag.arg->dtype)) n.needs_dec128_helpers = true;
+            }
+        }
+        if (ag.distinct || ag.func == "COUNT_DISTINCT" || ag.func == "QUANTILE" || ag.func == "STRING_AGG" || ag.func == "ARRAY_AGG") {
+            n.needs_sort = true;
+            n.needs_unique = true;
+        }
+        if (ag.func == "QUANTILE" || ag.func == "MIN" || ag.func == "MAX" || ag.func == "ARG_MIN" || ag.func == "ARG_MAX" ||
+            ag.distinct || ag.func == "COUNT_DISTINCT") {
+            if (is_float(ag.dtype) || (ag.arg && is_float(ag.arg->dtype)) || (ag.arg2 && is_float(ag.arg2->dtype))) {
+                n.needs_float_helpers = true;
+            }
+        }
+        if (is_decimal(ag.dtype) || (ag.arg && is_decimal(ag.arg->dtype))) n.needs_dec128_helpers = true;
+    }
+    if (!p.order_by.empty()) {
+        n.needs_sort = true;
+        if (p.limit.has_value()) n.needs_heap = true;
+        for (const auto& ob : p.order_by) {
+            if (ob.col_index >= 0 && static_cast<size_t>(ob.col_index) < p.outputs.size() &&
+                is_float(p.outputs[static_cast<size_t>(ob.col_index)].expr->dtype)) {
+                n.needs_float_helpers = true;
+            }
+        }
+    }
+    if (p.distinct) {
+        n.needs_sort = true;
+        n.needs_unique = true;
+        for (const auto& oc : p.outputs) if (is_float(oc.expr->dtype)) n.needs_float_helpers = true;
+    }
+    if (p.has_windows) {
+        n.needs_sort = true;
+        for (const auto& ws : p.windows) {
+            for (const auto& pe : ws.partition_by) if (is_float(pe->dtype)) n.needs_float_helpers = true;
+            for (const auto& oe : ws.order_by) if (is_float(oe.expr->dtype)) n.needs_float_helpers = true;
+            if (ws.arg && is_float(ws.arg->dtype)) n.needs_float_helpers = true;
+        }
+    }
+    if (has_lazy_lz4) { n.needs_sort = true; }
+    if (n.uses_spill) { n.needs_sort = true; n.needs_heap = true; }
+    if (n.uses_str_lz4) { n.needs_gs_like = true; }
+    if (n.uses_json || n.uses_regex || n.uses_re_plugin || n.uses_nested) {
+        n.uses_gs = true;
+        n.needs_gs_arena = true;
+        n.needs_gs_basic = true;
+        n.needs_gs_like = true;
+    }
+    if (n.uses_nested) {
+        n.needs_float_helpers = true;
+        n.needs_math = true;
+        n.needs_gs_fmt_parse = true;
+        n.needs_dec128_helpers = true;
+        n.needs_date_civil = true;
+        n.needs_sort = true;
+    }
+    if (n.needs_udfs && n.uses_gs) {
+        n.needs_gs_arena = true;
+        n.needs_gs_basic = true;
+    }
+    for (const auto& oc : p.outputs) {
+        if (is_decimal(oc.expr->dtype)) n.needs_dec128_helpers = true;
+    }
+    for_each_plan_expr(p, [&](const ExprIRPtr& e) {
+        if (is_decimal(e->dtype)) n.needs_dec128_helpers = true;
+        if (e->kind == ExprIR::Kind::Like) {
+            n.needs_gs_like = true;
+        } else if (e->kind == ExprIR::Kind::DateFunc) {
+            if (e->op == "EXTRACT_YEAR" && e->left && e->left->dtype == WarpType::DATE32) {
+                n.needs_date_year_only = true;
+            } else if (e->op == "CURRENT_DATE" || e->op == "CURRENT_TIMESTAMP" || e->op == "NOW") {
+                n.needs_date_civil = true;
+                n.needs_current_date = true;
+            } else {
+                n.needs_date_civil = true;
+            }
+        } else if (e->kind == ExprIR::Kind::StringFunc) {
+            n.uses_gs = true;
+            n.needs_gs_arena = true;
+            n.needs_gs_basic = true;
+            if (e->op == "STRPOS" || e->op == "POSITION" || e->op == "CONTAINS" || e->op == "REPLACE" || e->op == "SPLIT_PART") {
+                n.needs_gs_like = true;
+            }
+            if (e->op == "STRFTIME" || e->op == "STRPTIME") {
+                n.needs_gs_fmt_parse = true;
+                n.needs_date_civil = true;
+            }
+            // Any non-string operand passed to string function uses as_gs() -> gs_from_*
+            if (!e->args.empty()) {
+                auto check_as_gs = [&](const ExprIRPtr& a) {
+                    if (!a || is_string(a->dtype)) return;
+                    n.needs_gs_fmt_parse = true;
+                    if (is_temporal(a->dtype)) n.needs_date_civil = true;
+                    if (is_decimal(a->dtype)) n.needs_dec128_helpers = true;
+                };
+                if (e->op == "CONCAT" || e->op == "CONCAT_WS" || e->op == "CONCAT_STRICT") {
+                    for (const auto& a : e->args) check_as_gs(a);
+                } else if (e->op == "SUBSTR" || e->op == "SUBSTRING" || e->op == "LEFT" || e->op == "RIGHT" ||
+                           e->op == "LOWER" || e->op == "UPPER" || e->op == "TRIM" || e->op == "LTRIM" || e->op == "RTRIM" ||
+                           e->op == "LENGTH" || e->op == "CHAR_LENGTH" || e->op == "OCTET_LENGTH" ||
+                           e->op == "LPAD" || e->op == "RPAD" || e->op == "REPLACE" || e->op == "SPLIT_PART" ||
+                           e->op == "STRPOS" || e->op == "POSITION" || e->op == "CONTAINS") {
+                    check_as_gs(e->args[0]);
+                    if ((e->op == "LPAD" || e->op == "RPAD") && e->args.size() >= 3) check_as_gs(e->args[2]);
+                    if (e->op == "REPLACE") {
+                        if (e->args.size() >= 2) check_as_gs(e->args[1]);
+                        if (e->args.size() >= 3) check_as_gs(e->args[2]);
+                    }
+                    if ((e->op == "SPLIT_PART" || e->op == "STRPOS" || e->op == "POSITION" || e->op == "CONTAINS" ||
+                         e->op == "TRIM" || e->op == "LTRIM" || e->op == "RTRIM") && e->args.size() >= 2) {
+                        check_as_gs(e->args[1]);
+                    }
+                }
+            }
+        } else if (e->kind == ExprIR::Kind::Cast && e->left) {
+            WarpType src = e->left->dtype, dst = e->dtype;
+            if (is_float(src) && (is_integer(dst) || is_decimal(dst))) {
+                n.needs_try_f64_cast = true;
+                n.needs_math = true;
+            }
+            if (dst == WarpType::GERMAN_STRING && !is_string(src)) {
+                n.uses_gs = true;
+                n.needs_gs_arena = true;
+                n.needs_gs_basic = true;
+                n.needs_gs_fmt_parse = true;
+                if (is_temporal(src)) n.needs_date_civil = true;
+                if (is_decimal(src)) n.needs_dec128_helpers = true;
+            }
+            if (is_string(src) && !is_string(dst)) {
+                n.uses_gs = true;
+                n.needs_gs_arena = true;
+                n.needs_gs_basic = true;
+                n.needs_gs_fmt_parse = true;
+                if (is_temporal(dst)) n.needs_date_civil = true;
+                if (is_decimal(dst)) n.needs_dec128_helpers = true;
+            }
+            if ((src == WarpType::DATE32 && (dst == WarpType::TIMESTAMP || dst == WarpType::TIMESTAMPTZ)) ||
+                ((src == WarpType::TIMESTAMP || src == WarpType::TIMESTAMPTZ) && (dst == WarpType::DATE32 || dst == WarpType::TIME))) {
+                n.needs_date_civil = true;
+            }
+        } else if (e->kind == ExprIR::Kind::Unary) {
+            if (e->op == "NEG" || (e->op == "ABS" && !is_float(e->dtype))) {
+                n.needs_int_neg_abs = true;
+            }
+            if ((e->op == "ABS" && is_float(e->dtype)) || e->op == "SQRT" || e->op == "EXP" || e->op == "LOG" ||
+                e->op == "ROUND" || e->op == "FLOOR" || e->op == "CEIL" || e->op == "ERF") {
+                n.needs_math = true;
+            }
+        } else if (e->kind == ExprIR::Kind::Binary) {
+            if ((e->op == "IS_DISTINCT" || e->op == "IS_NOT_DISTINCT") && e->left && e->right &&
+                (is_float(e->left->dtype) || is_float(e->right->dtype))) {
+                n.needs_float_helpers = true;
+            }
+            if (e->op == "POW" || e->op == "ROUND" || e->op == "ROUND2" || (e->op == "%" && is_float(e->dtype))) {
+                n.needs_math = true;
+            }
+            if (e->left && e->right && (is_temporal(e->left->dtype) || is_temporal(e->right->dtype)) &&
+                (e->op == "+" || e->op == "-")) {
+                n.needs_date_civil = true;
+            }
+        }
+    });
+    if (n.needs_gs_fmt_parse) {
+        n.needs_math = true; // warp_try_parse_i64 calls std::rint
+        n.needs_dec128_helpers = true;
+    }
+    if (n.needs_dec128_helpers) n.needs_int_neg_abs = true;
+    return n;
+}
+
 class Codegen {
 public:
     Codegen(const QueryPlan& plan, bool bake_paths, bool bake_static_rgs = true, CodegenOptions cg_opts = {})
@@ -427,9 +704,23 @@ public:
         init_streaming_lz4_cols();
         init_scaled_i128_aggs();
         init_agg_cse();
+        bool has_full_lz4 = false;
+        for (size_t s = 0; s < p_.cols_used_per_slot.size(); ++s) {
+            for (const auto& cm : p_.cols_used_per_slot[s]) {
+                if (cm.phys_encoding == PhysEncoding::STR_LZ4 && !is_streaming_or_lazy_lz4(static_cast<int32_t>(s), cm.index)) {
+                    has_full_lz4 = true;
+                }
+                for (const auto& ch : cm.children) {
+                    if (col_meta_uses_str_lz4_recursive(ch)) has_full_lz4 = true;
+                }
+            }
+        }
+        needs_ = compute_codegen_needs(p_, opts_, !lazy_out_lz4_cols_.empty(), has_full_lz4);
     }
+    const CodegenNeeds& needs() const { return needs_; }
+    bool emit_zero_hdr() const { return opts_.emit_jit_entry && !needs_.needs_std_containers(); }
     std::string generate();
-    std::string generate_preamble_only(bool u_gs, bool u_date, bool u_lz4, bool u_json = false, bool u_regex = false, bool u_spill = false, bool u_nested = false, bool u_re_plugin = false);
+    std::string generate_preamble_only(const CodegenNeeds& cn);
     static void collect_stage_scalar_ids(const QueryPlan& p, std::set<int32_t>& ids) {
         for_each_plan_expr(p, [&](const ExprIRPtr& e) {
             if (e->kind == ExprIR::Kind::StageScalarRef) ids.insert(e->ref_index);
@@ -545,7 +836,7 @@ public:
         return ai >= agg_cnt_alias_.size() || agg_cnt_alias_[ai] < 0;
     }
     bool agg_elides_has(size_t ai) const {
-        return ai < agg_has_elided_cnt_.size() && agg_has_elided_cnt_[ai] >= 0;
+        return ai < agg_has_elided_cnt_.size() && agg_has_elided_cnt_[ai] != -1;
     }
     std::string agg_cnt_field(size_t ai, const std::string& agg_var) const;
     bool is_bool_01_expr(const ExprIRPtr& e) const;
@@ -789,6 +1080,7 @@ private:
     bool uses_re_plugin_;
     bool uses_spill_;
     bool uses_nested_;
+    CodegenNeeds needs_{};
     bool witness_collecting_ = false;
     bool late_collecting_ = false;
     bool hoisted_jviews_ = false;

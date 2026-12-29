@@ -5,7 +5,7 @@
 
 namespace warpdb {
 
-constexpr uint32_t kWarpHostAbiVersion = 1U;
+constexpr uint32_t kWarpHostAbiVersion = 2U;
 
 extern "C" {
 #ifdef __FTLC__
@@ -70,8 +70,8 @@ typedef int32_t (*WarpExecEntryFn)(WarpHostCtx* ctx);
 
 } // extern "C"
 
-inline const char* warp_host_ctx_kernel_decl() {
-    return R"(extern "C" {
+inline const char* warp_host_ctx_kernel_decl(bool include_stdlib_alloc_shims = true) {
+    static const char* const kBase = R"(extern "C" {
 #ifdef __FTLC__
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-field"
@@ -131,6 +131,80 @@ void warpdb_host_set_meta(void*, int64_t, double, int64_t, int32_t);
 void warpdb_host_set_error(void*, const char*);
 void warpdb_host_parallel(uint32_t, void*);
 uint32_t warpdb_host_worker_tid(void);
+double warpdb_host_now_ms(void);
+void* warpdb_host_scratch_alloc(void*, uint32_t, size_t, size_t);
+void* warpdb_host_scratch_calloc(void*, uint32_t, size_t, size_t);
+void* warpdb_host_malloc(size_t);
+void  warpdb_host_free(void*);
+void* warpdb_host_calloc(size_t, size_t);
+void* warpdb_host_realloc(void*, size_t);
+void* warpdb_host_aligned_alloc(size_t, size_t);
+int   warpdb_host_posix_memalign(void**, size_t, size_t);
+}
+)";
+    static const char* const kWithShims = R"(extern "C" {
+#ifdef __FTLC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-field"
+#endif
+struct WarpHostCol {
+    const void*           data;
+    size_t                data_bytes;
+    const char*           blob;
+    size_t                blob_bytes;
+    const uint8_t*        valid;
+    size_t                valid_bytes;
+    const uint8_t* const* parent_valid;
+    uint32_t              n_parent_valid;
+    uint32_t              n_children;
+    const WarpHostCol*    children;
+};
+struct WarpHostTable {
+    int64_t            num_rows;
+    int64_t            row_group_size;
+    const uint64_t*    tombstone;
+    const WarpHostCol* cols;
+    uint32_t           n_cols;
+    uint32_t           _pad;
+};
+struct WarpHostParam {
+    int32_t     id;
+    int32_t     kind;
+    int64_t     ival;
+    double      dval;
+    const char* sval;
+    size_t      slen;
+    uint64_t    i128_lo;
+    int64_t     i128_hi;
+};
+struct WarpHostCtx {
+    uint32_t             abi_version;
+    uint32_t             threads;
+    uint64_t             memory_limit_bytes;
+    const char*          spill_dir;
+    volatile uint32_t*   cancel_flag;
+    const WarpHostTable* tables;
+    uint32_t             n_tables;
+    uint32_t             n_params;
+    const WarpHostParam* params;
+    const int32_t*       active_rgs;
+    size_t               active_rgs_len;
+    uint32_t             has_active_rgs;
+    uint32_t             _pad;
+    void*                out_handle;
+};
+#ifdef __FTLC__
+#pragma GCC diagnostic pop
+#endif
+void warpdb_host_emit_col(void*, int32_t, const void*, size_t, const uint8_t*, size_t, const char*, size_t);
+void warpdb_host_emit_nested_col(void*, int32_t, const void*, size_t);
+void warpdb_host_set_meta(void*, int64_t, double, int64_t, int32_t);
+void warpdb_host_set_error(void*, const char*);
+void warpdb_host_parallel(uint32_t, void*);
+uint32_t warpdb_host_worker_tid(void);
+double warpdb_host_now_ms(void);
+void* warpdb_host_scratch_alloc(void*, uint32_t, size_t, size_t);
+void* warpdb_host_scratch_calloc(void*, uint32_t, size_t, size_t);
 void* warpdb_host_malloc(size_t);
 void  warpdb_host_free(void*);
 void* warpdb_host_calloc(size_t, size_t);
@@ -158,6 +232,7 @@ void* __ftl_um_calloc(unsigned long n, unsigned long m) { return warpdb_host_cal
 char* __ftl_um_alloc_exc(long n) { return static_cast<char*>(warpdb_host_calloc(1, n > 0 ? static_cast<size_t>(n) : 1)); }
 }
 )";
+    return include_stdlib_alloc_shims ? kWithShims : kBase;
 }
 
 } // namespace warpdb

@@ -79,6 +79,8 @@ public:
     void clear_loaded_cache();
     size_t loaded_count() const;
 
+    struct ScratchPool;
+
 private:
     struct LibApi {
         void* handle = nullptr;
@@ -126,6 +128,7 @@ private:
     WarpccJitCtx* jit_ctx_ = nullptr;
     std::list<LoadedEntry> lru_;
     std::unordered_map<std::string, std::list<LoadedEntry>::iterator> by_key_;
+    std::unique_ptr<ScratchPool> scratch_pool_;
 };
 
 } // namespace warpdb
