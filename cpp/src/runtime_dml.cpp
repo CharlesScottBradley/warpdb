@@ -494,7 +494,7 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
         tm = open_v4_table_meta(root_dir, tm->name);
 
         ResultTable batch;
-        bool allow_wal = false;
+        bool allow_wal = true;
         if (parsed.insert_stmt.query) {
             auto local_tables = tables_;
             ExecOptions qopts = opts;

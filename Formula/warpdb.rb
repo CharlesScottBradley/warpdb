@@ -2,11 +2,11 @@ class Warpdb < Formula
   desc "Native C++23 compiled analytical SQL engine with FTLC and C++23 fallback"
   homepage "https://github.com/CharlesScottBradley/warpdb"
   # Release checklist before publishing to a Homebrew tap:
-  #   1. Tag and push the GitHub release (e.g. v2.1.1).
+  #   1. Tag and push the GitHub release (e.g. v2.1.2).
   #   2. Compute the release tarball digest:
-  #        curl -fsSL https://github.com/CharlesScottBradley/warpdb/archive/refs/tags/v2.1.1.tar.gz | shasum -a 256
+  #        curl -fsSL https://github.com/CharlesScottBradley/warpdb/archive/refs/tags/v2.1.2.tar.gz | shasum -a 256
   #   3. Uncomment `url` and set `sha256` to that exact 64-character hex digest.
-  # url "https://github.com/CharlesScottBradley/warpdb/archive/refs/tags/v2.1.1.tar.gz"
+  # url "https://github.com/CharlesScottBradley/warpdb/archive/refs/tags/v2.1.2.tar.gz"
   # sha256 "<POPULATE_FROM_RELEASE_TARBALL_SHASUM_256>"
   head "https://github.com/CharlesScottBradley/warpdb.git", branch: "main"
   # Source-available MITNC-1.0 (SPDX: LicenseRef-MITNC-1.0)

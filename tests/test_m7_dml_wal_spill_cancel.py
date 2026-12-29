@@ -880,3 +880,138 @@ def test_v2_1_1_projected_v4_delete_correctness_and_rollback(tmp_path: Path) -> 
 
     con.close()
     dcon.close()
+
+
+def test_v2_1_2_group_by_case_and_expr_keys(tmp_path):
+    """Verify GROUP BY CASE / unary / IS NULL / LIKE expression keys project GroupKeyRef cleanly under JIT."""
+    con = warpdb.connect(str(tmp_path / "gb_case_db"))
+    dcon = duckdb.connect(":memory:")
+
+    n = 4000
+    tbl = pa.table({
+        "id": pa.array(list(range(n)), type=pa.int64()),
+        "v": pa.array([i % 15 for i in range(n)], type=pa.int64()),
+        "amt": pa.array([round((i % 97) * 1.25, 2) for i in range(n)], type=pa.float64()),
+        "opt": pa.array([None if i % 5 == 0 else (i % 4) for i in range(n)], type=pa.int64()),
+        "tag": pa.array(["alpha_x" if i % 3 == 0 else ("beta_y" if i % 3 == 1 else "gamma_z") for i in range(n)], type=pa.string()),
+    })
+    con.register_arrow("src", tbl)
+    con.sql("CREATE TABLE t AS SELECT * FROM src")
+    dcon.register("src", tbl)
+    dcon.sql("CREATE TABLE t AS SELECT * FROM src")
+
+    queries = [
+        """
+        SELECT CASE WHEN v < 5 THEN 'low' WHEN v < 10 THEN 'mid' ELSE 'high' END AS bucket,
+               COUNT(*) AS cnt, ROUND(SUM(amt), 2) AS total
+        FROM t
+        GROUP BY CASE WHEN v < 5 THEN 'low' WHEN v < 10 THEN 'mid' ELSE 'high' END
+        ORDER BY bucket
+        """,
+        """
+        SELECT CASE WHEN v >= 10 THEN 2 ELSE 1 END AS tier,
+               COUNT(*) AS cnt
+        FROM t
+        GROUP BY CASE WHEN v >= 10 THEN 2 ELSE 1 END
+        HAVING COUNT(*) > 100
+        ORDER BY tier
+        """,
+        """
+        SELECT (opt IS NULL) AS is_missing, COUNT(*), ROUND(SUM(amt), 2)
+        FROM t
+        GROUP BY (opt IS NULL)
+        ORDER BY is_missing
+        """,
+        """
+        SELECT (tag LIKE 'alpha%') AS is_alpha, COUNT(*)
+        FROM t
+        GROUP BY (tag LIKE 'alpha%')
+        ORDER BY is_alpha
+        """,
+        """
+        SELECT -v AS neg_v, COUNT(*)
+        FROM t
+        GROUP BY -v
+        ORDER BY neg_v
+        """,
+    ]
+
+    for q in queries:
+        got = con.sql(q).fetchall()
+        exp = dcon.sql(q).fetchall()
+        _assert_close(got, exp, tol=1e-4)
+
+    con.close()
+    dcon.close()
+
+
+def test_v2_1_2_insert_select_wal_microbatch_and_bulk(tmp_path):
+    """Verify small INSERT ... SELECT appends to v4 WAL (no extra segments) while bulk loads create segments."""
+    db_dir = tmp_path / "ins_sel_wal_db"
+    con = warpdb.connect(str(db_dir))
+    dcon = duckdb.connect(":memory:")
+
+    base = pa.table({
+        "id": pa.array(list(range(5000)), type=pa.int64()),
+        "val": pa.array([float(i) * 0.5 for i in range(5000)], type=pa.float64()),
+        "note": pa.array([f"row_{i % 17}" for i in range(5000)], type=pa.string()),
+    })
+    con.register_arrow("base_in", base)
+    con.sql("CREATE TABLE items AS SELECT * FROM base_in")
+    dcon.register("base_in", base)
+    dcon.sql("CREATE TABLE items AS SELECT * FROM base_in")
+
+    tdir = db_dir / "items"
+    m0 = json.loads((tdir / "manifest.json").read_text())
+    seg_cnt_0 = len(m0["segments"])
+
+    # Small micro-batch (< 4096 rows) via INSERT ... SELECT must land in WAL, not create a new segment
+    small = pa.table({
+        "id": pa.array(list(range(5000, 5100)), type=pa.int64()),
+        "val": pa.array([float(i) * 0.25 for i in range(5000, 5100)], type=pa.float64()),
+        "note": pa.array([f"wal_{i}" for i in range(5000, 5100)], type=pa.string()),
+    })
+    con.register_arrow("small_in", small)
+    dcon.register("small_in", small)
+    con.sql("INSERT INTO items SELECT * FROM small_in")
+    dcon.sql("INSERT INTO items SELECT * FROM small_in")
+
+    m1 = json.loads((tdir / "manifest.json").read_text())
+    assert len(m1["segments"]) == seg_cnt_0
+    assert (tdir / "wal.bin").exists() and (tdir / "wal.bin").stat().st_size > 0
+
+    # Transactional ROLLBACK of small INSERT ... SELECT must restore exact state
+    con.sql("BEGIN")
+    con.sql("INSERT INTO items SELECT * FROM small_in")
+    assert con.sql("SELECT COUNT(*) FROM items").fetchall() == [(5200,)]
+    con.sql("ROLLBACK")
+    assert con.sql("SELECT COUNT(*) FROM items").fetchall() == [(5100,)]
+
+    # DELETE hitting rows in both base segment and WAL followed by VACUUM
+    con.sql("DELETE FROM items WHERE id IN (0, 2500, 5050)")
+    dcon.sql("DELETE FROM items WHERE id IN (0, 2500, 5050)")
+
+    # Bulk INSERT ... SELECT (>= 4096 rows) writes directly to a compressed segment
+    bulk = pa.table({
+        "id": pa.array(list(range(10000, 14500)), type=pa.int64()),
+        "val": pa.array([float(i) * 0.1 for i in range(10000, 14500)], type=pa.float64()),
+        "note": pa.array([f"bulk_{i % 23}" for i in range(10000, 14500)], type=pa.string()),
+    })
+    con.register_arrow("bulk_in", bulk)
+    dcon.register("bulk_in", bulk)
+    con.sql("INSERT INTO items SELECT * FROM bulk_in")
+    dcon.sql("INSERT INTO items SELECT * FROM bulk_in")
+
+    m2 = json.loads((tdir / "manifest.json").read_text())
+    assert len(m2["segments"]) > seg_cnt_0
+
+    q = "SELECT COUNT(*), SUM(id), ROUND(SUM(val), 2) FROM items"
+    _assert_close(con.sql(q).fetchall(), dcon.sql(q).fetchall(), tol=1e-4)
+
+    con.sql("VACUUM items")
+    m3 = json.loads((tdir / "manifest.json").read_text())
+    assert len(m3["segments"]) == 1
+    _assert_close(con.sql(q).fetchall(), dcon.sql(q).fetchall(), tol=1e-4)
+
+    con.close()
+    dcon.close()

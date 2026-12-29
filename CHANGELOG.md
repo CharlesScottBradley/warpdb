@@ -2,6 +2,16 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.1.2] - 2026-12-29
+
+### Expression-Key `GROUP BY` Projection & Small-Batch `INSERT ... SELECT` WAL Fast Path
+- **Post-aggregate `GROUP BY` expression key matching (`cpp/src/planner.cpp`):**
+  - Extended `Binder::bind()`'s post-aggregate `group_key_index` match list with `Case`, `Unary`, `Between`, `InList`, `IsNull`, and `Like` AST kinds so `GROUP BY CASE ...` and other expression keys project `GroupKeyRef` accurately under JIT mode.
+- **Small-batch `INSERT ... SELECT` v4 WAL fast path (`cpp/src/runtime_dml.cpp`):**
+  - Enabled `allow_wal = true` for flat `INSERT ... SELECT` into `.warpdb` v4 tables so micro-batches below `kWalAutoFlushRows` (`4,096` rows) append a single CRC32-framed WAL entry instead of creating a new segment directory per batch, while larger loads continue writing directly to compressed segments.
+- **Verification (`tests/test_m7_dml_wal_spill_cancel.py`):**
+  - Added `test_v2_1_2_group_by_case_and_expr_keys` and `test_v2_1_2_insert_select_wal_microbatch_and_bulk`. Zero C ABI changes and zero `.warpdb` on-disk format changes.
+
 ## [2.1.1] - 2026-12-29
 
 ### Column-Projected `.warpdb` v4 `DELETE`

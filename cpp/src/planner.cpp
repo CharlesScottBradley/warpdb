@@ -787,7 +787,12 @@ struct Binder {
 
         // If we are in post-aggregate context, check if this entire AST matches a GROUP BY key first
         if (allow_agg && group_keys && !group_key_index.empty() && !ast_contains_agg(a, &udfs)) {
-            if (a->kind == ExprAst::Kind::Column || a->kind == ExprAst::Kind::Binary || a->kind == ExprAst::Kind::Cast || a->kind == ExprAst::Kind::FuncCall || a->kind == ExprAst::Kind::Extract || a->kind == ExprAst::Kind::FieldAccess || a->kind == ExprAst::Kind::Subscript) {
+            if (a->kind == ExprAst::Kind::Column || a->kind == ExprAst::Kind::Binary ||
+                a->kind == ExprAst::Kind::Unary || a->kind == ExprAst::Kind::Cast ||
+                a->kind == ExprAst::Kind::FuncCall || a->kind == ExprAst::Kind::Extract ||
+                a->kind == ExprAst::Kind::FieldAccess || a->kind == ExprAst::Kind::Subscript ||
+                a->kind == ExprAst::Kind::Case || a->kind == ExprAst::Kind::Between ||
+                a->kind == ExprAst::Kind::InList || a->kind == ExprAst::Kind::Like) {
                 // Temporarily bind without agg/group substitution to check exact group key match
                 auto saved_gk = group_keys;
                 group_keys = nullptr;
