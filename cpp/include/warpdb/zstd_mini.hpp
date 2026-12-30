@@ -27,8 +27,7 @@ struct FseTable {
 
     void build_rle(uint8_t sym) {
         accuracy_log = 0;
-        entries.resize(1);
-        entries[0] = FseEntry{0, sym, 0};
+        entries = std::vector<FseEntry>(1, FseEntry{0, sym, 0});
         valid = true;
     }
 
