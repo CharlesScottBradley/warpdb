@@ -2,6 +2,12 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.3.1] - 2026-12-30
+
+### `warpcc v0.3.5` ARM64 Linux LSE Alignment (`deps.env`)
+- **Single-File Runtime Roll-Forward (`deps.env`):** Updated `deps.env` programmatically to pin `WARPCC_TAG="v0.3.5"` with verified SHA-256 digests across `darwin-arm64`, `linux-aarch64`, and `linux-x86_64`, enabling native ARM64 Linux single-instruction LSE atomics (`ldadd`/`casal`) inside `WJIT0002` kernels with load-time `WJIT_FLAG_A64_LSE` verification and zero C ABI or `.warpdb` format changes.
+- **Measured ARM64 Linux LSE Recovery:** On 20-core ARM64 Linux, TPC-H SF10 `Q15` (`warpcc-jit`) dropped from `18.85 ms` (`v2.3.0` / `warpcc v0.3.4`) to `9.86 ms` warm E2E median (`1.91x` faster), closing the WJIT-vs-standalone LSE gap noted in `docs/milestones/V2_3_VERDICT.md`.
+
 ## [2.3.0] - 2026-12-30
 
 ### FTLC 0.5.7 Performance Architecture: Vectorized Reductions, SWAR-32 Predicate Masks, Zero-Bloat WJIT Codegen, and Dense-Merge TLS Hoisting
