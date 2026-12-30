@@ -13,23 +13,14 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-            arch: x86_64
+            arch: linux-x86_64
             cxx: g++
-            warpcc_tar: warpcc-v0.3.3-linux-x86_64.tar.gz
-            warpcc_sha256: 6cbd7c8ac1720ff0ea899ccbee4e8179cc5b04fce572a638e57f7feb4f4b2ade
-            lib_ext: so
           - os: ubuntu-24.04-arm
-            arch: aarch64
+            arch: linux-aarch64
             cxx: g++
-            warpcc_tar: warpcc-v0.3.3-linux-aarch64.tar.gz
-            warpcc_sha256: 150769b496de1d05e4f7c5392263b98325eaa969b69952bb335697af4b18fa7c
-            lib_ext: so
           - os: macos-15
-            arch: arm64
+            arch: darwin-arm64
             cxx: clang++
-            warpcc_tar: warpcc-v0.3.3-darwin-arm64.tar.gz
-            warpcc_sha256: afa866b69c02b629b581e66a37be0a3cefeb3a93423f6efaa79b421aab08e114
-            lib_ext: dylib
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -52,27 +43,15 @@ jobs:
           python -m pip install --upgrade pip setuptools wheel
           python -m pip install numpy pyarrow duckdb polars pytest "psycopg[binary]" adbc-driver-manager deltalake "pyiceberg[sql-sqlite]"
 
-      - name: Install SHA-256-verified warpcc v0.3.3 (FTLC 0.5.6 base) & libwarpcc
+      - name: Install SHA-256-verified warpcc & libwarpcc (deps.env)
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL "https://github.com/CharlesScottBradley/warpcc/releases/download/v0.3.3/${{ matrix.warpcc_tar }}" -o /tmp/warpcc.tar.gz
-          if command -v sha256sum >/dev/null 2>&1; then
-            echo "${{ matrix.warpcc_sha256 }}  /tmp/warpcc.tar.gz" | sha256sum -c -
-          else
-            echo "${{ matrix.warpcc_sha256 }}  /tmp/warpcc.tar.gz" | shasum -a 256 -c -
-          fi
-          rm -rf /tmp/warpcc_unpack
-          mkdir -p /tmp/warpcc_unpack "$HOME/.ftlc/bin" "$HOME/.ftlc/lib" "$HOME/.ftlc/include"
-          tar -xzf /tmp/warpcc.tar.gz -C /tmp/warpcc_unpack
-          WDIR="$(find /tmp/warpcc_unpack -maxdepth 1 -mindepth 1 -type d | head -n 1)"
-          install -m 755 "${WDIR}/bin/warpcc" "$HOME/.ftlc/bin/warpcc"
-          install -m 755 "${WDIR}/lib/libwarpcc.${{ matrix.lib_ext }}" "$HOME/.ftlc/lib/libwarpcc.${{ matrix.lib_ext }}"
-          install -m 644 "${WDIR}/include/warpcc_jit.h" "$HOME/.ftlc/include/warpcc_jit.h"
+          ./scripts/fetch_warpcc.sh --mode warpcc --arch "${{ matrix.arch }}" --prefix "$HOME/.ftlc"
           echo "$HOME/.ftlc/bin" >> "$GITHUB_PATH"
           "$HOME/.ftlc/bin/warpcc" --version
 
-      - name: Build native C++23 CLI with warpcc v0.3.3 and shared libs with ${{ matrix.cxx }}
+      - name: Build native C++23 CLI with pinned warpcc and shared libs with ${{ matrix.cxx }}
         shell: bash
         run: |
           set -euo pipefail

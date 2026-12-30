@@ -2,6 +2,16 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.2.3] - 2026-12-30
+
+### FTLC 0.5.7 & `warpcc v0.3.4` Alignment and Single-Source-of-Truth `deps.env`
+- **Unified compiler dependency manifest (`deps.env`, `scripts/fetch_warpcc.sh`, `.github/workflows/{ci,x64_bench}.yml`):**
+  - Added single-source-of-truth `deps.env` pinning `FTLC_BASE_VERSION=0.5.7`, `WARPCC_TAG=v0.3.4`, and all 6 platform SHA-256 digests (`darwin-arm64`, `linux-aarch64`, `linux-x86_64`) alongside SHA-256-verifying `scripts/fetch_warpcc.sh`.
+  - Switched both `ci.yml` and `x64_bench.yml` to consume `deps.env` via `scripts/fetch_warpcc.sh`, eliminating duplicated compiler tags and digests from workflow YAML.
+- **Full FTLC `0.5.7` and `warpcc v0.3.4` verification:**
+  - Verified all 23 C++23 translation units build cleanly with `0` warnings under `-std=c++23 -O3 -Wall -Wextra -Werror` using stock `ftlc 0.5.7`, `warpcc v0.3.4`, `clang++`, and `g++` (exercising FTLC `0.5.7`'s multi-TU isolation and stricter standard C++ enforcement).
+  - Verified full test suites across Apple Silicon macOS (`801/801`), ARM64 Linux (`800/800`), Rust bindings, Node.js N-API bindings, Mac UBSan, Linux ASan+UBSan, `17/17` `--diff-opt` parity, and zero hard link dependencies on `libwarpcc`.
+
 ## [2.2.2] - 2026-12-30
 
 ### FTLC 0.5.6 & `warpcc v0.3.3` Verification, Strict `libwarpcc` ABI Handshake, Per-Session `warpcc` Path Configuration, & CI Hardening
