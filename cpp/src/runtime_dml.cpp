@@ -661,6 +661,7 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
             tables_[lname] = v4_truncate(root_dir, /*preserve_segments=*/in_tx_);
         } else {
             uint64_t snap_epoch = 0;
+            uint64_t snap_wal_frames = UINT64_MAX;
             auto cur_meta = open_v4_table_meta(root_dir, tm->name);
             bool fast_matched = false;
             std::vector<int64_t> fast_rids;
@@ -676,6 +677,43 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
                     if (ci < 0) return false;
                     out_col = cur_meta->columns[static_cast<size_t>(ci)].name;
                     return true;
+                };
+                std::function<bool(const ExprAstPtr&)> expr_has_agg_win_srf_or_subq = [&](const ExprAstPtr& e) -> bool {
+                    if (!e) return false;
+                    if (e->window.has_value() || e->filter_expr != nullptr ||
+                        e->kind == ExprAst::Kind::ScalarSubquery || e->kind == ExprAst::Kind::InSubquery ||
+                        e->kind == ExprAst::Kind::ExistsSubquery) {
+                        return true;
+                    }
+                    if (e->kind == ExprAst::Kind::FuncCall) {
+                        std::string fn_u = to_upper(e->sval);
+                        if (fn_u == "UNNEST" || fn_u == "COUNT" || fn_u == "SUM" || fn_u == "AVG" ||
+                            fn_u == "MIN" || fn_u == "MAX" || fn_u == "STDDEV" || fn_u == "STDDEV_SAMP" ||
+                            fn_u == "STDDEV_POP" || fn_u == "VARIANCE" || fn_u == "VAR_SAMP" || fn_u == "VAR_POP" ||
+                            fn_u == "MEDIAN" || fn_u == "PERCENTILE_CONT" || fn_u == "PERCENTILE_DISC" ||
+                            fn_u == "QUANTILE" || fn_u == "QUANTILE_CONT" || fn_u == "QUANTILE_DISC" ||
+                            fn_u == "STRING_AGG" || fn_u == "GROUP_CONCAT" || fn_u == "ARRAY_AGG" || fn_u == "LIST" ||
+                            fn_u == "ANY_VALUE" || fn_u == "FIRST" || fn_u == "LAST" ||
+                            fn_u == "ARG_MIN" || fn_u == "ARG_MAX" || fn_u == "BIT_AND" || fn_u == "BIT_OR" ||
+                            fn_u == "BIT_XOR" || fn_u == "BOOL_AND" || fn_u == "BOOL_OR" || fn_u == "EVERY" ||
+                            fn_u == "APPROX_COUNT_DISTINCT") {
+                            return true;
+                        }
+                        auto uit = udfs_.find(to_lower(e->sval));
+                        if (uit != udfs_.end() && uit->second && uit->second->is_aggregate) return true;
+                    }
+                    if (expr_has_agg_win_srf_or_subq(e->left) ||
+                        expr_has_agg_win_srf_or_subq(e->right) ||
+                        expr_has_agg_win_srf_or_subq(e->third)) {
+                        return true;
+                    }
+                    for (const auto& a : e->args) {
+                        if (expr_has_agg_win_srf_or_subq(a)) return true;
+                    }
+                    for (const auto& wp : e->whens) {
+                        if (expr_has_agg_win_srf_or_subq(wp.first) || expr_has_agg_win_srf_or_subq(wp.second)) return true;
+                    }
+                    return false;
                 };
 
                 if (w->kind == ExprAst::Kind::InSubquery && !w->negated && w->subquery &&
@@ -701,7 +739,8 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
                         qopts.use_worker = 0;
                         auto sub_res = execute_query_stmt(*w->subquery, qopts, sub_tables);
                         if (sub_res.table.columns.size() == 1 && sub_res.table.num_rows <= kFastKeyMaxProbeRows) {
-                            fast_matched = v4_find_rowids_by_key(root_dir, {tcol}, sub_res.table, fast_rids, &snap_epoch);
+                            fast_matched = v4_find_rowids_by_key(
+                                root_dir, {tcol}, sub_res.table, fast_rids, &snap_epoch, &snap_wal_frames);
                         }
                     }
                 } else if (w->kind == ExprAst::Kind::ExistsSubquery && !w->negated && w->subquery &&
@@ -718,10 +757,14 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
                            w->subquery->branches[0]->offset == 0 &&
                            w->subquery->branches[0]->where_expr != nullptr) {
                     const auto& br = w->subquery->branches[0];
+                    bool items_pure_scalar = true;
+                    for (const auto& itm : br->items) {
+                        if (expr_has_agg_win_srf_or_subq(itm.expr)) { items_pure_scalar = false; break; }
+                    }
                     std::string sub_l = to_lower(br->from.table_name);
                     std::string sub_a = br->from.alias.empty() ? sub_l : to_lower(br->from.alias);
                     auto sit = tables_.find(sub_l);
-                    if (sub_l != lname && sub_a != lname && sit != tables_.end() && sit->second) {
+                    if (items_pure_scalar && sub_l != lname && sub_a != lname && sit != tables_.end() && sit->second) {
                         const auto& sub_tm = *sit->second;
                         std::vector<ExprAstPtr> conjs;
                         flatten_and_conjuncts(br->where_expr, conjs);
@@ -773,7 +816,8 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
                             auto sub_res = execute_query_stmt(pq, qopts, sub_tables);
                             if (sub_res.table.columns.size() == target_cols.size() &&
                                 sub_res.table.num_rows <= kFastKeyMaxProbeRows) {
-                                fast_matched = v4_find_rowids_by_key(root_dir, target_cols, sub_res.table, fast_rids, &snap_epoch);
+                                fast_matched = v4_find_rowids_by_key(
+                                    root_dir, target_cols, sub_res.table, fast_rids, &snap_epoch, &snap_wal_frames);
                             }
                         }
                     }
@@ -820,7 +864,8 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
                         }
                         if (ok) {
                             probe.columns.push_back(std::move(pc));
-                            fast_matched = v4_find_rowids_by_key(root_dir, {tcol}, probe, fast_rids, &snap_epoch);
+                            fast_matched = v4_find_rowids_by_key(
+                                root_dir, {tcol}, probe, fast_rids, &snap_epoch, &snap_wal_frames);
                         }
                     }
                 }
@@ -829,7 +874,7 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
             if (fast_matched) {
                 if (!fast_rids.empty()) {
                     std::shared_ptr<TableMeta> fresh_tm;
-                    deleted = v4_delete_rowids(root_dir, fast_rids, &fresh_tm, snap_epoch);
+                    deleted = v4_delete_rowids(root_dir, fast_rids, &fresh_tm, snap_epoch, /*allow_wal=*/true, snap_wal_frames);
                     tables_[lname] = fresh_tm;
                 } else {
                     tables_[lname] = open_v4_table_meta(root_dir, tm->name);

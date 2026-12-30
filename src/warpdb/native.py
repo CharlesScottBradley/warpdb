@@ -173,6 +173,15 @@ def _bind_lib_signatures(lib: ctypes.CDLL) -> None:
         lib.warpdb_unregister_table.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         lib.warpdb_unregister_table.restype = ctypes.c_int32
 
+    if hasattr(lib, "warpdb_export_parquet"):
+        lib.warpdb_export_parquet.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.warpdb_export_parquet.restype = ctypes.c_int32
+
     lib.warpdb_register_udf.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,

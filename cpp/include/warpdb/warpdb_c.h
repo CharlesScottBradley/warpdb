@@ -102,6 +102,15 @@ warpdb_result_t* warpdb_execute(
     const char* sql,
     const char* options_json);
 
+// Strictly read-only query-to-Parquet atomic export (zero COPY string interpolation).
+// Parses select_sql strictly as a single SELECT/WITH query and writes out_path atomically
+// via O_EXCL | O_NOFOLLOW sibling temp file + renameat. Returns 0 on success, -1 on error.
+int32_t warpdb_export_parquet(
+    warpdb_session_t* sess,
+    const char* select_sql,
+    const char* out_path,
+    int64_t* out_rows);
+
 int32_t warpdb_result_export_arrow(
     warpdb_result_t* res,
     struct ArrowSchema* out_schema,

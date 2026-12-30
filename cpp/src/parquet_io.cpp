@@ -1,6 +1,9 @@
 #include "warpdb/parquet_io.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -634,7 +637,7 @@ PqSchemaElem parse_schema_elem(ThriftReader& tr) {
                 else if (lfid == 2) { se.logical_is_map = true; tr.skip(lft); }
                 else if (lfid == 3) { se.logical_is_list = true; tr.skip(lft); }
                 else if (lfid == 6) { se.logical_is_date = true; tr.skip(lft); }
-                else if (lfid == 12) { se.logical_is_uuid = true; tr.skip(lft); }
+                else if (lfid == 14) { se.logical_is_uuid = true; tr.skip(lft); }
                 else if (lfid == 5 && lft == T_STRUCT) {
                     se.logical_is_decimal = true;
                     int16_t dlast = 0, dfid = 0; uint8_t dft = 0;
@@ -1639,6 +1642,12 @@ void decode_parquet_page_payload(
             size_t sl = static_cast<size_t>(raw_sl);
             if (wt == WarpType::DECIMAL64) append_pod(rc.data, static_cast<int64_t>(decode_be_decimal_i128(val_ptr + vp, sl)));
             else if (wt == WarpType::DECIMAL128) append_pod(rc.data, decode_be_decimal_i128(val_ptr + vp, sl));
+            else if (wt == WarpType::UUID) {
+                if (sl != 16) throw std::runtime_error("Parquet DELTA_LENGTH_BYTE_ARRAY UUID width != 16");
+                WarpUuid u{};
+                std::memcpy(u.b, val_ptr + vp, 16);
+                append_pod(rc.data, u);
+            }
             else append_pod(rc.data, gs_encode(std::string_view(reinterpret_cast<const char*>(val_ptr + vp), sl), rc.blob));
             vp += sl;
         }
@@ -1668,6 +1677,12 @@ void decode_parquet_page_payload(
             vp += sl;
             if (wt == WarpType::DECIMAL64) append_pod(rc.data, static_cast<int64_t>(decode_be_decimal_i128(reinterpret_cast<const uint8_t*>(cur.data()), cur.size())));
             else if (wt == WarpType::DECIMAL128) append_pod(rc.data, decode_be_decimal_i128(reinterpret_cast<const uint8_t*>(cur.data()), cur.size()));
+            else if (wt == WarpType::UUID) {
+                if (cur.size() != 16) throw std::runtime_error("Parquet DELTA_BYTE_ARRAY UUID width != 16");
+                WarpUuid u{};
+                std::memcpy(u.b, cur.data(), 16);
+                append_pod(rc.data, u);
+            }
             else append_pod(rc.data, gs_encode(cur, rc.blob));
             prev = std::move(cur);
         }
@@ -2576,11 +2591,74 @@ void write_nested_result_to_parquet(const ResultTable& rt, const std::string& pa
         }
     }
 
-    FILE* f = std::fopen(parquet_path.c_str(), "wb");
-    if (!f) throw std::runtime_error("Failed to open Parquet output: " + parquet_path);
+    if (parquet_path.empty() || parquet_path.back() == '/') {
+        throw std::runtime_error("Invalid Parquet output path: " + parquet_path);
+    }
+    std::filesystem::path out_p(parquet_path);
+    std::string base_name = out_p.filename().string();
+    if (base_name.empty() || base_name == "." || base_name == "..") {
+        throw std::runtime_error("Invalid Parquet output filename: " + parquet_path);
+    }
+    std::filesystem::path parent_p = out_p.parent_path();
+    if (parent_p.empty()) parent_p = ".";
+
+    int dirfd = ::open(parent_p.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dirfd < 0) {
+        throw std::runtime_error("Failed to open parent directory for Parquet output: " + parquet_path);
+    }
+    struct AtomicPqGuard {
+        int dfd = -1;
+        FILE* fp = nullptr;
+        std::string tmp_name;
+        bool unlink_tmp = false;
+        ~AtomicPqGuard() {
+            if (fp) std::fclose(fp);
+            if (unlink_tmp && dfd >= 0 && !tmp_name.empty()) {
+                ::unlinkat(dfd, tmp_name.c_str(), 0);
+            }
+            if (dfd >= 0) ::close(dfd);
+        }
+    } guard{dirfd, nullptr, {}, false};
+
+    struct stat dst_st{};
+    if (::fstatat(dirfd, base_name.c_str(), &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(dst_st.st_mode)) {
+            throw std::runtime_error("Refusing to overwrite non-regular file or symlink: " + parquet_path);
+        }
+    } else if (errno != ENOENT) {
+        throw std::runtime_error("Failed to stat Parquet output target: " + parquet_path);
+    }
+
+    static std::atomic<uint64_t> s_pq_tmp_seq{0};
+    int tfd = -1;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        uint64_t seq = s_pq_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+        uint64_t ns = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        uint64_t nonce = (ns ^ (seq * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint64_t>(attempt));
+        std::string cand = ".warpdb_pq." + std::to_string(static_cast<long>(::getpid())) + "." +
+                           std::to_string(seq) + "." + std::to_string(nonce) + ".tmp";
+        tfd = ::openat(dirfd, cand.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (tfd >= 0) {
+            guard.tmp_name = std::move(cand);
+            guard.unlink_tmp = true;
+            break;
+        }
+        if (errno != EEXIST) {
+            throw std::runtime_error("Failed to create temporary Parquet file in target directory: " + parquet_path);
+        }
+    }
+    if (tfd < 0) {
+        throw std::runtime_error("Failed to allocate unique temporary Parquet file: " + parquet_path);
+    }
+    FILE* f = ::fdopen(tfd, "wb");
+    if (!f) {
+        ::close(tfd);
+        throw std::runtime_error("Failed to open Parquet output stream: " + parquet_path);
+    }
+    guard.fp = f;
+
     auto write_checked = [&](const void* buf, size_t n) {
         if (n > 0 && std::fwrite(buf, 1, n, f) != n) {
-            std::fclose(f);
             throw std::runtime_error("Failed writing Parquet output: " + parquet_path);
         }
     };
@@ -2659,7 +2737,7 @@ void write_nested_result_to_parquet(const ResultTable& rt, const std::string& pa
         if (se.is_leaf && se.wtype == WarpType::UUID) {
             fm.write_field_header(clast, 10, T_STRUCT);
             int16_t llast = 0;
-            fm.write_field_header(llast, 12, T_STRUCT); // LogicalType::UUID
+            fm.write_field_header(llast, 14, T_STRUCT); // LogicalType::UUID (parquet.thrift field 14)
             fm.write_stop(); fm.write_stop();
         }
         if (se.is_leaf && (se.wtype == WarpType::TIMESTAMP || se.wtype == WarpType::TIMESTAMPTZ || se.wtype == WarpType::TIME)) {
@@ -2716,9 +2794,28 @@ void write_nested_result_to_parquet(const ResultTable& rt, const std::string& pa
     uint32_t flen = static_cast<uint32_t>(fm.buf.size());
     write_checked(&flen, 4);
     write_checked("PAR1", 4);
+    if (std::fflush(f) != 0) {
+        throw std::runtime_error("Failed flushing Parquet output: " + parquet_path);
+    }
+    if (::fsync(::fileno(f)) != 0) {
+        throw std::runtime_error("Failed syncing Parquet output: " + parquet_path);
+    }
+    guard.fp = nullptr;
     if (std::fclose(f) != 0) {
         throw std::runtime_error("Failed closing Parquet output: " + parquet_path);
     }
+    if (::fstatat(dirfd, base_name.c_str(), &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(dst_st.st_mode)) {
+            throw std::runtime_error("Refusing to overwrite non-regular file or symlink: " + parquet_path);
+        }
+    } else if (errno != ENOENT) {
+        throw std::runtime_error("Failed to verify Parquet output target before rename: " + parquet_path);
+    }
+    if (::renameat(dirfd, guard.tmp_name.c_str(), dirfd, base_name.c_str()) != 0) {
+        throw std::runtime_error("Failed atomically installing Parquet output: " + parquet_path);
+    }
+    guard.unlink_tmp = false;
+    (void)::fsync(dirfd);
 }
 
 std::vector<HiveColSpec> infer_hive_specs(

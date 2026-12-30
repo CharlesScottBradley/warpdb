@@ -78,6 +78,7 @@ public:
 
     void clear_loaded_cache();
     size_t loaded_count() const;
+    void trim_scratch_pool(uint64_t limit_bytes);
 
     struct ScratchPool;
 

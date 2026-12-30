@@ -1849,7 +1849,8 @@ std::optional<std::pair<ResultTable, std::string>> try_handle_pg_builtin(
             {kOidBool, "bool"}, {kOidInt8, "int8"}, {kOidInt2, "int2"}, {kOidInt4, "int4"},
             {kOidText, "text"}, {kOidFloat4, "float4"}, {kOidFloat8, "float8"},
             {kOidVarchar, "varchar"}, {kOidDate, "date"}, {kOidTime, "time"},
-            {kOidTimestamp, "timestamp"}, {kOidTimestamptz, "timestamptz"}, {kOidNumeric, "numeric"}
+            {kOidTimestamp, "timestamp"}, {kOidTimestamptz, "timestamptz"}, {kOidNumeric, "numeric"},
+            {kOidUuid, "uuid"}
         };
         ResultTable rt;
         ResultColumn c_oid; c_oid.name = "oid"; c_oid.dtype = WarpType::INT32;
@@ -1935,6 +1936,14 @@ ParamValue decode_pg_param(const uint8_t* data, int32_t len, int16_t fmt, int32_
             pv.dtype = WarpType::TIME; pv.ival = us; pv.dval = static_cast<double>(us); pv.sval = format_time_literal(us);
             return pv;
         }
+        if (oid == kOidUuid && len == 16) {
+            WarpUuid u{};
+            std::memcpy(u.b, data, 16);
+            pv.dtype = WarpType::UUID;
+            pv.i128val = uuid_to_raw128(u);
+            pv.sval = format_uuid_literal(u);
+            return pv;
+        }
     }
 
     // Text format (or binary UTF-8 text); guard len == 0 so data == nullptr is never passed to std::string
@@ -1977,6 +1986,13 @@ ParamValue decode_pg_param(const uint8_t* data, int32_t len, int16_t fmt, int32_
         pv.dtype = WarpType::TIME;
         pv.ival = parse_time_literal(txt);
         pv.dval = static_cast<double>(pv.ival);
+        return pv;
+    }
+    if (oid == kOidUuid) {
+        WarpUuid u = parse_uuid_literal(txt);
+        pv.dtype = WarpType::UUID;
+        pv.i128val = uuid_to_raw128(u);
+        pv.sval = format_uuid_literal(u);
         return pv;
     }
     if (oid == kOidText || oid == kOidVarchar) {

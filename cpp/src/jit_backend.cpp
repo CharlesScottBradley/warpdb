@@ -15,6 +15,11 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#elif defined(__linux__)
+#include <malloc.h>
+#endif
 
 namespace warpdb {
 
@@ -53,7 +58,24 @@ struct InProcJitBackend::ScratchPool {
         used_bytes.store(0, std::memory_order_relaxed);
     }
 
+    void trim_for_limit(uint64_t limit_bytes) {
+        if (limit_bytes == 0) return;
+        size_t total_cap = 0;
+        for (size_t i = 0; i < kLanes; ++i) total_cap += lanes[i].cap;
+        if (total_cap <= limit_bytes) return;
+        for (size_t i = 0; i < kLanes; ++i) {
+            if (lanes[i].base) {
+                std::free(lanes[i].base);
+                lanes[i].base = nullptr;
+                lanes[i].cap = 0;
+                lanes[i].pos = 0;
+                lanes[i].peak = 0;
+            }
+        }
+    }
+
     void begin_query(uint64_t limit_bytes) {
+        trim_for_limit(limit_bytes);
         mem_limit_bytes = limit_bytes;
         used_bytes.store(0, std::memory_order_relaxed);
     }
@@ -245,11 +267,32 @@ struct JitOutputCollector {
     ResultTable table;
     double exec_ms = 0.0;
     int64_t spilled_bytes = 0;
+    std::mutex err_mu;
     std::string error_msg;
     int32_t spill_files = 0;
     bool meta_set = false;
     InProcJitBackend::ScratchPool* scratch = nullptr;
 };
+
+struct QueryMemTracker {
+    InProcJitBackend::ScratchPool* scratch = nullptr;
+    JitOutputCollector* collector = nullptr;
+    volatile uint32_t* cancel_flag = nullptr;
+    uint32_t local_oom_cancel = 0;
+    std::atomic<uint8_t> oom_triggered{0};
+};
+
+static inline size_t warp_malloc_usable_size(void* p) {
+    if (!p) return 0;
+#if defined(__APPLE__)
+    return ::malloc_size(p);
+#elif defined(__linux__) && defined(__GLIBC__)
+    return ::malloc_usable_size(p);
+#else
+    (void)p;
+    return 0;
+#endif
+}
 
 extern "C" [[maybe_unused]] void warpdb_jit_set_meta_cb(void* h, int64_t num_rows, double exec_ms, int64_t spilled_bytes, int32_t spill_files) {
     auto* c = static_cast<JitOutputCollector*>(h);
@@ -262,7 +305,11 @@ extern "C" [[maybe_unused]] void warpdb_jit_set_meta_cb(void* h, int64_t num_row
 
 extern "C" [[maybe_unused]] void warpdb_jit_set_error_cb(void* h, const char* msg) {
     auto* c = static_cast<JitOutputCollector*>(h);
-    c->error_msg = msg ? msg : "warp_exec failed";
+    if (!c) return;
+    std::lock_guard<std::mutex> lk(c->err_mu);
+    if (c->error_msg.empty()) {
+        c->error_msg = msg ? msg : "warp_exec failed";
+    }
 }
 
 extern "C" [[maybe_unused]] void warpdb_jit_emit_col_cb(
@@ -308,6 +355,24 @@ extern "C" [[maybe_unused]] void warpdb_jit_emit_nested_col_cb(void* h, int32_t 
 using WarpParEntryFn = void (*)(void*, uint32_t);
 thread_local uint32_t g_warp_host_worker_tid = 0U;
 thread_local WarpParEntryFn g_warp_host_par_entry = nullptr;
+thread_local QueryMemTracker* g_warp_host_mem_tracker = nullptr;
+
+static inline void warp_signal_mem_oom(QueryMemTracker* tr) {
+    if (!tr) return;
+    if (tr->oom_triggered.exchange(1U, std::memory_order_acq_rel) == 0U) {
+        if (tr->collector) warpdb_jit_set_error_cb(tr->collector, "warpdb: memory_limit exceeded");
+        if (tr->cancel_flag) __atomic_store_n(tr->cancel_flag, 1U, __ATOMIC_RELEASE);
+    }
+}
+
+static inline void warp_mem_sub_clamped(std::atomic<uint64_t>& used, uint64_t delta) {
+    if (delta == 0) return;
+    uint64_t cur = used.load(std::memory_order_relaxed);
+    for (;;) {
+        uint64_t nxt = (cur > delta) ? (cur - delta) : 0ULL;
+        if (used.compare_exchange_weak(cur, nxt, std::memory_order_relaxed)) break;
+    }
+}
 
 inline void warp_cpu_relax() {
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -344,6 +409,7 @@ public:
 
         cur_fn_.store(fn, std::memory_order_relaxed);
         cur_task_.store(task, std::memory_order_relaxed);
+        cur_tracker_.store(g_warp_host_mem_tracker, std::memory_order_relaxed);
         done_.store(0U, std::memory_order_relaxed);
 
         // Signal ONLY workers 0 .. active_workers-1; every signaled worker is awaited below.
@@ -431,7 +497,9 @@ private:
             void* task = self->cur_task_.load(std::memory_order_relaxed);
             g_warp_host_worker_tid = tid;
             g_warp_host_par_entry = fn;
+            g_warp_host_mem_tracker = self->cur_tracker_.load(std::memory_order_relaxed);
             fn(task, tid);
+            g_warp_host_mem_tracker = nullptr;
             g_warp_host_worker_tid = 0U;
             self->done_.fetch_add(1U, std::memory_order_release);
         }
@@ -469,6 +537,7 @@ private:
     std::vector<WorkerInit*> inits_;
     std::atomic<WarpParEntryFn> cur_fn_{nullptr};
     std::atomic<void*> cur_task_{nullptr};
+    std::atomic<QueryMemTracker*> cur_tracker_{nullptr};
     std::mutex mu_;
     std::atomic<uint32_t> done_{0};
     std::atomic<bool> busy_{false};
@@ -497,6 +566,7 @@ extern "C" [[maybe_unused]] void warpdb_jit_parallel_cb(uint32_t n, void* task) 
     struct WorkerArg {
         WarpParEntryFn fn;
         void* task;
+        QueryMemTracker* tracker;
         uint32_t tid;
     };
     std::vector<WorkerArg> wargs(n);
@@ -511,12 +581,14 @@ extern "C" [[maybe_unused]] void warpdb_jit_parallel_cb(uint32_t n, void* task) 
         auto* wa = static_cast<WorkerArg*>(raw);
         g_warp_host_worker_tid = wa->tid;
         g_warp_host_par_entry = wa->fn;
+        g_warp_host_mem_tracker = wa->tracker;
         wa->fn(wa->task, wa->tid);
+        g_warp_host_mem_tracker = nullptr;
         g_warp_host_worker_tid = 0U;
         return nullptr;
     };
     for (uint32_t t = 1U; t < n; ++t) {
-        wargs[t] = WorkerArg{fn, task, t};
+        wargs[t] = WorkerArg{fn, task, g_warp_host_mem_tracker, t};
         if (::pthread_create(&tids[t], has_attr ? &attr : nullptr, tramp, &wargs[t]) == 0) {
             started[t] = 1;
         }
@@ -547,10 +619,72 @@ extern "C" [[maybe_unused]] void* warpdb_jit_scratch_calloc_cb(void* h, uint32_t
     auto* c = static_cast<JitOutputCollector*>(h);
     return (c && c->scratch) ? c->scratch->alloc(tid, bytes, align, true) : nullptr;
 }
-extern "C" [[maybe_unused]] void* warpdb_jit_malloc_cb(size_t n) { return std::malloc(n); }
-extern "C" [[maybe_unused]] void warpdb_jit_free_cb(void* p) { std::free(p); }
-extern "C" [[maybe_unused]] void* warpdb_jit_calloc_cb(size_t nm, size_t sz) { return std::calloc(nm, sz); }
-extern "C" [[maybe_unused]] void* warpdb_jit_realloc_cb(void* p, size_t n) { return std::realloc(p, n); }
+extern "C" [[maybe_unused]] void* warpdb_jit_malloc_cb(size_t n) {
+    QueryMemTracker* tr = g_warp_host_mem_tracker;
+    bool track = (tr && tr->scratch && tr->scratch->mem_limit_bytes > 0);
+    if (track && tr->scratch->used_bytes.load(std::memory_order_relaxed) + n > tr->scratch->mem_limit_bytes) {
+        warp_signal_mem_oom(tr);
+    }
+    void* p = std::malloc(n);
+    if (p && track) {
+        size_t sz = warp_malloc_usable_size(p);
+        if (sz == 0) sz = n;
+        uint64_t nxt = tr->scratch->used_bytes.fetch_add(sz, std::memory_order_relaxed) + sz;
+        if (nxt > tr->scratch->mem_limit_bytes) warp_signal_mem_oom(tr);
+    }
+    return p;
+}
+extern "C" [[maybe_unused]] void warpdb_jit_free_cb(void* p) {
+    if (!p) return;
+    QueryMemTracker* tr = g_warp_host_mem_tracker;
+    if (tr && tr->scratch && tr->scratch->mem_limit_bytes > 0) {
+        size_t sz = warp_malloc_usable_size(p);
+        if (sz > 0) warp_mem_sub_clamped(tr->scratch->used_bytes, sz);
+    }
+    std::free(p);
+}
+extern "C" [[maybe_unused]] void* warpdb_jit_calloc_cb(size_t nm, size_t sz) {
+    QueryMemTracker* tr = g_warp_host_mem_tracker;
+    bool track = (tr && tr->scratch && tr->scratch->mem_limit_bytes > 0);
+    size_t req = (nm > 0 && sz > SIZE_MAX / nm) ? SIZE_MAX : (nm * sz);
+    if (track && (req > tr->scratch->mem_limit_bytes ||
+                  tr->scratch->used_bytes.load(std::memory_order_relaxed) + req > tr->scratch->mem_limit_bytes)) {
+        warp_signal_mem_oom(tr);
+    }
+    void* p = std::calloc(nm, sz);
+    if (p && track) {
+        size_t usz = warp_malloc_usable_size(p);
+        if (usz == 0) usz = req;
+        uint64_t nxt = tr->scratch->used_bytes.fetch_add(usz, std::memory_order_relaxed) + usz;
+        if (nxt > tr->scratch->mem_limit_bytes) warp_signal_mem_oom(tr);
+    }
+    return p;
+}
+extern "C" [[maybe_unused]] void* warpdb_jit_realloc_cb(void* p, size_t n) {
+    QueryMemTracker* tr = g_warp_host_mem_tracker;
+    bool track = (tr && tr->scratch && tr->scratch->mem_limit_bytes > 0);
+    size_t old_sz = (p && track) ? warp_malloc_usable_size(p) : 0;
+    if (track && n > old_sz) {
+        size_t grow = n - old_sz;
+        if (tr->scratch->used_bytes.load(std::memory_order_relaxed) + grow > tr->scratch->mem_limit_bytes) {
+            warp_signal_mem_oom(tr);
+        }
+    }
+    void* np = std::realloc(p, n);
+    if (np && track) {
+        size_t new_sz = warp_malloc_usable_size(np);
+        if (new_sz == 0) new_sz = n;
+        if (new_sz > old_sz) {
+            uint64_t nxt = tr->scratch->used_bytes.fetch_add(new_sz - old_sz, std::memory_order_relaxed) + (new_sz - old_sz);
+            if (nxt > tr->scratch->mem_limit_bytes) warp_signal_mem_oom(tr);
+        } else if (old_sz > new_sz) {
+            warp_mem_sub_clamped(tr->scratch->used_bytes, old_sz - new_sz);
+        }
+    } else if (!np && n == 0 && p && track && old_sz > 0) {
+        warp_mem_sub_clamped(tr->scratch->used_bytes, old_sz);
+    }
+    return np;
+}
 extern "C" [[maybe_unused]] void* warpdb_jit_aligned_alloc_cb(size_t al, size_t n) {
     size_t a = sizeof(void*);
     while (a < al && a < (1ULL << 20)) a <<= 1;
@@ -823,6 +957,14 @@ void InProcJitBackend::clear_loaded_cache() {
 size_t InProcJitBackend::loaded_count() const {
     std::lock_guard<std::mutex> lk(mu_);
     return lru_.size();
+}
+
+void InProcJitBackend::trim_scratch_pool(uint64_t limit_bytes) {
+    if (!scratch_pool_) return;
+    if (!scratch_pool_->busy.exchange(true, std::memory_order_acquire)) {
+        scratch_pool_->trim_for_limit(limit_bytes);
+        scratch_pool_->busy.store(false, std::memory_order_release);
+    }
 }
 
 JitRunOutcome InProcJitBackend::execute(
@@ -1119,10 +1261,17 @@ JitRunOutcome InProcJitBackend::execute(
     ctx.abi_version = kWarpHostAbiVersion;
     uint32_t eff_threads = threads > 0 ? static_cast<uint32_t>(threads)
                                        : static_cast<uint32_t>(std::max<unsigned>(1U, std::min<unsigned>(256U, std::thread::hardware_concurrency())));
+    QueryMemTracker mem_tracker{};
+    mem_tracker.scratch = active_scratch;
+    mem_tracker.collector = &collector;
+    bool prev_cancelled = (cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0U);
+    volatile uint32_t* eff_cancel = cancel_flag ? cancel_flag : &mem_tracker.local_oom_cancel;
+    mem_tracker.cancel_flag = eff_cancel;
+
     ctx.threads = eff_threads;
     ctx.memory_limit_bytes = memory_limit_bytes;
     ctx.spill_dir = sp_dir.c_str();
-    ctx.cancel_flag = cancel_flag;
+    ctx.cancel_flag = eff_cancel;
     ctx.tables = bound.tables.empty() ? nullptr : bound.tables.data();
     ctx.n_tables = static_cast<uint32_t>(bound.tables.size());
     ctx.n_params = static_cast<uint32_t>(hparams.size());
@@ -1134,14 +1283,28 @@ JitRunOutcome InProcJitBackend::execute(
 
     struct ParEntryGuard {
         WarpParEntryFn prev;
-        explicit ParEntryGuard(WarpParEntryFn cur) : prev(g_warp_host_par_entry) { g_warp_host_par_entry = cur; }
-        ~ParEntryGuard() { g_warp_host_par_entry = prev; }
-    } par_guard(par_entry_fn);
+        QueryMemTracker* prev_tr;
+        explicit ParEntryGuard(WarpParEntryFn cur, QueryMemTracker* tr)
+            : prev(g_warp_host_par_entry), prev_tr(g_warp_host_mem_tracker) {
+            g_warp_host_par_entry = cur;
+            g_warp_host_mem_tracker = tr;
+        }
+        ~ParEntryGuard() {
+            g_warp_host_par_entry = prev;
+            g_warp_host_mem_tracker = prev_tr;
+        }
+    } par_guard(par_entry_fn, &mem_tracker);
 
     auto tw0 = std::chrono::steady_clock::now();
     int32_t rc = entry_fn(&ctx);
     double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
 
+    if (mem_tracker.oom_triggered.load(std::memory_order_acquire) != 0U) {
+        if (cancel_flag && !prev_cancelled) {
+            __atomic_store_n(cancel_flag, 0U, __ATOMIC_RELEASE);
+        }
+        throw std::runtime_error(collector.error_msg.empty() ? "warpdb: memory_limit exceeded" : collector.error_msg);
+    }
     if (rc == 130 || (cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0U)) {
         throw std::runtime_error("Query cancelled");
     }

@@ -653,6 +653,12 @@ public:
         return out;
     }
 
+    [[maybe_unused]] QueryStmtPtr parse_only_query() {
+        auto q = parse_query();
+        expect(TokKind::Eof);
+        return q;
+    }
+
 private:
     std::vector<Token> toks_;
     int depth_ = 0;
@@ -2442,6 +2448,13 @@ ParsedStmt parse_sql(std::string_view sql) {
     auto toks = lex.tokenize();
     Parser p(std::move(toks), sql);
     return p.parse_stmt();
+}
+
+QueryStmtPtr parse_query_only(std::string_view sql) {
+    Lexer lex(sql);
+    auto toks = lex.tokenize();
+    Parser p(std::move(toks), sql);
+    return p.parse_only_query();
 }
 
 }  // namespace warpdb

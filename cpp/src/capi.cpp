@@ -1264,13 +1264,31 @@ int32_t warpdb_set_temp_dir(warpdb_session_t* sess, const char* dir_path) {
         clear_error();
         std::lock_guard<std::recursive_mutex> lk(h->mu);
         if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
-        if (dir_path && *dir_path != '\0') {
-            std::string dp(dir_path);
-            warpdb::ensure_dir(dp);
-            h->impl->set_temp_directory(dp);
-        } else {
-            h->impl->set_temp_directory("");
-        }
+        h->impl->set_temp_directory((dir_path && *dir_path != '\0') ? std::string(dir_path) : std::string());
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_export_parquet(
+    warpdb_session_t* sess,
+    const char* select_sql,
+    const char* out_path,
+    int64_t* out_rows) {
+    if (out_rows) *out_rows = 0;
+    auto h = lookup_session(sess);
+    if (!h || !select_sql || *select_sql == '\0' || !out_path || *out_path == '\0') {
+        set_error("Invalid session, query, or output path");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        int64_t nrows = h->impl->export_parquet_query(select_sql, out_path);
+        if (out_rows) *out_rows = nrows;
         return 0;
     } catch (const std::exception& ex) {
         set_error(ex.what());

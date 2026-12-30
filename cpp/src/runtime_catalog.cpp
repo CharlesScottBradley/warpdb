@@ -398,6 +398,7 @@ void Session::refresh_catalog_from_disk() {
         if (!std::filesystem::exists(v4path, fec) && !std::filesystem::exists(mpath, fec)) continue;
         std::string lname = to_lower(nm);
         on_disk_tables.insert(lname);
+        if (unregistered_tables_.contains(lname)) continue;
         if (!tables_.contains(lname)) {
             if (in_tx_ && tx_undo_.contains(tx_resolve_orig_name(lname))) continue;
             try {
@@ -483,6 +484,7 @@ void Session::import_file_as_table(const std::string& file_path, const std::stri
         }
     }
     std::string lname = to_lower(table_name);
+    unregistered_tables_.erase(lname);
     std::string dest = runtime_detail::safe_table_dir_path(db_dir_, lname);
     close_workers();
     remove_dir_quiet(dest);
@@ -793,6 +795,10 @@ Session::~Session() {
     if (out_shm_fd_ >= 0) {
         ::close(out_shm_fd_);
         out_shm_fd_ = -1;
+    }
+    if (!session_spill_dir_.empty()) {
+        remove_dir_quiet(session_spill_dir_);
+        session_spill_dir_.clear();
     }
     if (!shm_fallback_dir_.empty()) {
         remove_dir_quiet(shm_fallback_dir_);
@@ -1200,6 +1206,93 @@ void Session::close_workers() {
     if (mmap_cache_) mmap_cache_->clear();
 }
 
+void Session::set_memory_limit_bytes(uint64_t bytes) {
+    if (bytes == memory_limit_bytes_) return;
+    memory_limit_bytes_ = bytes;
+    close_workers();
+    if (jit_backend_) jit_backend_->trim_scratch_pool(bytes);
+}
+
+void Session::set_temp_directory(const std::string& dir) {
+    if (dir.empty()) {
+        if (!session_spill_dir_.empty()) {
+            remove_dir_quiet(session_spill_dir_);
+            session_spill_dir_.clear();
+        }
+        if (!temp_directory_.empty()) {
+            temp_directory_.clear();
+            close_workers();
+        }
+        return;
+    }
+    if (dir.size() > 512U) {
+        throw std::runtime_error("Invalid temp_directory: path exceeds 512 bytes");
+    }
+    for (unsigned char ch : dir) {
+        if (ch < 0x20U || ch == 0x7FU) {
+            throw std::runtime_error("Invalid temp_directory: control characters are not permitted");
+        }
+    }
+    std::filesystem::path dp(dir);
+    std::error_code ec;
+    auto sst = std::filesystem::symlink_status(dp, ec);
+    if (!ec) {
+        if (std::filesystem::is_symlink(sst)) {
+            throw std::runtime_error("Invalid temp_directory: symbolic links are not permitted: " + dir);
+        }
+        if (!std::filesystem::is_directory(sst)) {
+            throw std::runtime_error("Invalid temp_directory: path exists and is not a directory: " + dir);
+        }
+    } else {
+        std::error_code cec;
+        std::filesystem::create_directories(dp, cec);
+        if (cec) {
+            throw std::runtime_error("Failed to create temp_directory '" + dir + "': " + cec.message());
+        }
+    }
+    struct stat lst{};
+    if (::lstat(dir.c_str(), &lst) != 0 || S_ISLNK(lst.st_mode) || !S_ISDIR(lst.st_mode)) {
+        throw std::runtime_error("Invalid temp_directory: target is not a real directory: " + dir);
+    }
+    if (::access(dir.c_str(), W_OK | X_OK) != 0) {
+        throw std::runtime_error("Invalid temp_directory: directory is not writable: " + dir);
+    }
+    if (dir != temp_directory_) {
+        if (!session_spill_dir_.empty()) {
+            remove_dir_quiet(session_spill_dir_);
+            session_spill_dir_.clear();
+        }
+        temp_directory_ = dir;
+        close_workers();
+    }
+}
+
+std::string Session::effective_spill_dir() {
+    std::string base = temp_directory_.empty() ? "/tmp" : temp_directory_;
+    if (!session_spill_dir_.empty()) {
+        struct stat st{};
+        if (::lstat(session_spill_dir_.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
+            return session_spill_dir_;
+        }
+        session_spill_dir_.clear();
+    }
+    static std::atomic<uint64_t> s_spill_dir_seq{0};
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        uint64_t seq = s_spill_dir_seq.fetch_add(1, std::memory_order_relaxed);
+        uint64_t ns = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        uint64_t tok = ns ^ (seq * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint64_t>(attempt);
+        std::string cand = base + "/.warpdb_spill_" + std::to_string(static_cast<long>(::getpid())) +
+                           "_" + std::to_string(seq) + "_" + std::to_string(tok);
+        if (::mkdir(cand.c_str(), 0700) == 0) {
+            (void)::chmod(cand.c_str(), 0700);
+            session_spill_dir_ = std::move(cand);
+            return session_spill_dir_;
+        }
+        if (errno != EEXIST) break;
+    }
+    return base;
+}
+
 std::string Session::resolve_compiler(const std::string& backend) const {
     std::string b = to_lower(backend);
     if (b == "ftlc") {
@@ -1271,10 +1364,17 @@ void Session::register_table_dir(const std::string& name, const std::string& dir
         authorize_io_path(dir_path, false);
     }
     std::string lname = to_lower(name);
+    unregistered_tables_.erase(lname);
     auto it = tables_.find(lname);
-    if (it != tables_.end() && it->second && it->second->is_inmem_shm) {
-        close_workers();
-        unlink_table_shm(*it->second);
+    if (it != tables_.end() && it->second) {
+        if (it->second->is_inmem_shm) {
+            close_workers();
+            unlink_table_shm(*it->second);
+        } else {
+            std::string root = !it->second->v4_root_dir.empty() ? it->second->v4_root_dir : it->second->path;
+            invalidate_v4_cache(root);
+            close_workers();
+        }
     }
     auto tm = open_table_meta(dir_path, name);
     tables_[lname] = tm;
@@ -1517,11 +1617,14 @@ std::shared_ptr<TableMeta> Session::pack_result_to_shm(const std::string& name, 
 
 void Session::register_arrow_table(const std::string& name, const ResultTable& rt) {
     std::string lname = to_lower(name);
+    unregistered_tables_.erase(lname);
     auto old_it = tables_.find(lname);
     if (old_it != tables_.end() && old_it->second) {
         if (old_it->second->is_inmem_shm) {
             unlink_table_shm(*old_it->second);
         } else {
+            std::string root = !old_it->second->v4_root_dir.empty() ? old_it->second->v4_root_dir : old_it->second->path;
+            invalidate_v4_cache(root);
             close_workers();
         }
     }
@@ -1530,12 +1633,15 @@ void Session::register_arrow_table(const std::string& name, const ResultTable& r
 
 bool Session::unregister_table(const std::string& name) {
     std::string lname = to_lower(name);
+    unregistered_tables_.insert(lname);
     auto it = tables_.find(lname);
     if (it == tables_.end()) return false;
     if (it->second) {
         if (it->second->is_inmem_shm) {
             unlink_table_shm(*it->second);
         } else {
+            std::string root = !it->second->v4_root_dir.empty() ? it->second->v4_root_dir : it->second->path;
+            invalidate_v4_cache(root);
             close_workers();
         }
     }

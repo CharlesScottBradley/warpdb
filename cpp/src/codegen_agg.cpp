@@ -218,8 +218,13 @@ void Codegen::emit_agg_structs() {
             if (agg_has_own_cnt(ai)) out_ << "        a" << id << " += o.a" << id << ";\n";
         } else if (a.func == "SUM") {
             if (agg_has_own_sum(ai)) {
-                if (agg_elides_has(ai)) out_ << "        a" << id << " += o.a" << id << ";\n";
-                else out_ << "        if (o.a" << id << "_has) { a" << id << " += o.a" << id << "; a" << id << "_has = 1; }\n";
+                if (a.dtype == WarpType::DECIMAL128 && (!is_scaled_i128_agg(ai) || !(ai < scaled_agg_fits_i64_.size() && scaled_agg_fits_i64_[ai] != 0))) {
+                    if (agg_elides_has(ai)) out_ << "        warp_checked_add_dec128(a" << id << ", o.a" << id << ");\n";
+                    else out_ << "        if (o.a" << id << "_has) { warp_checked_add_dec128(a" << id << ", o.a" << id << "); a" << id << "_has = 1; }\n";
+                } else {
+                    if (agg_elides_has(ai)) out_ << "        a" << id << " += o.a" << id << ";\n";
+                    else out_ << "        if (o.a" << id << "_has) { a" << id << " += o.a" << id << "; a" << id << "_has = 1; }\n";
+                }
             }
         } else if (a.func == "AVG") {
             if (agg_has_own_sum(ai)) {
@@ -310,8 +315,13 @@ void Codegen::emit_agg_structs() {
                 if (a.func == "COUNT") {
                     out_ << "            a" << ai << " = static_cast<int64_t>(dend - dv.begin());\n";
                 } else if (a.func == "SUM") {
-                    out_ << "            a" << ai << " = 0; a" << ai << "_has = 0;\n"
-                         << "            for (auto it = dv.begin(); it != dend; ++it) { a" << ai << " += static_cast<" << cpp_type_name(a.dtype) << ">(*it); a" << ai << "_has = 1; }\n";
+                    if (a.dtype == WarpType::DECIMAL128) {
+                        out_ << "            a" << ai << " = 0; a" << ai << "_has = 0;\n"
+                             << "            for (auto it = dv.begin(); it != dend; ++it) { warp_checked_add_dec128(a" << ai << ", static_cast<__int128>(*it)); a" << ai << "_has = 1; }\n";
+                    } else {
+                        out_ << "            a" << ai << " = 0; a" << ai << "_has = 0;\n"
+                             << "            for (auto it = dv.begin(); it != dend; ++it) { a" << ai << " += static_cast<" << cpp_type_name(a.dtype) << ">(*it); a" << ai << "_has = 1; }\n";
+                    }
                 } else if (a.func == "AVG") {
                     if (is_decimal(adt)) {
                         out_ << "            a" << ai << "_isum = 0; a" << ai << "_cnt = 0;\n"
@@ -616,7 +626,11 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
             if (a.func == "SUM") {
                 std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], sub, "i", scaled_agg_wide_[ai] != 0, use_sc_cse);
                 for (const auto& s : sub) stmts.push_back(cur_ind + s);
-                stmts.push_back(cur_ind + target_var + ".a" + aid + " += static_cast<" + scast + ">(" + av + ");");
+                if (a.dtype == WarpType::DECIMAL128 && scast == "__int128") {
+                    stmts.push_back(cur_ind + "warp_checked_add_dec128(" + target_var + ".a" + aid + ", static_cast<__int128>(" + av + "));");
+                } else {
+                    stmts.push_back(cur_ind + target_var + ".a" + aid + " += static_cast<" + scast + ">(" + av + ");");
+                }
                 if (!agg_elides_has(ai)) stmts.push_back(cur_ind + target_var + ".a" + aid + "_has = 1;");
             } else {
                 if (agg_has_own_sum(ai)) {
@@ -661,7 +675,11 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
         } else if (a.func == "COUNT") {
             stmts.push_back(in2 + target_var + ".a" + aid + " += 1;");
         } else if (a.func == "SUM") {
-            stmts.push_back(in2 + target_var + ".a" + aid + " += static_cast<" + std::string(cpp_type_name(a.dtype)) + ">(" + av + ");");
+            if (a.dtype == WarpType::DECIMAL128) {
+                stmts.push_back(in2 + "warp_checked_add_dec128(" + target_var + ".a" + aid + ", static_cast<__int128>(" + av + "));");
+            } else {
+                stmts.push_back(in2 + target_var + ".a" + aid + " += static_cast<" + std::string(cpp_type_name(a.dtype)) + ">(" + av + ");");
+            }
             if (!agg_elides_has(ai)) stmts.push_back(in2 + target_var + ".a" + aid + "_has = 1;");
         } else if (a.func == "AVG") {
             if (agg_has_own_sum(ai)) {
@@ -1278,19 +1296,28 @@ void Codegen::emit_dense_array_group_agg() {
         // shrinks 100K-slot working set by >80x vs per-thread __int128 tables and eliminates T-way merge.
         out_ << "    constexpr size_t kSeenWords = (kDenseSpan + 63ULL) / 64ULL;\n";
         if (opts_.emit_jit_entry) {
-            out_ << "    WarpVec<WarpAtomic<int64_t>> sh_sum_fb;\n"
+            out_ << "    bool sh_oom = false;\n"
+                 << "    WarpVec<WarpAtomic<int64_t>> sh_sum_fb;\n"
                  << "    WarpVec<WarpAtomic<uint64_t>> sh_seen_fb;\n"
                  << "    WarpAtomic<int64_t>* __restrict sh_sum = static_cast<WarpAtomic<int64_t>*>(warpdb_host_scratch_calloc(ctx->out_handle, 0U, kDenseSpan * sizeof(WarpAtomic<int64_t>), 64ULL));\n"
-                 << "    if (!sh_sum) [[unlikely]] { sh_sum_fb.resize(kDenseSpan); sh_sum = sh_sum_fb.data(); }\n"
-                 << "    WarpAtomic<uint64_t>* __restrict sh_seen = static_cast<WarpAtomic<uint64_t>*>(warpdb_host_scratch_calloc(ctx->out_handle, 0U, kSeenWords * sizeof(WarpAtomic<uint64_t>), 64ULL));\n"
-                 << "    if (!sh_seen) [[unlikely]] { sh_seen_fb.resize(kSeenWords); sh_seen = sh_seen_fb.data(); }\n";
+                 << "    if (!sh_sum) [[unlikely]] {\n"
+                 << "        if (ctx->memory_limit_bytes > 0) { warp_report_io_error(\"warpdb: memory_limit exceeded\"); sh_oom = true; }\n"
+                 << "        else { sh_sum_fb.resize(kDenseSpan); sh_sum = sh_sum_fb.data(); }\n"
+                 << "    }\n"
+                 << "    WarpAtomic<uint64_t>* __restrict sh_seen = sh_oom ? nullptr : static_cast<WarpAtomic<uint64_t>*>(warpdb_host_scratch_calloc(ctx->out_handle, 0U, kSeenWords * sizeof(WarpAtomic<uint64_t>), 64ULL));\n"
+                 << "    if (!sh_oom && !sh_seen) [[unlikely]] {\n"
+                 << "        if (ctx->memory_limit_bytes > 0) { warp_report_io_error(\"warpdb: memory_limit exceeded\"); sh_oom = true; }\n"
+                 << "        else { sh_seen_fb.resize(kSeenWords); sh_seen = sh_seen_fb.data(); }\n"
+                 << "    }\n";
         } else {
-            out_ << "    WarpVec<WarpAtomic<int64_t>> sh_sum(kDenseSpan);\n"
+            out_ << "    constexpr bool sh_oom = false;\n"
+                 << "    WarpVec<WarpAtomic<int64_t>> sh_sum(kDenseSpan);\n"
                  << "    WarpVec<WarpAtomic<uint64_t>> sh_seen(kSeenWords);\n";
         }
         out_ << "    WarpAtomic<size_t> next_rg{0};\n"
              << "    auto worker = [&](unsigned tid) {\n"
-             << "        (void)tid;\n";
+             << "        (void)tid;\n"
+             << "        if (sh_oom || warp_has_io_error()) return;\n";
         emit_hoist_worker_ptrs("        ", true);
         emit_probe_lz4_decls("        ");
         std::vector<std::string> body, ks;
@@ -1308,6 +1335,7 @@ void Codegen::emit_dense_array_group_agg() {
         out_ << "    unsigned mt = static_cast<unsigned>(warp_max<size_t>(1ULL, warp_min<size_t>(nthreads, (kDenseSpan + 4095ULL) / 4096ULL)));\n"
              << "    WarpVec<WarpVec<OutputRow>> m_rows(mt);\n"
              << "    auto m_worker = [&](unsigned tid) {\n"
+             << "        if (sh_oom || warp_has_io_error()) return;\n"
              << "        size_t wlo = (kSeenWords * tid) / mt;\n"
              << "        size_t whi = (kSeenWords * (tid + 1)) / mt;\n"
              << "        auto& rows = m_rows[tid];\n";
@@ -1366,9 +1394,15 @@ void Codegen::emit_dense_array_group_agg() {
          << "    auto worker = [&](unsigned tid) {\n";
     if (use_scratch_dense) {
         out_ << "        AggState* __restrict my_a = static_cast<AggState*>(warpdb_host_scratch_calloc(ctx->out_handle, tid, " << alloc_span << "ULL * sizeof(AggState), 64ULL));\n"
-             << "        if (!my_a) [[unlikely]] { d_aggs[tid].resize(" << alloc_span << "ULL); my_a = d_aggs[tid].data(); }\n"
+             << "        if (!my_a) [[unlikely]] {\n"
+             << "            if (ctx->memory_limit_bytes > 0) { warp_report_io_error(\"warpdb: memory_limit exceeded\"); return; }\n"
+             << "            d_aggs[tid].resize(" << alloc_span << "ULL); my_a = d_aggs[tid].data();\n"
+             << "        }\n"
              << "        uint8_t* __restrict my_s = static_cast<uint8_t*>(warpdb_host_scratch_calloc(ctx->out_handle, tid, " << alloc_span << "ULL, 64ULL));\n"
-             << "        if (!my_s) [[unlikely]] { d_seen[tid].assign(" << alloc_span << "ULL, uint8_t(0)); my_s = d_seen[tid].data(); }\n"
+             << "        if (!my_s) [[unlikely]] {\n"
+             << "            if (ctx->memory_limit_bytes > 0) { warp_report_io_error(\"warpdb: memory_limit exceeded\"); return; }\n"
+             << "            d_seen[tid].assign(" << alloc_span << "ULL, uint8_t(0)); my_s = d_seen[tid].data();\n"
+             << "        }\n"
              << "        d_aggs_p[tid] = my_a; d_seen_p[tid] = my_s;\n";
     } else {
         out_ << "        d_aggs[tid].resize(" << alloc_span << "ULL);\n"
@@ -1557,7 +1591,7 @@ void Codegen::emit_dense_array_group_agg() {
     }
     emit_thread_launch();
     if (has_full_or_right_join()) {
-        out_ << "    { AggState* __restrict my_a = d_aggs_p[0]; uint8_t* __restrict my_s = d_seen_p[0];\n";
+        out_ << "    if (!warp_has_io_error() && d_aggs_p[0] && d_seen_p[0]) { AggState* __restrict my_a = d_aggs_p[0]; uint8_t* __restrict my_s = d_seen_p[0];\n";
         std::vector<std::string> obody, oks;
         auto [raw_slot, in_rng] = emit_slot_checked(oks, false);
         for (const auto& s : oks) obody.push_back(s);
@@ -1574,13 +1608,15 @@ void Codegen::emit_dense_array_group_agg() {
         out_ << "    unsigned mt = static_cast<unsigned>(warp_max<size_t>(1ULL, warp_min<size_t>(nthreads, (kDenseSpan + 4095ULL) / 4096ULL)));\n"
              << "    WarpVec<WarpVec<OutputRow>> m_rows(mt);\n"
              << "    auto m_worker = [&](unsigned tid) {\n"
+             << "        if (warp_has_io_error()) return;\n"
              << "        size_t slo = (kDenseSpan * tid) / mt;\n"
              << "        size_t shi = (kDenseSpan * (tid + 1)) / mt;\n"
              << "        auto& rows = m_rows[tid];\n";
         if (dense_topk > 0) out_ << "        rows.reserve(" << dense_topk << "ULL); OutputRowLess _tk_cmp{};\n";
         out_ << "        for (size_t s = slo; s < shi; ++s) {\n"
+             << "            if (warp_has_io_error()) break;\n"
              << "            uint8_t any = 0; AggState st{};\n"
-             << "            for (unsigned t = 0; t < nthreads; ++t) if (d_seen_p[t][s]) { st.merge(d_aggs_p[t][s]); any = 1; }\n"
+             << "            for (unsigned t = 0; t < nthreads; ++t) if (d_seen_p[t] && d_seen_p[t][s]) { st.merge(d_aggs_p[t][s]); any = 1; }\n"
              << "            if (!any) continue;\n";
         if (has_cd) out_ << "            st.finalize();\n";
         emit_unpack_gk("            ");
@@ -1593,8 +1629,9 @@ void Codegen::emit_dense_array_group_agg() {
     } else {
         out_ << "    WarpVec<OutputRow> rows; rows.reserve(kDenseSpan);\n"
              << "    for (size_t s = 0; s < kDenseSpan; ++s) {\n"
+             << "        if (warp_has_io_error()) break;\n"
              << "        uint8_t any = 0; AggState st{};\n"
-             << "        for (unsigned t = 0; t < nthreads; ++t) if (d_seen_p[t][s]) { st.merge(d_aggs_p[t][s]); any = 1; }\n"
+             << "        for (unsigned t = 0; t < nthreads; ++t) if (d_seen_p[t] && d_seen_p[t][s]) { st.merge(d_aggs_p[t][s]); any = 1; }\n"
              << "        if (!any) continue;\n";
         if (has_cd) out_ << "        st.finalize();\n";
         emit_unpack_gk("        ");
@@ -1884,8 +1921,8 @@ void Codegen::emit_radix_group_agg() {
              << "    for (size_t p = 0; p < kParts; ++p) { sp_fds[p] = -1; ::pthread_mutex_init(&sp_mtx[p], nullptr); }\n"
              << "    long sp_pid = static_cast<long>(::getpid());\n"
              << "    uint64_t sp_seq = g_spill_seq.fetch_add(1, WARP_MO_RELAXED);\n"
-             << "    size_t sp_thresh = warp_max<size_t>(256ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(nthreads) * kParts * sizeof(RadixItem) + 1ULL));\n"
-             << "    for (unsigned t = 0; t < nthreads; ++t) { t_parts[t].resize(kParts); for (size_t p = 0; p < kParts; ++p) t_parts[t][p].reserve(warp_min<size_t>(sp_thresh, 2048ULL)); }\n";
+             << "    size_t sp_thresh = warp_max<size_t>(16ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(nthreads) * kParts * sizeof(RadixItem) + 1ULL));\n"
+             << "    for (unsigned t = 0; t < nthreads; ++t) { t_parts[t].resize(kParts); for (size_t p = 0; p < kParts; ++p) t_parts[t][p].reserve(warp_min<size_t>(sp_thresh, 256ULL)); }\n";
     } else {
         out_ << "    size_t res_p = (t_rows[0] >= 65536) ? warp_min<size_t>(" << (rle ? "4096ULL" : "8192ULL")
              << ", warp_max<size_t>(" << (rle ? "256ULL" : "512ULL") << ", static_cast<size_t>(t_rows[0]) / (static_cast<size_t>(nthreads) * "
@@ -2013,7 +2050,7 @@ void Codegen::emit_radix_group_agg() {
             body.push_back("{ size_t _sp = static_cast<size_t>(gh >> 58); if (my_p[_sp].size() >= sp_thresh) { "
                            "::pthread_mutex_lock(&sp_mtx[_sp]); "
                            "if (!warp_has_io_error()) { "
-                           "if (sp_fds[_sp] < 0) { char _p[1024]; std::snprintf(_p, sizeof(_p), \"%s/warp_agg_%ld_%llu_%zu.spill\", g_spill_dir, sp_pid, static_cast<unsigned long long>(sp_seq), _sp); sp_paths[_sp] = _p; sp_fds[_sp] = ::open(_p, O_CREAT | O_WRONLY | O_TRUNC, 0600); if (sp_fds[_sp] >= 0) g_spill_files.fetch_add(1, WARP_MO_RELAXED); else warp_report_io_error(\"warpdb: radix agg spill open error\"); } "
+                           "if (sp_fds[_sp] < 0) { sp_fds[_sp] = warp_open_spill_file(\"agg\", sp_pid, sp_seq, _sp, sp_paths[_sp]); if (sp_fds[_sp] < 0) warp_report_io_error(\"warpdb: radix agg spill open error\"); } "
                            "if (sp_fds[_sp] >= 0) { if (warp_spill_write_all(sp_fds[_sp], my_p[_sp].data(), my_p[_sp].size() * sizeof(RadixItem))) sp_counts[_sp] += static_cast<int64_t>(my_p[_sp].size()); else warp_report_io_error(\"warpdb: radix agg spill write error\"); } "
                            "} ::pthread_mutex_unlock(&sp_mtx[_sp]); my_p[_sp].clear(); } }");
         }
@@ -2033,9 +2070,16 @@ void Codegen::emit_radix_group_agg() {
 
     int64_t est_pp = std::max<int64_t>(256, (p_.est_groups / 64) * 2 + 256);
     out_ << "    WarpVec<WarpVec<OutputRow>> part_rows(kParts);\n"
-         << "    WarpAtomic<size_t> next_p{0};\n"
-         << "    auto p_worker = [&](unsigned) {\n"
-         << "        FlatGroupMap gm(64);\n"
+         << "    WarpAtomic<size_t> next_p{0};\n";
+    if (spill) {
+        out_ << "    unsigned p_max_t = static_cast<unsigned>(warp_max<uint64_t>(1ULL, warp_min<uint64_t>(nthreads, g_mem_limit / (4ULL * 1024ULL * 1024ULL) + 1ULL)));\n"
+             << "    size_t sp_rbuf_n = warp_max<size_t>(256ULL, warp_min<size_t>(16384ULL, (g_mem_limit / 16ULL) / (static_cast<size_t>(p_max_t) * sizeof(RadixItem) + 1ULL)));\n"
+             << "    auto p_worker = [&](unsigned p_tid) {\n"
+             << "        if (p_tid >= p_max_t) return;\n";
+    } else {
+        out_ << "    auto p_worker = [&](unsigned) {\n";
+    }
+    out_ << "        FlatGroupMap gm(64);\n"
          << "        for (;;) {\n"
          << "            if (WARP_CANCELLED()" << (spill ? " || warp_has_io_error()" : "") << ") break;\n"
          << "            size_t pid = next_p.fetch_add(1, WARP_MO_RELAXED);\n"
@@ -2079,7 +2123,11 @@ void Codegen::emit_radix_group_agg() {
             if (a.func == "COUNT") out_ << in2 << "st.a" << aid << " += 1;\n";
             else if (a.func == "SUM") {
                 std::string sum_ct = is_scaled_i128_agg(ai) ? "__int128" : cpp_type_name(a.dtype);
-                out_ << in2 << "st.a" << aid << " += static_cast<" << sum_ct << ">(ri.v" << aid << ");" << (agg_elides_has(ai) ? "\n" : (" st.a" + aid + "_has = 1;\n"));
+                if (a.dtype == WarpType::DECIMAL128 && sum_ct == "__int128") {
+                    out_ << in2 << "warp_checked_add_dec128(st.a" << aid << ", static_cast<__int128>(ri.v" << aid << "));" << (agg_elides_has(ai) ? "\n" : (" st.a" + aid + "_has = 1;\n"));
+                } else {
+                    out_ << in2 << "st.a" << aid << " += static_cast<" << sum_ct << ">(ri.v" << aid << ");" << (agg_elides_has(ai) ? "\n" : (" st.a" + aid + "_has = 1;\n"));
+                }
             } else if (a.func == "AVG") {
                 if (agg_has_own_sum(ai)) {
                     if (is_scaled_i128_agg(ai) || (a.arg && is_decimal(a.arg->dtype))) {
@@ -2115,7 +2163,7 @@ void Codegen::emit_radix_group_agg() {
              << "                    warp_report_io_error(\"warpdb: radix agg spill read open error\");\n"
              << "                    break;\n"
              << "                }\n"
-             << "                WarpVec<RadixItem> rbuf(16384);\n"
+             << "                WarpVec<RadixItem> rbuf(sp_rbuf_n);\n"
              << "                int64_t total_rd = 0;\n"
              << "                for (;;) {\n"
              << "                    if (WARP_CANCELLED() || warp_has_io_error()) break;\n"
@@ -2795,6 +2843,7 @@ void Codegen::emit_window_pipeline() {
                     if (ws.func == "COUNT") out_ << ind << "        ++pcnt;\n";
                     else if (ws.func == "SUM") {
                         if (is_float(ws.dtype)) out_ << ind << "        psum += double(buf[static_cast<size_t>(j)].wa" << w << "); phas = 1;\n";
+                        else if (ws.dtype == WarpType::DECIMAL128) out_ << ind << "        warp_checked_add_dec128(pisum, static_cast<__int128>(buf[static_cast<size_t>(j)].wa" << w << ")); phas = 1;\n";
                         else out_ << ind << "        pisum += static_cast<__int128>(buf[static_cast<size_t>(j)].wa" << w << "); phas = 1;\n";
                     } else if (ws.func == "AVG") {
                         if (is_decimal(ws.arg->dtype)) out_ << ind << "        pisum += static_cast<__int128>(buf[static_cast<size_t>(j)].wa" << w << "); ++pcnt;\n";
@@ -2840,6 +2889,7 @@ void Codegen::emit_window_pipeline() {
                     if (ws.func == "COUNT") out_ << "                            ++pcnt;\n";
                     else if (ws.func == "SUM") {
                         if (is_float(ws.dtype)) out_ << "                            psum += double(buf[j].wa" << w << "); phas = 1;\n";
+                        else if (ws.dtype == WarpType::DECIMAL128) out_ << "                            warp_checked_add_dec128(pisum, static_cast<__int128>(buf[j].wa" << w << ")); phas = 1;\n";
                         else out_ << "                            pisum += static_cast<__int128>(buf[j].wa" << w << "); phas = 1;\n";
                     } else if (ws.func == "AVG") {
                         if (is_decimal(ws.arg->dtype)) out_ << "                            pisum += static_cast<__int128>(buf[j].wa" << w << "); ++pcnt;\n";
@@ -2932,10 +2982,21 @@ void Codegen::emit_unaggregated_scan() {
     bool fuse_topk = (!p_.order_by.empty() && p_.limit.has_value() &&
                       (*p_.limit + p_.offset) > 0 && (*p_.limit + p_.offset) <= 4096 &&
                       !p_.distinct && !has_full_or_right_join());
+    bool stream_ext_sort = (!fuse_topk && can_spill_external_sort() && !p_.distinct && !has_full_or_right_join());
     bool sub_morsel_topk = (fuse_topk && p_.joins.empty() && probe_stream_lz4_cols_.empty() &&
                             !p_.has_unnest && !p_.witness.enabled && !is_inverted_semi() &&
                             !has_late_build_inverted() && !use_grace_spill_join());
-    bool by_tid = fuse_topk || p_.witness.enabled || is_inverted_semi() || has_late_build_inverted() || use_grace_spill_join();
+    bool by_tid = fuse_topk || stream_ext_sort || p_.witness.enabled || is_inverted_semi() || has_late_build_inverted() || use_grace_spill_join();
+    if (stream_ext_sort) {
+        out_ << "    std::vector<std::string> ext_run_paths;\n"
+             << "    pthread_mutex_t ext_run_mtx;\n"
+             << "    ::pthread_mutex_init(&ext_run_mtx, nullptr);\n"
+             << "    long ext_pid = static_cast<long>(::getpid());\n"
+             << "    uint64_t ext_seq = g_spill_seq.fetch_add(1, WARP_MO_RELAXED);\n"
+             << "    WarpAtomic<size_t> ext_ridx{0};\n"
+             << "    WarpAtomic<size_t> ext_total_rows{0};\n"
+             << "    size_t ext_run_cap = warp_max<size_t>(256ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(nthreads) * sizeof(OutputRow) + 1ULL));\n";
+    }
     if (sub_morsel_topk) {
         out_ << "    struct _TkSpan { int64_t lo; int64_t hi; };\n"
              << "    WarpVec<_TkSpan> _tk_spans;\n"
@@ -2965,6 +3026,25 @@ void Codegen::emit_unaggregated_scan() {
              << "        constexpr size_t _tk_k = " << k << "ULL;\n"
              << "        out_vec.reserve(_tk_k);\n"
              << "        OutputRowLess _tk_cmp{};\n";
+    } else if (stream_ext_sort) {
+        out_ << "        auto& out_vec = rg_rows[tid];\n"
+             << "        out_vec.reserve(warp_min<size_t>(ext_run_cap, 4096ULL));\n"
+             << "        auto flush_ext_run = [&]() {\n"
+             << "            if (out_vec.empty() || warp_has_io_error()) return;\n"
+             << "            std::sort(out_vec.begin(), out_vec.end(), OutputRowLess{});\n"
+             << "            std::string rp;\n"
+             << "            size_t rix = ext_ridx.fetch_add(1, WARP_MO_RELAXED);\n"
+             << "            int fd = warp_open_spill_file(\"sort\", ext_pid, ext_seq, rix, rp);\n"
+             << "            if (fd < 0) { warp_report_io_error(\"warpdb: external sort failed to open spill run for writing\"); out_vec.clear(); return; }\n"
+             << "            bool wok = warp_spill_write_all(fd, out_vec.data(), out_vec.size() * sizeof(OutputRow));\n"
+             << "            if (::close(fd) != 0) wok = false;\n"
+             << "            if (!wok) { ::unlink(rp.c_str()); warp_report_io_error(\"warpdb: external sort failed to write spill run\"); out_vec.clear(); return; }\n"
+             << "            ext_total_rows.fetch_add(out_vec.size(), WARP_MO_RELAXED);\n"
+             << "            ::pthread_mutex_lock(&ext_run_mtx);\n"
+             << "            ext_run_paths.push_back(std::move(rp));\n"
+             << "            ::pthread_mutex_unlock(&ext_run_mtx);\n"
+             << "            out_vec.clear();\n"
+             << "        };\n";
     }
     auto emit_out_col = [&](size_t oi, std::vector<std::string>& dst) {
         auto lzit = lazy_out_col_.find(oi);
@@ -3005,6 +3085,9 @@ void Codegen::emit_unaggregated_scan() {
         if (fuse_topk) {
             body.push_back("if (out_vec.size() < _tk_k) { out_vec.push_back(warp_move(row)); if (out_vec.size() == _tk_k) warp_make_heap(out_vec.begin(), out_vec.end(), _tk_cmp); }");
             body.push_back("else if (_tk_cmp(row, out_vec.front())) { warp_pop_heap(out_vec.begin(), out_vec.end(), _tk_cmp); out_vec.back() = warp_move(row); warp_push_heap(out_vec.begin(), out_vec.end(), _tk_cmp); }");
+        } else if (stream_ext_sort) {
+            body.push_back("out_vec.push_back(warp_move(row));");
+            body.push_back("if (out_vec.size() >= ext_run_cap) flush_ext_run();");
         } else {
             body.push_back("out_vec.push_back(warp_move(row));");
         }
@@ -3024,13 +3107,46 @@ void Codegen::emit_unaggregated_scan() {
              << "    };\n"
              << "    warp_parallel(_tk_nt, worker);\n";
     } else {
-        emit_morsel_scan(body, !fuse_topk);
+        emit_morsel_scan(body, !fuse_topk && !stream_ext_sort);
         out_ << "    };\n";
         emit_thread_launch();
     }
-    out_ << "    size_t total_out = 0; for (auto& v : rg_rows) total_out += v.size();\n"
-         << "    WarpVec<OutputRow> rows; rows.reserve(total_out);\n"
-         << "    for (auto& v : rg_rows) for (auto& _r : v) rows.push_back(warp_move(_r));\n";
+    if (stream_ext_sort) {
+        out_ << "    ::pthread_mutex_destroy(&ext_run_mtx);\n"
+             << "    WarpVec<OutputRow> rows;\n"
+             << "    if (!ext_run_paths.empty()) {\n"
+             << "        size_t next_ext_idx = ext_ridx.load(WARP_MO_RELAXED);\n"
+             << "        for (auto& v : rg_rows) {\n"
+             << "            if (!v.empty() && !warp_has_io_error() && !WARP_CANCELLED()) {\n"
+             << "                std::sort(v.begin(), v.end(), OutputRowLess{});\n"
+             << "                std::string rp;\n"
+             << "                int fd = warp_open_spill_file(\"sort\", ext_pid, ext_seq, next_ext_idx++, rp);\n"
+             << "                if (fd < 0) { warp_report_io_error(\"warpdb: external sort failed to open spill run for writing\"); }\n"
+             << "                else {\n"
+             << "                    bool wok = warp_spill_write_all(fd, v.data(), v.size() * sizeof(OutputRow));\n"
+             << "                    if (::close(fd) != 0) wok = false;\n"
+             << "                    if (!wok) { ::unlink(rp.c_str()); warp_report_io_error(\"warpdb: external sort failed to write spill run\"); }\n"
+             << "                    else { ext_total_rows.fetch_add(v.size(), WARP_MO_RELAXED); ext_run_paths.push_back(std::move(rp)); }\n"
+             << "                }\n"
+             << "            }\n"
+             << "            WarpVec<OutputRow>().swap(v);\n"
+             << "        }\n"
+             << "        if (warp_has_io_error() || WARP_CANCELLED()) {\n"
+             << "            for (const auto& rp : ext_run_paths) ::unlink(rp.c_str());\n"
+             << "        } else {\n"
+             << "            size_t ext_max_keep = " << (p_.limit.has_value() ? (std::to_string(*p_.limit + p_.offset) + "ULL") : "ext_total_rows.load(WARP_MO_RELAXED)") << ";\n"
+             << "            (void)warp_merge_ext_runs(ext_run_paths, rows, ext_pid, ext_seq, next_ext_idx, ext_max_keep);\n"
+             << "        }\n"
+             << "    } else {\n"
+             << "        size_t total_out = 0; for (auto& v : rg_rows) total_out += v.size();\n"
+             << "        rows.reserve(total_out);\n"
+             << "        for (auto& v : rg_rows) { for (auto& _r : v) rows.push_back(warp_move(_r)); WarpVec<OutputRow>().swap(v); }\n"
+             << "    }\n";
+    } else {
+        out_ << "    size_t total_out = 0; for (auto& v : rg_rows) total_out += v.size();\n"
+             << "    WarpVec<OutputRow> rows; rows.reserve(total_out);\n"
+             << "    for (auto& v : rg_rows) for (auto& _r : v) rows.push_back(warp_move(_r));\n";
+    }
     if (has_full_or_right_join()) {
         out_ << "    { auto& out_vec = rows;\n";
         emit_unmatched_outer_joins(body, "    ");

@@ -10,6 +10,7 @@
 namespace warpdb {
 
 ParsedStmt parse_sql(std::string_view sql);
+QueryStmtPtr parse_query_only(std::string_view sql);
 
 // Split semicolon-delimited SQL statements respecting '...', "...", $$...$$, --, and /* ... */
 inline std::vector<std::string> split_sql_statements(std::string_view sql) {

@@ -80,6 +80,15 @@ V4ColSchema col_def_to_v4(const ColumnDefAst& cd, const std::map<int32_t, ParamV
                 sc.default_i64 = parse_timestamp_literal(dv.str);
             } else if (sc.dtype == WarpType::TIME && is_string(dv.dtype)) {
                 sc.default_i64 = parse_time_literal(dv.str);
+            } else if (sc.dtype == WarpType::UUID) {
+                if (dv.dtype != WarpType::UUID && !is_string(dv.dtype)) {
+                    throw std::runtime_error("Invalid DEFAULT value for UUID column '" + sc.name + "'");
+                }
+                WarpUuid uid = (dv.dtype == WarpType::UUID) ? uuid_from_raw128(dv.i128) : parse_uuid_literal(dv.str);
+                sc.default_i64 = 0;
+                sc.default_f64 = 0.0;
+                sc.default_str = format_uuid_literal(uid);
+                return sc;
             } else {
                 sc.default_i64 = ev_as_int64(dv);
             }
@@ -128,14 +137,12 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
         const std::string& v = parsed.set_stmt.value;
         std::string vl = to_lower(v);
         if (k == "memory_limit") {
-            memory_limit_bytes_ = parse_memory_limit_str(v);
-            close_workers();
+            set_memory_limit_bytes(parse_memory_limit_str(v));
         } else if (k == "temp_directory") {
             if (!allow_local_io_) {
                 throw std::runtime_error("insufficient_privilege: SET temp_directory is disabled on this network server (start with --allow-local-io to enable)");
             }
-            temp_directory_ = v;
-            if (!temp_directory_.empty()) ensure_dir(temp_directory_);
+            set_temp_directory(v);
         } else if (k == "threads") {
             int32_t nt = static_cast<int32_t>(std::strtol(v.c_str(), nullptr, 10));
             if (nt < 0) throw std::runtime_error("threads must be >= 0");
@@ -246,8 +253,7 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
         out.stats.num_compiles = 0;
         if (pn == "memory_limit") {
             if (!arg.empty()) {
-                memory_limit_bytes_ = parse_memory_limit_str(arg);
-                close_workers();
+                set_memory_limit_bytes(parse_memory_limit_str(arg));
             }
             ResultTable rt; rt.num_rows = 1;
             ResultColumn rc; rc.name = "memory_limit_bytes"; rc.dtype = WarpType::INT64;
@@ -284,8 +290,7 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
                 if (!allow_local_io_) {
                     throw std::runtime_error("insufficient_privilege: PRAGMA temp_directory is disabled on this network server (start with --allow-local-io to enable)");
                 }
-                temp_directory_ = arg;
-                ensure_dir(temp_directory_);
+                set_temp_directory(arg);
             }
             out.table = make_status_table("temp_directory", temp_directory_);
         } else if (pn == "version") {
@@ -435,6 +440,7 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
             tables_.erase(lname);
         }
         tx_record_new_table(lname, tdir);
+        unregistered_tables_.erase(lname);
         tables_[lname] = v4_create_table(tdir, lname, schema);
         out = ExecResult{};
         out.table = make_status_table("status", "created_table:" + lname + ":0");
@@ -482,6 +488,7 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
             tables_.erase(lname);
         }
         tx_record_new_table(lname, tdir);
+        unregistered_tables_.erase(lname);
         bool has_nested_col = false;
         for (const auto& c : qr.table.columns) {
             if (is_nested(c.dtype) || !c.children.empty()) {
@@ -534,6 +541,7 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
             v4_rename_table(root_dir, new_dir, new_l, /*caller_holds_tx_lock=*/true);
             tx_record_rename(lname, new_l, root_dir, new_dir, tm->name);
             tables_.erase(lname);
+            unregistered_tables_.erase(new_l);
             tables_[new_l] = open_v4_table_meta(new_dir, new_l);
         }
         out = ExecResult{};

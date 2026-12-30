@@ -2133,7 +2133,8 @@ int64_t v4_delete_rowids(
     const std::vector<int64_t>& encoded_rowids,
     std::shared_ptr<TableMeta>* out_tm,
     uint64_t expected_epoch,
-    bool allow_wal) {
+    bool allow_wal,
+    uint64_t expected_wal_frames) {
     v4_ensure_upgraded(dir_path);
     int64_t newly_deleted = 0;
     {
@@ -2147,6 +2148,12 @@ int64_t v4_delete_rowids(
         }
         if (!encoded_rowids.empty()) {
             auto existing_wal = read_wal_frames(dir_path, m.epoch);
+            if (expected_wal_frames != UINT64_MAX &&
+                static_cast<uint64_t>(existing_wal.size()) != expected_wal_frames) {
+                throw std::runtime_error(
+                    "Concurrent modification conflict on table '" + m.name + "': expected WAL frame count " +
+                    std::to_string(expected_wal_frames) + ", found " + std::to_string(existing_wal.size()));
+            }
             WalReplayState wal_st = replay_wal_frames(existing_wal);
             std::vector<int64_t> live_rids;
             std::vector<uint8_t> live_mask;
@@ -2202,7 +2209,8 @@ int64_t v4_update_rowids(
     const ResultTable& replacement_rows,
     std::shared_ptr<TableMeta>* out_tm,
     uint64_t expected_epoch,
-    bool allow_wal) {
+    bool allow_wal,
+    uint64_t expected_wal_frames) {
     reject_nested_v4_result(replacement_rows, "UPDATE");
     v4_ensure_upgraded(dir_path);
     int64_t updated = 0;
@@ -2217,6 +2225,12 @@ int64_t v4_update_rowids(
         }
         if (!encoded_rowids.empty()) {
             auto existing_wal = read_wal_frames(dir_path, m.epoch);
+            if (expected_wal_frames != UINT64_MAX &&
+                static_cast<uint64_t>(existing_wal.size()) != expected_wal_frames) {
+                throw std::runtime_error(
+                    "Concurrent modification conflict on table '" + m.name + "': expected WAL frame count " +
+                    std::to_string(expected_wal_frames) + ", found " + std::to_string(existing_wal.size()));
+            }
             WalReplayState wal_st = replay_wal_frames(existing_wal);
             std::vector<int64_t> live_rids;
             std::vector<uint8_t> live_mask;
@@ -2894,20 +2908,55 @@ struct MappedSegKeyCol {
 
     bool init(const TableMeta& seg_tm, const ColumnMeta& col) {
         cm = &col;
+        if (seg_tm.num_rows < 0) return false;
+        size_t nrows = static_cast<size_t>(seg_tm.num_rows);
         if (col.has_nulls && !col.valid_file.empty()) {
             valid_map = ScopedMmap(seg_tm.path + "/" + col.valid_file);
             if (!valid_map.ok) return false;
+            if (nrows > 0 && (!valid_map.ptr || valid_map.size < nrows)) return false;
+        }
+        if (col.dtype == WarpType::UUID && col.phys_encoding != PhysEncoding::RAW) {
+            return false;
         }
         if (col.phys_encoding == PhysEncoding::CONSTANT) {
+            if (col.dtype == WarpType::GERMAN_STRING || col.dtype == WarpType::UUID) return false;
             return true;
         }
         if (col.phys_encoding == PhysEncoding::STR_LZ4) {
+            if (!is_fast_key_str_type(col.dtype)) return false;
             read_str_lz4_to_offsets64(
                 seg_tm.path + "/" + col.data_file, seg_tm.num_rows, seg_tm.row_group_size, lz4_offs, lz4_bytes);
-            return true;
+            return lz4_offs.size() >= nrows + 1;
+        }
+        size_t elem_bytes = 0;
+        switch (col.phys_encoding) {
+            case PhysEncoding::FOR_U8:
+            case PhysEncoding::DICT_U8:
+                elem_bytes = 1;
+                break;
+            case PhysEncoding::FOR_U16:
+            case PhysEncoding::DICT_U16:
+                elem_bytes = 2;
+                break;
+            case PhysEncoding::FOR_U32:
+                elem_bytes = 4;
+                break;
+            case PhysEncoding::RAW:
+                if (col.dtype == WarpType::UUID) elem_bytes = 16;
+                else if (col.dtype == WarpType::GERMAN_STRING) elem_bytes = sizeof(GermanString);
+                else if (col.dtype == WarpType::INT32 || col.dtype == WarpType::DATE32 ||
+                         col.dtype == WarpType::DICT_STRING) elem_bytes = 4;
+                else if (col.dtype == WarpType::INT64 || col.dtype == WarpType::TIMESTAMP ||
+                         col.dtype == WarpType::TIMESTAMPTZ || col.dtype == WarpType::TIME ||
+                         col.dtype == WarpType::DECIMAL64) elem_bytes = 8;
+                else return false;
+                break;
+            default:
+                return false;
         }
         data_map = ScopedMmap(seg_tm.path + "/" + col.data_file);
         if (!data_map.ok) return false;
+        if (nrows > 0 && (!data_map.ptr || data_map.size / elem_bytes < nrows)) return false;
         if (col.phys_encoding == PhysEncoding::RAW && col.dtype == WarpType::GERMAN_STRING && !col.blob_file.empty()) {
             blob_map = ScopedMmap(seg_tm.path + "/" + col.blob_file);
             if (!blob_map.ok) return false;
@@ -3029,8 +3078,10 @@ bool v4_find_rowids_by_key(
     const std::vector<std::string>& key_col_names,
     const ResultTable& probe_keys,
     std::vector<int64_t>& out_rowids,
-    uint64_t* out_epoch) {
+    uint64_t* out_epoch,
+    uint64_t* out_wal_frames) {
     out_rowids.clear();
+    if (out_wal_frames) *out_wal_frames = UINT64_MAX;
     if (key_col_names.empty() || probe_keys.columns.size() != key_col_names.size()) return false;
     if (!is_v4_table_dir(dir_path)) return false;
 
@@ -3137,6 +3188,7 @@ bool v4_find_rowids_by_key(
     }
 
     auto wal_frames = read_wal_frames(dir_path, m.epoch);
+    if (out_wal_frames) *out_wal_frames = static_cast<uint64_t>(wal_frames.size());
     WalReplayState wal_st = replay_wal_frames(wal_frames);
 
     // 1. Scan active segments directly via zero-copy mmap
@@ -3145,17 +3197,21 @@ bool v4_find_rowids_by_key(
         std::string seg_dir = dir_path + "/" + sref.rel_dir;
         auto seg_tm = open_table_meta(seg_dir, m.name);
 
-        // Locate key columns in this segment by immutable col_id first, then legacy name fallback
+        // Locate key columns in this segment by immutable col_id when the segment tracks col_ids;
+        // never fall back by name if col_ids are present (prevents matching a dropped column after DROP+ADD).
+        bool seg_has_col_ids = false;
+        for (const auto& cm : seg_tm->columns) {
+            if (cm.col_id > 0) { seg_has_col_ids = true; break; }
+        }
         std::vector<MappedSegKeyCol> seg_cols(k_cnt);
         for (size_t k = 0; k < k_cnt; ++k) {
             const auto& sc = target_schemas[k];
             const ColumnMeta* found_cm = nullptr;
-            if (sc.col_id > 0) {
+            if (sc.col_id > 0 && seg_has_col_ids) {
                 for (const auto& cm : seg_tm->columns) {
                     if (cm.col_id == sc.col_id) { found_cm = &cm; break; }
                 }
-            }
-            if (!found_cm) {
+            } else {
                 int32_t ci = seg_tm->find_col(sc.name);
                 if (ci < 0 && !sc.source_name.empty()) ci = seg_tm->find_col(sc.source_name);
                 if (ci >= 0) found_cm = &seg_tm->columns[static_cast<size_t>(ci)];
@@ -3255,7 +3311,7 @@ bool v4_find_rowids_by_key(
                 int64_t r0 = rg * rg_size;
                 int64_t r1 = std::min(nrows, r0 + rg_size);
                 for (int64_t r = r0; r < r1; ++r) {
-                    if (uuid_set.contains(raw_u[r]) && !kc.is_null(r) && !is_dead(r)) {
+                    if (!kc.is_null(r) && uuid_set.contains(raw_u[r]) && !is_dead(r)) {
                         out_rowids.push_back(hi_bits | r);
                     }
                 }

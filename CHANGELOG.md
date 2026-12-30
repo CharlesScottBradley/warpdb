@@ -2,6 +2,28 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.2.1] - 2026-12-30
+
+### Red-Team Hardening: v4 Storage/WAL Safety, Exact `DECIMAL128` Overflow Guards, Full `UUID` Parity, Dedicated `warpdb_export_parquet`, & Spill/Memory Guardrails
+- **Storage, WAL, and DML hardening (`cpp/include/warpdb/v4_storage.hpp`, `cpp/src/{v4_storage,runtime_dml}.cpp`):**
+  - Fixed `v4_find_rowids_by_key()` so tables that dropped and re-added a column with the same name never fall back by name to a dropped column in an older segment that carries `col_id` metadata; DML now falls back to schema-evolved execution cleanly.
+  - Added `expected_wal_frames` optimistic concurrency checks on `v4_delete_rowids()` and `v4_update_rowids()` so concurrent `WLD1`/`WLU1` appends are detected without rewriting `manifest.json`.
+  - Tightened `MappedSegKeyCol::init()` bounds validation on `data_map.size`, `valid_map.size`, `PhysEncoding::RAW` for `UUID`, and null-bit checks before reading `raw_u[r]`.
+  - Rejected aggregate, window, `UNNEST`, and subquery projections in `DELETE ... WHERE EXISTS` key-probe rewrites so ungrouped `EXISTS (SELECT COUNT(*) FROM empty)` preserves standard SQL semantics.
+- **Exact `DECIMAL128`, `ROUND_DECIMAL`, `SUM(DECIMAL128)`, and `DATE32` hardening (`cpp/src/{planner,runtime_eval,runtime_exec,codegen_core,codegen_expr,codegen_agg,codegen_stage}.cpp`):**
+  - Removed the `[-18, 18]` `FLOAT64`/`NaN` cliff in `ROUND(decimal, const_int)` so all constant integer scales execute in exact `__int128` with checked `10^38 - 1` overflow propagation in both `eval` and compiled backends; unified `round_div_i128_rt` onto `unsigned __int128`.
+  - Switched `SUM(DECIMAL128)` accumulation and parallel merge across `eval` and compiled backends to checked `__builtin_add_overflow` + `10^38 - 1` bounds with explicit error propagation.
+  - Rejected `DATE32 + DATE32` in the binder and stopped auto-specializing unbound `NULL` parameters to `DATE32` across `-`.
+- **First-class `WarpType::UUID` completeness (`cpp/src/{planner,codegen_expr,codegen_stage,runtime_exec,parquet_io,pgwire,runtime_ddl}.cpp`, `cpp/include/warpdb/codegen_internal.hpp`, `src/warpdb/storage.py`):**
+  - Fixed `GREATEST`/`LEAST`/`COALESCE`/`CASE` with `NULL` and `UUID`, `UUID` parameter specialization, `UUID` vs `VARCHAR`/`DICT_STRING` comparisons, `UUID` inside `WarpNested`, `UNION` mixing `UUID` and `VARCHAR`, `TableHandle.to_arrow()` `pa.binary(16)` export, Parquet `LogicalType::UUID` Thrift field ID (`14`, previously `12`) and `DELTA_BYTE_ARRAY`/`DELTA_LENGTH_BYTE_ARRAY` `UUID` decoding, `pgwire` OID `2950` text and binary parameter decoding, invalid numeric-to-`UUID` cast rejection, and strict `DEFAULT` `UUID` validation.
+- **Dedicated atomic `warpdb_export_parquet` and C ABI / spill / memory guardrails (`cpp/include/warpdb/{warpdb_c.h,parser.hpp,runtime.hpp,exec_backend.hpp}`, `cpp/src/{parser,parquet_io,capi,runtime_catalog,runtime_ddl,runtime_exec,jit_backend,codegen_core,codegen_agg,codegen_join}.cpp`, `src/warpdb/native.py`):**
+  - Added strictly additive `warpdb_export_parquet()` parsing `select_sql` via `parse_query_only()` (`parse_query()` + `expect(TokKind::Eof)`, zero `COPY` string interpolation, read-only query AST only) and writing Parquet atomically via `open(parent, O_RDONLY | O_DIRECTORY)`, `openat(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)`, `fsync`, `fstatat(AT_SYMLINK_NOFOLLOW)`, and `renameat`.
+  - Fixed `Session::unregister_table()` to prevent silent resurrection on `refresh_catalog_from_disk()` and to evict `v4_shm_cache_` and `MmapCache` on unregister and overwrite.
+  - Hardened `set_temp_directory()` (rejecting `> 512` bytes, control chars, symlinks, non-directories, and unwritable paths; creating `0700` private spill subdirectories; opening spill files with `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` via `std::string` paths) and included `memory_limit` and spill dir in persistent worker cache keys.
+  - Enforced `memory_limit_bytes` across `ScratchPool` (removing untracked `d_aggs` fallback) and `warpdb_host_malloc`/`calloc`/`realloc`/`free`, trimmed retained `ScratchPool` slabs when `memory_limit` is lowered, and bounded spill buffer sizing across radix aggregation, grace hash join, and streaming external merge sort.
+- **Verification (`tests/test_v2_2_1_redteam.py`):**
+  - Added targeted adversarial regression tests covering every v2.2.1 fix across `eval`, `warpcc-jit`, `ftlc`, and the C ABI.
+
 ## [2.2.0] - 2026-12-30
 
 ### Native `.warpdb` v4 WAL Delete/Update Frames, Zero-Copy mmap PK Lookup, First-Class `UUID`, Exact `DECIMAL128` `ROUND`, `DATE32` Arithmetic, & C ABI v2

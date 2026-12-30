@@ -167,6 +167,22 @@ class TableHandle:
                         null_count=null_cnt,
                     )
                 )
+            elif c.dtype is WarpType.UUID:
+                raw_b = np.fromfile(self.data_path(c), dtype=np.uint8, count=self.num_rows * 16)
+                null_buf = None
+                null_cnt = 0
+                if valid is not None:
+                    null_cnt = int(self.num_rows - int(np.count_nonzero(valid)))
+                    if null_cnt > 0:
+                        null_buf = pa.py_buffer(np.packbits(valid.astype(np.uint8), bitorder="little").tobytes())
+                arrays.append(
+                    pa.Array.from_buffers(
+                        pa.binary(16),
+                        self.num_rows,
+                        [null_buf, pa.py_buffer(raw_b.tobytes())],
+                        null_count=null_cnt,
+                    )
+                )
             else:
                 arrays.append(pa.array(raw, mask=mask))
         return pa.Table.from_arrays(arrays, names=names)

@@ -572,10 +572,11 @@ struct Binder {
             if (!peer->dict_values.empty()) param_dict_values[p->param_index] = peer->dict_values;
             return;
         }
-        // Bound string parameter paired with DICT_STRING / temporal column: adapt to peer encoding
+        // Bound string parameter paired with DICT_STRING / temporal / UUID column: adapt to peer encoding
         if (p->dtype == WarpType::GERMAN_STRING &&
             (peer->dtype == WarpType::DICT_STRING || peer->dtype == WarpType::DATE32 ||
-             is_timestamp(peer->dtype) || peer->dtype == WarpType::TIME)) {
+             is_timestamp(peer->dtype) || peer->dtype == WarpType::TIME ||
+             peer->dtype == WarpType::UUID)) {
             p->dtype = peer->dtype;
             p->dict_values = peer->dict_values;
             param_types[p->param_index] = peer->dtype;
@@ -907,6 +908,13 @@ struct Binder {
                     e->dtype = it_pt->second;
                 } else if (param_bindings) {
                     auto it_pb = param_bindings->find(e->param_index);
+                    if (it_pb != param_bindings->end() && it_pb->second.is_null) {
+                        e->kind = ExprIR::Kind::Lit;
+                        e->is_null = true;
+                        e->nullable = true;
+                        e->dtype = WarpType::INT64;
+                        return e;
+                    }
                     if (it_pb != param_bindings->end() && !it_pb->second.is_null) {
                         e->dtype = it_pb->second.dtype;
                         if (is_decimal(e->dtype) && !it_pb->second.sval.empty()) {
@@ -1074,6 +1082,10 @@ struct Binder {
                     sub->decimal_precision = prec;
                     sub->decimal_scale = scale;
                     return sub;
+                }
+                if ((target == WarpType::UUID && sub->dtype != WarpType::UUID && !is_string(sub->dtype)) ||
+                    (sub->dtype == WarpType::UUID && target != WarpType::UUID && !is_string(target))) {
+                    throw std::runtime_error("Cannot cast between UUID and non-string type");
                 }
                 auto e = std::make_shared<ExprIR>();
                 e->kind = ExprIR::Kind::Cast;
@@ -1474,10 +1486,17 @@ struct Binder {
                 auto rhs = bind(a->right, allow_agg, allow_win);
 
                 // Infer/adapt parameter types from peer operand (preserving bound parameter dtypes)
+                // Note: for DATE32 - $1 with an unbound/NULL param, keep $1 numeric (DATE - INT -> DATE)
+                // instead of auto-coercing $1 to DATE32 (which would change the output type to INT32).
                 if (lhs->kind == ExprIR::Kind::Param && rhs->kind != ExprIR::Kind::Param) {
-                    specialize_param_from_peer(lhs, rhs);
+                    if (!(a->sval == "+" && rhs->dtype == WarpType::DATE32 && !is_param_bound(lhs->param_index))) {
+                        specialize_param_from_peer(lhs, rhs);
+                    }
                 } else if (rhs->kind == ExprIR::Kind::Param && lhs->kind != ExprIR::Kind::Param) {
-                    specialize_param_from_peer(rhs, lhs);
+                    if (!((a->sval == "+" || a->sval == "-") && lhs->dtype == WarpType::DATE32 &&
+                          !is_param_bound(rhs->param_index))) {
+                        specialize_param_from_peer(rhs, lhs);
+                    }
                 }
 
                 // Resolve DATE / TIMESTAMP / TIME literal strings
@@ -1587,6 +1606,8 @@ struct Binder {
                             e->nullable = true;
                         }
                     }
+                } else if (e->op == "+" && lhs->dtype == WarpType::DATE32 && rhs->dtype == WarpType::DATE32) {
+                    throw std::runtime_error("Cannot add two DATE values");
                 } else if ((e->op == "+" || e->op == "-") &&
                            ((lhs->dtype == WarpType::DATE32 && (rhs->dtype == WarpType::INT32 || rhs->dtype == WarpType::INT64)) ||
                             (e->op == "+" && rhs->dtype == WarpType::DATE32 && (lhs->dtype == WarpType::INT32 || lhs->dtype == WarpType::INT64)))) {
@@ -2003,16 +2024,21 @@ struct Binder {
                             is_const_int = true;
                             d_val = -d->left->ival;
                         }
-                        if (d_is_null || (is_const_int && d_val >= -18 && d_val <= 18)) {
+                        if (d_is_null || is_const_int) {
                             auto e = std::make_shared<ExprIR>();
                             e->kind = ExprIR::Kind::Binary;
                             e->op = "ROUND_DECIMAL";
                             e->left = x;
                             e->right = d;
-                            e->ival = d_val;
+                            int64_t clamped_d = d_val;
+                            if (clamped_d < -100) clamped_d = -100;
+                            if (clamped_d > 100) clamped_d = 100;
+                            e->ival = clamped_d;
                             e->dtype = WarpType::DECIMAL128;
                             e->decimal_precision = 38;
-                            e->decimal_scale = d_is_null ? 0 : std::max<int32_t>(0, static_cast<int32_t>(d_val));
+                            e->decimal_scale = d_is_null
+                                ? 0
+                                : static_cast<int32_t>(std::clamp<int64_t>(clamped_d, 0, 38));
                             e->nullable = x->nullable || d->nullable || d_is_null;
                             return e;
                         }

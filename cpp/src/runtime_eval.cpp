@@ -76,6 +76,38 @@ bool try_f64_to_dec64(double v, int32_t scale, int64_t& out) {
     return true;
 }
 
+static constexpr unsigned __int128 kDec128Max =
+    static_cast<unsigned __int128>(1000000000000000000ULL) *
+    static_cast<unsigned __int128>(1000000000000000000ULL) *
+    static_cast<unsigned __int128>(100U) - 1U;
+
+__int128 checked_add_dec128(__int128 acc, __int128 v) {
+    __int128 res = 0;
+    if (__builtin_add_overflow(acc, v, &res)) {
+        throw std::runtime_error("DECIMAL128 overflow in SUM");
+    }
+    unsigned __int128 mag = (res < 0)
+        ? (static_cast<unsigned __int128>(0) - static_cast<unsigned __int128>(res))
+        : static_cast<unsigned __int128>(res);
+    if (mag > kDec128Max) {
+        throw std::runtime_error("DECIMAL128 overflow in SUM");
+    }
+    return res;
+}
+
+__int128 checked_mul_pow10_dec128(__int128 v, unsigned __int128 p10) {
+    if (p10 <= 1U || v == 0) return v;
+    bool neg = v < 0;
+    unsigned __int128 mag = neg
+        ? (static_cast<unsigned __int128>(0) - static_cast<unsigned __int128>(v))
+        : static_cast<unsigned __int128>(v);
+    if (mag > kDec128Max / p10) {
+        throw std::runtime_error("DECIMAL128 overflow in ROUND");
+    }
+    unsigned __int128 prod = mag * p10;
+    return neg ? neg_i128(static_cast<__int128>(prod)) : static_cast<__int128>(prod);
+}
+
 __int128 round_div_i128(__int128 num, __int128 den) {
     if (den <= 0) return 0;
     bool neg = num < 0;
@@ -1318,23 +1350,30 @@ struct EvalContext {
                     return out;
                 }
                 if (e->op == "ROUND_DECIMAL") {
-                    int32_t src_s = is_decimal(l.dtype) ? l.dec_scale : 0;
-                    int32_t d_val = static_cast<int32_t>(e->ival);
+                    int64_t src_s = is_decimal(l.dtype) ? static_cast<int64_t>(l.dec_scale) : 0;
+                    int64_t d_val = e->ival;
                     __int128 raw = (l.dtype == WarpType::DECIMAL128) ? l.i128 : static_cast<__int128>(l.i64);
                     __int128 rv = 0;
                     if (d_val >= src_s) {
-                        int32_t up = d_val - src_s;
-                        rv = (up > 0) ? (raw * pow10_i128(up)) : raw;
+                        int64_t up = d_val - src_s;
+                        if (up == 0) {
+                            rv = raw;
+                        } else if (up > 38) {
+                            if (raw != 0) throw std::runtime_error("DECIMAL128 overflow in ROUND");
+                            rv = 0;
+                        } else {
+                            rv = checked_mul_pow10_dec128(raw, static_cast<unsigned __int128>(pow10_i128(static_cast<int32_t>(up))));
+                        }
                     } else if (d_val >= 0) {
-                        int32_t drop = src_s - d_val;
-                        rv = (drop > 38) ? static_cast<__int128>(0) : round_div_i128(raw, pow10_i128(drop));
+                        int64_t drop = src_s - d_val;
+                        rv = (drop > 38) ? static_cast<__int128>(0) : round_div_i128(raw, pow10_i128(static_cast<int32_t>(drop)));
                     } else {
-                        int32_t drop = src_s - d_val;
+                        int64_t drop = src_s - d_val;
                         if (drop > 38) {
                             rv = 0;
                         } else {
-                            __int128 q = round_div_i128(raw, pow10_i128(drop));
-                            rv = q * pow10_i128(-d_val);
+                            __int128 q = round_div_i128(raw, pow10_i128(static_cast<int32_t>(drop)));
+                            rv = checked_mul_pow10_dec128(q, static_cast<unsigned __int128>(pow10_i128(static_cast<int32_t>(-d_val))));
                         }
                     }
                     out.i128 = rv;
@@ -2073,6 +2112,9 @@ std::optional<ExecResult> Session::try_execute_tiny_eval(
             } else if (sp.func == "SUM") {
                 if (is_float(sp.dtype)) {
                     st.dsum += ev_as_double(av);
+                } else if (sp.dtype == WarpType::DECIMAL128) {
+                    __int128 addv = (av.dtype == WarpType::DECIMAL128) ? av.i128 : static_cast<__int128>(av.i64);
+                    st.isum = checked_add_dec128(st.isum, addv);
                 } else if (is_decimal(sp.arg->dtype)) {
                     st.isum += (av.dtype == WarpType::DECIMAL128) ? av.i128 : static_cast<__int128>(av.i64);
                 } else {

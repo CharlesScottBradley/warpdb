@@ -257,12 +257,12 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
     if (is_final) {
         out_ << "    double exec_ms = warp_now_ms() - t_exec_start;\n";
         if (opts_.emit_jit_entry) {
-            out_ << "    if (!WARP_CANCELLED()" << (uses_spill_ ? " && !warp_has_io_error()" : "") << ") write_output_rows_jit(rows, ctx, exec_ms, nthreads" << (lazy_out_lz4_cols_.empty() ? "" : ", lzc") << ");\n";
+            out_ << "    if (!WARP_CANCELLED() && !warp_has_io_error()) write_output_rows_jit(rows, ctx, exec_ms, nthreads" << (lazy_out_lz4_cols_.empty() ? "" : ", lzc") << ");\n";
         } else {
-            out_ << "    if (!WARP_CANCELLED()" << (uses_spill_ ? " && !warp_has_io_error()" : "") << ") write_output_rows(rows, out_dir, quiet, exec_ms, nthreads" << (lazy_out_lz4_cols_.empty() ? "" : ", lzc") << ");\n";
+            out_ << "    if (!WARP_CANCELLED() && !warp_has_io_error()) write_output_rows(rows, out_dir, quiet, exec_ms, nthreads" << (lazy_out_lz4_cols_.empty() ? "" : ", lzc") << ");\n";
         }
     } else {
-        out_ << "    if (!WARP_CANCELLED()" << (uses_spill_ ? " && !warp_has_io_error()" : "") << ") pack_stage_out(rows, sst.st_" << sid << (lazy_out_lz4_cols_.empty() ? "" : ", lzc") << ");\n";
+        out_ << "    if (!WARP_CANCELLED() && !warp_has_io_error()) pack_stage_out(rows, sst.st_" << sid << (lazy_out_lz4_cols_.empty() ? "" : ", lzc") << ");\n";
     }
     out_ << "}\n} // namespace stg_" << sid << "\n\n";
     return out_.str();
@@ -290,6 +290,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         codegen_detail::Codegen st_cg(st.plan, bake_table_paths, bake_static_rgs, cg_opts);
         all_needs.merge_from(st_cg.needs());
         if (st.scalar_type == WarpType::GERMAN_STRING) all_needs.uses_gs = true;
+        if (st.scalar_type == WarpType::UUID) all_needs.uses_uuid = true;
         if (st.plan.memory_limit_bytes > 0) all_needs.uses_spill = true;
         for (const auto& u : st.plan.udfs_used) all_udfs[u->cpp_fn_name] = u;
         for (size_t s = 0; s < st.slot_inputs.size() && s < st.plan.cols_used_per_slot.size(); ++s) {
@@ -305,6 +306,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
     }
     for (const auto& kv : msp.params) {
         if (kv.second == WarpType::GERMAN_STRING) all_needs.uses_gs = true;
+        if (kv.second == WarpType::UUID) all_needs.uses_uuid = true;
         if (is_decimal(kv.second)) all_needs.needs_dec128_helpers = true;
     }
     bool any_gs = all_needs.uses_gs;
@@ -509,12 +511,10 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         out << "    StageStore sst{};\n"
             << "    double t_exec_start = warp_now_ms();\n";
         for (size_t si = 0; si < msp.stages.size(); ++si) {
-            out << "    if (!WARP_CANCELLED()" << (any_spill ? " && !warp_has_io_error()" : "") << ") stg_" << msp.stages[si].stage_id << "::run(din, sst, prm, ctx, nthreads, t_exec_start);\n";
+            out << "    if (!WARP_CANCELLED() && !warp_has_io_error()) stg_" << msp.stages[si].stage_id << "::run(din, sst, prm, ctx, nthreads, t_exec_start);\n";
         }
-        if (any_spill) {
-            out << "    if (warp_has_io_error()) return -2;\n";
-        }
-        out << "    return WARP_CANCELLED() ? 130 : 0;\n}\n";
+        out << "    if (warp_has_io_error()) return -2;\n"
+            << "    return WARP_CANCELLED() ? 130 : 0;\n}\n";
         return out.str();
     }
 

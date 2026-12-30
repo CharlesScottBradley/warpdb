@@ -574,6 +574,8 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
             for (const auto& pe : ws.partition_by) if (is_float(pe->dtype)) n.needs_float_helpers = true;
             for (const auto& oe : ws.order_by) if (is_float(oe.expr->dtype)) n.needs_float_helpers = true;
             if (ws.arg && is_float(ws.arg->dtype)) n.needs_float_helpers = true;
+            if (ws.arg && is_decimal(ws.arg->dtype)) n.needs_dec128_helpers = true;
+            if (ws.arg && ws.arg->dtype == WarpType::UUID) n.uses_uuid = true;
         }
     }
     if (has_lazy_lz4) { n.needs_sort = true; }
@@ -698,6 +700,28 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
             if (e->left && e->right && (is_temporal(e->left->dtype) || is_temporal(e->right->dtype)) &&
                 (e->op == "+" || e->op == "-")) {
                 n.needs_date_civil = true;
+            }
+            if (e->left && e->right &&
+                ((e->left->dtype == WarpType::UUID && is_string(e->right->dtype)) ||
+                 (e->right->dtype == WarpType::UUID && is_string(e->left->dtype)))) {
+                n.uses_uuid = true;
+                n.uses_gs = true;
+                n.needs_gs_arena = true;
+                n.needs_gs_basic = true;
+            }
+        } else if (e->kind == ExprIR::Kind::Coalesce || e->kind == ExprIR::Kind::Case) {
+            if (e->dtype == WarpType::GERMAN_STRING) {
+                auto mark_if_uuid = [&](const ExprIRPtr& ch) {
+                    if (ch && ch->dtype == WarpType::UUID) {
+                        n.uses_uuid = true;
+                        n.uses_gs = true;
+                        n.needs_gs_arena = true;
+                        n.needs_gs_basic = true;
+                    }
+                };
+                mark_if_uuid(e->left);
+                for (const auto& a : e->args) mark_if_uuid(a);
+                for (const auto& wt : e->whens) mark_if_uuid(wt.second);
             }
         }
     });

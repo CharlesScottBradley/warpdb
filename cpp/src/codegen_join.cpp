@@ -1034,19 +1034,15 @@ void Codegen::emit_join_builds() {
         int b_fds[64];
         pthread_mutex_t b_mtx[64];
         for (size_t p = 0; p < 64ULL; ++p) {
-            char bp[1024], pp[1024];
-            std::snprintf(bp, sizeof(bp), "%s/warp_ghjb_%ld_%llu_%zu.spill", g_spill_dir, pid_v, static_cast<unsigned long long>(seq_v), p);
-            std::snprintf(pp, sizeof(pp), "%s/warp_ghjp_%ld_%llu_%zu.spill", g_spill_dir, pid_v, static_cast<unsigned long long>(seq_v), p);
-            grace_st.b_paths[p] = bp; grace_st.p_paths[p] = pp;
-            b_fds[p] = ::open(bp, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-            if (b_fds[p] >= 0) g_spill_files.fetch_add(1, WARP_MO_RELAXED);
-            else warp_report_io_error("warpdb: grace join build spill open error");
+            b_fds[p] = warp_open_spill_file("ghjb", pid_v, seq_v, p, grace_st.b_paths[p]);
+            if (b_fds[p] < 0) warp_report_io_error("warpdb: grace join build spill open error");
             ::pthread_mutex_init(&b_mtx[p], nullptr);
         }
         unsigned bt = static_cast<unsigned>(warp_max<int64_t>(1LL, warp_min<int64_t>(static_cast<int64_t>(nthreads), (t_rows[1] + 8191LL) / 8192LL)));
+        size_t ghj_b_cap = warp_max<size_t>(16ULL, warp_min<size_t>(2048ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(bt) * 64ULL * sizeof(GraceRec) + 1ULL)));
         auto part_b = [&](unsigned tid) {
             WarpVec<GraceRec> buf[64];
-            for (size_t p = 0; p < 64ULL; ++p) buf[p].reserve(2048);
+            for (size_t p = 0; p < 64ULL; ++p) buf[p].reserve(ghj_b_cap);
             int64_t rlo = (t_rows[1] * static_cast<int64_t>(tid)) / static_cast<int64_t>(bt);
             int64_t rhi = (t_rows[1] * static_cast<int64_t>(tid + 1)) / static_cast<int64_t>(bt);
             for (int64_t r_1 = rlo; r_1 < rhi; ++r_1) {
@@ -1068,7 +1064,7 @@ void Codegen::emit_join_builds() {
                  << "                uint64_t _gh = warp_mix64(static_cast<uint64_t>(_gk));\n"
                  << "                size_t _gp = static_cast<size_t>(_gh >> 58);\n"
                  << "                buf[_gp].push_back({_gk, static_cast<int32_t>(r_1)});\n"
-                 << "                if (buf[_gp].size() >= 2048ULL) {\n"
+                 << "                if (buf[_gp].size() >= ghj_b_cap) {\n"
                  << "                    ::pthread_mutex_lock(&b_mtx[_gp]);\n"
                  << "                    bool _wok = warp_spill_write_all(b_fds[_gp], buf[_gp].data(), buf[_gp].size() * sizeof(GraceRec));\n"
                  << "                    if (_wok) grace_st.b_counts[_gp] += static_cast<int64_t>(buf[_gp].size());\n"
@@ -1100,15 +1096,15 @@ void Codegen::emit_join_builds() {
              << "            p_fds[p] = -1;\n"
              << "            ::pthread_mutex_init(&p_mtx[p], nullptr);\n"
              << "            if (!WARP_CANCELLED() && !warp_has_io_error()) {\n"
-             << "                p_fds[p] = ::open(grace_st.p_paths[p].c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);\n"
-             << "                if (p_fds[p] >= 0) g_spill_files.fetch_add(1, WARP_MO_RELAXED);\n"
-             << "                else warp_report_io_error(\"warpdb: grace join probe spill open error\");\n"
+             << "                p_fds[p] = warp_open_spill_file(\"ghjp\", pid_v, seq_v, p, grace_st.p_paths[p]);\n"
+             << "                if (p_fds[p] < 0) warp_report_io_error(\"warpdb: grace join probe spill open error\");\n"
              << "            }\n"
              << "        }\n"
              << "        WarpAtomic<size_t> gp_rg{0};\n"
+             << "        size_t ghj_p_cap = warp_max<size_t>(16ULL, warp_min<size_t>(2048ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(bt) * 64ULL * sizeof(GraceRec) + 1ULL)));\n"
              << "        auto part_p = [&](unsigned) {\n"
              << "            WarpVec<GraceRec> buf[64];\n"
-             << "            for (size_t p = 0; p < 64ULL; ++p) buf[p].reserve(2048);\n"
+             << "            for (size_t p = 0; p < 64ULL; ++p) buf[p].reserve(ghj_p_cap);\n"
              << "            for (;;) {\n"
              << "                if (WARP_CANCELLED() || warp_has_io_error()) break;\n"
              << "                size_t pos = gp_rg.fetch_add(1, WARP_MO_RELAXED);\n"
@@ -1142,7 +1138,7 @@ void Codegen::emit_join_builds() {
             }
             out_ << "                    size_t _gp = static_cast<size_t>(_gh >> 58);\n"
                  << "                    buf[_gp].push_back({_gk, static_cast<int32_t>(i)});\n"
-                 << "                    if (buf[_gp].size() >= 2048ULL) {\n"
+                 << "                    if (buf[_gp].size() >= ghj_p_cap) {\n"
                  << "                        ::pthread_mutex_lock(&p_mtx[_gp]);\n"
                  << "                        bool _wok = warp_spill_write_all(p_fds[_gp], buf[_gp].data(), buf[_gp].size() * sizeof(GraceRec));\n"
                  << "                        if (_wok) grace_st.p_counts[_gp] += static_cast<int64_t>(buf[_gp].size());\n"
@@ -3128,7 +3124,8 @@ void Codegen::emit_morsel_scan(
         if (bind_rg_out_vec) out_ << "        auto& out_vec = rg_rows[tid];\n";
         out_ << "        unsigned g_max_t = static_cast<unsigned>(warp_max<uint64_t>(1ULL, warp_min<uint64_t>(nthreads, g_mem_limit / (16ULL * 1024ULL * 1024ULL) + 1ULL)));\n"
              << "        if (tid >= g_max_t) return;\n"
-             << "        WarpVec<GraceRec> pchunk(16384);\n"
+             << "        size_t pchunk_n = warp_max<size_t>(512ULL, warp_min<size_t>(16384ULL, (g_mem_limit / 16ULL) / (static_cast<size_t>(g_max_t) * sizeof(GraceRec) + 1ULL)));\n"
+             << "        WarpVec<GraceRec> pchunk(pchunk_n);\n"
              << "        for (;;) {\n"
              << "            if (WARP_CANCELLED() || warp_has_io_error()) break;\n"
              << "            size_t pid = grace_st.next_p.fetch_add(1, WARP_MO_RELAXED);\n"

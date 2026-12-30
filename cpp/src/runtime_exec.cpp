@@ -1006,12 +1006,14 @@ Session::CompileArtifact Session::compile_cpp(
 PersistentWorker* Session::get_or_start_worker_tables(
     const std::vector<DiskTableRef>& disk_tables,
     const CompileArtifact& art) {
+    std::string spill_dir = (memory_limit_bytes_ > 0) ? effective_spill_dir() : temp_directory_;
     std::ostringstream kos;
     kos << art.binary_path;
     for (const auto& dt : disk_tables) {
         kos << "|" << dt.meta->path << "|" << dt.meta->num_rows
             << "|g" << dt.meta->shm_gen_id << "|e" << dt.meta->epoch;
     }
+    kos << "|m" << memory_limit_bytes_ << "|td" << spill_dir;
     std::string key = kos.str();
 
     for (auto it = workers_.begin(); it != workers_.end(); ++it) {
@@ -1042,7 +1044,7 @@ PersistentWorker* Session::get_or_start_worker_tables(
         cmd.push_back("--mem-limit");
         cmd.push_back(std::to_string(memory_limit_bytes_));
         cmd.push_back("--spill-dir");
-        cmd.push_back(temp_directory_.empty() ? "/tmp" : temp_directory_);
+        cmd.push_back(spill_dir.empty() ? "/tmp" : spill_dir);
     }
     for (size_t d = 0; d < disk_tables.size(); ++d) {
         std::string s = std::to_string(d);
@@ -1171,7 +1173,7 @@ Session::CompiledRunOutcome Session::run_compiled_binary(
         }
         if (memory_limit_bytes_ > 0) {
             cmd.push_back("--mem-limit"); cmd.push_back(std::to_string(memory_limit_bytes_));
-            cmd.push_back("--spill-dir"); cmd.push_back(temp_directory_.empty() ? "/tmp" : temp_directory_);
+            cmd.push_back("--spill-dir"); cmd.push_back(effective_spill_dir());
         }
         if (!rg_path.empty()) { cmd.push_back("--rg-file"); cmd.push_back(rg_path); }
         for (const auto& pv : param_cli) { cmd.push_back("--p" + std::to_string(pv.first)); cmd.push_back(pv.second); }
@@ -2046,11 +2048,27 @@ ExprAstPtr Session::resolve_subqueries_in_expr(
     }
 
     if (expr->kind == ExprAst::Kind::ExistsSubquery) {
-        // Check if correlated EXISTS / NOT EXISTS (only sound to lift to SEMI/ANTI join when on conjunction spine)
-        if (enclosing_stmt && in_conjunction && temp_dirs && expr->subquery &&
-            expr->subquery->branches.size() == 1 && expr->subquery->ctes.empty()) {
+        if (expr->subquery && expr->subquery->branches.size() == 1 && expr->subquery->ctes.empty()) {
             const auto& sub_s = *expr->subquery->branches[0];
-            if (sub_s.has_from && sub_s.joins.empty() && sub_s.group_by.empty() && !sub_s.from.subquery) {
+            bool sub_has_agg = false;
+            for (const auto& it : sub_s.items) {
+                if (ast_has_agg_fn(it.expr, &udfs_)) { sub_has_agg = true; break; }
+            }
+            if (sub_has_agg && sub_s.group_by.empty() && sub_s.grouping_sets.empty() &&
+                !sub_s.having_expr && !sub_s.qualify_expr) {
+                // SQL standard: an ungrouped aggregate subquery with no HAVING always returns 1 row
+                // (unless LIMIT 0 / OFFSET >= 1), regardless of whether FROM/WHERE matches 0 rows.
+                bool yields_row = (!sub_s.limit.has_value() || *sub_s.limit > 0) && (sub_s.offset <= 0);
+                auto b = std::make_shared<ExprAst>();
+                b->kind = ExprAst::Kind::LitBool;
+                b->bval = expr->negated ? !yields_row : yields_row;
+                return b;
+            }
+            // Check if correlated EXISTS / NOT EXISTS (only sound to lift to SEMI/ANTI join when on conjunction spine)
+            if (enclosing_stmt && in_conjunction && temp_dirs && !sub_has_agg &&
+                sub_s.has_from && sub_s.joins.empty() && sub_s.group_by.empty() &&
+                sub_s.grouping_sets.empty() && !sub_s.having_expr && !sub_s.qualify_expr &&
+                !sub_s.from.subquery) {
                 ScopeNames outer_sc = collect_select_scope(*enclosing_stmt, scope_tables);
                 ScopeNames inner_sc = collect_select_scope(sub_s, scope_tables);
                 if (expr_has_outer_ref(sub_s.where_expr, inner_sc, outer_sc)) {
@@ -2320,7 +2338,8 @@ ExecResult Session::execute_select_stmt(
     auto t_ppc0 = std::chrono::steady_clock::now();
     SQLPlanner planner(scope_tables, udfs_);
     QueryPlan plan = planner.plan_select(resolved, opts.params);
-    apply_mem_limit_to_plan(plan, memory_limit_bytes_, temp_directory_);
+    std::string sp_dir = (memory_limit_bytes_ > 0) ? effective_spill_dir() : temp_directory_;
+    apply_mem_limit_to_plan(plan, memory_limit_bytes_, sp_dir);
     std::string b = opts.backend.empty() ? backend_ : opts.backend;
     bool use_jit = should_use_inproc_jit(b, opts.emit_facts);
     CodegenOptions cg_opts = codegen_options_for(b, !plan.udfs_used.empty(), plan.udfs_used);
@@ -2353,7 +2372,7 @@ ExecResult Session::execute_select_stmt(
         JitRunOutcome jout = ensure_jit_backend()->execute(
             cpp_src, ckey, opts.use_cache, plan, cli_tables, plan.cols_used_per_slot,
             plan.params, formatted_params, plan.zone_maps, /*allow_rg_override=*/true,
-            th, memory_limit_bytes_, temp_directory_, cancel_flag_ptr_, *mmap_cache_);
+            th, memory_limit_bytes_, sp_dir, cancel_flag_ptr_, *mmap_cache_);
         er.table = std::move(jout.table);
         er.stats.backend = jout.backend;
         er.stats.compile_ms = jout.compile_ms + extra_compile_ms;
@@ -2541,9 +2560,24 @@ bool Session::try_build_multistage_plan(
 
         if (expr->kind == ExprAst::Kind::ExistsSubquery) {
             if (!expr->subquery || expr->subquery->branches.size() != 1) return false;
-            if (enclosing_stmt && expr->subquery->ctes.empty()) {
+            if (expr->subquery->ctes.empty()) {
                 const auto& sub_s = *expr->subquery->branches[0];
-                if (sub_s.has_from && sub_s.joins.empty() && sub_s.group_by.empty() && !sub_s.from.subquery) {
+                bool sub_has_agg = false;
+                for (const auto& it : sub_s.items) {
+                    if (ast_has_agg_fn(it.expr, &udfs_)) { sub_has_agg = true; break; }
+                }
+                if (sub_has_agg && sub_s.group_by.empty() && sub_s.grouping_sets.empty() &&
+                    !sub_s.having_expr && !sub_s.qualify_expr) {
+                    bool yields_row = (!sub_s.limit.has_value() || *sub_s.limit > 0) && (sub_s.offset <= 0);
+                    auto b = std::make_shared<ExprAst>();
+                    b->kind = ExprAst::Kind::LitBool;
+                    b->bval = expr->negated ? !yields_row : yields_row;
+                    out_expr = b;
+                    return true;
+                }
+                if (enclosing_stmt && !sub_has_agg && sub_s.has_from && sub_s.joins.empty() &&
+                    sub_s.group_by.empty() && sub_s.grouping_sets.empty() &&
+                    !sub_s.having_expr && !sub_s.qualify_expr && !sub_s.from.subquery) {
                     ScopeNames outer_sc = collect_select_scope(*enclosing_stmt, local_tables);
                     ScopeNames inner_sc = collect_select_scope(sub_s, local_tables);
                     if (expr_has_outer_ref(sub_s.where_expr, inner_sc, outer_sc)) {
@@ -2779,9 +2813,10 @@ ExecResult Session::execute_multistage_plan(
     double ppc_ms,
     std::vector<std::string>& temp_dirs) {
     TempDirGuard temp_dir_guard{temp_dirs};
+    std::string sp_dir = (memory_limit_bytes_ > 0) ? effective_spill_dir() : temp_directory_;
     if (memory_limit_bytes_ > 0) {
         msp.memory_limit_bytes = memory_limit_bytes_;
-        msp.spill_dir = temp_directory_.empty() ? "/tmp" : temp_directory_;
+        msp.spill_dir = sp_dir;
         for (auto& st : msp.stages) {
             apply_mem_limit_to_plan(st.plan, memory_limit_bytes_, msp.spill_dir);
         }
@@ -2855,7 +2890,7 @@ ExecResult Session::execute_multistage_plan(
             cpp_src, ckey, opts.use_cache, final_plan, cli_tables, used_cols,
             msp.params, formatted_params, msp.root_zone_maps,
             /*allow_rg_override=*/!final_st.slot_inputs[0].is_stage,
-            th, memory_limit_bytes_, temp_directory_, cancel_flag_ptr_, *mmap_cache_);
+            th, memory_limit_bytes_, sp_dir, cancel_flag_ptr_, *mmap_cache_);
         er.table = std::move(jout.table);
         er.stats.backend = jout.backend;
         er.stats.compile_ms = jout.compile_ms;
@@ -2900,8 +2935,12 @@ namespace runtime_detail {
 
 static __int128 round_div_i128_rt(__int128 num, __int128 den) {
     if (den <= 0) return 0;
-    if (num >= 0) return (num + den / 2) / den;
-    return -((-num + den / 2) / den);
+    bool neg = num < 0;
+    unsigned __int128 u = neg ? (static_cast<unsigned __int128>(0) - static_cast<unsigned __int128>(num))
+                              : static_cast<unsigned __int128>(num);
+    unsigned __int128 ud = static_cast<unsigned __int128>(den);
+    unsigned __int128 q = (u + ud / 2U) / ud;
+    return neg ? static_cast<__int128>(static_cast<unsigned __int128>(0) - q) : static_cast<__int128>(q);
 }
 
 static ResultColumn filter_column_recursive(const ResultColumn& sc, const std::vector<int64_t>& keep) {
@@ -3177,6 +3216,8 @@ static ResultColumn concat_column_recursive(
                 } else if (sc->dtype == WarpType::DICT_STRING) {
                     int32_t code = reinterpret_cast<const int32_t*>(sc->data.data())[r];
                     if (code >= 0 && static_cast<size_t>(code) < sc->dict_values.size()) sv = sc->dict_values[static_cast<size_t>(code)];
+                } else if (sc->dtype == WarpType::UUID) {
+                    sv = format_uuid_literal(reinterpret_cast<const WarpUuid*>(sc->data.data())[r]);
                 }
                 GermanString gs = gs_encode(sv, dc.blob);
                 const uint8_t* gp = reinterpret_cast<const uint8_t*>(&gs);
@@ -4154,6 +4195,33 @@ ExecResult Session::execute_query_stmt(
         for (const auto& d : cte_dirs) remove_dir_quiet(d);
         throw;
     }
+}
+
+int64_t Session::export_parquet_query(
+    const std::string& select_sql,
+    const std::string& out_path,
+    const ExecOptions& opts) {
+    authorize_io_path(out_path, true);
+    clear_cancel();
+    last_http_stats_ = HttpStats{};
+    QueryStmtPtr query = parse_query_only(select_sql);
+    if (!query || query->branches.empty()) {
+        throw std::runtime_error("export_parquet_query expects a read-only SELECT or WITH query");
+    }
+    std::unordered_set<std::string> qrefs;
+    collect_referenced_tables(*query, qrefs, &views_);
+    for (const auto& tn : qrefs) {
+        if (!tables_.contains(tn)) {
+            refresh_catalog_from_disk();
+            break;
+        }
+    }
+    auto local_tables = tables_;
+    ExecOptions qopts = opts;
+    qopts.use_worker = 0;
+    ExecResult qr = execute_query_stmt(*query, qopts, local_tables);
+    write_result_to_parquet(qr.table, out_path);
+    return qr.table.num_rows;
 }
 
 ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {

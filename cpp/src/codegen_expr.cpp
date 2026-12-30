@@ -1524,6 +1524,8 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                     return {"(!wn_lt(" + lv + ", " + rv + "))", both_ok};
                 }
                 if (e->left->dtype == WarpType::GERMAN_STRING || e->right->dtype == WarpType::GERMAN_STRING ||
+                    (e->left->dtype == WarpType::UUID && is_string(e->right->dtype)) ||
+                    (e->right->dtype == WarpType::UUID && is_string(e->left->dtype)) ||
                     (e->left->dtype == WarpType::DICT_STRING && e->right->dtype == WarpType::DICT_STRING &&
                      !e->left->dict_values.empty() && !e->right->dict_values.empty() &&
                      e->left->dict_values != e->right->dict_values)) {
@@ -1566,22 +1568,34 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 return {"(std::round(" + to_double_expr(e->left, lv) + " * " + sc + ") / " + sc + ")", both_ok};
             }
             if (e->op == "ROUND_DECIMAL") {
-                int32_t src_s = is_decimal(e->left->dtype) ? e->left->decimal_scale : 0;
-                int32_t d_val = static_cast<int32_t>(e->ival);
+                int64_t src_s = is_decimal(e->left->dtype) ? static_cast<int64_t>(e->left->decimal_scale) : 0;
+                int64_t d_val = e->ival;
                 std::string raw_e = "static_cast<__int128>(" + lv + ")";
                 if (d_val >= src_s) {
-                    int32_t up = d_val - src_s;
+                    int64_t up = d_val - src_s;
                     if (up == 0) return {raw_e, both_ok};
-                    return {"(" + raw_e + " * " + cpp_pow10_i128_lit(up) + ")", both_ok};
+                    if (up > 38) {
+                        std::string rv_v = fresh("rnd");
+                        stmts.push_back("__int128 " + rv_v + " = " + raw_e + ";");
+                        stmts.push_back("if ((" + both_ok + ") && " + rv_v + " != 0) warp_report_io_error(\"DECIMAL128 overflow in ROUND\");");
+                        return {"static_cast<__int128>(0)", both_ok};
+                    }
+                    std::string rv_v = fresh("rnd");
+                    stmts.push_back("__int128 " + rv_v + " = (" + both_ok + ") ? warp_checked_mul_pow10_dec128(" + raw_e + ", static_cast<unsigned __int128>(" + cpp_pow10_i128_lit(static_cast<int32_t>(up)) + ")) : static_cast<__int128>(0);");
+                    return {rv_v, both_ok};
                 }
                 if (d_val >= 0) {
-                    int32_t drop = src_s - d_val;
+                    int64_t drop = src_s - d_val;
                     if (drop > 38) return {"static_cast<__int128>(0)", both_ok};
-                    return {"warp_round_div_i128(" + raw_e + ", " + cpp_pow10_i128_lit(drop) + ")", both_ok};
+                    return {"warp_round_div_i128(" + raw_e + ", " + cpp_pow10_i128_lit(static_cast<int32_t>(drop)) + ")", both_ok};
                 }
-                int32_t drop = src_s - d_val;
+                int64_t drop = src_s - d_val;
                 if (drop > 38) return {"static_cast<__int128>(0)", both_ok};
-                return {"(warp_round_div_i128(" + raw_e + ", " + cpp_pow10_i128_lit(drop) + ") * " + cpp_pow10_i128_lit(-d_val) + ")", both_ok};
+                std::string qv = fresh("rndq");
+                std::string rv_v = fresh("rnd");
+                stmts.push_back("__int128 " + qv + " = (" + both_ok + ") ? warp_round_div_i128(" + raw_e + ", " + cpp_pow10_i128_lit(static_cast<int32_t>(drop)) + ") : static_cast<__int128>(0);");
+                stmts.push_back("__int128 " + rv_v + " = (" + both_ok + ") ? warp_checked_mul_pow10_dec128(" + qv + ", static_cast<unsigned __int128>(" + cpp_pow10_i128_lit(static_cast<int32_t>(-d_val)) + ")) : static_cast<__int128>(0);");
+                return {rv_v, both_ok};
             }
             if (e->dtype == WarpType::DATE32 && (e->op == "+" || e->op == "-")) {
                 std::string sumv = fresh("dsum"), dv = fresh("dv"), dok = fresh("dok");
@@ -1844,7 +1858,9 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 for (const auto& arg : e->args) {
                     auto [av, aok] = emit_expr(arg, stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
                     std::string cv;
-                    if (e->dtype == WarpType::GERMAN_STRING) cv = as_gs(arg, av);
+                    if (arg->kind == ExprIR::Kind::Lit && arg->is_null) cv = z;
+                    else if (e->dtype == WarpType::GERMAN_STRING) cv = as_gs(arg, av);
+                    else if (e->dtype == WarpType::UUID) cv = (arg->dtype == WarpType::UUID) ? av : z;
                     else if (is_nested(e->dtype)) cv = av;
                     else if (is_decimal(e->dtype)) cv = rescale_to_dec(arg, av, e->dtype, e->decimal_scale);
                     else if (is_float(e->dtype) && is_decimal(arg->dtype)) cv = "static_cast<" + ct + ">(" + to_double_expr(arg, av) + ")";
@@ -1865,7 +1881,9 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 std::string blk = "if (!" + ro + ") {\n";
                 for (const auto& s : sub) blk += "        " + s + "\n";
                 std::string conv;
-                if (e->dtype == WarpType::GERMAN_STRING) conv = as_gs(arg, av);
+                if (arg->kind == ExprIR::Kind::Lit && arg->is_null) conv = z;
+                else if (e->dtype == WarpType::GERMAN_STRING) conv = as_gs(arg, av);
+                else if (e->dtype == WarpType::UUID) conv = (arg->dtype == WarpType::UUID) ? av : z;
                 else if (is_nested(e->dtype)) conv = av;
                 else if (is_decimal(e->dtype)) conv = rescale_to_dec(arg, av, e->dtype, e->decimal_scale);
                 else if (is_float(e->dtype) && is_decimal(arg->dtype)) conv = "static_cast<" + ct + ">(" + to_double_expr(arg, av) + ")";
@@ -1888,7 +1906,9 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 auto [wv, wok] = emit_expr(wt.first, wsub, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
                 auto [tv, tok] = emit_expr(wt.second, tsub, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
                 std::string conv;
-                if (e->dtype == WarpType::GERMAN_STRING) conv = as_gs(wt.second, tv);
+                if (wt.second->kind == ExprIR::Kind::Lit && wt.second->is_null) conv = z;
+                else if (e->dtype == WarpType::GERMAN_STRING) conv = as_gs(wt.second, tv);
+                else if (e->dtype == WarpType::UUID) conv = (wt.second->dtype == WarpType::UUID) ? tv : z;
                 else if (is_nested(e->dtype)) conv = tv;
                 else if (is_decimal(e->dtype)) conv = rescale_to_dec(wt.second, tv, e->dtype, e->decimal_scale);
                 else if (is_float(e->dtype) && is_decimal(wt.second->dtype)) conv = "static_cast<" + ct + ">(" + to_double_expr(wt.second, tv) + ")";
@@ -1903,7 +1923,9 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
             std::vector<std::string> esub;
             auto [ev, eok] = emit_expr(e->left, esub, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
             std::string econv;
-            if (e->dtype == WarpType::GERMAN_STRING) econv = as_gs(e->left, ev);
+            if (e->left->kind == ExprIR::Kind::Lit && e->left->is_null) econv = z;
+            else if (e->dtype == WarpType::GERMAN_STRING) econv = as_gs(e->left, ev);
+            else if (e->dtype == WarpType::UUID) econv = (e->left->dtype == WarpType::UUID) ? ev : z;
             else if (is_nested(e->dtype)) econv = ev;
             else if (is_decimal(e->dtype)) econv = rescale_to_dec(e->left, ev, e->dtype, e->decimal_scale);
             else if (is_float(e->dtype) && is_decimal(e->left->dtype)) econv = "static_cast<" + ct + ">(" + to_double_expr(e->left, ev) + ")";
@@ -2275,6 +2297,7 @@ std::string Codegen::emit_wrap_to_wn(const std::string& val, const std::string& 
     else if (dt == WarpType::DECIMAL128) inner = "wn_i128(" + val + ", " + std::to_string(dec_scale) + ")";
     else if (dt == WarpType::DECIMAL64) inner = "wn_i64(static_cast<int64_t>(" + val + "), " + std::to_string(dec_scale) + ")";
     else if (dt == WarpType::GERMAN_STRING) inner = "wn_str(" + val + ")";
+    else if (dt == WarpType::UUID) inner = "wn_str(gs_from_uuid(" + val + "))";
     else if (dt == WarpType::DICT_STRING && !dict_ref.empty()) {
         inner = "wn_cstr((int32_t(" + val + ") >= 0 && int32_t(" + val + ") < " + std::to_string(dict_len) + ") ? " + dict_ref + "[" + val + "] : \"\")";
     }
@@ -2291,6 +2314,9 @@ std::string Codegen::emit_unwrap_from_wn(const std::string& wvar, WarpType dt) c
     if (dt == WarpType::FLOAT64) return "wn_as_f64(" + wvar + ")";
     if (dt == WarpType::DECIMAL128) return "wn_as_i128(" + wvar + ")";
     if (dt == WarpType::GERMAN_STRING) return "wn_as_gs(" + wvar + ")";
+    if (dt == WarpType::UUID) {
+        return "([](const WarpNested& _u){ WarpUuid _r{}; GSView _g = wn_as_gs(_u); warp_try_parse_uuid(_g.ptr, _g.len, _r); return _r; }(" + wvar + "))";
+    }
     return "static_cast<" + std::string(cpp_type_name(dt)) + ">(wn_as_i64(" + wvar + "))";
 }
 

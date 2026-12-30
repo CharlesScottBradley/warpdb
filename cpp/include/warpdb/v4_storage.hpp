@@ -92,18 +92,20 @@ int64_t v4_delete_rowids(
     const std::vector<int64_t>& encoded_rowids,
     std::shared_ptr<TableMeta>* out_tm = nullptr,
     uint64_t expected_epoch = 0,
-    bool allow_wal = true);
+    bool allow_wal = true,
+    uint64_t expected_wal_frames = UINT64_MAX);
 
 // Atomically apply tombstones AND append updated rows (using atomic WLU1 WAL frame for micro-batches
 // when allow_wal=true, or a single manifest epoch commit otherwise). Verifies expected_epoch when > 0
-// and only inserts replacements for actually-live targets.
+// and expected_wal_frames when != UINT64_MAX, inserting replacements only for actually-live targets.
 int64_t v4_update_rowids(
     const std::string& dir_path,
     const std::vector<int64_t>& encoded_rowids,
     const ResultTable& replacement_rows,
     std::shared_ptr<TableMeta>* out_tm = nullptr,
     uint64_t expected_epoch = 0,
-    bool allow_wal = true);
+    bool allow_wal = true,
+    uint64_t expected_wal_frames = UINT64_MAX);
 
 // Zero-copy mmap PK-to-rowid lookup on a .warpdb v4 table: scans segment key column(s) + live WAL
 // frames directly without materializing the base table or compiling a query. Returns true when handled
@@ -113,7 +115,8 @@ bool v4_find_rowids_by_key(
     const std::vector<std::string>& key_col_names,
     const ResultTable& probe_keys,
     std::vector<int64_t>& out_rowids,
-    uint64_t* out_epoch = nullptr);
+    uint64_t* out_epoch = nullptr,
+    uint64_t* out_wal_frames = nullptr);
 
 // Schema evolution & maintenance (all atomic manifest epoch commits)
 std::shared_ptr<TableMeta> v4_alter_add_column(const std::string& dir_path, const V4ColSchema& col);

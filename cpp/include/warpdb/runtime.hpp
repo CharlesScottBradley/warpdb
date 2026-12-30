@@ -155,9 +155,14 @@ public:
     void clear_cancel();
     bool is_cancelled() const;
     uint64_t memory_limit_bytes() const { return memory_limit_bytes_; }
-    void set_memory_limit_bytes(uint64_t bytes) { memory_limit_bytes_ = bytes; }
+    void set_memory_limit_bytes(uint64_t bytes);
     const std::string& temp_directory() const { return temp_directory_; }
-    void set_temp_directory(const std::string& dir) { temp_directory_ = dir; }
+    void set_temp_directory(const std::string& dir);
+    std::string effective_spill_dir();
+    int64_t export_parquet_query(
+        const std::string& select_sql,
+        const std::string& out_path,
+        const ExecOptions& opts = {});
     int32_t threads() const { return threads_; }
     void set_threads(int32_t t) { threads_ = t; }
     bool allow_cpp_udf() const { return udf_policy_ != UdfPolicy::Off; }
@@ -186,6 +191,7 @@ private:
     std::string cache_dir_;
     std::string backend_;
     std::string temp_directory_;
+    std::string session_spill_dir_;
     std::string shm_fallback_dir_;
     std::string session_http_scope_;
     size_t max_workers_ = 8;
@@ -196,6 +202,7 @@ private:
     volatile uint32_t* cancel_flag_ptr_ = nullptr;
     uint8_t* out_shm_ptr_ = nullptr;
     std::unordered_map<std::string, std::shared_ptr<TableMeta>> tables_;
+    std::unordered_set<std::string> unregistered_tables_;
     std::unordered_map<std::string, std::string> views_; // lower_name -> SELECT SQL
     mutable std::unordered_map<std::string, std::string> views_disk_baseline_;
     std::unordered_map<std::string, std::shared_ptr<TableMeta>> file_cache_; // path|mtime|size -> temp TableMeta
