@@ -940,6 +940,33 @@ static void write_column_recursive(
                 cm.is_sorted = sorted;
                 break;
             }
+            case WarpType::UUID: {
+                int64_t n_rg = (n_rows > 0) ? ((n_rows + row_group_size - 1) / row_group_size) : 0;
+                cm.zone_maps.resize(static_cast<size_t>(n_rg));
+                const auto* uu = reinterpret_cast<const WarpUuid*>(rc.data.data());
+                bool sorted = (vptr == nullptr);
+                bool uniq = (vptr == nullptr);
+                for (int64_t g = 0; g < n_rg; ++g) {
+                    int64_t lo = g * row_group_size;
+                    int64_t hi = std::min(n_rows, lo + row_group_size);
+                    ZoneMap zm;
+                    for (int64_t i = lo; i < hi; ++i) {
+                        if (vptr && vptr[i] == 0) { ++zm.null_count; sorted = false; uniq = false; continue; }
+                        int64_t zk = uuid_zone_key(uu[i]);
+                        if (!zm.has_bounds) { zm.has_bounds = true; zm.min_i = zm.max_i = zk; }
+                        else { if (zk < zm.min_i) zm.min_i = zk; if (zk > zm.max_i) zm.max_i = zk; }
+                        if (i > 0 && (sorted || uniq)) {
+                            int cmp = uuid_cmp(uu[i], uu[i - 1]);
+                            if (cmp < 0) { sorted = false; uniq = false; }
+                            else if (cmp == 0) uniq = false;
+                        }
+                    }
+                    cm.zone_maps[static_cast<size_t>(g)] = zm;
+                }
+                cm.is_sorted = sorted;
+                cm.is_unique = sorted && uniq;
+                break;
+            }
             case WarpType::FLOAT32:
                 cm.zone_maps = compute_numeric_zones(reinterpret_cast<const float*>(rc.data.data()), vptr, n_rows, row_group_size, true, cm.is_sorted, cm.is_unique);
                 break;
@@ -1189,6 +1216,12 @@ static std::string format_scalar_cell_nested(const ResultColumn& col, int64_t ro
             std::memcpy(&v, col.data.data() + static_cast<size_t>(row_idx) * 16, 16);
             return format_decimal_i128(v, col.decimal_scale);
         }
+        case WarpType::UUID: {
+            WarpUuid u{};
+            std::memcpy(&u, col.data.data() + static_cast<size_t>(row_idx) * 16, 16);
+            std::string s = format_uuid_literal(u);
+            return json_mode ? json_escape(s) : ("'" + s + "'");
+        }
         case WarpType::DICT_STRING: {
             int32_t code = 0;
             std::memcpy(&code, col.data.data() + static_cast<size_t>(row_idx) * 4, 4);
@@ -1349,6 +1382,12 @@ std::string format_cell_value(
             std::memcpy(&v, col.data.data() + static_cast<size_t>(row_idx) * 16, 16);
             return format_decimal_i128(v, col.decimal_scale);
         }
+        case WarpType::UUID: {
+            WarpUuid u{};
+            std::memcpy(&u, col.data.data() + static_cast<size_t>(row_idx) * 16, 16);
+            std::string s = format_uuid_literal(u);
+            return json_mode ? json_escape(s) : s;
+        }
         case WarpType::DICT_STRING: {
             int32_t code = 0;
             std::memcpy(&code, col.data.data() + static_cast<size_t>(row_idx) * 4, 4);
@@ -1505,6 +1544,7 @@ static void append_null_to_result_col(ResultColumn& rc, const TypeDesc& td) {
         case WarpType::FLOAT64: append_pod_bytes<double>(rc.data, 0.0); break;
         case WarpType::BOOL: rc.data.push_back(0); break;
         case WarpType::DECIMAL128: append_pod_bytes<__int128>(rc.data, 0); break;
+        case WarpType::UUID: append_pod_bytes<WarpUuid>(rc.data, WarpUuid{}); break;
         case WarpType::GERMAN_STRING: append_pod_bytes<GermanString>(rc.data, GermanString{}); break;
         case WarpType::LIST:
         case WarpType::MAP: {
@@ -1625,6 +1665,19 @@ static void append_wire_value_to_result_col(NestedWireReader& r, ResultColumn& r
         case WarpType::DECIMAL128:
             append_pod_bytes<__int128>(rc.data, (tag == 8) ? r.read_i128() : static_cast<__int128>(read_as_i64()));
             break;
+        case WarpType::UUID: {
+            WarpUuid u{};
+            if (tag == 4) {
+                auto sv = r.read_str();
+                (void)try_parse_uuid_literal(sv, u);
+            } else if (tag == 8) {
+                u = uuid_from_raw128(r.read_i128());
+            } else {
+                r.skip_value_body(tag, depth + 1);
+            }
+            append_pod_bytes<WarpUuid>(rc.data, u);
+            break;
+        }
         case WarpType::GERMAN_STRING: {
             std::string tmp;
             std::string_view sv;

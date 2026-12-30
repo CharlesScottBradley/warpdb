@@ -125,6 +125,10 @@ def get_lib() -> ctypes.CDLL:
 
 def _bind_lib_signatures(lib: ctypes.CDLL) -> None:
 
+    if hasattr(lib, "warpdb_abi_version"):
+        lib.warpdb_abi_version.argtypes = []
+        lib.warpdb_abi_version.restype = ctypes.c_uint32
+
     lib.warpdb_open.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_int32]
     lib.warpdb_open.restype = ctypes.c_void_p
 
@@ -143,6 +147,14 @@ def _bind_lib_signatures(lib: ctypes.CDLL) -> None:
     lib.warpdb_get_allow_local_io.argtypes = [ctypes.c_void_p]
     lib.warpdb_get_allow_local_io.restype = ctypes.c_int32
 
+    if hasattr(lib, "warpdb_set_memory_limit"):
+        lib.warpdb_set_memory_limit.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        lib.warpdb_set_memory_limit.restype = ctypes.c_int32
+
+    if hasattr(lib, "warpdb_set_temp_dir"):
+        lib.warpdb_set_temp_dir.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.warpdb_set_temp_dir.restype = ctypes.c_int32
+
     lib.warpdb_default_backend.argtypes = [ctypes.c_void_p]
     lib.warpdb_default_backend.restype = ctypes.c_char_p
 
@@ -156,6 +168,10 @@ def _bind_lib_signatures(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(_ArrowArray),
     ]
     lib.warpdb_register_arrow.restype = ctypes.c_int32
+
+    if hasattr(lib, "warpdb_unregister_table"):
+        lib.warpdb_unregister_table.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.warpdb_unregister_table.restype = ctypes.c_int32
 
     lib.warpdb_register_udf.argtypes = [
         ctypes.c_void_p,

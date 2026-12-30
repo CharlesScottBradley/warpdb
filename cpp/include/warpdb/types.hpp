@@ -28,7 +28,120 @@ enum class WarpType : int32_t {
     LIST = 13,
     STRUCT = 14,
     MAP = 15,
+    UUID = 16,
 };
+
+struct WarpUuid {
+    uint8_t b[16]{};
+};
+static_assert(sizeof(WarpUuid) == 16, "WarpUuid must be 16 bytes");
+
+inline uint64_t uuid_hi_be(const WarpUuid& u) {
+    uint64_t hi = 0;
+    for (int i = 0; i < 8; ++i) hi = (hi << 8) | static_cast<uint64_t>(u.b[i]);
+    return hi;
+}
+
+inline uint64_t uuid_lo_be(const WarpUuid& u) {
+    uint64_t lo = 0;
+    for (int i = 0; i < 8; ++i) lo = (lo << 8) | static_cast<uint64_t>(u.b[8 + i]);
+    return lo;
+}
+
+inline int64_t uuid_zone_key(const WarpUuid& u) {
+    return static_cast<int64_t>(uuid_hi_be(u) ^ (1ULL << 63));
+}
+
+inline bool uuid_eq(const WarpUuid& a, const WarpUuid& b) {
+    for (int i = 0; i < 16; ++i) if (a.b[i] != b.b[i]) return false;
+    return true;
+}
+
+inline int uuid_cmp(const WarpUuid& a, const WarpUuid& b) {
+    uint64_t ah = uuid_hi_be(a), bh = uuid_hi_be(b);
+    if (ah != bh) return ah < bh ? -1 : 1;
+    uint64_t al = uuid_lo_be(a), bl = uuid_lo_be(b);
+    if (al != bl) return al < bl ? -1 : 1;
+    return 0;
+}
+
+inline uint64_t uuid_hash(const WarpUuid& u) {
+    uint64_t a = uuid_hi_be(u);
+    uint64_t b = uuid_lo_be(u);
+    uint64_t h = a ^ (b * 0x9e3779b97f4a7c15ULL);
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL;
+    return h ^ (h >> 33);
+}
+
+inline __int128 uuid_to_raw128(const WarpUuid& u) {
+    __int128 v = 0;
+    __builtin_memcpy(&v, u.b, 16);
+    return v;
+}
+
+inline WarpUuid uuid_from_raw128(__int128 v) {
+    WarpUuid u{};
+    __builtin_memcpy(u.b, &v, 16);
+    return u;
+}
+
+inline bool try_parse_uuid_literal(std::string_view s, WarpUuid& out) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    if (s.size() >= 2 && s.front() == '{' && s.back() == '}') {
+        s.remove_prefix(1);
+        s.remove_suffix(1);
+    }
+    auto hex_nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    size_t bi = 0;
+    if (s.size() == 36) {
+        if (s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-') return false;
+        for (size_t i = 0; i < 36; ) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) { ++i; continue; }
+            int hi = hex_nib(s[i]);
+            int lo = hex_nib(s[i + 1]);
+            if (hi < 0 || lo < 0) return false;
+            out.b[bi++] = static_cast<uint8_t>((hi << 4) | lo);
+            i += 2;
+        }
+        return bi == 16;
+    }
+    if (s.size() == 32) {
+        for (size_t i = 0; i < 32; i += 2) {
+            int hi = hex_nib(s[i]);
+            int lo = hex_nib(s[i + 1]);
+            if (hi < 0 || lo < 0) return false;
+            out.b[bi++] = static_cast<uint8_t>((hi << 4) | lo);
+        }
+        return bi == 16;
+    }
+    return false;
+}
+
+inline WarpUuid parse_uuid_literal(std::string_view s) {
+    WarpUuid u{};
+    if (!try_parse_uuid_literal(s, u)) {
+        throw std::runtime_error("Invalid UUID literal: " + std::string(s));
+    }
+    return u;
+}
+
+inline std::string format_uuid_literal(const WarpUuid& u) {
+    static constexpr char kHex[17] = "0123456789abcdef";
+    std::string out(36, '-');
+    static constexpr size_t kPos[16] = {0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34};
+    for (int i = 0; i < 16; ++i) {
+        out[kPos[i]] = kHex[(u.b[i] >> 4) & 0x0FU];
+        out[kPos[i] + 1] = kHex[u.b[i] & 0x0FU];
+    }
+    return out;
+}
 
 inline std::string to_lower(std::string_view s) {
     std::string out(s.size(), '\0');
@@ -64,6 +177,7 @@ inline const char* warp_type_name(WarpType t) {
         case WarpType::LIST: return "list";
         case WarpType::STRUCT: return "struct";
         case WarpType::MAP: return "map";
+        case WarpType::UUID: return "uuid";
     }
     return "int64";
 }
@@ -86,6 +200,7 @@ inline WarpType parse_warp_type(std::string_view name) {
     if (lo == "list" || lo == "array") return WarpType::LIST;
     if (lo == "struct") return WarpType::STRUCT;
     if (lo == "map") return WarpType::MAP;
+    if (lo == "uuid") return WarpType::UUID;
     throw std::runtime_error("Unsupported WarpType: " + std::string(name));
 }
 
@@ -102,6 +217,7 @@ inline WarpType sql_type_to_warp(std::string_view name) {
     if (u == "TIMESTAMP" || u == "DATETIME" || u == "TIMESTAMP_US") return WarpType::TIMESTAMP;
     if (u == "TIMESTAMPTZ" || u == "TIMESTAMP WITH TIME ZONE") return WarpType::TIMESTAMPTZ;
     if (u == "TIME" || u == "TIME64") return WarpType::TIME;
+    if (u == "UUID") return WarpType::UUID;
     if (u == "VARCHAR" || u == "TEXT" || u == "STRING" || u == "CHAR") return WarpType::GERMAN_STRING;
     if (u == "LIST" || u == "ARRAY" || (u.size() >= 2 && u.substr(u.size() - 2) == "[]") || u.rfind("LIST", 0) == 0 || u.rfind("ARRAY", 0) == 0) return WarpType::LIST;
     if (u == "STRUCT" || u.rfind("STRUCT", 0) == 0) return WarpType::STRUCT;
@@ -124,6 +240,7 @@ inline const char* cpp_type_name(WarpType t) {
         case WarpType::TIME: return "int64_t";
         case WarpType::DECIMAL64: return "int64_t";
         case WarpType::DECIMAL128: return "__int128";
+        case WarpType::UUID: return "WarpUuid";
         case WarpType::LIST:
         case WarpType::STRUCT:
         case WarpType::MAP: return "WarpNested";
@@ -146,6 +263,7 @@ inline size_t warp_type_itemsize(WarpType t) {
         case WarpType::TIME: return 8;
         case WarpType::DECIMAL64: return 8;
         case WarpType::DECIMAL128: return 16;
+        case WarpType::UUID: return 16;
         case WarpType::LIST: return 4;
         case WarpType::STRUCT: return 0;
         case WarpType::MAP: return 4;
@@ -286,6 +404,7 @@ inline __int128 pow10_i128(int32_t s) {
 
 inline WarpType promote_numeric(WarpType a, WarpType b) {
     if (a == b) return a;
+    if (a == WarpType::UUID || b == WarpType::UUID) return WarpType::GERMAN_STRING;
     if (a == WarpType::GERMAN_STRING || b == WarpType::GERMAN_STRING) return WarpType::GERMAN_STRING;
     if (a == WarpType::DICT_STRING || b == WarpType::DICT_STRING) return WarpType::GERMAN_STRING;
     if (is_timestamp(a) && (is_timestamp(b) || b == WarpType::DATE32)) return (a == WarpType::TIMESTAMPTZ || b == WarpType::TIMESTAMPTZ) ? WarpType::TIMESTAMPTZ : WarpType::TIMESTAMP;

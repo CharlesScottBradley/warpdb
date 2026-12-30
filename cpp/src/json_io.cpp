@@ -1037,6 +1037,9 @@ void write_result_to_json(const ResultTable& rt, const std::string& out_path, bo
                 case WarpType::DECIMAL128:
                     line += format_decimal_i128(reinterpret_cast<const __int128*>(col.data.data())[r], col.decimal_scale);
                     break;
+                case WarpType::UUID:
+                    line += json_escape(format_uuid_literal(reinterpret_cast<const WarpUuid*>(col.data.data())[r]));
+                    break;
                 case WarpType::DICT_STRING: {
                     int32_t code = reinterpret_cast<const int32_t*>(col.data.data())[r];
                     std::string sv = (code >= 0 && static_cast<size_t>(code) < col.dict_values.size()) ? col.dict_values[static_cast<size_t>(code)] : "";

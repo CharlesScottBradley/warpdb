@@ -85,21 +85,35 @@ std::shared_ptr<TableMeta> v4_append_rows(
 // Flush any pending WAL frames into a compressed segment and truncate wal.bin
 std::shared_ptr<TableMeta> v4_checkpoint(const std::string& dir_path);
 
-// Apply tombstones for encoded rowids atomically (verifying expected_epoch when > 0); returns deleted count
+// Apply tombstones for encoded rowids atomically (verifying expected_epoch when > 0);
+// uses CRC32-checksummed WLD1 WAL frames for micro-batches when allow_wal=true. Returns deleted count.
 int64_t v4_delete_rowids(
     const std::string& dir_path,
     const std::vector<int64_t>& encoded_rowids,
     std::shared_ptr<TableMeta>* out_tm = nullptr,
-    uint64_t expected_epoch = 0);
+    uint64_t expected_epoch = 0,
+    bool allow_wal = true);
 
-// Atomically apply tombstones AND append updated rows in a single manifest epoch commit
-// (verifying expected_epoch when > 0 and only inserting replacements for actually-live targets)
+// Atomically apply tombstones AND append updated rows (using atomic WLU1 WAL frame for micro-batches
+// when allow_wal=true, or a single manifest epoch commit otherwise). Verifies expected_epoch when > 0
+// and only inserts replacements for actually-live targets.
 int64_t v4_update_rowids(
     const std::string& dir_path,
     const std::vector<int64_t>& encoded_rowids,
     const ResultTable& replacement_rows,
     std::shared_ptr<TableMeta>* out_tm = nullptr,
-    uint64_t expected_epoch = 0);
+    uint64_t expected_epoch = 0,
+    bool allow_wal = true);
+
+// Zero-copy mmap PK-to-rowid lookup on a .warpdb v4 table: scans segment key column(s) + live WAL
+// frames directly without materializing the base table or compiling a query. Returns true when handled
+// natively, or false when the caller should fall back to general query evaluation.
+bool v4_find_rowids_by_key(
+    const std::string& dir_path,
+    const std::vector<std::string>& key_col_names,
+    const ResultTable& probe_keys,
+    std::vector<int64_t>& out_rowids,
+    uint64_t* out_epoch = nullptr);
 
 // Schema evolution & maintenance (all atomic manifest epoch commits)
 std::shared_ptr<TableMeta> v4_alter_add_column(const std::string& dir_path, const V4ColSchema& col);

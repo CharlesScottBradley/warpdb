@@ -585,6 +585,33 @@ def write_arrow_table(
                 hi = min(num_rows, lo + row_group_size)
                 nc = int((hi - lo) - int(np.count_nonzero(valid_np[lo:hi]))) if valid_np is not None else 0
                 zones.append([None, None, nc])
+        elif wt is WarpType.UUID:
+            if not (pa.types.is_fixed_size_binary(arr.type) and arr.type.byte_width == 16):
+                arr = arr.cast(pa.binary(16))
+            if num_rows == 0:
+                raw_b = np.empty(0, dtype=np.uint8)
+                zones = []
+            else:
+                buf = arr.buffers()[1]
+                raw_b = np.frombuffer(buf, dtype=np.uint8, offset=arr.offset * 16, count=num_rows * 16)
+                if valid_np is not None:
+                    raw_2d = np.array(raw_b.reshape(num_rows, 16), copy=True)
+                    raw_2d[valid_np == 0] = 0
+                    raw_b = raw_2d.reshape(-1)
+                # Monotonic signed-mapped top 64 big-endian bits (matches C++ uuid_zone_key)
+                hi_be = np.frombuffer(raw_b, dtype=">u8").reshape(num_rows, 2)[:, 0]
+                zkeys = (hi_be ^ np.uint64(1 << 63)).view(np.int64)
+                zones = _compute_zone_maps(zkeys, valid_np, row_group_size, is_float=False)
+                if not has_nulls and num_rows > 0:
+                    if num_rows == 1:
+                        is_sorted, is_unique = True, True
+                    else:
+                        pairs = np.frombuffer(raw_b, dtype=">u8").reshape(num_rows, 2)
+                        lt = (pairs[:-1, 0] < pairs[1:, 0]) | ((pairs[:-1, 0] == pairs[1:, 0]) & (pairs[:-1, 1] < pairs[1:, 1]))
+                        eq = (pairs[:-1, 0] == pairs[1:, 0]) & (pairs[:-1, 1] == pairs[1:, 1])
+                        is_sorted = bool(np.all(lt | eq))
+                        is_unique = bool(np.all(lt))
+            _write_aligned_array(dest_dir / data_file, raw_b)
         else:
             if has_nulls:
                 fill_val = 0.0 if wt.is_float else 0

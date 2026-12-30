@@ -42,6 +42,10 @@ struct ArrowArray {
 typedef struct warpdb_session warpdb_session_t;
 typedef struct warpdb_result warpdb_result_t;
 
+#define WARPDB_C_ABI_VERSION 2u
+
+uint32_t warpdb_abi_version(void);
+
 warpdb_session_t* warpdb_open(
     const char* db_dir,
     const char* backend,
@@ -61,6 +65,10 @@ int32_t warpdb_set_udf_policy(warpdb_session_t* sess, const char* policy);
 int32_t warpdb_set_allow_local_io(warpdb_session_t* sess, int32_t allow);
 int32_t warpdb_get_allow_local_io(warpdb_session_t* sess);
 
+// Configure per-session query memory limit (0 = unlimited) and spill directory
+int32_t warpdb_set_memory_limit(warpdb_session_t* sess, uint64_t limit_bytes);
+int32_t warpdb_set_temp_dir(warpdb_session_t* sess, const char* dir_path);
+
 const char* warpdb_default_backend(warpdb_session_t* sess);
 
 int32_t warpdb_register_table(warpdb_session_t* sess, const char* name, const char* dir_path);
@@ -70,6 +78,8 @@ int32_t warpdb_register_arrow(
     const char* name,
     struct ArrowSchema* schema,
     struct ArrowArray* array);
+
+int32_t warpdb_unregister_table(warpdb_session_t* sess, const char* name);
 
 int32_t warpdb_register_udf(
     warpdb_session_t* sess,

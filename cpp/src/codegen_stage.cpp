@@ -497,6 +497,8 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
                     out << "            prm.param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(_p.dval);\n";
                 } else if (kv.second == WarpType::DECIMAL128) {
                     out << "            prm.param_" << kv.first << " = (static_cast<__int128>(_p.i128_hi) << 64) | static_cast<__int128>(_p.i128_lo);\n";
+                } else if (kv.second == WarpType::UUID) {
+                    out << "            prm.param_" << kv.first << " = warp_uuid_from_u64pair(_p.i128_lo, _p.i128_hi);\n";
                 } else {
                     out << "            prm.param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(_p.ival);\n";
                 }
@@ -571,6 +573,8 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
             out << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) prm.param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(std::strtod(argv[++a], nullptr));\n";
         } else if (kv.second == WarpType::DECIMAL128) {
             out << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) prm.param_" << kv.first << " = warp_parse_i128_cstr(argv[++a]);\n";
+        } else if (kv.second == WarpType::UUID) {
+            out << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) prm.param_" << kv.first << " = warp_parse_uuid_cstr(argv[++a]);\n";
         } else {
             out << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) prm.param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(std::strtoll(argv[++a], nullptr, 10));\n";
         }

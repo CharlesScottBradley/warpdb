@@ -158,6 +158,71 @@ void collect_delete_cols_query(
     }
 }
 
+void flatten_and_conjuncts(const ExprAstPtr& e, std::vector<ExprAstPtr>& out) {
+    if (!e) return;
+    if (e->kind == ExprAst::Kind::Binary && e->sval == "AND") {
+        flatten_and_conjuncts(e->left, out);
+        flatten_and_conjuncts(e->right, out);
+        return;
+    }
+    out.push_back(e);
+}
+
+bool expr_is_pure_sub_ref(
+    const ExprAstPtr& e,
+    const std::string& sub_lower,
+    const std::string& sub_alias,
+    const TableMeta& sub_tm,
+    const std::string& target_lower) {
+    if (!e) return true;
+    switch (e->kind) {
+        case ExprAst::Kind::Column: {
+            if (!e->table_name.empty()) {
+                std::string tl = to_lower(e->table_name);
+                if (tl == target_lower && tl != sub_alias && tl != sub_lower) return false;
+                if (tl != sub_alias && tl != sub_lower) return false;
+                return sub_tm.find_col(e->sval) >= 0;
+            }
+            return sub_tm.find_col(e->sval) >= 0;
+        }
+        case ExprAst::Kind::Star:
+        case ExprAst::Kind::ScalarSubquery:
+        case ExprAst::Kind::InSubquery:
+        case ExprAst::Kind::ExistsSubquery:
+            return false;
+        default:
+            break;
+    }
+    if (!expr_is_pure_sub_ref(e->left, sub_lower, sub_alias, sub_tm, target_lower)) return false;
+    if (!expr_is_pure_sub_ref(e->right, sub_lower, sub_alias, sub_tm, target_lower)) return false;
+    if (!expr_is_pure_sub_ref(e->third, sub_lower, sub_alias, sub_tm, target_lower)) return false;
+    if (!expr_is_pure_sub_ref(e->filter_expr, sub_lower, sub_alias, sub_tm, target_lower)) return false;
+    for (const auto& a : e->args) {
+        if (!expr_is_pure_sub_ref(a, sub_lower, sub_alias, sub_tm, target_lower)) return false;
+    }
+    for (const auto& wp : e->whens) {
+        if (!expr_is_pure_sub_ref(wp.first, sub_lower, sub_alias, sub_tm, target_lower)) return false;
+        if (!expr_is_pure_sub_ref(wp.second, sub_lower, sub_alias, sub_tm, target_lower)) return false;
+    }
+    return true;
+}
+
+bool is_eval_val_exact_for_fast_key(WarpType target_dt, const EvalVal& ev) {
+    if (ev.is_null) return true;
+    if (target_dt == WarpType::INT32 || target_dt == WarpType::INT64) {
+        return ev.dtype == WarpType::INT32 || ev.dtype == WarpType::INT64;
+    }
+    if (target_dt == WarpType::GERMAN_STRING || target_dt == WarpType::DICT_STRING) {
+        return is_string(ev.dtype);
+    }
+    if (target_dt == WarpType::DATE32 || target_dt == WarpType::TIMESTAMP ||
+        target_dt == WarpType::TIMESTAMPTZ || target_dt == WarpType::TIME ||
+        target_dt == WarpType::UUID) {
+        return ev.dtype == target_dt;
+    }
+    return false;
+}
+
 std::string readable_sql_type(const ResultColumn& rc) {
     switch (rc.dtype) {
         case WarpType::BOOL: return "BOOLEAN";
@@ -175,6 +240,7 @@ std::string readable_sql_type(const ResultColumn& rc) {
                    std::to_string(rc.decimal_scale) + ")";
         case WarpType::DICT_STRING:
         case WarpType::GERMAN_STRING: return "VARCHAR";
+        case WarpType::UUID: return "UUID";
         case WarpType::LIST: return "LIST";
         case WarpType::STRUCT: return "STRUCT";
         case WarpType::MAP: return "MAP";
@@ -311,6 +377,13 @@ ResultTable summarize_result_table(const ResultTable& src) {
                 }
                 case WarpType::GERMAN_STRING: {
                     std::string sv = gs_decode(reinterpret_cast<const GermanString*>(col.data.data())[r], col.blob.data());
+                    uniq_s.insert(sv);
+                    if (!has_mm) { min_s = max_s = sv; has_mm = true; }
+                    else { if (sv < min_s) min_s = sv; if (sv > max_s) max_s = sv; }
+                    break;
+                }
+                case WarpType::UUID: {
+                    std::string sv = format_uuid_literal(reinterpret_cast<const WarpUuid*>(col.data.data())[r]);
                     uniq_s.insert(sv);
                     if (!has_mm) { min_s = max_s = sv; has_mm = true; }
                     else { if (sv < min_s) min_s = sv; if (sv > max_s) max_s = sv; }
@@ -471,6 +544,11 @@ void push_eval_val_to_dml_col(ResultColumn& rc, const EvalVal& v, size_t row_idx
             append_pod(g);
             break;
         }
+        case WarpType::UUID: {
+            WarpUuid u = (v.dtype == WarpType::UUID) ? uuid_from_raw128(v.i128) : parse_uuid_literal(ev_as_str(v));
+            append_pod(u);
+            break;
+        }
         case WarpType::LIST:
         case WarpType::STRUCT:
         case WarpType::MAP:
@@ -584,53 +662,227 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
         } else {
             uint64_t snap_epoch = 0;
             auto cur_meta = open_v4_table_meta(root_dir, tm->name);
-            std::unordered_set<std::string> ref_cols;
-            bool can_project = (cur_meta != nullptr && !cur_meta->columns.empty());
-            if (can_project) {
-                collect_delete_cols_expr(parsed.delete_stmt.where_expr, lname, *cur_meta, false, ref_cols, can_project);
-            }
-            std::vector<std::string> proj_vec;
-            const std::vector<std::string>* proj_ptr = nullptr;
-            if (can_project && ref_cols.size() < cur_meta->columns.size()) {
-                proj_vec.assign(ref_cols.begin(), ref_cols.end());
-                proj_ptr = &proj_vec;
-            }
-            ResultTable live = v4_read_live_table(root_dir, /*include_rowid=*/true, &snap_epoch, proj_ptr);
-            if (live.num_rows > 0) {
-                auto src_shm = pack_result_to_shm("__dml_src", live);
-                std::unordered_map<std::string, std::shared_ptr<TableMeta>> dml_scope = tables_;
-                dml_scope[lname] = src_shm;
-                dml_scope["__dml_src"] = src_shm;
-                QueryStmt q;
-                auto sel = std::make_shared<SelectStmt>();
-                sel->has_from = true;
-                sel->from.table_name = lname;
-                sel->from.alias = lname;
-                auto rc_ast = std::make_shared<ExprAst>();
-                rc_ast->kind = ExprAst::Kind::Column;
-                rc_ast->sval = "__warp_rowid__";
-                sel->items.push_back({rc_ast, "__warp_rowid__"});
-                sel->where_expr = parsed.delete_stmt.where_expr;
-                q.branches.push_back(sel);
-                ExecOptions qopts = opts;
-                qopts.use_worker = 0;
-                ExecResult qr;
-                try {
-                    qr = execute_query_stmt(q, qopts, dml_scope);
-                } catch (...) {
-                    unlink_table_shm(*src_shm);
-                    throw;
+            bool fast_matched = false;
+            std::vector<int64_t> fast_rids;
+            constexpr int64_t kFastKeyMaxProbeRows = 8192;
+
+            // Zero-copy mmap PK-lookup fast path for point / IN-list / IN-subquery / composite EXISTS deletes
+            if (cur_meta && !cur_meta->columns.empty()) {
+                const auto& w = parsed.delete_stmt.where_expr;
+                auto extract_target_col = [&](const ExprAstPtr& e, std::string& out_col) -> bool {
+                    if (!e || e->kind != ExprAst::Kind::Column) return false;
+                    if (!e->table_name.empty() && to_lower(e->table_name) != lname) return false;
+                    int32_t ci = cur_meta->find_col(e->sval);
+                    if (ci < 0) return false;
+                    out_col = cur_meta->columns[static_cast<size_t>(ci)].name;
+                    return true;
+                };
+
+                if (w->kind == ExprAst::Kind::InSubquery && !w->negated && w->subquery &&
+                    w->subquery->ctes.empty() && w->subquery->branches.size() == 1 &&
+                    w->subquery->branches[0] && w->subquery->branches[0]->has_from &&
+                    !w->subquery->branches[0]->from.table_name.empty() &&
+                    w->subquery->branches[0]->joins.empty() &&
+                    w->subquery->branches[0]->group_by.empty() &&
+                    w->subquery->branches[0]->grouping_sets.empty() &&
+                    !w->subquery->branches[0]->having_expr &&
+                    !w->subquery->branches[0]->qualify_expr &&
+                    w->subquery->branches[0]->items.size() == 1) {
+                    std::string tcol;
+                    const auto& br = w->subquery->branches[0];
+                    std::string sub_l = to_lower(br->from.table_name);
+                    std::string sub_a = br->from.alias.empty() ? sub_l : to_lower(br->from.alias);
+                    auto sit = tables_.find(sub_l);
+                    if (extract_target_col(w->left, tcol) && sub_l != lname && sit != tables_.end() && sit->second &&
+                        expr_is_pure_sub_ref(br->items[0].expr, sub_l, sub_a, *sit->second, lname) &&
+                        expr_is_pure_sub_ref(br->where_expr, sub_l, sub_a, *sit->second, lname)) {
+                        auto sub_tables = tables_;
+                        ExecOptions qopts = opts;
+                        qopts.use_worker = 0;
+                        auto sub_res = execute_query_stmt(*w->subquery, qopts, sub_tables);
+                        if (sub_res.table.columns.size() == 1 && sub_res.table.num_rows <= kFastKeyMaxProbeRows) {
+                            fast_matched = v4_find_rowids_by_key(root_dir, {tcol}, sub_res.table, fast_rids, &snap_epoch);
+                        }
+                    }
+                } else if (w->kind == ExprAst::Kind::ExistsSubquery && !w->negated && w->subquery &&
+                           w->subquery->ctes.empty() && w->subquery->branches.size() == 1 &&
+                           w->subquery->branches[0] && w->subquery->branches[0]->has_from &&
+                           !w->subquery->branches[0]->from.table_name.empty() &&
+                           w->subquery->branches[0]->joins.empty() &&
+                           !w->subquery->branches[0]->distinct &&
+                           w->subquery->branches[0]->group_by.empty() &&
+                           w->subquery->branches[0]->grouping_sets.empty() &&
+                           !w->subquery->branches[0]->having_expr &&
+                           !w->subquery->branches[0]->qualify_expr &&
+                           !w->subquery->branches[0]->limit.has_value() &&
+                           w->subquery->branches[0]->offset == 0 &&
+                           w->subquery->branches[0]->where_expr != nullptr) {
+                    const auto& br = w->subquery->branches[0];
+                    std::string sub_l = to_lower(br->from.table_name);
+                    std::string sub_a = br->from.alias.empty() ? sub_l : to_lower(br->from.alias);
+                    auto sit = tables_.find(sub_l);
+                    if (sub_l != lname && sub_a != lname && sit != tables_.end() && sit->second) {
+                        const auto& sub_tm = *sit->second;
+                        std::vector<ExprAstPtr> conjs;
+                        flatten_and_conjuncts(br->where_expr, conjs);
+                        std::vector<std::string> target_cols;
+                        std::vector<ExprAstPtr> sub_col_exprs;
+                        std::unordered_set<std::string> seen_tcols;
+                        bool ok = !conjs.empty();
+                        auto classify_col = [&](const ExprAstPtr& c) -> int {
+                            // returns 1 = target, 2 = sub, 0 = unknown/ambiguous
+                            if (!c || c->kind != ExprAst::Kind::Column) return 0;
+                            if (!c->table_name.empty()) {
+                                std::string tl = to_lower(c->table_name);
+                                if (tl == lname) return cur_meta->find_col(c->sval) >= 0 ? 1 : 0;
+                                if (tl == sub_a || tl == sub_l) return sub_tm.find_col(c->sval) >= 0 ? 2 : 0;
+                                return 0;
+                            }
+                            bool in_t = cur_meta->find_col(c->sval) >= 0;
+                            bool in_s = sub_tm.find_col(c->sval) >= 0;
+                            if (in_t && !in_s) return 1;
+                            if (in_s && !in_t) return 2;
+                            return 0;
+                        };
+                        for (const auto& cj : conjs) {
+                            if (!cj || cj->kind != ExprAst::Kind::Binary || cj->sval != "=") { ok = false; break; }
+                            int cl = classify_col(cj->left);
+                            int cr = classify_col(cj->right);
+                            ExprAstPtr t_ast, s_ast;
+                            if (cl == 1 && cr == 2) { t_ast = cj->left; s_ast = cj->right; }
+                            else if (cl == 2 && cr == 1) { t_ast = cj->right; s_ast = cj->left; }
+                            else { ok = false; break; }
+                            int32_t tci = cur_meta->find_col(t_ast->sval);
+                            std::string tname = cur_meta->columns[static_cast<size_t>(tci)].name;
+                            if (!seen_tcols.insert(to_lower(tname)).second) { ok = false; break; }
+                            target_cols.push_back(tname);
+                            sub_col_exprs.push_back(s_ast);
+                        }
+                        if (ok && !target_cols.empty()) {
+                            QueryStmt pq;
+                            auto psel = std::make_shared<SelectStmt>();
+                            psel->has_from = true;
+                            psel->from = br->from;
+                            for (size_t k = 0; k < sub_col_exprs.size(); ++k) {
+                                psel->items.push_back({sub_col_exprs[k], "_k" + std::to_string(k)});
+                            }
+                            pq.branches.push_back(psel);
+                            auto sub_tables = tables_;
+                            ExecOptions qopts = opts;
+                            qopts.use_worker = 0;
+                            auto sub_res = execute_query_stmt(pq, qopts, sub_tables);
+                            if (sub_res.table.columns.size() == target_cols.size() &&
+                                sub_res.table.num_rows <= kFastKeyMaxProbeRows) {
+                                fast_matched = v4_find_rowids_by_key(root_dir, target_cols, sub_res.table, fast_rids, &snap_epoch);
+                            }
+                        }
+                    }
+                } else if ((w->kind == ExprAst::Kind::Binary && w->sval == "=") ||
+                           (w->kind == ExprAst::Kind::InList && !w->negated &&
+                            static_cast<int64_t>(w->args.size()) <= kFastKeyMaxProbeRows)) {
+                    std::string tcol;
+                    std::vector<ExprAstPtr> val_exprs;
+                    if (w->kind == ExprAst::Kind::Binary) {
+                        if (extract_target_col(w->left, tcol)) {
+                            val_exprs.push_back(w->right);
+                        } else if (extract_target_col(w->right, tcol)) {
+                            val_exprs.push_back(w->left);
+                        }
+                    } else if (extract_target_col(w->left, tcol)) {
+                        val_exprs = w->args;
+                    }
+                    if (!tcol.empty() && !val_exprs.empty()) {
+                        int32_t tci = cur_meta->find_col(tcol);
+                        const auto& cm = cur_meta->columns[static_cast<size_t>(tci)];
+                        WarpType target_dt = (cm.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : cm.dtype;
+                        bool ok = true;
+                        ResultTable probe;
+                        ResultColumn pc;
+                        pc.name = "_k0";
+                        pc.dtype = target_dt;
+                        pc.decimal_precision = cm.decimal_precision;
+                        pc.decimal_scale = cm.decimal_scale;
+                        for (size_t vi = 0; vi < val_exprs.size(); ++vi) {
+                            EvalVal ev;
+                            if (!eval_scalar_ast(val_exprs[vi], opts.params, ev) ||
+                                !is_eval_val_exact_for_fast_key(target_dt, ev)) {
+                                ok = false;
+                                break;
+                            }
+                            if (!ev.is_null && target_dt == WarpType::INT32 &&
+                                (ev.i64 < std::numeric_limits<int32_t>::min() ||
+                                 ev.i64 > std::numeric_limits<int32_t>::max())) {
+                                // Out-of-range int64 literal cannot match any int32 row -> skip probe row cleanly
+                                continue;
+                            }
+                            push_eval_val_to_dml_col(pc, ev, static_cast<size_t>(probe.num_rows));
+                            ++probe.num_rows;
+                        }
+                        if (ok) {
+                            probe.columns.push_back(std::move(pc));
+                            fast_matched = v4_find_rowids_by_key(root_dir, {tcol}, probe, fast_rids, &snap_epoch);
+                        }
+                    }
                 }
-                unlink_table_shm(*src_shm);
-                std::vector<int64_t> rids(static_cast<size_t>(qr.table.num_rows));
-                if (qr.table.num_rows > 0) {
-                    std::memcpy(rids.data(), qr.table.columns[0].data.data(), static_cast<size_t>(qr.table.num_rows) * 8);
+            }
+
+            if (fast_matched) {
+                if (!fast_rids.empty()) {
+                    std::shared_ptr<TableMeta> fresh_tm;
+                    deleted = v4_delete_rowids(root_dir, fast_rids, &fresh_tm, snap_epoch);
+                    tables_[lname] = fresh_tm;
+                } else {
+                    tables_[lname] = open_v4_table_meta(root_dir, tm->name);
                 }
-                std::shared_ptr<TableMeta> fresh_tm;
-                deleted = v4_delete_rowids(root_dir, rids, &fresh_tm, snap_epoch);
-                tables_[lname] = fresh_tm;
             } else {
-                tables_[lname] = open_v4_table_meta(root_dir, tm->name);
+                std::unordered_set<std::string> ref_cols;
+                bool can_project = (cur_meta != nullptr && !cur_meta->columns.empty());
+                if (can_project) {
+                    collect_delete_cols_expr(parsed.delete_stmt.where_expr, lname, *cur_meta, false, ref_cols, can_project);
+                }
+                std::vector<std::string> proj_vec;
+                const std::vector<std::string>* proj_ptr = nullptr;
+                if (can_project && ref_cols.size() < cur_meta->columns.size()) {
+                    proj_vec.assign(ref_cols.begin(), ref_cols.end());
+                    proj_ptr = &proj_vec;
+                }
+                ResultTable live = v4_read_live_table(root_dir, /*include_rowid=*/true, &snap_epoch, proj_ptr);
+                if (live.num_rows > 0) {
+                    auto src_shm = pack_result_to_shm("__dml_src", live);
+                    std::unordered_map<std::string, std::shared_ptr<TableMeta>> dml_scope = tables_;
+                    dml_scope[lname] = src_shm;
+                    dml_scope["__dml_src"] = src_shm;
+                    QueryStmt q;
+                    auto sel = std::make_shared<SelectStmt>();
+                    sel->has_from = true;
+                    sel->from.table_name = lname;
+                    sel->from.alias = lname;
+                    auto rc_ast = std::make_shared<ExprAst>();
+                    rc_ast->kind = ExprAst::Kind::Column;
+                    rc_ast->sval = "__warp_rowid__";
+                    sel->items.push_back({rc_ast, "__warp_rowid__"});
+                    sel->where_expr = parsed.delete_stmt.where_expr;
+                    q.branches.push_back(sel);
+                    ExecOptions qopts = opts;
+                    qopts.use_worker = 0;
+                    ExecResult qr;
+                    try {
+                        qr = execute_query_stmt(q, qopts, dml_scope);
+                    } catch (...) {
+                        unlink_table_shm(*src_shm);
+                        throw;
+                    }
+                    unlink_table_shm(*src_shm);
+                    std::vector<int64_t> rids(static_cast<size_t>(qr.table.num_rows));
+                    if (qr.table.num_rows > 0) {
+                        std::memcpy(rids.data(), qr.table.columns[0].data.data(), static_cast<size_t>(qr.table.num_rows) * 8);
+                    }
+                    std::shared_ptr<TableMeta> fresh_tm;
+                    deleted = v4_delete_rowids(root_dir, rids, &fresh_tm, snap_epoch);
+                    tables_[lname] = fresh_tm;
+                } else {
+                    tables_[lname] = open_v4_table_meta(root_dir, tm->name);
+                }
             }
         }
         out = ExecResult{};

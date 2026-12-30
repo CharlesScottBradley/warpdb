@@ -2148,6 +2148,15 @@ private:
             n->ival = parse_time_literal(n->sval);
             return n;
         }
+        if (check_kw("UUID") && cur(1).kind == TokKind::StrLit) {
+            next();
+            auto n = std::make_shared<ExprAst>();
+            n->kind = ExprAst::Kind::LitUuid;
+            std::string raw = next().text;
+            WarpUuid u = parse_uuid_literal(raw);
+            n->sval = format_uuid_literal(u);
+            return n;
+        }
         if (match_kw("INTERVAL")) {
             int64_t val = 0;
             std::string unit;

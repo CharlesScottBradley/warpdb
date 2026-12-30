@@ -294,8 +294,8 @@ def test_vacuum_order_by_compacts_and_restores_sorted_streaming(tmp_path: Path) 
 
 @pytest.mark.parametrize("op_sql", [
     "INSERT INTO safe_t SELECT * FROM extra",
-    "DELETE FROM safe_t WHERE id <= 50",
-    "UPDATE safe_t SET v = v + 1000.0 WHERE id <= 50",
+    "DELETE FROM safe_t WHERE id <= 500",
+    "UPDATE safe_t SET v = v + 1000.0 WHERE id <= 500",
     "VACUUM safe_t ORDER BY id",
 ])
 def test_crash_before_manifest_rename_preserves_prior_epoch(op_sql: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

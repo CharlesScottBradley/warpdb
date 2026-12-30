@@ -1057,6 +1057,15 @@ JitRunOutcome InProcJitBackend::execute(
             }
             hp.i128_lo = static_cast<uint64_t>(v128);
             hp.i128_hi = static_cast<int64_t>(v128 >> 64);
+        } else if (wt == WarpType::UUID) {
+            hp.kind = 4;
+            WarpUuid u = parse_uuid_literal(kv.second);
+            uint64_t lo = 0;
+            int64_t hi = 0;
+            std::memcpy(&lo, u.b, 8);
+            std::memcpy(&hi, u.b + 8, 8);
+            hp.i128_lo = lo;
+            hp.i128_hi = hi;
         } else {
             hp.kind = 0;
             hp.ival = std::strtoll(kv.second.c_str(), nullptr, 10);

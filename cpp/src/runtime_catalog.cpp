@@ -1135,6 +1135,7 @@ void Session::prepare_v4_scope_tables(
             cit->second.meta &&
             cit->second.epoch == fresh->epoch &&
             cit->second.wal_rows == fresh->wal_rows &&
+            cit->second.wal_deletes == fresh->wal_deletes &&
             cit->second.manifest_ino == fp_before.manifest_ino &&
             cit->second.manifest_mtime_ns == fp_before.manifest_mtime_ns &&
             cit->second.wal_size == fp_before.wal_size &&
@@ -1167,6 +1168,7 @@ void Session::prepare_v4_scope_tables(
             entry.manifest_mtime_ns = fp_after.manifest_mtime_ns;
             entry.wal_mtime_ns = fp_after.wal_mtime_ns;
             entry.wal_rows = fresh->wal_rows;
+            entry.wal_deletes = fresh->wal_deletes;
         }
         // Always store in v4_shm_cache_ so shm_tm's SHM FD is cleanly unlinked on eviction/close;
         // if disk fingerprint drifted mid-read, epoch=0/ino=0 guarantees immediate miss on next query.
@@ -1464,6 +1466,33 @@ std::shared_ptr<TableMeta> Session::pack_result_to_shm(const std::string& name, 
                         }
                         break;
                     }
+                    case WarpType::UUID: {
+                        int64_t n_rg = (nd.n_rows > 0) ? ((nd.n_rows + tm->row_group_size - 1) / tm->row_group_size) : 0;
+                        cm.zone_maps.resize(static_cast<size_t>(n_rg));
+                        const auto* uu = reinterpret_cast<const WarpUuid*>(rc.data.data());
+                        bool sorted = (vptr == nullptr);
+                        bool uniq = (vptr == nullptr);
+                        for (int64_t g = 0; g < n_rg; ++g) {
+                            int64_t lo = g * tm->row_group_size;
+                            int64_t hi = std::min(nd.n_rows, lo + tm->row_group_size);
+                            ZoneMap zm;
+                            for (int64_t i = lo; i < hi; ++i) {
+                                if (vptr && vptr[i] == 0) { ++zm.null_count; sorted = false; uniq = false; continue; }
+                                int64_t zk = uuid_zone_key(uu[i]);
+                                if (!zm.has_bounds) { zm.has_bounds = true; zm.min_i = zm.max_i = zk; }
+                                else { if (zk < zm.min_i) zm.min_i = zk; if (zk > zm.max_i) zm.max_i = zk; }
+                                if (i > 0 && (sorted || uniq)) {
+                                    int cmp = uuid_cmp(uu[i], uu[i - 1]);
+                                    if (cmp < 0) { sorted = false; uniq = false; }
+                                    else if (cmp == 0) uniq = false;
+                                }
+                            }
+                            cm.zone_maps[static_cast<size_t>(g)] = zm;
+                        }
+                        cm.is_sorted = sorted;
+                        cm.is_unique = sorted && uniq;
+                        break;
+                    }
                     case WarpType::GERMAN_STRING:
                     case WarpType::LIST:
                     case WarpType::STRUCT:
@@ -1490,10 +1519,28 @@ void Session::register_arrow_table(const std::string& name, const ResultTable& r
     std::string lname = to_lower(name);
     auto old_it = tables_.find(lname);
     if (old_it != tables_.end() && old_it->second) {
-        close_workers();
-        if (old_it->second->is_inmem_shm) unlink_table_shm(*old_it->second);
+        if (old_it->second->is_inmem_shm) {
+            unlink_table_shm(*old_it->second);
+        } else {
+            close_workers();
+        }
     }
     tables_[lname] = pack_result_to_shm(name, rt);
+}
+
+bool Session::unregister_table(const std::string& name) {
+    std::string lname = to_lower(name);
+    auto it = tables_.find(lname);
+    if (it == tables_.end()) return false;
+    if (it->second) {
+        if (it->second->is_inmem_shm) {
+            unlink_table_shm(*it->second);
+        } else {
+            close_workers();
+        }
+    }
+    tables_.erase(it);
+    return true;
 }
 
 void Session::register_cpp_udf(

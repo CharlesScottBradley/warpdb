@@ -2,6 +2,23 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.2.0] - 2026-12-30
+
+### Native `.warpdb` v4 WAL Delete/Update Frames, Zero-Copy mmap PK Lookup, First-Class `UUID`, Exact `DECIMAL128` `ROUND`, `DATE32` Arithmetic, & C ABI v2
+- **Native `.warpdb` v4 `WLD1` / `WLU1` WAL frames and zero-copy mmap PK lookup (`cpp/include/warpdb/{storage,v4_storage,runtime}.hpp`, `cpp/src/{v4_storage,runtime_dml,runtime_catalog}.cpp`):**
+  - Added CRC32-framed `WLD1` (delete) and atomic compound `WLU1` (delete + replacement insert) records to `.warpdb` v4 `wal.bin` alongside `WAL1`, preserving full backward compatibility with existing `WAL1`-only directories.
+  - Micro-batch `DELETE` and `UPDATE` operations smaller than a segment tombstone bitmap append a single WAL frame with one `fdatasync`/`fsync` without flushing pending WAL rows or rewriting tombstones or `manifest.json`; `CHECKPOINT` and `VACUUM` fold all `WAL1`, `WLD1`, and `WLU1` frames sequentially into compressed segments and tombstones.
+  - Added `v4_find_rowids_by_key()` for direct `mmap` primary-key scans (`INT32`, `INT64`, `VARCHAR`/`DICT_STRING`/`STR_LZ4`, `UUID`, and composite `EXISTS`/`IN`/point predicates up to `8,192` probe keys) with row-group zone-map pruning and zero full-table `ResultTable` allocation.
+- **First-class 16-byte `WarpType::UUID` (`cpp/include/warpdb/{types,ast,codegen_internal}.hpp`, `cpp/src/*.cpp`, `src/warpdb/{types,storage,runtime}.py`):**
+  - Added fixed-width 16-byte big-endian `WarpType::UUID` (`UUID '...'`, `CAST`, `TRY_CAST`, unsigned lexicographic ordering, top-64-bit zone maps, `MIN`/`MAX`/`COUNT(DISTINCT)`/`GROUP BY`/`JOIN`/`IN`/`$1..$N` parameters), zero-copy Arrow C Data Interface `"w:16"` import/export, Parquet `LogicalType::UUID` read/write, and `pgwire` OID `2950` binary support.
+- **Exact `DECIMAL128` `ROUND`, `SUM` precision, and `DATE32` arithmetic (`cpp/src/{planner,runtime_eval,codegen_expr,codegen_core}.cpp`):**
+  - Added exact `__int128` `ROUND_DECIMAL` (1-arg and 2-arg `ROUND(decimal, const_int)` for digits in `[-18, 18]`) using unsigned UBSan-safe half-away-from-zero rounding matching PostgreSQL `numeric_round()`, plus verified exact `DECIMAL128(38, 0)` accumulation for `SUM(CAST(int8 AS DECIMAL(20, 0)))`.
+  - Added checked `DATE32 +/- INT32/INT64 -> DATE32`, `INT32/INT64 + DATE32 -> DATE32`, and `DATE32 - DATE32 -> INT32` across constant folding, `eval`, and compiled backends.
+- **Additive C ABI v2 controls (`cpp/include/warpdb/warpdb_c.h`, `cpp/src/{capi,runtime_catalog}.cpp`, `src/warpdb/native.py`):**
+  - Added `WARPDB_C_ABI_VERSION` (`2u`), `warpdb_abi_version()`, `warpdb_set_memory_limit()`, `warpdb_set_temp_dir()`, and `warpdb_unregister_table()` with zero breaking changes to existing `v2.1.2` callers.
+- **Verification (`tests/test_v2_2_wal_uuid_decimal_capi.py`):**
+  - Added regression coverage across `eval`, `warpcc`, and `ftlc` for `WLD1`/`WLU1` replay, crash-tail recovery, rollback, mmap PK lookup, `UUID` + Parquet round-trips, exact `DECIMAL128` `ROUND`/`SUM`, `DATE32` arithmetic, and C ABI v2 controls.
+
 ## [2.1.2] - 2026-12-29
 
 ### Expression-Key `GROUP BY` Projection & Small-Batch `INSERT ... SELECT` WAL Fast Path

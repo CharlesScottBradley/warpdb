@@ -581,6 +581,7 @@ struct PqSchemaElem {
     bool logical_is_utc = false;
     bool logical_is_list = false;
     bool logical_is_map = false;
+    bool logical_is_uuid = false;
 };
 
 struct PqStats {
@@ -633,6 +634,7 @@ PqSchemaElem parse_schema_elem(ThriftReader& tr) {
                 else if (lfid == 2) { se.logical_is_map = true; tr.skip(lft); }
                 else if (lfid == 3) { se.logical_is_list = true; tr.skip(lft); }
                 else if (lfid == 6) { se.logical_is_date = true; tr.skip(lft); }
+                else if (lfid == 12) { se.logical_is_uuid = true; tr.skip(lft); }
                 else if (lfid == 5 && lft == T_STRUCT) {
                     se.logical_is_decimal = true;
                     int16_t dlast = 0, dfid = 0; uint8_t dft = 0;
@@ -1029,6 +1031,7 @@ WarpType map_parquet_to_warp(const PqSchemaElem& se) {
     if (is_ts && se.phys_type == 2) return se.logical_is_utc ? WarpType::TIMESTAMPTZ : WarpType::TIMESTAMP;
     if (is_tm && (se.phys_type == 1 || se.phys_type == 2)) return WarpType::TIME;
     if (is_date && se.phys_type == 1) return WarpType::DATE32;
+    if (se.logical_is_uuid && se.phys_type == 7 && se.type_length == 16) return WarpType::UUID;
     switch (se.phys_type) {
         case 0: return WarpType::BOOL;
         case 1: return WarpType::INT32;
@@ -1185,6 +1188,14 @@ void decode_dict_page(const PqSchemaElem& se, WarpType wt, const uint8_t* p, siz
             for (size_t i = 0; i < n; ++i) {
                 dict.i128[i] = decode_be_decimal_i128(p + pos, flen);
                 pos += flen;
+            }
+        } else if (wt == WarpType::UUID && flen == 16) {
+            dict.i128.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                __int128 raw = 0;
+                std::memcpy(&raw, p + pos, 16);
+                dict.i128[i] = raw;
+                pos += 16;
             }
         } else {
             dict.str.resize(n);
@@ -1451,6 +1462,7 @@ void append_zero_placeholder(ResultColumn& rc, WarpType wt) {
     if (wt == WarpType::GERMAN_STRING) append_pod(rc.data, GermanString{});
     else if (wt == WarpType::BOOL) rc.data.push_back(0);
     else if (wt == WarpType::DECIMAL128) append_pod(rc.data, __int128(0));
+    else if (wt == WarpType::UUID) append_pod(rc.data, WarpUuid{});
     else if (warp_type_itemsize(wt) == 4) append_pod(rc.data, int32_t(0));
     else append_pod(rc.data, int64_t(0));
 }
@@ -1494,7 +1506,7 @@ void decode_parquet_page_payload(
                        wt == WarpType::TIME || wt == WarpType::DECIMAL64) {
                 if (idx >= dict.i64.size()) throw std::runtime_error("Parquet dict index out of range (i64)");
                 append_pod(rc.data, dict.i64[idx]);
-            } else if (wt == WarpType::DECIMAL128) {
+            } else if (wt == WarpType::DECIMAL128 || wt == WarpType::UUID) {
                 if (idx >= dict.i128.size()) throw std::runtime_error("Parquet dict index out of range (i128)");
                 append_pod(rc.data, dict.i128[idx]);
             } else if (wt == WarpType::FLOAT32) {
@@ -1559,7 +1571,11 @@ void decode_parquet_page_payload(
                 if (fl > val_len - vp) throw std::runtime_error("Parquet PLAIN FIXED_LEN_BYTE_ARRAY EOF");
                 if (wt == WarpType::DECIMAL64) append_pod(rc.data, static_cast<int64_t>(decode_be_decimal_i128(val_ptr + vp, fl)));
                 else if (wt == WarpType::DECIMAL128) append_pod(rc.data, decode_be_decimal_i128(val_ptr + vp, fl));
-                else append_pod(rc.data, gs_encode(std::string_view(reinterpret_cast<const char*>(val_ptr + vp), fl), rc.blob));
+                else if (wt == WarpType::UUID && fl == 16) {
+                    WarpUuid u{};
+                    std::memcpy(u.b, val_ptr + vp, 16);
+                    append_pod(rc.data, u);
+                } else append_pod(rc.data, gs_encode(std::string_view(reinterpret_cast<const char*>(val_ptr + vp), fl), rc.blob));
                 vp += fl;
             }
         }
@@ -2285,6 +2301,7 @@ void assemble_pq_node(
             if (dst.dtype == WarpType::GERMAN_STRING) append_pod(dst.data, GermanString{});
             else if (dst.dtype == WarpType::BOOL) dst.data.push_back(0);
             else if (dst.dtype == WarpType::DECIMAL128) append_pod(dst.data, __int128(0));
+            else if (dst.dtype == WarpType::UUID) append_pod(dst.data, WarpUuid{});
             else if (isz == 4) append_pod(dst.data, int32_t(0));
             else append_pod(dst.data, int64_t(0));
         } else {
@@ -2417,6 +2434,7 @@ void build_write_schema_rec(
         case WarpType::TIME: se.phys_type = 2; se.converted_type = 8; break;
         case WarpType::DECIMAL64: se.phys_type = 2; se.converted_type = 5; break;
         case WarpType::DECIMAL128: se.phys_type = 7; se.type_length = 16; se.converted_type = 5; break;
+        case WarpType::UUID: se.phys_type = 7; se.type_length = 16; break;
         case WarpType::FLOAT32: se.phys_type = 4; break;
         case WarpType::FLOAT64: se.phys_type = 5; break;
         case WarpType::DICT_STRING:
@@ -2524,6 +2542,8 @@ void emit_dremel_value_rec(
         __int128 v = reinterpret_cast<const __int128*>(col.data.data())[row];
         unsigned __int128 u = static_cast<unsigned __int128>(v);
         for (int b = 15; b >= 0; --b) acc.plain_vals.push_back(static_cast<uint8_t>((u >> (b * 8)) & 0xFFU));
+    } else if (col.dtype == WarpType::UUID) {
+        acc.plain_vals.insert(acc.plain_vals.end(), col.data.begin() + row * 16, col.data.begin() + (row + 1) * 16);
     } else if (col.dtype == WarpType::DICT_STRING) {
         int32_t code = reinterpret_cast<const int32_t*>(col.data.data())[row];
         std::string_view sv = (code >= 0 && static_cast<size_t>(code) < col.dict_values.size()) ? std::string_view(col.dict_values[static_cast<size_t>(code)]) : std::string_view();
@@ -2635,6 +2655,12 @@ void write_nested_result_to_parquet(const ResultTable& rt, const std::string& pa
         if (se.is_leaf && se.converted_type == 5) {
             fm.write_i32_field(clast, 7, se.decimal_scale);
             fm.write_i32_field(clast, 8, se.decimal_precision > 0 ? se.decimal_precision : 18);
+        }
+        if (se.is_leaf && se.wtype == WarpType::UUID) {
+            fm.write_field_header(clast, 10, T_STRUCT);
+            int16_t llast = 0;
+            fm.write_field_header(llast, 12, T_STRUCT); // LogicalType::UUID
+            fm.write_stop(); fm.write_stop();
         }
         if (se.is_leaf && (se.wtype == WarpType::TIMESTAMP || se.wtype == WarpType::TIMESTAMPTZ || se.wtype == WarpType::TIME)) {
             fm.write_field_header(clast, 10, T_STRUCT);

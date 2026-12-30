@@ -237,6 +237,7 @@ std::string ev_as_str(const EvalVal& v, const std::vector<std::string>* dict_val
     if (v.dtype == WarpType::TIME) return format_time_literal(v.i64);
     if (v.dtype == WarpType::DECIMAL64) return format_decimal_i128(static_cast<__int128>(v.i64), v.dec_scale);
     if (v.dtype == WarpType::DECIMAL128) return format_decimal_i128(v.i128, v.dec_scale);
+    if (v.dtype == WarpType::UUID) return format_uuid_literal(uuid_from_raw128(v.i128));
     char buf[64];
     int n = std::snprintf(buf, sizeof(buf), "%.15g", ev_as_double(v));
     return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string();
@@ -497,7 +498,7 @@ bool can_eval_expr(const ExprIRPtr& e) {
             if (e->op != "AND" && e->op != "OR" &&
                 e->op != "=" && e->op != "!=" && e->op != "<" && e->op != "<=" && e->op != ">" && e->op != ">=" &&
                 e->op != "+" && e->op != "-" && e->op != "*" && e->op != "/" && e->op != "%" &&
-                e->op != "POW" && e->op != "ROUND2") {
+                e->op != "POW" && e->op != "ROUND2" && e->op != "ROUND_DECIMAL") {
                 return false;
             }
             return can_eval_expr(e->left) && can_eval_expr(e->right);
@@ -547,6 +548,9 @@ int compare_eval_vals(const EvalVal& a, const EvalVal& b, const std::vector<std:
         }
         return (a.i64 < b.i64) ? -1 : (a.i64 > b.i64 ? 1 : 0);
     }
+    if (a.dtype == WarpType::UUID && b.dtype == WarpType::UUID) {
+        return uuid_cmp(uuid_from_raw128(a.i128), uuid_from_raw128(b.i128));
+    }
     if (a.dtype == WarpType::GERMAN_STRING || b.dtype == WarpType::GERMAN_STRING) {
         std::string sa = ev_as_str(a, da);
         std::string sb = ev_as_str(b, db);
@@ -593,6 +597,13 @@ EvalVal coerce_eval_val(const EvalVal& v, WarpType target, int32_t prec, int32_t
     }
     if (target == WarpType::GERMAN_STRING) {
         out.str = ev_as_str(v, src_dict);
+        return out;
+    }
+    if (target == WarpType::UUID) {
+        if (v.dtype == WarpType::UUID) { out.i128 = v.i128; return out; }
+        WarpUuid u{};
+        if (!try_parse_uuid_literal(ev_as_str(v, src_dict), u)) { out.is_null = true; return out; }
+        out.i128 = uuid_to_raw128(u);
         return out;
     }
     if (target == WarpType::BOOL) {
@@ -705,6 +716,7 @@ std::string eval_val_key_bytes(const EvalVal& v, const std::vector<std::string>*
             break;
         }
         case WarpType::DECIMAL128:
+        case WarpType::UUID:
             k.append(reinterpret_cast<const char*>(&v.i128), 16);
             break;
         default:
@@ -764,6 +776,9 @@ struct EvalContext {
                 v.i128 = reinterpret_cast<const __int128*>(rc.data.data())[row];
                 v.i64 = static_cast<int64_t>(v.i128);
                 break;
+            case WarpType::UUID:
+                std::memcpy(&v.i128, rc.data.data() + static_cast<size_t>(row) * 16, 16);
+                break;
             case WarpType::FLOAT32:
                 v.f64 = static_cast<double>(reinterpret_cast<const float*>(rc.data.data())[row]);
                 break;
@@ -807,6 +822,8 @@ struct EvalContext {
                         out.i64 = e->ival; out.i128 = static_cast<__int128>(e->ival); break;
                     case WarpType::DECIMAL128:
                         out.i128 = e->i128val; out.i64 = static_cast<int64_t>(e->i128val); break;
+                    case WarpType::UUID:
+                        out.i128 = e->i128val; break;
                     case WarpType::FLOAT32:
                         out.f64 = static_cast<double>(static_cast<float>(e->dval)); break;
                     case WarpType::FLOAT64:
@@ -848,6 +865,11 @@ struct EvalContext {
                     case WarpType::DECIMAL128: {
                         __int128 d = is_decimal(pv.dtype) ? pv.i128val : parse_decimal_i128(pv.sval.empty() ? std::to_string(pv.dval) : pv.sval, e->decimal_scale);
                         out.i128 = d; out.i64 = static_cast<int64_t>(d);
+                        break;
+                    }
+                    case WarpType::UUID: {
+                        if (pv.dtype == WarpType::UUID) out.i128 = pv.i128val;
+                        else out.i128 = uuid_to_raw128(parse_uuid_literal(pv.sval));
                         break;
                     }
                     case WarpType::FLOAT32:
@@ -952,6 +974,12 @@ struct EvalContext {
                     }
                     if (e->dtype == WarpType::TIME) {
                         try { out.i64 = parse_time_literal(sv); return out; } catch (...) { out.is_null = true; return out; }
+                    }
+                    if (e->dtype == WarpType::UUID) {
+                        WarpUuid u{};
+                        if (!try_parse_uuid_literal(sv, u)) { out.is_null = true; return out; }
+                        out.i128 = uuid_to_raw128(u);
+                        return out;
                     }
                     if (is_decimal(e->dtype)) {
                         __int128 dv = 0;
@@ -1289,6 +1317,54 @@ struct EvalContext {
                     out.f64 = std::round(ev_as_double(l) * sc) / sc;
                     return out;
                 }
+                if (e->op == "ROUND_DECIMAL") {
+                    int32_t src_s = is_decimal(l.dtype) ? l.dec_scale : 0;
+                    int32_t d_val = static_cast<int32_t>(e->ival);
+                    __int128 raw = (l.dtype == WarpType::DECIMAL128) ? l.i128 : static_cast<__int128>(l.i64);
+                    __int128 rv = 0;
+                    if (d_val >= src_s) {
+                        int32_t up = d_val - src_s;
+                        rv = (up > 0) ? (raw * pow10_i128(up)) : raw;
+                    } else if (d_val >= 0) {
+                        int32_t drop = src_s - d_val;
+                        rv = (drop > 38) ? static_cast<__int128>(0) : round_div_i128(raw, pow10_i128(drop));
+                    } else {
+                        int32_t drop = src_s - d_val;
+                        if (drop > 38) {
+                            rv = 0;
+                        } else {
+                            __int128 q = round_div_i128(raw, pow10_i128(drop));
+                            rv = q * pow10_i128(-d_val);
+                        }
+                    }
+                    out.i128 = rv;
+                    out.i64 = static_cast<int64_t>(rv);
+                    return out;
+                }
+                if (e->dtype == WarpType::DATE32 && (e->op == "+" || e->op == "-")) {
+                    __int128 dv = (e->left->dtype == WarpType::DATE32)
+                        ? static_cast<__int128>(static_cast<int32_t>(l.i64))
+                        : static_cast<__int128>(static_cast<int32_t>(r.i64));
+                    __int128 off = (e->left->dtype == WarpType::DATE32)
+                        ? static_cast<__int128>(r.i64)
+                        : static_cast<__int128>(l.i64);
+                    __int128 sum = (e->op == "+") ? (dv + off) : (dv - off);
+                    if (sum < static_cast<__int128>(INT32_MIN) || sum > static_cast<__int128>(INT32_MAX)) {
+                        out.is_null = true;
+                        return out;
+                    }
+                    out.i64 = static_cast<int32_t>(sum);
+                    return out;
+                }
+                if (e->op == "-" && e->left->dtype == WarpType::DATE32 && e->right->dtype == WarpType::DATE32) {
+                    int64_t diff = static_cast<int64_t>(static_cast<int32_t>(l.i64)) - static_cast<int64_t>(static_cast<int32_t>(r.i64));
+                    if (diff < INT32_MIN || diff > INT32_MAX) {
+                        out.is_null = true;
+                        return out;
+                    }
+                    out.i64 = static_cast<int32_t>(diff);
+                    return out;
+                }
                 if (e->op == "%") {
                     if (is_float(e->dtype) || is_float(l.dtype) || is_float(r.dtype)) {
                         double a = ev_as_double(l), b = ev_as_double(r);
@@ -1480,7 +1556,8 @@ void append_eval_cell(ResultColumn& rc, const EvalVal& v) {
             rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&x), reinterpret_cast<const uint8_t*>(&x) + 8);
             break;
         }
-        case WarpType::DECIMAL128: {
+        case WarpType::DECIMAL128:
+        case WarpType::UUID: {
             __int128 x = v.i128;
             rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&x), reinterpret_cast<const uint8_t*>(&x) + 16);
             break;
@@ -1553,6 +1630,8 @@ static ExprAstPtr subst_params_for_scalar_ast(
                 lit->kind = ExprAst::Kind::LitTimestamptz; lit->ival = pv.ival; lit->sval = format_timestamp_literal(pv.ival, true); return lit;
             case WarpType::TIME:
                 lit->kind = ExprAst::Kind::LitTime; lit->ival = pv.ival; lit->sval = format_time_literal(pv.ival); return lit;
+            case WarpType::UUID:
+                lit->kind = ExprAst::Kind::LitUuid; lit->sval = format_uuid_literal(uuid_from_raw128(pv.i128val)); return lit;
             case WarpType::DECIMAL64:
             case WarpType::DECIMAL128: {
                 std::string ds = pv.sval.empty() ? i128_to_string(pv.i128val) : pv.sval;

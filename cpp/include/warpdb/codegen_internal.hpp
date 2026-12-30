@@ -80,10 +80,16 @@ inline std::string cpp_i64_lit(int64_t v) {
     return "int64_t(" + std::to_string(v) + "LL)";
 }
 
+inline std::string cpp_zero_val(WarpType dt) {
+    if (dt == WarpType::GERMAN_STRING) return "GSView{}";
+    if (dt == WarpType::UUID) return "WarpUuid{}";
+    if (is_nested(dt)) return "WarpNested{}";
+    return std::string(cpp_type_name(dt)) + "(0)";
+}
+
 inline std::string cpp_lit(const ExprIR& e) {
     if (e.is_null) {
-        if (e.dtype == WarpType::GERMAN_STRING) return "GSView{}";
-        return std::string(cpp_type_name(e.dtype)) + "(0)";
+        return cpp_zero_val(e.dtype);
     }
     switch (e.dtype) {
         case WarpType::BOOL: return e.bval ? "uint8_t(1)" : "uint8_t(0)";
@@ -106,6 +112,16 @@ inline std::string cpp_lit(const ExprIR& e) {
             int64_t hi = static_cast<int64_t>(v >> 64);
             uint64_t lo = static_cast<uint64_t>(v);
             return "((static_cast<__int128>(" + cpp_i64_lit(hi) + ") << 64) | static_cast<__int128>(" + std::to_string(lo) + "ULL))";
+        }
+        case WarpType::UUID: {
+            WarpUuid u = uuid_from_raw128(e.i128val);
+            std::string s = "WarpUuid{{";
+            for (int i = 0; i < 16; ++i) {
+                if (i) s += ",";
+                s += std::to_string(static_cast<unsigned>(u.b[i]));
+            }
+            s += "}}";
+            return s;
         }
         case WarpType::FLOAT32:
             return "static_cast<float>(" + cpp_double_lit(e.dval) + ")";
@@ -132,6 +148,7 @@ inline std::string init_min_val(WarpType dt) {
         case WarpType::TIME:
         case WarpType::DECIMAL64: return "INT64_MAX";
         case WarpType::DECIMAL128: return "((static_cast<__int128>(0x7FFFFFFFFFFFFFFFLL) << 64) | static_cast<__int128>(0xFFFFFFFFFFFFFFFFULL))";
+        case WarpType::UUID: return "WarpUuid{{255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255}}";
         case WarpType::FLOAT32: return "__builtin_huge_valf()";
         case WarpType::FLOAT64: return "__builtin_huge_val()";
         case WarpType::BOOL: return "uint8_t(1)";
@@ -154,6 +171,7 @@ inline std::string init_max_val(WarpType dt) {
         case WarpType::TIME:
         case WarpType::DECIMAL64: return "INT64_MIN";
         case WarpType::DECIMAL128: return "(-((static_cast<__int128>(0x7FFFFFFFFFFFFFFFLL) << 64) | static_cast<__int128>(0xFFFFFFFFFFFFFFFFULL)) - 1)";
+        case WarpType::UUID: return "WarpUuid{{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}}";
         case WarpType::FLOAT32: return "(-__builtin_huge_valf())";
         case WarpType::FLOAT64: return "(-__builtin_huge_val())";
         case WarpType::BOOL: return "uint8_t(0)";
@@ -416,6 +434,7 @@ struct CodegenNeeds {
     bool uses_re_plugin = false;
     bool uses_spill = false;
     bool uses_nested = false;
+    bool uses_uuid = false;
     bool needs_udfs = false;
     bool needs_math = false;
     bool needs_tombstone = false;
@@ -446,6 +465,7 @@ struct CodegenNeeds {
         uses_re_plugin |= o.uses_re_plugin;
         uses_spill |= o.uses_spill;
         uses_nested |= o.uses_nested;
+        uses_uuid |= o.uses_uuid;
         needs_udfs |= o.needs_udfs;
         needs_math |= o.needs_math;
         needs_tombstone |= o.needs_tombstone;
@@ -484,9 +504,13 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
     n.uses_spill = (p.memory_limit_bytes > 0);
     n.uses_nested = plan_uses_nested_types(p);
     n.needs_udfs = !p.udfs_used.empty();
+    for (const auto& sc : p.cols_used_per_slot) {
+        for (const auto& cm : sc) if (cm.dtype == WarpType::UUID) n.uses_uuid = true;
+    }
     for (const auto& kv : p.params) {
         if (kv.second == WarpType::GERMAN_STRING) n.uses_gs = true;
         if (is_decimal(kv.second)) n.needs_dec128_helpers = true;
+        if (kv.second == WarpType::UUID) n.uses_uuid = true;
     }
     if (p.probe_table && !p.probe_table->tombstone_file.empty() && !p.probe_table->is_virtual) n.needs_tombstone = true;
     for (const auto& j : p.joins) {
@@ -575,9 +599,11 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
     }
     for (const auto& oc : p.outputs) {
         if (is_decimal(oc.expr->dtype)) n.needs_dec128_helpers = true;
+        if (oc.expr->dtype == WarpType::UUID) n.uses_uuid = true;
     }
     for_each_plan_expr(p, [&](const ExprIRPtr& e) {
         if (is_decimal(e->dtype)) n.needs_dec128_helpers = true;
+        if (e->dtype == WarpType::UUID) n.uses_uuid = true;
         if (e->kind == ExprIR::Kind::Like) {
             n.needs_gs_like = true;
         } else if (e->kind == ExprIR::Kind::DateFunc) {
@@ -915,6 +941,7 @@ public:
     void emit_udfs_and_dicts(bool emit_udfs = true);
     static std::string eq_expr(const std::string& a, const std::string& b, WarpType dt) {
         if (dt == WarpType::GERMAN_STRING) return "gs_eq(" + a + ", " + b + ")";
+        if (dt == WarpType::UUID) return "warp_uuid_eq(" + a + ", " + b + ")";
         if (is_nested(dt)) return "wn_eq(" + a + ", " + b + ")";
         if (dt == WarpType::FLOAT32) return "warp_f32_eq(" + a + ", " + b + ")";
         if (dt == WarpType::FLOAT64) return "warp_f64_eq(" + a + ", " + b + ")";
@@ -922,6 +949,7 @@ public:
     }
     static std::string lt_expr(const std::string& a, const std::string& b, WarpType dt) {
         if (dt == WarpType::GERMAN_STRING) return "(gs_cmp(" + a + ", " + b + ") < 0)";
+        if (dt == WarpType::UUID) return "(warp_uuid_cmp(" + a + ", " + b + ") < 0)";
         if (is_nested(dt)) return "wn_lt(" + a + ", " + b + ")";
         if (dt == WarpType::FLOAT32) return "warp_f32_lt(" + a + ", " + b + ")";
         if (dt == WarpType::FLOAT64) return "warp_f64_lt(" + a + ", " + b + ")";
@@ -929,6 +957,7 @@ public:
     }
     static std::string gt_expr(const std::string& a, const std::string& b, WarpType dt) {
         if (dt == WarpType::GERMAN_STRING) return "(gs_cmp(" + a + ", " + b + ") > 0)";
+        if (dt == WarpType::UUID) return "(warp_uuid_cmp(" + a + ", " + b + ") > 0)";
         if (is_nested(dt)) return "wn_lt(" + b + ", " + a + ")";
         if (dt == WarpType::FLOAT32) return "warp_f32_lt(" + b + ", " + a + ")";
         if (dt == WarpType::FLOAT64) return "warp_f64_lt(" + b + ", " + a + ")";
@@ -937,6 +966,8 @@ public:
     static void emit_hash_field(std::ostringstream& os, const std::string& expr, WarpType dt, const std::string& tag) {
         if (dt == WarpType::GERMAN_STRING) {
             os << "    h = warp_mix64(h ^ gs_hash(" << expr << "));\n";
+        } else if (dt == WarpType::UUID) {
+            os << "    h = warp_mix64(h ^ warp_uuid_hash(" << expr << "));\n";
         } else if (is_nested(dt)) {
             os << "    h = warp_mix64(h ^ wn_hash(" << expr << "));\n";
         } else if (dt == WarpType::DECIMAL128) {

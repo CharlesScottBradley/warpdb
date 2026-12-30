@@ -67,6 +67,7 @@ constexpr int32_t kOidTime = 1083;
 constexpr int32_t kOidTimestamp = 1114;
 constexpr int32_t kOidTimestamptz = 1184;
 constexpr int32_t kOidNumeric = 1700;
+constexpr int32_t kOidUuid = 2950;
 
 constexpr int32_t kPgEpochDateOffsetDays = 10957;                  // 2000-01-01 - 1970-01-01
 constexpr int64_t kPgEpochTimestampOffsetUs = 946684800000000LL;   // 2000-01-01 00:00:00 UTC in us
@@ -84,6 +85,7 @@ int32_t warp_type_to_pg_oid(WarpType dt) {
         case WarpType::TIMESTAMPTZ: return kOidTimestamptz;
         case WarpType::DECIMAL64:
         case WarpType::DECIMAL128: return kOidNumeric;
+        case WarpType::UUID: return kOidUuid;
         case WarpType::DICT_STRING:
         case WarpType::GERMAN_STRING:
         case WarpType::LIST:
@@ -104,6 +106,7 @@ int16_t warp_type_to_pg_size(WarpType dt) {
         case WarpType::TIME:
         case WarpType::TIMESTAMP:
         case WarpType::TIMESTAMPTZ: return 8;
+        case WarpType::UUID: return 16;
         default: return -1;
     }
 }
@@ -349,6 +352,11 @@ void encode_cell_pg_binary(const ResultColumn& col, int64_t row, std::vector<uin
             put_i64_be(dst, pg_us);
             break;
         }
+        case WarpType::UUID: {
+            const uint8_t* p = col.data.data() + static_cast<size_t>(row) * 16;
+            dst.insert(dst.end(), p, p + 16);
+            break;
+        }
         default: {
             std::string s = format_cell_pg_text(col, row);
             dst.insert(dst.end(), reinterpret_cast<const uint8_t*>(s.data()), reinterpret_cast<const uint8_t*>(s.data() + s.size()));
@@ -520,6 +528,7 @@ std::string warp_type_to_pg_typename(WarpType dt, int32_t prec = 0, int32_t scal
         case WarpType::DECIMAL128:
             if (prec > 0) return "numeric(" + std::to_string(prec) + "," + std::to_string(scale) + ")";
             return "numeric";
+        case WarpType::UUID: return "uuid";
         case WarpType::DICT_STRING:
         case WarpType::GERMAN_STRING: return "text";
         case WarpType::LIST: return "json";

@@ -465,6 +465,10 @@ std::string format_param_str_for_plans(
     }
     if (expected_t == WarpType::GERMAN_STRING) return pv.sval;
     if (expected_t == WarpType::DECIMAL128) return i128_to_string(pv.i128val);
+    if (expected_t == WarpType::UUID) {
+        if (pv.dtype == WarpType::UUID) return format_uuid_literal(uuid_from_raw128(pv.i128val));
+        return format_uuid_literal(parse_uuid_literal(pv.sval));
+    }
     if (expected_t == WarpType::BOOL) return (pv.ival != 0) ? "1" : "0";
     if (is_float(expected_t)) {
         char buf[64];
@@ -669,6 +673,11 @@ ExprAstPtr result_cell_to_lit(const ResultColumn& col, int64_t row) {
             n->sval = "DECIMAL";
             n->cast_precision = col.decimal_precision > 0 ? col.decimal_precision : 38;
             n->cast_scale = col.decimal_scale;
+            return n;
+        }
+        case WarpType::UUID: {
+            n->kind = ExprAst::Kind::LitUuid;
+            n->sval = format_uuid_literal(reinterpret_cast<const WarpUuid*>(col.data.data())[row]);
             return n;
         }
         case WarpType::DICT_STRING: {
@@ -3293,6 +3302,11 @@ static std::string row_key_string(const ResultTable& rt, int64_t r) {
             case WarpType::DECIMAL128: {
                 __int128 v = reinterpret_cast<const __int128*>(col.data.data())[r];
                 append_field(false, std::string_view(reinterpret_cast<const char*>(&v), 16));
+                break;
+            }
+            case WarpType::UUID: {
+                const uint8_t* p = col.data.data() + static_cast<size_t>(r) * 16;
+                append_field(false, std::string_view(reinterpret_cast<const char*>(p), 16));
                 break;
             }
             case WarpType::DICT_STRING: {

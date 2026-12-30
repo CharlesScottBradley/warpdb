@@ -992,8 +992,12 @@ static inline void warp_print_dec128(__int128 v, int32_t scale) {
 
 static inline __int128 warp_round_div_i128(__int128 v, __int128 d) {
     if (d <= 1) return v;
-    if (v >= 0) return (v + d / 2) / d;
-    return (v - d / 2) / d;
+    bool neg = v < 0;
+    unsigned __int128 u = neg ? (static_cast<unsigned __int128>(0) - static_cast<unsigned __int128>(v))
+                              : static_cast<unsigned __int128>(v);
+    unsigned __int128 ud = static_cast<unsigned __int128>(d);
+    unsigned __int128 q = (u + ud / 2U) / ud;
+    return neg ? static_cast<__int128>(static_cast<unsigned __int128>(0) - q) : static_cast<__int128>(q);
 }
 
 static __attribute__((noinline)) void write_bin_file(const char* dir, const char* fname, const void* data, size_t nbytes) {
@@ -1069,8 +1073,12 @@ static inline __int128 warp_abs_i128(__int128 v) { return (v < 0) ? warp_neg_i12
             out_ << R"(
 static inline __int128 warp_round_div_i128(__int128 v, __int128 d) {
     if (d <= 1) return v;
-    if (v >= 0) return (v + d / 2) / d;
-    return (v - d / 2) / d;
+    bool neg = v < 0;
+    unsigned __int128 u = neg ? (static_cast<unsigned __int128>(0) - static_cast<unsigned __int128>(v))
+                              : static_cast<unsigned __int128>(v);
+    unsigned __int128 ud = static_cast<unsigned __int128>(d);
+    unsigned __int128 q = (u + ud / 2U) / ud;
+    return neg ? static_cast<__int128>(static_cast<unsigned __int128>(0) - q) : static_cast<__int128>(q);
 }
 )";
         }
@@ -1357,6 +1365,97 @@ static inline int32_t warp_current_date() {
 }
 )";
         }
+    }
+    if (needs_.uses_uuid || !opts_.emit_jit_entry) {
+        out_ << R"(
+struct WarpUuid {
+    uint8_t b[16];
+};
+static inline uint64_t warp_uuid_hi(const WarpUuid& u) {
+    uint64_t v = 0; warp_memcpy(&v, u.b, 8); return __builtin_bswap64(v);
+}
+static inline uint64_t warp_uuid_lo(const WarpUuid& u) {
+    uint64_t v = 0; warp_memcpy(&v, u.b + 8, 8); return __builtin_bswap64(v);
+}
+static inline bool warp_uuid_eq(const WarpUuid& a, const WarpUuid& b) {
+    return warp_memcmp(a.b, b.b, 16) == 0;
+}
+static inline int warp_uuid_cmp(const WarpUuid& a, const WarpUuid& b) {
+    uint64_t ah = warp_uuid_hi(a), bh = warp_uuid_hi(b);
+    if (ah != bh) return ah < bh ? -1 : 1;
+    uint64_t al = warp_uuid_lo(a), bl = warp_uuid_lo(b);
+    if (al != bl) return al < bl ? -1 : 1;
+    return 0;
+}
+static inline bool operator==(const WarpUuid& a, const WarpUuid& b) { return warp_uuid_eq(a, b); }
+static inline bool operator!=(const WarpUuid& a, const WarpUuid& b) { return !warp_uuid_eq(a, b); }
+static inline bool operator<(const WarpUuid& a, const WarpUuid& b) { return warp_uuid_cmp(a, b) < 0; }
+static inline bool operator<=(const WarpUuid& a, const WarpUuid& b) { return warp_uuid_cmp(a, b) <= 0; }
+static inline bool operator>(const WarpUuid& a, const WarpUuid& b) { return warp_uuid_cmp(a, b) > 0; }
+static inline bool operator>=(const WarpUuid& a, const WarpUuid& b) { return warp_uuid_cmp(a, b) >= 0; }
+static inline uint64_t warp_uuid_hash(const WarpUuid& u) {
+    uint64_t a = warp_uuid_hi(u), b = warp_uuid_lo(u);
+    uint64_t h = a ^ (b * 0x9e3779b97f4a7c15ULL);
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL;
+    return h ^ (h >> 33);
+}
+static inline WarpUuid warp_uuid_from_u64pair(uint64_t lo, int64_t hi) {
+    WarpUuid u{};
+    warp_memcpy(u.b, &lo, 8);
+    warp_memcpy(u.b + 8, &hi, 8);
+    return u;
+}
+static inline int warp_uuid_hex_nib(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static inline bool warp_parse_uuid_bytes(const char* p, size_t n, WarpUuid& out) {
+    size_t lo = 0, hi = n;
+    while (lo < hi && (p[lo] == ' ' || p[lo] == '\t' || p[lo] == '\r' || p[lo] == '\n')) ++lo;
+    while (hi > lo && (p[hi - 1] == ' ' || p[hi - 1] == '\t' || p[hi - 1] == '\r' || p[hi - 1] == '\n')) --hi;
+    if (hi - lo >= 2 && p[lo] == '{' && p[hi - 1] == '}') { ++lo; --hi; }
+    size_t len = hi - lo;
+    const char* s = p + lo;
+    size_t bi = 0;
+    if (len == 36) {
+        if (s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-') return false;
+        for (size_t i = 0; i < 36; ) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) { ++i; continue; }
+            int h = warp_uuid_hex_nib(s[i]), l = warp_uuid_hex_nib(s[i + 1]);
+            if (h < 0 || l < 0) return false;
+            out.b[bi++] = static_cast<uint8_t>((h << 4) | l);
+            i += 2;
+        }
+        return bi == 16;
+    }
+    if (len == 32) {
+        for (size_t i = 0; i < 32; i += 2) {
+            int h = warp_uuid_hex_nib(s[i]), l = warp_uuid_hex_nib(s[i + 1]);
+            if (h < 0 || l < 0) return false;
+            out.b[bi++] = static_cast<uint8_t>((h << 4) | l);
+        }
+        return bi == 16;
+    }
+    return false;
+}
+static inline WarpUuid warp_parse_uuid_cstr(const char* s) {
+    WarpUuid u{};
+    if (s) (void)warp_parse_uuid_bytes(s, warp_strlen(s), u);
+    return u;
+}
+static inline void warp_format_uuid_buf(const WarpUuid& u, char out[37]) {
+    static constexpr char kHex[17] = "0123456789abcdef";
+    static constexpr uint8_t kPos[16] = {0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34};
+    out[8] = '-'; out[13] = '-'; out[18] = '-'; out[23] = '-'; out[36] = '\0';
+    for (int i = 0; i < 16; ++i) {
+        out[kPos[i]] = kHex[(u.b[i] >> 4) & 0x0FU];
+        out[kPos[i] + 1] = kHex[u.b[i] & 0x0FU];
+    }
+}
+)";
     }
     if (uses_gs_) {
         out_ << R"(
@@ -1658,6 +1757,20 @@ else { char* p = g_str_arena.alloc(n); warp_memcpy(p, src, n); g.ptr = p; }
 return g;
 }
 )";
+            if (needs_.uses_uuid || !opts_.emit_jit_entry) {
+                out_ << R"(static inline GSView gs_from_uuid(const WarpUuid& u) {
+char buf[37];
+warp_format_uuid_buf(u, buf);
+return gs_make_owned(buf, 36U);
+}
+static inline WarpUuid warp_try_parse_uuid(const GSView& g, bool& ok) {
+char tb[12]; const char* p = gs_bytes(g, tb);
+WarpUuid u{};
+ok = warp_parse_uuid_bytes(p, g.len, u);
+return u;
+}
+)";
+            }
         }
         if (needs_.needs_gs_basic || !opts_.emit_jit_entry) {
             out_ << R"(static inline GSView gs_lower(const GSView& g) {
@@ -4068,6 +4181,8 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
             out_ << ind << "std::printf(\"%lld\", (long long)rows[i].c" << oi << ");\n";
         } else if (dt == WarpType::DECIMAL64 || dt == WarpType::DECIMAL128) {
             out_ << ind << "warp_print_dec128(static_cast<__int128>(rows[i].c" << oi << "), " << oc.expr->decimal_scale << ");\n";
+        } else if (dt == WarpType::UUID) {
+            out_ << ind << "{ char _ub[37]; warp_format_uuid_buf(rows[i].c" << oi << ", _ub); warp_print_json_str(_ub, 36ULL); }\n";
         } else if (dt == WarpType::INT32 || dt == WarpType::DATE32) {
             out_ << ind << "std::printf(\"%d\", (int)rows[i].c" << oi << ");\n";
         } else if (is_nested(dt)) {
@@ -4117,6 +4232,8 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                 out_ << ind << "{ char _b[64]; std::snprintf(_b, sizeof(_b), \"%lld\", (long long)rows[i].c" << oi << "); cells[i][" << vi << "] = _b; }\n";
             } else if (dt == WarpType::DECIMAL64 || dt == WarpType::DECIMAL128) {
                 out_ << ind << "{ __int128 _v = static_cast<__int128>(rows[i].c" << oi << "); bool _ng = (_v < 0); unsigned __int128 _u = _ng ? (static_cast<unsigned __int128>(-(_v + 1)) + 1U) : static_cast<unsigned __int128>(_v); unsigned __int128 _sc = 1U; for (int _k = 0; _k < " << oc.expr->decimal_scale << "; ++_k) _sc *= 10U; unsigned __int128 _wh = _u / _sc, _fr = _u % _sc; std::string _s; if (_ng) _s.push_back('-'); std::string _ws; if (_wh == 0) _ws = \"0\"; else { while (_wh > 0) { _ws.push_back(char('0' + int(_wh % 10U))); _wh /= 10U; } std::reverse(_ws.begin(), _ws.end()); } _s += _ws; if (" << oc.expr->decimal_scale << " > 0) { _s.push_back('.'); std::string _fs(" << oc.expr->decimal_scale << ", '0'); for (int _k = " << oc.expr->decimal_scale << " - 1; _k >= 0; --_k) { _fs[static_cast<size_t>(_k)] = char('0' + int(_fr % 10U)); _fr /= 10U; } _s += _fs; } cells[i][" << vi << "] = _s; }\n";
+            } else if (dt == WarpType::UUID) {
+                out_ << ind << "{ char _ub[37]; warp_format_uuid_buf(rows[i].c" << oi << ", _ub); cells[i][" << vi << "].assign(_ub, 36ULL); }\n";
             } else if (dt == WarpType::INT32 || dt == WarpType::DATE32) {
                 out_ << ind << "{ char _b[32]; std::snprintf(_b, sizeof(_b), \"%d\", (int)rows[i].c" << oi << "); cells[i][" << vi << "] = _b; }\n";
             } else if (is_nested(dt)) {
@@ -4169,6 +4286,8 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
             out_ << ind << "std::printf(\"%lld\", (long long)rows[i].c" << oi << ");\n";
         } else if (dt == WarpType::DECIMAL64 || dt == WarpType::DECIMAL128) {
             out_ << ind << "warp_print_dec128(static_cast<__int128>(rows[i].c" << oi << "), " << oc.expr->decimal_scale << ");\n";
+        } else if (dt == WarpType::UUID) {
+            out_ << ind << "{ char _ub[37]; warp_format_uuid_buf(rows[i].c" << oi << ", _ub); std::fwrite(_ub, 1, 36, stdout); }\n";
         } else if (dt == WarpType::INT32 || dt == WarpType::DATE32) {
             out_ << ind << "std::printf(\"%d\", (int)rows[i].c" << oi << ");\n";
         } else if (is_nested(dt)) {
@@ -4267,6 +4386,8 @@ void Codegen::emit_main() {
             out_ << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(std::strtod(argv[++a], nullptr));\n";
         } else if (kv.second == WarpType::DECIMAL128) {
             out_ << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) param_" << kv.first << " = warp_parse_i128_cstr(argv[++a]);\n";
+        } else if (kv.second == WarpType::UUID) {
+            out_ << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) param_" << kv.first << " = warp_parse_uuid_cstr(argv[++a]);\n";
         } else {
             out_ << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(std::strtoll(argv[++a], nullptr, 10));\n";
         }
@@ -4404,6 +4525,10 @@ void Codegen::emit_main() {
                 out_ << "                int64_t _iv = 0;\n"
                      << "                if (!_is_null) { int _hh=0,_mi=0,_ss=0; if (std::sscanf(_cell.c_str(), \"%d:%d:%d\", &_hh,&_mi,&_ss) >= 2) _iv = (static_cast<int64_t>(_hh)*3600LL + static_cast<int64_t>(_mi)*60LL + static_cast<int64_t>(_ss))*1000000LL; else _iv = std::strtoll(_cell.c_str(), nullptr, 10); }\n"
                      << "                " << pfx << "_st_vec.push_back(static_cast<" << phys_ct << ">(_iv));\n";
+            } else if (cm.dtype == WarpType::UUID) {
+                out_ << "                WarpUuid _uv{};\n"
+                     << "                if (!_is_null) _uv = warp_parse_uuid_cstr(_cell.c_str());\n"
+                     << "                " << pfx << "_st_vec.push_back(_uv);\n";
             } else if (is_decimal(cm.dtype)) {
                 std::string phys_ct = phys_cpp_type(cm);
                 out_ << "                __int128 _iv = 0;\n"
@@ -4674,6 +4799,8 @@ void Codegen::emit_serve_loop_footer(std::ostringstream& os, const std::map<int3
             os << "        if (nf > " << fidx << ") " << param_prefix << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(std::strtod(fields[" << fidx << "], nullptr));\n";
         } else if (kv.second == WarpType::DECIMAL128) {
             os << "        if (nf > " << fidx << ") " << param_prefix << kv.first << " = warp_parse_i128_cstr(fields[" << fidx << "]);\n";
+        } else if (kv.second == WarpType::UUID) {
+            os << "        if (nf > " << fidx << ") " << param_prefix << kv.first << " = warp_parse_uuid_cstr(fields[" << fidx << "]);\n";
         } else {
             os << "        if (nf > " << fidx << ") " << param_prefix << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(std::strtoll(fields[" << fidx << "], nullptr, 10));\n";
         }
@@ -4816,6 +4943,8 @@ void Codegen::emit_jit_entry_fn() {
                 out_ << "            param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(_p.dval);\n";
             } else if (kv.second == WarpType::DECIMAL128) {
                 out_ << "            param_" << kv.first << " = (static_cast<__int128>(_p.i128_hi) << 64) | static_cast<__int128>(_p.i128_lo);\n";
+            } else if (kv.second == WarpType::UUID) {
+                out_ << "            param_" << kv.first << " = warp_uuid_from_u64pair(_p.i128_lo, _p.i128_hi);\n";
             } else {
                 out_ << "            param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(_p.ival);\n";
             }
@@ -4954,6 +5083,8 @@ void Codegen::emit_nested_col_loader(const ColumnMeta& cm, const std::string& pf
             }
         } else if (leaf.dtype == WarpType::DECIMAL128) {
             out_ << ind << "return wn_i128(" << lpfx << "[" << rvar << "], " << leaf.decimal_scale << ");\n";
+        } else if (leaf.dtype == WarpType::UUID) {
+            out_ << ind << "{ char _ub[37]; warp_format_uuid_buf(" << lpfx << "[" << rvar << "], _ub); return wn_str(gs_make_owned(_ub, 36U)); }\n";
         } else if (leaf.dtype == WarpType::DICT_STRING && !leaf.dict_values.empty()) {
             out_ << ind << "static const char* const _ld[] = {";
             for (size_t di = 0; di < leaf.dict_values.size(); ++di) {
@@ -5221,7 +5352,7 @@ bool Codegen::can_bake_tiny_table(const TableMeta* tbl, const std::vector<Column
     for (const auto& cm : used_cols) {
         if (cm.phys_encoding == PhysEncoding::CONSTANT) continue;
         if (is_nested(cm.dtype) || cm.has_nulls || !cm.valid_file.empty() || !cm.parent_valid_files.empty()) return false;
-        if (cm.phys_encoding == PhysEncoding::STR_LZ4 || cm.dtype == WarpType::DECIMAL128) return false;
+        if (cm.phys_encoding == PhysEncoding::STR_LZ4 || cm.dtype == WarpType::DECIMAL128 || cm.dtype == WarpType::UUID) return false;
         std::vector<uint8_t> d, b;
         if (!read_tiny_col_raw(*tbl, cm, d, b)) return false;
         total_bytes += d.size() + b.size();

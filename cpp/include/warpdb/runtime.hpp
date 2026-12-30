@@ -112,6 +112,7 @@ public:
     void register_arrow_table(
         const std::string& name,
         const ResultTable& rt);
+    bool unregister_table(const std::string& name);
     void register_cpp_udf(
         const std::string& name,
         const std::vector<std::pair<std::string, WarpType>>& args,
@@ -205,6 +206,7 @@ private:
         int64_t manifest_mtime_ns = 0;
         int64_t wal_mtime_ns = 0;
         int64_t wal_rows = 0;
+        int64_t wal_deletes = 0;
         std::shared_ptr<TableMeta> meta;
     };
     std::unordered_map<std::string, V4ShmCacheEntry> v4_shm_cache_;

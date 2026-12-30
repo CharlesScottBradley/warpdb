@@ -429,6 +429,11 @@ void write_result_to_csv(const ResultTable& rt, const std::string& csv_path) {
                     std::fwrite(ds.data(), 1, ds.size(), f);
                     break;
                 }
+                case WarpType::UUID: {
+                    std::string ds = format_uuid_literal(reinterpret_cast<const WarpUuid*>(col.data.data())[r]);
+                    std::fwrite(ds.data(), 1, ds.size(), f);
+                    break;
+                }
                 case WarpType::DICT_STRING: {
                     int32_t code = reinterpret_cast<const int32_t*>(col.data.data())[r];
                     if (code >= 0 && static_cast<size_t>(code) < col.dict_values.size()) {

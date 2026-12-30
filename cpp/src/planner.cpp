@@ -881,6 +881,15 @@ struct Binder {
                 e->sval = a->sval;
                 return e;
             }
+            case ExprAst::Kind::LitUuid: {
+                auto e = std::make_shared<ExprIR>();
+                e->kind = ExprIR::Kind::Lit;
+                e->dtype = WarpType::UUID;
+                WarpUuid u = parse_uuid_literal(a->sval);
+                e->i128val = uuid_to_raw128(u);
+                e->sval = format_uuid_literal(u);
+                return e;
+            }
             case ExprAst::Kind::LitInterval: {
                 auto e = std::make_shared<ExprIR>();
                 e->kind = ExprIR::Kind::Lit;
@@ -1017,6 +1026,20 @@ struct Binder {
                         e->dtype = WarpType::TIME;
                         e->ival = parse_time_literal(a->left->sval);
                         e->sval = a->left->sval;
+                        return e;
+                    } catch (...) {
+                        if (is_try) return make_null_of();
+                        throw;
+                    }
+                }
+                if (target == WarpType::UUID && a->left->kind == ExprAst::Kind::LitString) {
+                    try {
+                        auto e = std::make_shared<ExprIR>();
+                        e->kind = ExprIR::Kind::Lit;
+                        e->dtype = WarpType::UUID;
+                        WarpUuid u = parse_uuid_literal(a->left->sval);
+                        e->i128val = uuid_to_raw128(u);
+                        e->sval = format_uuid_literal(u);
                         return e;
                     } catch (...) {
                         if (is_try) return make_null_of();
@@ -1261,6 +1284,11 @@ struct Binder {
                     } else if (arg->dtype == WarpType::TIME && iv->dtype == WarpType::GERMAN_STRING) {
                         iv->dtype = WarpType::TIME;
                         iv->ival = parse_time_literal(iv->sval);
+                    } else if (arg->dtype == WarpType::UUID && iv->dtype == WarpType::GERMAN_STRING) {
+                        WarpUuid u = parse_uuid_literal(iv->sval);
+                        iv->dtype = WarpType::UUID;
+                        iv->i128val = uuid_to_raw128(u);
+                        iv->sval = format_uuid_literal(u);
                     }
                     e->args.push_back(iv);
                 }
@@ -1471,6 +1499,16 @@ struct Binder {
                 } else if (rhs->dtype == WarpType::TIME && lhs->kind == ExprIR::Kind::Lit && lhs->dtype == WarpType::GERMAN_STRING) {
                     lhs->dtype = WarpType::TIME;
                     lhs->ival = parse_time_literal(lhs->sval);
+                } else if (lhs->dtype == WarpType::UUID && rhs->kind == ExprIR::Kind::Lit && rhs->dtype == WarpType::GERMAN_STRING) {
+                    WarpUuid u = parse_uuid_literal(rhs->sval);
+                    rhs->dtype = WarpType::UUID;
+                    rhs->i128val = uuid_to_raw128(u);
+                    rhs->sval = format_uuid_literal(u);
+                } else if (rhs->dtype == WarpType::UUID && lhs->kind == ExprIR::Kind::Lit && lhs->dtype == WarpType::GERMAN_STRING) {
+                    WarpUuid u = parse_uuid_literal(lhs->sval);
+                    lhs->dtype = WarpType::UUID;
+                    lhs->i128val = uuid_to_raw128(u);
+                    lhs->sval = format_uuid_literal(u);
                 }
 
                 // Promote exact base-10 float literals (e.g. 12.34, 0.05) to DECIMAL when paired with a DECIMAL operand
@@ -1549,6 +1587,36 @@ struct Binder {
                             e->nullable = true;
                         }
                     }
+                } else if ((e->op == "+" || e->op == "-") &&
+                           ((lhs->dtype == WarpType::DATE32 && (rhs->dtype == WarpType::INT32 || rhs->dtype == WarpType::INT64)) ||
+                            (e->op == "+" && rhs->dtype == WarpType::DATE32 && (lhs->dtype == WarpType::INT32 || lhs->dtype == WarpType::INT64)))) {
+                    if (lhs->kind == ExprIR::Kind::Lit && !lhs->is_null && rhs->kind == ExprIR::Kind::Lit && !rhs->is_null) {
+                        __int128 d = (lhs->dtype == WarpType::DATE32) ? static_cast<__int128>(lhs->ival) : static_cast<__int128>(rhs->ival);
+                        __int128 off = (lhs->dtype == WarpType::DATE32) ? static_cast<__int128>(rhs->ival) : static_cast<__int128>(lhs->ival);
+                        __int128 sum = (e->op == "+") ? (d + off) : (d - off);
+                        if (sum >= static_cast<__int128>(INT32_MIN) && sum <= static_cast<__int128>(INT32_MAX)) {
+                            auto lit = std::make_shared<ExprIR>();
+                            lit->kind = ExprIR::Kind::Lit;
+                            lit->dtype = WarpType::DATE32;
+                            lit->ival = static_cast<int32_t>(sum);
+                            return lit;
+                        }
+                    }
+                    e->dtype = WarpType::DATE32;
+                    e->nullable = true;
+                } else if (e->op == "-" && lhs->dtype == WarpType::DATE32 && rhs->dtype == WarpType::DATE32) {
+                    if (lhs->kind == ExprIR::Kind::Lit && !lhs->is_null && rhs->kind == ExprIR::Kind::Lit && !rhs->is_null) {
+                        int64_t diff = static_cast<int64_t>(static_cast<int32_t>(lhs->ival)) - static_cast<int64_t>(static_cast<int32_t>(rhs->ival));
+                        if (diff >= INT32_MIN && diff <= INT32_MAX) {
+                            auto lit = std::make_shared<ExprIR>();
+                            lit->kind = ExprIR::Kind::Lit;
+                            lit->dtype = WarpType::INT32;
+                            lit->ival = static_cast<int32_t>(diff);
+                            return lit;
+                        }
+                    }
+                    e->dtype = WarpType::INT32;
+                    e->nullable = true;
                 } else if ((is_decimal(lhs->dtype) || is_decimal(rhs->dtype)) && !is_float(lhs->dtype) && !is_float(rhs->dtype)) {
                     int32_t lp = is_decimal(lhs->dtype) ? (lhs->decimal_precision > 0 ? lhs->decimal_precision : (lhs->dtype == WarpType::DECIMAL128 ? 38 : 18)) : (lhs->dtype == WarpType::INT32 ? 10 : 18);
                     int32_t ls = is_decimal(lhs->dtype) ? lhs->decimal_scale : 0;
@@ -1921,6 +1989,34 @@ struct Binder {
                 if (fn == "ROUND" && a->args.size() == 2) {
                     auto x = bind(a->args[0], allow_agg, allow_win);
                     auto d = bind(a->args[1], allow_agg, allow_win);
+                    if (is_decimal(x->dtype)) {
+                        bool is_const_int = false;
+                        int64_t d_val = 0;
+                        bool d_is_null = (d->kind == ExprIR::Kind::Lit && d->is_null);
+                        if (d->kind == ExprIR::Kind::Lit && !d->is_null &&
+                            (d->dtype == WarpType::INT32 || d->dtype == WarpType::INT64)) {
+                            is_const_int = true;
+                            d_val = d->ival;
+                        } else if (d->kind == ExprIR::Kind::Unary && d->op == "NEG" && d->left &&
+                                   d->left->kind == ExprIR::Kind::Lit && !d->left->is_null &&
+                                   (d->left->dtype == WarpType::INT32 || d->left->dtype == WarpType::INT64)) {
+                            is_const_int = true;
+                            d_val = -d->left->ival;
+                        }
+                        if (d_is_null || (is_const_int && d_val >= -18 && d_val <= 18)) {
+                            auto e = std::make_shared<ExprIR>();
+                            e->kind = ExprIR::Kind::Binary;
+                            e->op = "ROUND_DECIMAL";
+                            e->left = x;
+                            e->right = d;
+                            e->ival = d_val;
+                            e->dtype = WarpType::DECIMAL128;
+                            e->decimal_precision = 38;
+                            e->decimal_scale = d_is_null ? 0 : std::max<int32_t>(0, static_cast<int32_t>(d_val));
+                            e->nullable = x->nullable || d->nullable || d_is_null;
+                            return e;
+                        }
+                    }
                     auto e = std::make_shared<ExprIR>();
                     e->kind = ExprIR::Kind::Binary;
                     e->op = "ROUND2";
@@ -1928,6 +2024,33 @@ struct Binder {
                     e->right = d;
                     e->dtype = WarpType::FLOAT64;
                     e->nullable = x->nullable || d->nullable;
+                    return e;
+                }
+                if (fn == "ROUND" && a->args.size() == 1) {
+                    auto arg = bind(a->args[0], allow_agg, allow_win);
+                    if (is_decimal(arg->dtype)) {
+                        auto e = std::make_shared<ExprIR>();
+                        e->kind = ExprIR::Kind::Binary;
+                        e->op = "ROUND_DECIMAL";
+                        e->left = arg;
+                        auto zero_lit = std::make_shared<ExprIR>();
+                        zero_lit->kind = ExprIR::Kind::Lit;
+                        zero_lit->dtype = WarpType::INT64;
+                        zero_lit->ival = 0;
+                        e->right = zero_lit;
+                        e->ival = 0;
+                        e->dtype = WarpType::DECIMAL128;
+                        e->decimal_precision = 38;
+                        e->decimal_scale = 0;
+                        e->nullable = arg->nullable;
+                        return e;
+                    }
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::Unary;
+                    e->op = "ROUND";
+                    e->left = arg;
+                    e->dtype = WarpType::FLOAT64;
+                    e->nullable = arg->nullable;
                     return e;
                 }
                 if (fn == "ABS" || fn == "SQRT" || fn == "EXP" || fn == "LN" || fn == "LOG" || fn == "ROUND" || fn == "FLOOR" || fn == "CEIL" || fn == "CEILING" || fn == "ERF") {
@@ -2707,6 +2830,12 @@ ZoneMapStats prune_probe_zone_maps(
                 if (is_float(v->dtype)) return coerce_float_to_int(v->dval);
                 return false;
             }
+            if (col_dt == WarpType::UUID && v->dtype == WarpType::UUID) {
+                iv = uuid_zone_key(uuid_from_raw128(v->i128val));
+                if (op == "<") op = "<=";
+                else if (op == ">") op = ">=";
+                return true;
+            }
             return false;
         }
         if (v->kind == ExprIR::Kind::Param) {
@@ -2750,6 +2879,19 @@ ZoneMapStats prune_probe_zone_maps(
                 if (pv.dtype == WarpType::INT32 || pv.dtype == WarpType::INT64) { iv = pv.ival; dv = static_cast<double>(pv.ival); return true; }
                 if (is_float(pv.dtype)) return coerce_float_to_int(pv.dval);
                 return false;
+            }
+            if (col_dt == WarpType::UUID) {
+                WarpUuid u{};
+                if (pv.dtype == WarpType::UUID) {
+                    u = uuid_from_raw128(pv.i128val);
+                } else if (!pv.sval.empty() && try_parse_uuid_literal(pv.sval, u)) {
+                } else {
+                    return false;
+                }
+                iv = uuid_zone_key(u);
+                if (op == "<") op = "<=";
+                else if (op == ">") op = ">=";
+                return true;
             }
             return false;
         }
@@ -3322,6 +3464,7 @@ ExprIRPtr coalesce_or_intervals(const ExprIRPtr& e) {
             const ExprIRPtr& le = *lp;
             if (ce->dtype == WarpType::GERMAN_STRING || le->dtype == WarpType::GERMAN_STRING ||
                 ce->dtype == WarpType::DECIMAL128 || le->dtype == WarpType::DECIMAL128 ||
+                ce->dtype == WarpType::UUID || le->dtype == WarpType::UUID ||
                 ce->dtype == WarpType::BOOL) {
                 return false;
             }

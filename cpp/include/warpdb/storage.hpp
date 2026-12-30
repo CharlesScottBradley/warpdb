@@ -127,6 +127,7 @@ struct TableMeta {
     uint64_t epoch = 0;
     int64_t deleted_count = 0;
     int64_t wal_rows = 0;
+    int64_t wal_deletes = 0;
     std::string tombstone_file; // relative to path; non-empty on single-segment v4 tables with deletions
     std::string v4_root_dir;    // root directory containing manifest.json + wal.bin + seg_*
     std::vector<SegmentRef> segments;
@@ -148,14 +149,14 @@ struct TableMeta {
 
     int64_t live_rows() const {
         if (format_version >= 4 && !v4_root_dir.empty()) {
-            if (segments.size() == 1 && wal_rows == 0 && path != v4_root_dir) {
+            if (segments.size() == 1 && wal_rows == 0 && wal_deletes == 0 && path != v4_root_dir) {
                 return std::max<int64_t>(0, num_rows - deleted_count);
             }
             int64_t tot = wal_rows;
             for (const auto& s : segments) {
                 tot += std::max<int64_t>(0, s.num_rows - s.deleted_count);
             }
-            return tot;
+            return std::max<int64_t>(0, tot - wal_deletes);
         }
         return std::max<int64_t>(0, num_rows - deleted_count);
     }
@@ -163,7 +164,7 @@ struct TableMeta {
     bool needs_v4_materialize() const {
         if (format_version < 4 || v4_root_dir.empty()) return false;
         if (segments.empty()) return true;
-        if (wal_rows > 0) return true;
+        if (wal_rows > 0 || wal_deletes > 0) return true;
         if (segments.size() > 1) return true;
         if (segments.size() == 1 && path == v4_root_dir) return true; // schema evolution mismatch vs seg_0
         return false;

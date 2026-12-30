@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -29,13 +30,23 @@ namespace warpdb {
 
 namespace {
 
-constexpr uint32_t kWalMagic = 0x314C4157U; // "WAL1"
+constexpr uint32_t kWalMagic = 0x314C4157U;       // "WAL1" (insert)
+constexpr uint32_t kWalDeleteMagic = 0x31444C57U; // "WLD1" (delete)
+constexpr uint32_t kWalUpdateMagic = 0x31554C57U; // "WLU1" (atomic delete + insert)
 constexpr uint32_t kWalVersion = 1U;
 constexpr int64_t kWalAutoFlushRows = 4096;
 constexpr int64_t kDefaultLockTimeoutMs = 10000;
 constexpr int64_t kRowidWalBit = (1LL << 62);
 constexpr int64_t kRowidLocalMask = ((1LL << 36) - 1);
 constexpr int32_t kMaxRowidSegId = (1 << 26) - 1;
+
+int sync_data_fd(int fd) {
+#if defined(__linux__)
+    return ::fdatasync(fd);
+#else
+    return ::fsync(fd);
+#endif
+}
 
 std::atomic<uint64_t> g_v4_tmp_seq{1};
 
@@ -453,7 +464,7 @@ bool deserialize_result_from_wal(const uint8_t* data, size_t len, ResultTable& o
         if (!br.read_str(c.name)) return false;
         uint32_t dt = 0, nul = 0;
         if (!br.read_u32(dt)) return false;
-        if (dt > static_cast<uint32_t>(WarpType::MAP)) return false;
+        if (dt > static_cast<uint32_t>(WarpType::UUID)) return false;
         c.dtype = static_cast<WarpType>(dt);
         if (is_nested(c.dtype)) return false;
         if (!br.read_i32(c.decimal_precision)) return false;
@@ -497,12 +508,80 @@ bool deserialize_result_from_wal(const uint8_t* data, size_t len, ResultTable& o
     return br.off == br.n;
 }
 
-std::vector<ResultTable> read_wal_frames(
+enum class WalFrameKind : uint8_t {
+    Insert = 1,
+    Delete = 2,
+    Update = 3,
+};
+
+struct WalFrame {
+    WalFrameKind kind = WalFrameKind::Insert;
+    uint64_t epoch = 0;
+    std::vector<int64_t> delete_rowids;
+    ResultTable rows;
+};
+
+struct WalReplayState {
+    std::vector<std::pair<size_t, int64_t>> insert_frame_offsets; // (frame_idx, start_wal_global_row)
+    std::vector<uint8_t> wal_row_deleted;
+    std::unordered_map<int32_t, std::unordered_set<int64_t>> seg_deletes;
+    int64_t total_wal_inserted = 0;
+    int64_t total_wal_live = 0;
+    int64_t total_wal_delete_ops = 0;
+};
+
+std::vector<uint8_t> serialize_delete_for_wal(const std::vector<int64_t>& rowids) {
+    std::vector<uint8_t> payload;
+    payload.reserve(8 + rowids.size() * 8);
+    put_u64(payload, static_cast<uint64_t>(rowids.size()));
+    for (int64_t r : rowids) put_i64(payload, r);
+    return payload;
+}
+
+bool deserialize_delete_from_wal(const uint8_t* data, size_t len, std::vector<int64_t>& out_rowids) {
+    BinReader br{data, len, 0};
+    uint64_t n = 0;
+    if (!br.read_u64(n)) return false;
+    if (n > (len - br.off) / 8) return false;
+    out_rowids.resize(static_cast<size_t>(n));
+    for (uint64_t i = 0; i < n; ++i) {
+        if (!br.read_i64(out_rowids[static_cast<size_t>(i)])) return false;
+    }
+    return br.off == br.n;
+}
+
+std::vector<uint8_t> serialize_update_for_wal(const std::vector<int64_t>& rowids, const ResultTable& repl) {
+    std::vector<uint8_t> row_bytes = serialize_result_for_wal(repl);
+    std::vector<uint8_t> payload;
+    payload.reserve(8 + rowids.size() * 8 + row_bytes.size());
+    put_u64(payload, static_cast<uint64_t>(rowids.size()));
+    for (int64_t r : rowids) put_i64(payload, r);
+    payload.insert(payload.end(), row_bytes.begin(), row_bytes.end());
+    return payload;
+}
+
+bool deserialize_update_from_wal(
+    const uint8_t* data,
+    size_t len,
+    std::vector<int64_t>& out_rowids,
+    ResultTable& out_rows) {
+    BinReader br{data, len, 0};
+    uint64_t n = 0;
+    if (!br.read_u64(n)) return false;
+    if (n > (len - br.off) / 8) return false;
+    out_rowids.resize(static_cast<size_t>(n));
+    for (uint64_t i = 0; i < n; ++i) {
+        if (!br.read_i64(out_rowids[static_cast<size_t>(i)])) return false;
+    }
+    return deserialize_result_from_wal(data + br.off, len - br.off, out_rows);
+}
+
+std::vector<WalFrame> read_wal_frames(
     const std::string& dir_path,
     uint64_t min_epoch,
     uint64_t* valid_end_offset = nullptr,
     uint64_t* file_size_out = nullptr) {
-    std::vector<ResultTable> frames;
+    std::vector<WalFrame> frames;
     if (valid_end_offset) *valid_end_offset = 0;
     if (file_size_out) *file_size_out = 0;
     std::vector<uint8_t> raw;
@@ -517,14 +596,25 @@ std::vector<ResultTable> read_wal_frames(
         std::memcpy(&fepoch, raw.data() + pos + 8, 8);
         std::memcpy(&psz, raw.data() + pos + 16, 4);
         std::memcpy(&crc, raw.data() + pos + 20, 4);
-        if (magic != kWalMagic || ver != kWalVersion) break; // stop on corrupt/trailing garbage
+        bool known_magic = (magic == kWalMagic || magic == kWalDeleteMagic || magic == kWalUpdateMagic);
+        if (!known_magic || ver != kWalVersion) break; // stop on corrupt/trailing garbage
         if (static_cast<size_t>(psz) > raw.size() - (pos + 24)) break; // truncated frame after crash
         uint32_t got_crc = warp_crc32(raw.data() + pos + 24, psz);
         if (got_crc != crc) break; // corrupt frame after crash
         if (fepoch >= min_epoch) {
-            ResultTable rt;
-            if (!deserialize_result_from_wal(raw.data() + pos + 24, psz, rt)) break;
-            frames.push_back(std::move(rt));
+            WalFrame wf;
+            wf.epoch = fepoch;
+            if (magic == kWalMagic) {
+                wf.kind = WalFrameKind::Insert;
+                if (!deserialize_result_from_wal(raw.data() + pos + 24, psz, wf.rows)) break;
+            } else if (magic == kWalDeleteMagic) {
+                wf.kind = WalFrameKind::Delete;
+                if (!deserialize_delete_from_wal(raw.data() + pos + 24, psz, wf.delete_rowids)) break;
+            } else {
+                wf.kind = WalFrameKind::Update;
+                if (!deserialize_update_from_wal(raw.data() + pos + 24, psz, wf.delete_rowids, wf.rows)) break;
+            }
+            frames.push_back(std::move(wf));
         }
         pos += 24 + static_cast<size_t>(psz);
     }
@@ -532,15 +622,55 @@ std::vector<ResultTable> read_wal_frames(
     return frames;
 }
 
-void append_wal_frame_durable(const std::string& dir_path, uint64_t epoch, const ResultTable& batch) {
-    std::vector<uint8_t> payload = serialize_result_for_wal(batch);
+WalReplayState replay_wal_frames(const std::vector<WalFrame>& frames) {
+    WalReplayState st;
+    for (size_t fi = 0; fi < frames.size(); ++fi) {
+        const auto& fr = frames[fi];
+        if (fr.kind == WalFrameKind::Delete || fr.kind == WalFrameKind::Update) {
+            for (int64_t rid : fr.delete_rowids) {
+                ++st.total_wal_delete_ops;
+                bool is_wal = ((static_cast<uint64_t>(rid) >> 62) & 1ULL) != 0ULL;
+                if (is_wal) {
+                    int64_t widx = rid & kRowidLocalMask;
+                    if (widx >= 0 && static_cast<size_t>(widx) < st.wal_row_deleted.size()) {
+                        if (st.wal_row_deleted[static_cast<size_t>(widx)] == 0) {
+                            st.wal_row_deleted[static_cast<size_t>(widx)] = 1;
+                            --st.total_wal_live;
+                        }
+                    }
+                } else {
+                    int32_t sid = static_cast<int32_t>((static_cast<uint64_t>(rid) >> 36) & 0x3FFFFFFULL);
+                    int64_t lr = rid & kRowidLocalMask;
+                    if (sid >= 0 && lr >= 0) {
+                        st.seg_deletes[sid].insert(lr);
+                    }
+                }
+            }
+        }
+        if (fr.kind == WalFrameKind::Insert || fr.kind == WalFrameKind::Update) {
+            if (fr.rows.num_rows > 0) {
+                st.insert_frame_offsets.emplace_back(fi, st.total_wal_inserted);
+                st.total_wal_inserted += fr.rows.num_rows;
+                st.total_wal_live += fr.rows.num_rows;
+                st.wal_row_deleted.resize(static_cast<size_t>(st.total_wal_inserted), 0);
+            }
+        }
+    }
+    return st;
+}
+
+void append_raw_wal_frame_durable(
+    const std::string& dir_path,
+    uint32_t magic,
+    uint64_t epoch,
+    const std::vector<uint8_t>& payload) {
     if (payload.size() > std::numeric_limits<uint32_t>::max()) {
         throw std::runtime_error("WAL frame payload exceeds 4 GiB limit");
     }
     uint32_t crc = warp_crc32(payload.data(), payload.size());
     std::vector<uint8_t> frame;
     frame.reserve(24 + payload.size());
-    put_u32(frame, kWalMagic);
+    put_u32(frame, magic);
     put_u32(frame, kWalVersion);
     put_u64(frame, epoch);
     put_u32(frame, static_cast<uint32_t>(payload.size()));
@@ -574,7 +704,7 @@ void append_wal_frame_durable(const std::string& dir_path, uint64_t epoch, const
             ::close(fd);
             throw std::runtime_error("Failed to truncate torn WAL tail: " + std::string(std::strerror(e)));
         }
-        if (::fsync(fd) != 0 && errno != EINVAL && errno != EROFS) {
+        if (sync_data_fd(fd) != 0 && errno != EINVAL && errno != EROFS) {
             int e = errno;
             ::close(fd);
             throw std::runtime_error("Failed to fsync WAL after torn-tail truncate: " + std::string(std::strerror(e)));
@@ -591,7 +721,7 @@ void append_wal_frame_durable(const std::string& dir_path, uint64_t epoch, const
         ::close(fd);
         throw std::runtime_error("Failed to write WAL frame: " + std::string(std::strerror(e)));
     }
-    if (::fsync(fd) != 0 && errno != EINVAL && errno != EROFS) {
+    if (sync_data_fd(fd) != 0 && errno != EINVAL && errno != EROFS) {
         int e = errno;
         ::close(fd);
         throw std::runtime_error("Failed to fsync WAL frame: " + std::string(std::strerror(e)));
@@ -602,6 +732,114 @@ void append_wal_frame_durable(const std::string& dir_path, uint64_t epoch, const
     }
     if (!existed) {
         fsync_parent_dir(wpath);
+    }
+}
+
+void append_wal_frame_durable(const std::string& dir_path, uint64_t epoch, const ResultTable& batch) {
+    append_raw_wal_frame_durable(dir_path, kWalMagic, epoch, serialize_result_for_wal(batch));
+}
+
+void append_wal_delete_frame_durable(
+    const std::string& dir_path,
+    uint64_t epoch,
+    const std::vector<int64_t>& rowids) {
+    append_raw_wal_frame_durable(dir_path, kWalDeleteMagic, epoch, serialize_delete_for_wal(rowids));
+}
+
+void append_wal_update_frame_durable(
+    const std::string& dir_path,
+    uint64_t epoch,
+    const std::vector<int64_t>& rowids,
+    const ResultTable& repl) {
+    append_raw_wal_frame_durable(dir_path, kWalUpdateMagic, epoch, serialize_update_for_wal(rowids, repl));
+}
+
+int64_t count_new_wal_seg_deletes(
+    const std::string& dir_path,
+    const V4Manifest& m,
+    const std::unordered_map<int32_t, std::unordered_set<int64_t>>& seg_deletes) {
+    if (seg_deletes.empty()) return 0;
+    int64_t total = 0;
+    for (const auto& sref : m.segments) {
+        auto dit = seg_deletes.find(sref.seg_id);
+        if (dit == seg_deletes.end() || dit->second.empty()) continue;
+        if (sref.tombstone_file.empty()) {
+            for (int64_t lr : dit->second) {
+                if (lr >= 0 && lr < sref.num_rows) ++total;
+            }
+            continue;
+        }
+        std::vector<uint8_t> old_b;
+        size_t nwords = static_cast<size_t>((sref.num_rows + 63) / 64);
+        std::vector<uint64_t> words(nwords, 0);
+        if (read_all_bytes(dir_path + "/" + sref.rel_dir + "/" + sref.tombstone_file, old_b)) {
+            std::memcpy(words.data(), old_b.data(), std::min(old_b.size(), nwords * 8));
+        }
+        for (int64_t lr : dit->second) {
+            if (lr < 0 || lr >= sref.num_rows) continue;
+            if (((words[static_cast<size_t>(lr >> 6)] >> (lr & 63)) & 1ULL) == 0ULL) {
+                ++total;
+            }
+        }
+    }
+    return total;
+}
+
+void filter_live_rowids_unlocked(
+    const std::string& dir_path,
+    const V4Manifest& m,
+    const WalReplayState& st,
+    const std::vector<int64_t>& encoded_rowids,
+    std::vector<int64_t>& live_rids_out,
+    std::vector<uint8_t>& live_mask_out) {
+    live_rids_out.clear();
+    live_mask_out.assign(encoded_rowids.size(), 0);
+    if (encoded_rowids.empty()) return;
+
+    std::unordered_map<int32_t, size_t> seg_id_to_idx;
+    for (size_t i = 0; i < m.segments.size(); ++i) {
+        seg_id_to_idx[m.segments[i].seg_id] = i;
+    }
+    std::unordered_map<int32_t, std::vector<uint64_t>> loaded_tombs;
+    std::unordered_set<int64_t> seen_rids;
+    seen_rids.reserve(encoded_rowids.size());
+
+    for (size_t i = 0; i < encoded_rowids.size(); ++i) {
+        int64_t rid = encoded_rowids[i];
+        if (!seen_rids.insert(rid).second) continue;
+        bool is_wal = ((static_cast<uint64_t>(rid) >> 62) & 1ULL) != 0ULL;
+        if (is_wal) {
+            int64_t widx = rid & kRowidLocalMask;
+            if (widx >= 0 && static_cast<size_t>(widx) < st.wal_row_deleted.size() &&
+                st.wal_row_deleted[static_cast<size_t>(widx)] == 0) {
+                live_mask_out[i] = 1;
+                live_rids_out.push_back(rid);
+            }
+            continue;
+        }
+        int32_t sid = static_cast<int32_t>((static_cast<uint64_t>(rid) >> 36) & 0x3FFFFFFULL);
+        int64_t lr = rid & kRowidLocalMask;
+        auto sit = seg_id_to_idx.find(sid);
+        if (sit == seg_id_to_idx.end()) continue;
+        const auto& sref = m.segments[sit->second];
+        if (lr < 0 || lr >= sref.num_rows) continue;
+        auto wdit = st.seg_deletes.find(sid);
+        if (wdit != st.seg_deletes.end() && wdit->second.contains(lr)) continue;
+        if (!sref.tombstone_file.empty()) {
+            auto tit = loaded_tombs.find(sid);
+            if (tit == loaded_tombs.end()) {
+                size_t nwords = static_cast<size_t>((sref.num_rows + 63) / 64);
+                std::vector<uint64_t> words(nwords, 0);
+                std::vector<uint8_t> old_b;
+                if (read_all_bytes(dir_path + "/" + sref.rel_dir + "/" + sref.tombstone_file, old_b)) {
+                    std::memcpy(words.data(), old_b.data(), std::min(old_b.size(), nwords * 8));
+                }
+                tit = loaded_tombs.emplace(sid, std::move(words)).first;
+            }
+            if (((tit->second[static_cast<size_t>(lr >> 6)] >> (lr & 63)) & 1ULL) != 0ULL) continue;
+        }
+        live_mask_out[i] = 1;
+        live_rids_out.push_back(rid);
     }
 }
 
@@ -699,6 +937,10 @@ ResultTable align_result_to_schema(const ResultTable& src, const std::vector<V4C
                     } else if (dst.dtype == WarpType::DECIMAL128) {
                         __int128 v = static_cast<__int128>(sc.default_i64);
                         std::memcpy(dst.data.data() + i * 16, &v, 16);
+                    } else if (dst.dtype == WarpType::UUID) {
+                        WarpUuid u{};
+                        (void)try_parse_uuid_literal(sc.default_str, u);
+                        std::memcpy(dst.data.data() + i * 16, &u, 16);
                     } else if (dst.dtype == WarpType::FLOAT32) {
                         float v = static_cast<float>(sc.default_f64);
                         std::memcpy(dst.data.data() + i * 4, &v, 4);
@@ -844,14 +1086,104 @@ void append_result_into(ResultTable& dst, const ResultTable& src) {
     dst.num_rows += src.num_rows;
 }
 
-int32_t flush_wal_unlocked(const std::string& dir_path, V4Manifest& m) {
-    auto frames = read_wal_frames(dir_path, m.epoch);
-    if (frames.empty()) return -1;
-    ResultTable merged;
-    for (const auto& fr : frames) {
-        auto aligned = align_result_to_schema(fr, m.schema, false);
-        append_result_into(merged, aligned);
+ResultTable filter_result_rows_by_mask(const ResultTable& src, const std::vector<uint8_t>& keep_mask);
+
+void append_live_wal_rows_aligned(
+    ResultTable& dst,
+    const std::vector<WalFrame>& frames,
+    const WalReplayState& st,
+    const std::vector<V4ColSchema>& schema,
+    bool include_rowid) {
+    for (const auto& entry : st.insert_frame_offsets) {
+        const auto& fr = frames[entry.first].rows;
+        int64_t start_wrow = entry.second;
+        if (fr.num_rows <= 0) continue;
+
+        bool any_dead = false;
+        std::vector<uint8_t> keep_mask(static_cast<size_t>(fr.num_rows), 1);
+        for (int64_t r = 0; r < fr.num_rows; ++r) {
+            int64_t widx = start_wrow + r;
+            if (static_cast<size_t>(widx) < st.wal_row_deleted.size() &&
+                st.wal_row_deleted[static_cast<size_t>(widx)] != 0) {
+                keep_mask[static_cast<size_t>(r)] = 0;
+                any_dead = true;
+            }
+        }
+        ResultTable tmp = fr;
+        if (include_rowid) {
+            ResultColumn rid;
+            rid.name = "__warp_rowid__";
+            rid.dtype = WarpType::INT64;
+            rid.data.resize(static_cast<size_t>(tmp.num_rows) * 8);
+            auto* rdst = reinterpret_cast<int64_t*>(rid.data.data());
+            for (int64_t r = 0; r < tmp.num_rows; ++r) {
+                rdst[static_cast<size_t>(r)] = kRowidWalBit | (start_wrow + r);
+            }
+            tmp.columns.push_back(std::move(rid));
+        }
+        if (any_dead) {
+            tmp = filter_result_rows_by_mask(tmp, keep_mask);
+            if (tmp.num_rows == 0) continue;
+        }
+        auto aligned = align_result_to_schema(tmp, schema, include_rowid);
+        append_result_into(dst, aligned);
     }
+}
+
+int32_t commit_wal_state_unlocked(
+    const std::string& dir_path,
+    V4Manifest& m,
+    const std::vector<WalFrame>& frames,
+    const WalReplayState& st,
+    const ResultTable* extra_aligned_rows = nullptr) {
+    uint64_t new_epoch = m.epoch + 1;
+
+    // 1. Apply all accumulated segment deletes from WAL (and any newly merged deletes)
+    if (!st.seg_deletes.empty()) {
+        std::unordered_map<int32_t, size_t> seg_id_to_idx;
+        for (size_t i = 0; i < m.segments.size(); ++i) {
+            seg_id_to_idx[m.segments[i].seg_id] = i;
+        }
+        for (const auto& kv : st.seg_deletes) {
+            if (kv.second.empty()) continue;
+            auto sit = seg_id_to_idx.find(kv.first);
+            if (sit == seg_id_to_idx.end()) continue;
+            auto& sref = m.segments[sit->second];
+            std::string seg_dir = dir_path + "/" + sref.rel_dir;
+            size_t nwords = static_cast<size_t>((sref.num_rows + 63) / 64);
+            std::vector<uint64_t> words(nwords, 0);
+            if (!sref.tombstone_file.empty()) {
+                std::vector<uint8_t> old_b;
+                if (read_all_bytes(seg_dir + "/" + sref.tombstone_file, old_b)) {
+                    std::memcpy(words.data(), old_b.data(), std::min(old_b.size(), nwords * 8));
+                }
+            }
+            int64_t added = 0;
+            for (int64_t lr : kv.second) {
+                if (lr < 0 || lr >= sref.num_rows) continue;
+                size_t w = static_cast<size_t>(lr >> 6);
+                uint64_t mask = 1ULL << (lr & 63);
+                if ((words[w] & mask) == 0ULL) {
+                    words[w] |= mask;
+                    ++added;
+                }
+            }
+            if (added > 0) {
+                std::string new_tf = "tomb_e" + std::to_string(new_epoch) + ".bin";
+                atomic_write_bytes_durable(seg_dir + "/" + new_tf, words.data(), words.size() * 8);
+                sref.tombstone_file = new_tf;
+                sref.deleted_count += added;
+            }
+        }
+    }
+
+    // 2. Collect all surviving live WAL rows + optional newly appended/replacement rows into one segment
+    ResultTable merged;
+    append_live_wal_rows_aligned(merged, frames, st, m.schema, false);
+    if (extra_aligned_rows && extra_aligned_rows->num_rows > 0) {
+        append_result_into(merged, *extra_aligned_rows);
+    }
+
     int32_t flushed_seg_id = -1;
     if (merged.num_rows > 0) {
         stamp_schema_col_ids(merged, m.schema);
@@ -868,10 +1200,18 @@ int32_t flush_wal_unlocked(const std::string& dir_path, V4Manifest& m) {
         sref.deleted_count = 0;
         m.segments.push_back(std::move(sref));
     }
-    ++m.epoch;
+
+    m.epoch = new_epoch;
     atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
     truncate_wal_durable(dir_path);
     return flushed_seg_id;
+}
+
+int32_t flush_wal_unlocked(const std::string& dir_path, V4Manifest& m) {
+    auto frames = read_wal_frames(dir_path, m.epoch);
+    if (frames.empty()) return -1;
+    WalReplayState st = replay_wal_frames(frames);
+    return commit_wal_state_unlocked(dir_path, m, frames, st, nullptr);
 }
 
 ResultTable filter_result_rows_by_mask(const ResultTable& src, const std::vector<uint8_t>& keep_mask) {
@@ -1077,7 +1417,8 @@ ResultTable read_segment_as_result_impl(
     const TableMeta& seg_tm,
     const std::string& tombstone_path,
     int32_t rowid_seg_idx,
-    const SegmentColFilter* col_filter) {
+    const SegmentColFilter* col_filter,
+    const std::unordered_set<int64_t>* extra_deleted_rows = nullptr) {
     auto want_col = [&](const ColumnMeta& cm) -> bool {
         if (!col_filter) return true;
         if (cm.col_id > 0) {
@@ -1122,16 +1463,24 @@ ResultTable read_segment_as_result_impl(
         }
     }
 
+    bool has_extra_del = (extra_deleted_rows != nullptr && !extra_deleted_rows->empty());
+    bool filter_rows = has_tomb || has_extra_del;
     std::vector<int64_t> live_idx;
-    if (has_tomb) {
+    if (filter_rows) {
         live_idx.reserve(static_cast<size_t>(n));
         for (int64_t i = 0; i < n; ++i) {
-            if (((tomb_words[static_cast<size_t>(i >> 6)] >> (i & 63)) & 1ULL) == 0ULL) {
-                live_idx.push_back(i);
+            if (has_tomb && (((tomb_words[static_cast<size_t>(i >> 6)] >> (i & 63)) & 1ULL) != 0ULL)) {
+                continue;
             }
+            if (has_extra_del && extra_deleted_rows->contains(i)) {
+                continue;
+            }
+            live_idx.push_back(i);
         }
     }
-    int64_t out_n = has_tomb ? static_cast<int64_t>(live_idx.size()) : n;
+    int64_t out_n = filter_rows ? static_cast<int64_t>(live_idx.size()) : n;
+    // Reuse has_tomb flag below to mean "indirect via live_idx"
+    has_tomb = filter_rows;
     out.num_rows = out_n;
     out.columns.reserve(seg_tm.columns.size() + (rowid_seg_idx >= 0 ? 1 : 0));
 
@@ -1377,11 +1726,12 @@ std::shared_ptr<TableMeta> open_v4_table_meta(const std::string& dir_path, const
     DirFileLock lk(dir_path, /*shared=*/true);
     V4Manifest m = parse_manifest_file(dir_path);
     auto wal_frames = read_wal_frames(dir_path, m.epoch);
-    int64_t wal_rows = 0;
-    for (const auto& f : wal_frames) wal_rows += f.num_rows;
+    WalReplayState wal_st = replay_wal_frames(wal_frames);
+    int64_t wal_rows = wal_st.total_wal_live;
+    int64_t wal_deletes = count_new_wal_seg_deletes(dir_path, m, wal_st.seg_deletes);
 
-    // Fast path: single active segment with 0 WAL rows and identical schema -> direct zero-copy mmap
-    if (m.segments.size() == 1 && wal_rows == 0) {
+    // Fast path: single active segment with 0 live WAL rows and 0 WAL segment deletes -> direct zero-copy mmap
+    if (m.segments.size() == 1 && wal_rows == 0 && wal_deletes == 0) {
         std::string seg_dir = dir_path + "/" + m.segments[0].rel_dir;
         auto seg_tm = open_table_meta(seg_dir, name_override.empty() ? m.name : name_override);
         if (schema_matches_segment(m, *seg_tm)) {
@@ -1390,6 +1740,7 @@ std::shared_ptr<TableMeta> open_v4_table_meta(const std::string& dir_path, const
             seg_tm->epoch = m.epoch;
             seg_tm->segments = m.segments;
             seg_tm->wal_rows = 0;
+            seg_tm->wal_deletes = 0;
             seg_tm->deleted_count = m.segments[0].deleted_count;
             seg_tm->tombstone_file = m.segments[0].tombstone_file;
             if (seg_tm->deleted_count > 0) {
@@ -1412,14 +1763,15 @@ std::shared_ptr<TableMeta> open_v4_table_meta(const std::string& dir_path, const
     tm->row_group_size = m.row_group_size;
     tm->segments = m.segments;
     tm->wal_rows = wal_rows;
+    tm->wal_deletes = wal_deletes;
 
     int64_t live = wal_rows;
-    int64_t del = 0;
+    int64_t del = wal_deletes;
     for (const auto& s : m.segments) {
         live += std::max<int64_t>(0, s.num_rows - s.deleted_count);
         del += s.deleted_count;
     }
-    tm->num_rows = live;
+    tm->num_rows = std::max<int64_t>(0, live - wal_deletes);
     tm->deleted_count = del;
 
     // Propagate exact zero-null stats across active segments and WAL frames so
@@ -1467,7 +1819,9 @@ std::shared_ptr<TableMeta> open_v4_table_meta(const std::string& dir_path, const
         }
     }
     if (stats_known) {
-        for (const auto& wf : wal_frames) {
+        for (const auto& entry : wal_st.insert_frame_offsets) {
+            const auto& wf = wal_frames[entry.first].rows;
+            int64_t start_wrow = entry.second;
             for (size_t i = 0; i < m.schema.size(); ++i) {
                 if (col_any_null[i]) continue;
                 std::string want_l = to_lower(m.schema[i].name);
@@ -1476,7 +1830,14 @@ std::shared_ptr<TableMeta> open_v4_table_meta(const std::string& dir_path, const
                     if (to_lower(wc.name) == want_l) {
                         found = true;
                         if (wc.nullable && !wc.valid.empty()) {
-                            for (uint8_t b : wc.valid) { if (b == 0) { col_any_null[i] = 1; break; } }
+                            for (size_t r = 0; r < wc.valid.size(); ++r) {
+                                int64_t widx = start_wrow + static_cast<int64_t>(r);
+                                if (static_cast<size_t>(widx) < wal_st.wal_row_deleted.size() &&
+                                    wal_st.wal_row_deleted[static_cast<size_t>(widx)] != 0) {
+                                    continue;
+                                }
+                                if (wc.valid[r] == 0) { col_any_null[i] = 1; break; }
+                            }
                         }
                         break;
                     }
@@ -1495,7 +1856,7 @@ std::shared_ptr<TableMeta> open_v4_table_meta(const std::string& dir_path, const
         cm.dtype = (sc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : sc.dtype;
         cm.decimal_precision = sc.decimal_precision;
         cm.decimal_scale = sc.decimal_scale;
-        cm.has_nulls = sc.not_null ? false : ((stats_known && live > 0) ? (col_any_null[i] != 0) : true);
+        cm.has_nulls = sc.not_null ? false : ((stats_known && tm->num_rows > 0) ? (col_any_null[i] != 0) : true);
         cm.phys_encoding = PhysEncoding::RAW;
         tm->col_index_by_lower[to_lower(cm.name)] = cm.index;
         tm->columns.push_back(std::move(cm));
@@ -1565,38 +1926,25 @@ ResultTable v4_read_live_table(
     };
     init_empty();
 
+    auto wal_frames = read_wal_frames(dir_path, m.epoch);
+    WalReplayState wal_st = replay_wal_frames(wal_frames);
+
     for (size_t si = 0; si < m.segments.size(); ++si) {
         const auto& sref = m.segments[si];
         if (sref.num_rows <= sref.deleted_count) continue;
         std::string seg_dir = dir_path + "/" + sref.rel_dir;
         auto seg_tm = open_table_meta(seg_dir, m.name);
         std::string tpath = sref.tombstone_file.empty() ? "" : (seg_dir + "/" + sref.tombstone_file);
+        auto wdit = wal_st.seg_deletes.find(sref.seg_id);
+        const std::unordered_set<int64_t>* extra_del =
+            (wdit != wal_st.seg_deletes.end() && !wdit->second.empty()) ? &wdit->second : nullptr;
         auto raw_seg = read_segment_as_result_impl(
-            *seg_tm, tpath, include_rowid ? sref.seg_id : -1, use_filter ? &col_filter : nullptr);
+            *seg_tm, tpath, include_rowid ? sref.seg_id : -1, use_filter ? &col_filter : nullptr, extra_del);
         auto aligned = align_result_to_schema(raw_seg, active_schema, include_rowid);
         append_result_into(merged, aligned);
     }
 
-    auto wal_frames = read_wal_frames(dir_path, m.epoch);
-    int64_t wal_global_row = 0;
-    for (size_t fi = 0; fi < wal_frames.size(); ++fi) {
-        ResultTable fr = wal_frames[fi];
-        if (include_rowid) {
-            ResultColumn rid;
-            rid.name = "__warp_rowid__";
-            rid.dtype = WarpType::INT64;
-            rid.data.resize(static_cast<size_t>(fr.num_rows) * 8);
-            auto* dst = reinterpret_cast<int64_t*>(rid.data.data());
-            for (int64_t r = 0; r < fr.num_rows; ++r) {
-                dst[static_cast<size_t>(r)] = kRowidWalBit | (wal_global_row++);
-            }
-            fr.columns.push_back(std::move(rid));
-        } else {
-            wal_global_row += fr.num_rows;
-        }
-        auto aligned = align_result_to_schema(fr, active_schema, include_rowid);
-        append_result_into(merged, aligned);
-    }
+    append_live_wal_rows_aligned(merged, wal_frames, wal_st, active_schema, include_rowid);
     // Tighten nullability on merged live rows (e.g. if tombstones deleted all NULL rows)
     for (auto& rc : merged.columns) {
         if (rc.nullable && !rc.valid.empty()) {
@@ -1758,32 +2106,13 @@ std::shared_ptr<TableMeta> v4_append_rows(
         }
 
         auto existing_wal = read_wal_frames(dir_path, m.epoch);
-        int64_t existing_wal_rows = 0;
-        for (const auto& f : existing_wal) existing_wal_rows += f.num_rows;
+        WalReplayState wal_st = replay_wal_frames(existing_wal);
+        int64_t wal_ops = wal_st.total_wal_inserted + wal_st.total_wal_delete_ops;
 
-        if (allow_wal && batch.num_rows < kWalAutoFlushRows && existing_wal_rows + batch.num_rows < kWalAutoFlushRows) {
+        if (allow_wal && batch.num_rows < kWalAutoFlushRows && wal_ops + batch.num_rows < kWalAutoFlushRows) {
             append_wal_frame_durable(dir_path, m.epoch, aligned);
         } else {
-            ResultTable to_write;
-            for (const auto& f : existing_wal) {
-                append_result_into(to_write, align_result_to_schema(f, m.schema, false));
-            }
-            append_result_into(to_write, aligned);
-            stamp_schema_col_ids(to_write, m.schema);
-            int32_t sid = m.next_seg_id++;
-            std::string rdir = format_seg_dir(sid);
-            std::string full_seg = dir_path + "/" + rdir;
-            auto seg_tm = write_result_as_table(to_write, full_seg, m.name, m.row_group_size, true);
-            fsync_dir_files(full_seg);
-            SegmentRef sref;
-            sref.seg_id = sid;
-            sref.rel_dir = rdir;
-            sref.num_rows = seg_tm->num_rows;
-            sref.deleted_count = 0;
-            m.segments.push_back(std::move(sref));
-            ++m.epoch;
-            atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
-            truncate_wal_durable(dir_path);
+            (void)commit_wal_state_unlocked(dir_path, m, existing_wal, wal_st, &aligned);
         }
     }
     return open_v4_table_meta(dir_path);
@@ -1803,7 +2132,8 @@ int64_t v4_delete_rowids(
     const std::string& dir_path,
     const std::vector<int64_t>& encoded_rowids,
     std::shared_ptr<TableMeta>* out_tm,
-    uint64_t expected_epoch) {
+    uint64_t expected_epoch,
+    bool allow_wal) {
     v4_ensure_upgraded(dir_path);
     int64_t newly_deleted = 0;
     {
@@ -1816,59 +2146,49 @@ int64_t v4_delete_rowids(
                 std::to_string(expected_epoch) + ", found " + std::to_string(m.epoch));
         }
         if (!encoded_rowids.empty()) {
-            // Preserve any uncheckpointed WAL frames before advancing m.epoch
-            int32_t flushed_wal_seg_id = flush_wal_unlocked(dir_path, m);
-            std::unordered_map<int32_t, size_t> seg_id_to_idx;
-            for (size_t i = 0; i < m.segments.size(); ++i) {
-                seg_id_to_idx[m.segments[i].seg_id] = i;
-            }
-            // Group rowids by stable seg_id
-            std::unordered_map<int32_t, std::vector<int64_t>> by_seg_id;
-            for (int64_t rid : encoded_rowids) {
-                bool is_wal = ((static_cast<uint64_t>(rid) >> 62) & 1ULL) != 0ULL;
-                int32_t target_seg_id = is_wal
-                    ? flushed_wal_seg_id
-                    : static_cast<int32_t>((static_cast<uint64_t>(rid) >> 36) & 0x3FFFFFFULL);
-                int64_t lr = rid & kRowidLocalMask;
-                if (target_seg_id >= 0) {
-                    by_seg_id[target_seg_id].push_back(lr);
-                }
-            }
-            uint64_t new_epoch = m.epoch + 1;
-            for (const auto& kv : by_seg_id) {
-                auto sit = seg_id_to_idx.find(kv.first);
-                if (sit == seg_id_to_idx.end()) continue;
-                auto& sref = m.segments[sit->second];
-                std::string seg_dir = dir_path + "/" + sref.rel_dir;
-                size_t nwords = static_cast<size_t>((sref.num_rows + 63) / 64);
-                std::vector<uint64_t> words(nwords, 0);
-                if (!sref.tombstone_file.empty()) {
-                    std::vector<uint8_t> old_b;
-                    if (read_all_bytes(seg_dir + "/" + sref.tombstone_file, old_b)) {
-                        std::memcpy(words.data(), old_b.data(), std::min(old_b.size(), nwords * 8));
-                    }
-                }
-                int64_t added = 0;
-                for (int64_t lr : kv.second) {
-                    if (lr < 0 || lr >= sref.num_rows) continue;
-                    size_t w = static_cast<size_t>(lr >> 6);
-                    uint64_t mask = 1ULL << (lr & 63);
-                    if ((words[w] & mask) == 0ULL) {
-                        words[w] |= mask;
-                        ++added;
-                    }
-                }
-                if (added > 0) {
-                    std::string new_tf = "tomb_e" + std::to_string(new_epoch) + ".bin";
-                    atomic_write_bytes_durable(seg_dir + "/" + new_tf, words.data(), words.size() * 8);
-                    sref.tombstone_file = new_tf;
-                    sref.deleted_count += added;
-                    newly_deleted += added;
-                }
-            }
+            auto existing_wal = read_wal_frames(dir_path, m.epoch);
+            WalReplayState wal_st = replay_wal_frames(existing_wal);
+            std::vector<int64_t> live_rids;
+            std::vector<uint8_t> live_mask;
+            filter_live_rowids_unlocked(dir_path, m, wal_st, encoded_rowids, live_rids, live_mask);
+            newly_deleted = static_cast<int64_t>(live_rids.size());
             if (newly_deleted > 0) {
-                m.epoch = new_epoch;
-                atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
+                int64_t wal_ops = wal_st.total_wal_inserted + wal_st.total_wal_delete_ops;
+                int64_t touched_seg_rows = 0;
+                std::unordered_set<int32_t> touched_segs;
+                for (int64_t rid : live_rids) {
+                    if (((static_cast<uint64_t>(rid) >> 62) & 1ULL) == 0ULL) {
+                        int32_t sid = static_cast<int32_t>((static_cast<uint64_t>(rid) >> 36) & 0x3FFFFFFULL);
+                        if (touched_segs.insert(sid).second) {
+                            for (const auto& sr : m.segments) {
+                                if (sr.seg_id == sid) { touched_seg_rows += sr.num_rows; break; }
+                            }
+                        }
+                    }
+                }
+                // Use WLD1 WAL when the 8B/rowid delete list is smaller than rewriting the 1-bit/row
+                // tombstone bitmap (or when deleting only WAL rows) and within the WAL auto-flush budget.
+                bool smaller_than_bitmap = touched_segs.empty() || (newly_deleted * 64 <= touched_seg_rows);
+                if (allow_wal && smaller_than_bitmap && newly_deleted < kWalAutoFlushRows &&
+                    wal_ops + newly_deleted < kWalAutoFlushRows) {
+                    // Single buffered WLD1 frame + single fdatasync(): zero tombstone/manifest rewrite!
+                    append_wal_delete_frame_durable(dir_path, m.epoch, live_rids);
+                } else {
+                    for (int64_t rid : live_rids) {
+                        bool is_wal = ((static_cast<uint64_t>(rid) >> 62) & 1ULL) != 0ULL;
+                        if (is_wal) {
+                            int64_t widx = rid & kRowidLocalMask;
+                            if (widx >= 0 && static_cast<size_t>(widx) < wal_st.wal_row_deleted.size()) {
+                                wal_st.wal_row_deleted[static_cast<size_t>(widx)] = 1;
+                            }
+                        } else {
+                            int32_t sid = static_cast<int32_t>((static_cast<uint64_t>(rid) >> 36) & 0x3FFFFFFULL);
+                            int64_t lr = rid & kRowidLocalMask;
+                            wal_st.seg_deletes[sid].insert(lr);
+                        }
+                    }
+                    (void)commit_wal_state_unlocked(dir_path, m, existing_wal, wal_st, nullptr);
+                }
             }
         }
     }
@@ -1881,7 +2201,8 @@ int64_t v4_update_rowids(
     const std::vector<int64_t>& encoded_rowids,
     const ResultTable& replacement_rows,
     std::shared_ptr<TableMeta>* out_tm,
-    uint64_t expected_epoch) {
+    uint64_t expected_epoch,
+    bool allow_wal) {
     reject_nested_v4_result(replacement_rows, "UPDATE");
     v4_ensure_upgraded(dir_path);
     int64_t updated = 0;
@@ -1895,62 +2216,14 @@ int64_t v4_update_rowids(
                 std::to_string(expected_epoch) + ", found " + std::to_string(m.epoch));
         }
         if (!encoded_rowids.empty()) {
-            // Preserve any uncheckpointed WAL frames before advancing m.epoch
-            int32_t flushed_wal_seg_id = flush_wal_unlocked(dir_path, m);
-            std::unordered_map<int32_t, size_t> seg_id_to_idx;
-            for (size_t i = 0; i < m.segments.size(); ++i) {
-                seg_id_to_idx[m.segments[i].seg_id] = i;
-            }
-            uint64_t new_epoch = m.epoch + 1;
-            std::unordered_map<int32_t, std::vector<std::pair<size_t, int64_t>>> by_seg_id;
-            for (size_t orig_i = 0; orig_i < encoded_rowids.size(); ++orig_i) {
-                int64_t rid = encoded_rowids[orig_i];
-                bool is_wal = ((static_cast<uint64_t>(rid) >> 62) & 1ULL) != 0ULL;
-                int32_t target_seg_id = is_wal
-                    ? flushed_wal_seg_id
-                    : static_cast<int32_t>((static_cast<uint64_t>(rid) >> 36) & 0x3FFFFFFULL);
-                int64_t lr = rid & kRowidLocalMask;
-                if (target_seg_id >= 0) {
-                    by_seg_id[target_seg_id].emplace_back(orig_i, lr);
-                }
-            }
-            std::vector<uint8_t> live_mask(encoded_rowids.size(), 0);
-            for (const auto& kv : by_seg_id) {
-                auto sit = seg_id_to_idx.find(kv.first);
-                if (sit == seg_id_to_idx.end()) continue;
-                auto& sref = m.segments[sit->second];
-                std::string seg_dir = dir_path + "/" + sref.rel_dir;
-                size_t nwords = static_cast<size_t>((sref.num_rows + 63) / 64);
-                std::vector<uint64_t> words(nwords, 0);
-                if (!sref.tombstone_file.empty()) {
-                    std::vector<uint8_t> old_b;
-                    if (read_all_bytes(seg_dir + "/" + sref.tombstone_file, old_b)) {
-                        std::memcpy(words.data(), old_b.data(), std::min(old_b.size(), nwords * 8));
-                    }
-                }
-                int64_t added = 0;
-                for (const auto& item : kv.second) {
-                    size_t orig_i = item.first;
-                    int64_t lr = item.second;
-                    if (lr < 0 || lr >= sref.num_rows) continue;
-                    size_t w = static_cast<size_t>(lr >> 6);
-                    uint64_t mask = 1ULL << (lr & 63);
-                    if ((words[w] & mask) == 0ULL) {
-                        words[w] |= mask;
-                        live_mask[orig_i] = 1;
-                        ++added;
-                    }
-                }
-                if (added > 0) {
-                    std::string new_tf = "tomb_e" + std::to_string(new_epoch) + ".bin";
-                    atomic_write_bytes_durable(seg_dir + "/" + new_tf, words.data(), words.size() * 8);
-                    sref.tombstone_file = new_tf;
-                    sref.deleted_count += added;
-                    updated += added;
-                }
-            }
-            // Only insert replacement rows for targets that were actually live (prevent row resurrection!)
+            auto existing_wal = read_wal_frames(dir_path, m.epoch);
+            WalReplayState wal_st = replay_wal_frames(existing_wal);
+            std::vector<int64_t> live_rids;
+            std::vector<uint8_t> live_mask;
+            filter_live_rowids_unlocked(dir_path, m, wal_st, encoded_rowids, live_rids, live_mask);
+            updated = static_cast<int64_t>(live_rids.size());
             if (updated > 0) {
+                ResultTable aligned_repl;
                 if (replacement_rows.num_rows > 0) {
                     ResultTable live_repl =
                         (replacement_rows.num_rows == static_cast<int64_t>(encoded_rowids.size()) &&
@@ -1958,32 +2231,55 @@ int64_t v4_update_rowids(
                             ? filter_result_rows_by_mask(replacement_rows, live_mask)
                             : replacement_rows;
                     if (live_repl.num_rows > 0) {
-                        auto aligned = align_result_to_schema(live_repl, m.schema, false);
+                        aligned_repl = align_result_to_schema(live_repl, m.schema, false);
                         for (size_t ci = 0; ci < m.schema.size(); ++ci) {
-                            if (m.schema[ci].not_null && aligned.columns[ci].nullable) {
-                                for (uint8_t v : aligned.columns[ci].valid) {
+                            if (m.schema[ci].not_null && aligned_repl.columns[ci].nullable) {
+                                for (uint8_t v : aligned_repl.columns[ci].valid) {
                                     if (v == 0) {
                                         throw std::runtime_error("NOT NULL constraint failed on column '" + m.schema[ci].name + "'");
                                     }
                                 }
                             }
                         }
-                        stamp_schema_col_ids(aligned, m.schema);
-                        int32_t sid = m.next_seg_id++;
-                        std::string rdir = format_seg_dir(sid);
-                        std::string full_seg = dir_path + "/" + rdir;
-                        auto seg_tm = write_result_as_table(aligned, full_seg, m.name, m.row_group_size, true);
-                        fsync_dir_files(full_seg);
-                        SegmentRef sref;
-                        sref.seg_id = sid;
-                        sref.rel_dir = rdir;
-                        sref.num_rows = seg_tm->num_rows;
-                        sref.deleted_count = 0;
-                        m.segments.push_back(std::move(sref));
                     }
                 }
-                m.epoch = new_epoch;
-                atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
+                int64_t wal_ops = wal_st.total_wal_inserted + wal_st.total_wal_delete_ops;
+                int64_t new_ops = updated + aligned_repl.num_rows;
+                int64_t touched_seg_rows = 0;
+                std::unordered_set<int32_t> touched_segs;
+                for (int64_t rid : live_rids) {
+                    if (((static_cast<uint64_t>(rid) >> 62) & 1ULL) == 0ULL) {
+                        int32_t sid = static_cast<int32_t>((static_cast<uint64_t>(rid) >> 36) & 0x3FFFFFFULL);
+                        if (touched_segs.insert(sid).second) {
+                            for (const auto& sr : m.segments) {
+                                if (sr.seg_id == sid) { touched_seg_rows += sr.num_rows; break; }
+                            }
+                        }
+                    }
+                }
+                bool smaller_than_bitmap = touched_segs.empty() || (updated * 64 <= touched_seg_rows);
+                if (allow_wal && smaller_than_bitmap && new_ops < kWalAutoFlushRows &&
+                    wal_ops + new_ops < kWalAutoFlushRows) {
+                    // Single atomic compound WLU1 frame + single fdatasync()!
+                    append_wal_update_frame_durable(dir_path, m.epoch, live_rids, aligned_repl);
+                } else {
+                    for (int64_t rid : live_rids) {
+                        bool is_wal = ((static_cast<uint64_t>(rid) >> 62) & 1ULL) != 0ULL;
+                        if (is_wal) {
+                            int64_t widx = rid & kRowidLocalMask;
+                            if (widx >= 0 && static_cast<size_t>(widx) < wal_st.wal_row_deleted.size()) {
+                                wal_st.wal_row_deleted[static_cast<size_t>(widx)] = 1;
+                            }
+                        } else {
+                            int32_t sid = static_cast<int32_t>((static_cast<uint64_t>(rid) >> 36) & 0x3FFFFFFULL);
+                            int64_t lr = rid & kRowidLocalMask;
+                            wal_st.seg_deletes[sid].insert(lr);
+                        }
+                    }
+                    (void)commit_wal_state_unlocked(
+                        dir_path, m, existing_wal, wal_st,
+                        aligned_repl.num_rows > 0 ? &aligned_repl : nullptr);
+                }
             }
         }
     }
@@ -2170,17 +2466,20 @@ std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::str
             rc.decimal_scale = sc.decimal_scale;
             live.columns.push_back(std::move(rc));
         }
+        auto wal_frames = read_wal_frames(dir_path, m.epoch);
+        WalReplayState wal_st = replay_wal_frames(wal_frames);
         for (const auto& sref : m.segments) {
             if (sref.num_rows <= sref.deleted_count) continue;
             std::string seg_dir = dir_path + "/" + sref.rel_dir;
             auto seg_tm = open_table_meta(seg_dir, m.name);
             std::string tpath = sref.tombstone_file.empty() ? "" : (seg_dir + "/" + sref.tombstone_file);
-            auto raw_seg = read_segment_as_result(*seg_tm, tpath, -1);
+            auto wdit = wal_st.seg_deletes.find(sref.seg_id);
+            const std::unordered_set<int64_t>* extra_del =
+                (wdit != wal_st.seg_deletes.end() && !wdit->second.empty()) ? &wdit->second : nullptr;
+            auto raw_seg = read_segment_as_result_impl(*seg_tm, tpath, -1, nullptr, extra_del);
             append_result_into(live, align_result_to_schema(raw_seg, m.schema, false));
         }
-        for (const auto& fr : read_wal_frames(dir_path, m.epoch)) {
-            append_result_into(live, align_result_to_schema(fr, m.schema, false));
-        }
+        append_live_wal_rows_aligned(live, wal_frames, wal_st, m.schema, false);
 
         // Optional ORDER BY clustering to restore is_sorted & is_unique metadata
         if (!order_by_col.empty() && live.num_rows > 1) {
@@ -2261,6 +2560,13 @@ std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::str
                         cmp = sa.compare(sb);
                         break;
                     }
+                    case WarpType::UUID: {
+                        WarpUuid ua, ub;
+                        std::memcpy(&ua, kc.data.data() + a * 16, 16);
+                        std::memcpy(&ub, kc.data.data() + b * 16, 16);
+                        cmp = uuid_cmp(ua, ub);
+                        break;
+                    }
                     default: break;
                 }
                 return desc ? (cmp > 0) : (cmp < 0);
@@ -2333,6 +2639,789 @@ std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::str
         }
     }
     return open_v4_table_meta(dir_path);
+}
+
+namespace {
+
+struct ScopedMmap {
+    const uint8_t* ptr = nullptr;
+    size_t size = 0;
+    bool ok = false;
+
+    ScopedMmap() = default;
+    explicit ScopedMmap(const std::string& path) {
+        int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return;
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+            ::close(fd);
+            return;
+        }
+        size = static_cast<size_t>(st.st_size);
+        if (size == 0) {
+            ::close(fd);
+            ok = true;
+            return;
+        }
+        void* p = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (p == MAP_FAILED) {
+            size = 0;
+            return;
+        }
+        ptr = static_cast<const uint8_t*>(p);
+        ok = true;
+    }
+    ~ScopedMmap() {
+        if (ptr && size > 0) {
+            ::munmap(const_cast<uint8_t*>(ptr), size);
+        }
+    }
+    ScopedMmap(const ScopedMmap&) = delete;
+    ScopedMmap& operator=(const ScopedMmap&) = delete;
+    ScopedMmap(ScopedMmap&& o) noexcept : ptr(o.ptr), size(o.size), ok(o.ok) {
+        o.ptr = nullptr;
+        o.size = 0;
+        o.ok = false;
+    }
+    ScopedMmap& operator=(ScopedMmap&& o) noexcept {
+        if (this != &o) {
+            if (ptr && size > 0) ::munmap(const_cast<uint8_t*>(ptr), size);
+            ptr = o.ptr;
+            size = o.size;
+            ok = o.ok;
+            o.ptr = nullptr;
+            o.size = 0;
+            o.ok = false;
+        }
+        return *this;
+    }
+};
+
+struct OpenInt64Set {
+    std::vector<int64_t> keys;
+    std::vector<uint8_t> used;
+    size_t mask = 0;
+    size_t count = 0;
+    int64_t min_v = std::numeric_limits<int64_t>::max();
+    int64_t max_v = std::numeric_limits<int64_t>::min();
+
+    static uint64_t hash_i64(int64_t v) {
+        uint64_t x = static_cast<uint64_t>(v) + 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    }
+
+    void init(size_t expected) {
+        size_t cap = 16;
+        while (cap < expected * 2 + 1) cap <<= 1;
+        keys.assign(cap, 0);
+        used.assign(cap, 0);
+        mask = cap - 1;
+        count = 0;
+        min_v = std::numeric_limits<int64_t>::max();
+        max_v = std::numeric_limits<int64_t>::min();
+    }
+
+    void insert(int64_t v) {
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+        size_t slot = static_cast<size_t>(hash_i64(v)) & mask;
+        while (used[slot]) {
+            if (keys[slot] == v) return;
+            slot = (slot + 1) & mask;
+        }
+        used[slot] = 1;
+        keys[slot] = v;
+        ++count;
+    }
+
+    inline bool contains(int64_t v) const {
+        if (v < min_v || v > max_v) return false;
+        size_t slot = static_cast<size_t>(hash_i64(v)) & mask;
+        while (used[slot]) {
+            if (keys[slot] == v) return true;
+            slot = (slot + 1) & mask;
+        }
+        return false;
+    }
+};
+
+struct StrViewHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+    size_t operator()(const std::string& s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
+
+struct StrViewEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept {
+        return a == b;
+    }
+};
+
+using TransparentStrSet = std::unordered_set<std::string, StrViewHash, StrViewEq>;
+
+struct OpenUuidSet {
+    std::vector<WarpUuid> keys;
+    std::vector<uint8_t> used;
+    size_t mask = 0;
+    size_t count = 0;
+    int64_t min_zk = std::numeric_limits<int64_t>::max();
+    int64_t max_zk = std::numeric_limits<int64_t>::min();
+
+    void init(size_t expected) {
+        size_t cap = 16;
+        while (cap < expected * 2 + 1) cap <<= 1;
+        keys.assign(cap, WarpUuid{});
+        used.assign(cap, 0);
+        mask = cap - 1;
+        count = 0;
+        min_zk = std::numeric_limits<int64_t>::max();
+        max_zk = std::numeric_limits<int64_t>::min();
+    }
+
+    void insert(const WarpUuid& u) {
+        int64_t zk = uuid_zone_key(u);
+        if (zk < min_zk) min_zk = zk;
+        if (zk > max_zk) max_zk = zk;
+        size_t slot = static_cast<size_t>(uuid_hash(u)) & mask;
+        while (used[slot]) {
+            if (uuid_eq(keys[slot], u)) return;
+            slot = (slot + 1) & mask;
+        }
+        used[slot] = 1;
+        keys[slot] = u;
+        ++count;
+    }
+
+    inline bool contains(const WarpUuid& u) const {
+        size_t slot = static_cast<size_t>(uuid_hash(u)) & mask;
+        while (used[slot]) {
+            if (uuid_eq(keys[slot], u)) return true;
+            slot = (slot + 1) & mask;
+        }
+        return false;
+    }
+};
+
+bool is_fast_key_int_type(WarpType t) {
+    return t == WarpType::INT32 || t == WarpType::INT64 ||
+           t == WarpType::DATE32 || t == WarpType::TIMESTAMP ||
+           t == WarpType::TIMESTAMPTZ || t == WarpType::TIME;
+}
+
+bool is_fast_key_str_type(WarpType t) {
+    return t == WarpType::GERMAN_STRING || t == WarpType::DICT_STRING;
+}
+
+bool key_types_compatible(WarpType target, WarpType probe) {
+    if (target == WarpType::UUID && probe == WarpType::UUID) return true;
+    if (is_fast_key_str_type(target) && is_fast_key_str_type(probe)) return true;
+    if ((target == WarpType::INT32 || target == WarpType::INT64) &&
+        (probe == WarpType::INT32 || probe == WarpType::INT64)) {
+        return true;
+    }
+    if (target == probe && (target == WarpType::DATE32 || target == WarpType::TIMESTAMP ||
+                            target == WarpType::TIMESTAMPTZ || target == WarpType::TIME)) {
+        return true;
+    }
+    return false;
+}
+
+bool read_result_col_uuid(const ResultColumn& rc, size_t r, WarpUuid& out_u) {
+    if (rc.nullable && r < rc.valid.size() && rc.valid[r] == 0) return false;
+    if (rc.dtype != WarpType::UUID || (r + 1) * 16 > rc.data.size()) return false;
+    std::memcpy(&out_u, rc.data.data() + r * 16, 16);
+    return true;
+}
+
+bool read_result_col_i64(const ResultColumn& rc, size_t r, WarpType target_dtype, int64_t& out_v) {
+    if (rc.nullable && r < rc.valid.size() && rc.valid[r] == 0) return false;
+    int64_t v = 0;
+    if (rc.dtype == WarpType::INT32 || rc.dtype == WarpType::DATE32) {
+        int32_t v32 = 0;
+        std::memcpy(&v32, rc.data.data() + r * 4, 4);
+        v = static_cast<int64_t>(v32);
+    } else if (rc.dtype == WarpType::INT64 || rc.dtype == WarpType::TIMESTAMP ||
+               rc.dtype == WarpType::TIMESTAMPTZ || rc.dtype == WarpType::TIME) {
+        std::memcpy(&v, rc.data.data() + r * 8, 8);
+    } else {
+        return false;
+    }
+    if (target_dtype == WarpType::INT32) {
+        if (v < std::numeric_limits<int32_t>::min() || v > std::numeric_limits<int32_t>::max()) {
+            return false;
+        }
+    }
+    out_v = v;
+    return true;
+}
+
+bool read_result_col_str(const ResultColumn& rc, size_t r, char tmp[12], std::string_view& out_sv) {
+    if (rc.nullable && r < rc.valid.size() && rc.valid[r] == 0) return false;
+    if (rc.dtype == WarpType::GERMAN_STRING) {
+        GermanString g{};
+        std::memcpy(&g, rc.data.data() + r * sizeof(GermanString), sizeof(GermanString));
+        out_sv = gs_sv(g, rc.blob, tmp);
+        return true;
+    }
+    if (rc.dtype == WarpType::DICT_STRING) {
+        int32_t code = 0;
+        std::memcpy(&code, rc.data.data() + r * 4, 4);
+        if (code >= 0 && static_cast<size_t>(code) < rc.dict_values.size()) {
+            out_sv = rc.dict_values[static_cast<size_t>(code)];
+        } else {
+            out_sv = {};
+        }
+        return true;
+    }
+    return false;
+}
+
+struct MappedSegKeyCol {
+    const ColumnMeta* cm = nullptr;
+    ScopedMmap data_map;
+    ScopedMmap valid_map;
+    ScopedMmap blob_map;
+    std::vector<int64_t> lz4_offs;
+    std::vector<char> lz4_bytes;
+
+    bool init(const TableMeta& seg_tm, const ColumnMeta& col) {
+        cm = &col;
+        if (col.has_nulls && !col.valid_file.empty()) {
+            valid_map = ScopedMmap(seg_tm.path + "/" + col.valid_file);
+            if (!valid_map.ok) return false;
+        }
+        if (col.phys_encoding == PhysEncoding::CONSTANT) {
+            return true;
+        }
+        if (col.phys_encoding == PhysEncoding::STR_LZ4) {
+            read_str_lz4_to_offsets64(
+                seg_tm.path + "/" + col.data_file, seg_tm.num_rows, seg_tm.row_group_size, lz4_offs, lz4_bytes);
+            return true;
+        }
+        data_map = ScopedMmap(seg_tm.path + "/" + col.data_file);
+        if (!data_map.ok) return false;
+        if (col.phys_encoding == PhysEncoding::RAW && col.dtype == WarpType::GERMAN_STRING && !col.blob_file.empty()) {
+            blob_map = ScopedMmap(seg_tm.path + "/" + col.blob_file);
+            if (!blob_map.ok) return false;
+        }
+        return true;
+    }
+
+    inline bool is_null(int64_t r) const {
+        return cm->has_nulls && valid_map.ptr && static_cast<size_t>(r) < valid_map.size &&
+               valid_map.ptr[static_cast<size_t>(r)] == 0;
+    }
+
+    inline int64_t read_i64(int64_t r) const {
+        switch (cm->phys_encoding) {
+            case PhysEncoding::CONSTANT:
+                return cm->phys_base;
+            case PhysEncoding::FOR_U8:
+                return cm->phys_base + static_cast<int64_t>(data_map.ptr[static_cast<size_t>(r)]);
+            case PhysEncoding::FOR_U16: {
+                uint16_t u = 0;
+                std::memcpy(&u, data_map.ptr + static_cast<size_t>(r) * 2, 2);
+                return cm->phys_base + static_cast<int64_t>(u);
+            }
+            case PhysEncoding::FOR_U32: {
+                uint32_t u = 0;
+                std::memcpy(&u, data_map.ptr + static_cast<size_t>(r) * 4, 4);
+                return cm->phys_base + static_cast<int64_t>(u);
+            }
+            case PhysEncoding::RAW:
+            default: {
+                if (cm->dtype == WarpType::INT32 || cm->dtype == WarpType::DATE32) {
+                    int32_t v = 0;
+                    std::memcpy(&v, data_map.ptr + static_cast<size_t>(r) * 4, 4);
+                    return static_cast<int64_t>(v);
+                }
+                int64_t v = 0;
+                std::memcpy(&v, data_map.ptr + static_cast<size_t>(r) * 8, 8);
+                return v;
+            }
+        }
+    }
+
+    inline std::string_view read_str(int64_t r, char tmp[12]) const {
+        switch (cm->phys_encoding) {
+            case PhysEncoding::CONSTANT: {
+                if (cm->dtype == WarpType::DICT_STRING && cm->phys_base >= 0 &&
+                    static_cast<size_t>(cm->phys_base) < cm->dict_values.size()) {
+                    return cm->dict_values[static_cast<size_t>(cm->phys_base)];
+                }
+                return {};
+            }
+            case PhysEncoding::STR_LZ4: {
+                int64_t o0 = lz4_offs[static_cast<size_t>(r)];
+                int64_t o1 = lz4_offs[static_cast<size_t>(r) + 1];
+                return std::string_view(lz4_bytes.data() + o0, static_cast<size_t>(o1 - o0));
+            }
+            case PhysEncoding::DICT_U8: {
+                uint32_t c = data_map.ptr[static_cast<size_t>(r)];
+                return (c < cm->dict_values.size()) ? std::string_view(cm->dict_values[c]) : std::string_view{};
+            }
+            case PhysEncoding::DICT_U16: {
+                uint16_t c = 0;
+                std::memcpy(&c, data_map.ptr + static_cast<size_t>(r) * 2, 2);
+                return (c < cm->dict_values.size()) ? std::string_view(cm->dict_values[c]) : std::string_view{};
+            }
+            case PhysEncoding::RAW:
+            default: {
+                if (cm->dtype == WarpType::DICT_STRING) {
+                    int32_t c = 0;
+                    std::memcpy(&c, data_map.ptr + static_cast<size_t>(r) * 4, 4);
+                    return (c >= 0 && static_cast<size_t>(c) < cm->dict_values.size())
+                        ? std::string_view(cm->dict_values[static_cast<size_t>(c)])
+                        : std::string_view{};
+                }
+                GermanString g{};
+                std::memcpy(&g, data_map.ptr + static_cast<size_t>(r) * sizeof(GermanString), sizeof(GermanString));
+                if (g.len == 0) return {};
+                if (g.len <= 12) {
+                    tmp[0] = static_cast<char>((g.prefix >> 24) & 0xFFU);
+                    tmp[1] = static_cast<char>((g.prefix >> 16) & 0xFFU);
+                    tmp[2] = static_cast<char>((g.prefix >> 8) & 0xFFU);
+                    tmp[3] = static_cast<char>(g.prefix & 0xFFU);
+                    if (g.len > 4) std::memcpy(tmp + 4, g.inline_tail, g.len - 4);
+                    return std::string_view(tmp, g.len);
+                }
+                if (blob_map.ptr && g.offset <= blob_map.size && static_cast<size_t>(g.len) <= blob_map.size - g.offset) {
+                    return std::string_view(reinterpret_cast<const char*>(blob_map.ptr + g.offset), g.len);
+                }
+                return {};
+            }
+        }
+    }
+};
+
+void append_composite_i64(std::string& buf, int64_t v) {
+    size_t o = buf.size();
+    buf.resize(o + 8);
+    std::memcpy(buf.data() + o, &v, 8);
+}
+
+void append_composite_str(std::string& buf, std::string_view sv) {
+    uint32_t len = static_cast<uint32_t>(sv.size());
+    size_t o = buf.size();
+    buf.resize(o + 4 + sv.size());
+    std::memcpy(buf.data() + o, &len, 4);
+    if (!sv.empty()) std::memcpy(buf.data() + o + 4, sv.data(), sv.size());
+}
+
+void append_composite_uuid(std::string& buf, const WarpUuid& u) {
+    size_t o = buf.size();
+    buf.resize(o + 16);
+    std::memcpy(buf.data() + o, u.b, 16);
+}
+
+}  // namespace
+
+bool v4_find_rowids_by_key(
+    const std::string& dir_path,
+    const std::vector<std::string>& key_col_names,
+    const ResultTable& probe_keys,
+    std::vector<int64_t>& out_rowids,
+    uint64_t* out_epoch) {
+    out_rowids.clear();
+    if (key_col_names.empty() || probe_keys.columns.size() != key_col_names.size()) return false;
+    if (!is_v4_table_dir(dir_path)) return false;
+
+    DirFileLock lk(dir_path, /*shared=*/true);
+    V4Manifest m = parse_manifest_file(dir_path);
+    if (out_epoch) *out_epoch = m.epoch;
+
+    size_t k_cnt = key_col_names.size();
+    std::vector<V4ColSchema> target_schemas;
+    target_schemas.reserve(k_cnt);
+    for (size_t k = 0; k < k_cnt; ++k) {
+        std::string lo = to_lower(key_col_names[k]);
+        const V4ColSchema* found = nullptr;
+        for (const auto& sc : m.schema) {
+            if (to_lower(sc.name) == lo) { found = &sc; break; }
+        }
+        if (!found) return false;
+        if (!key_types_compatible(found->dtype, probe_keys.columns[k].dtype)) return false;
+        target_schemas.push_back(*found);
+    }
+
+    if (probe_keys.num_rows <= 0) return true;
+
+    // Build probe hash sets
+    bool single_int = (k_cnt == 1 && is_fast_key_int_type(target_schemas[0].dtype));
+    bool single_str = (k_cnt == 1 && is_fast_key_str_type(target_schemas[0].dtype));
+    bool single_uuid = (k_cnt == 1 && target_schemas[0].dtype == WarpType::UUID);
+    bool col0_int = (k_cnt > 1 && is_fast_key_int_type(target_schemas[0].dtype));
+
+    OpenInt64Set i64_set;
+    OpenUuidSet uuid_set;
+    TransparentStrSet str_set;
+    OpenInt64Set col0_prefilter;
+
+    size_t pn = static_cast<size_t>(probe_keys.num_rows);
+    if (single_int) {
+        i64_set.init(pn);
+        for (size_t r = 0; r < pn; ++r) {
+            int64_t v = 0;
+            if (read_result_col_i64(probe_keys.columns[0], r, target_schemas[0].dtype, v)) {
+                i64_set.insert(v);
+            }
+        }
+        if (i64_set.count == 0) return true;
+    } else if (single_uuid) {
+        uuid_set.init(pn);
+        for (size_t r = 0; r < pn; ++r) {
+            WarpUuid u{};
+            if (read_result_col_uuid(probe_keys.columns[0], r, u)) {
+                uuid_set.insert(u);
+            }
+        }
+        if (uuid_set.count == 0) return true;
+    } else if (single_str) {
+        str_set.reserve(pn);
+        char tmp[12];
+        for (size_t r = 0; r < pn; ++r) {
+            std::string_view sv;
+            if (read_result_col_str(probe_keys.columns[0], r, tmp, sv)) {
+                str_set.emplace(sv);
+            }
+        }
+        if (str_set.empty()) return true;
+    } else {
+        str_set.reserve(pn);
+        if (col0_int) col0_prefilter.init(pn);
+        std::string key_buf;
+        char tmp[12];
+        for (size_t r = 0; r < pn; ++r) {
+            key_buf.clear();
+            bool any_null = false;
+            int64_t c0_val = 0;
+            for (size_t k = 0; k < k_cnt; ++k) {
+                if (is_fast_key_int_type(target_schemas[k].dtype)) {
+                    int64_t v = 0;
+                    if (!read_result_col_i64(probe_keys.columns[k], r, target_schemas[k].dtype, v)) {
+                        any_null = true;
+                        break;
+                    }
+                    if (k == 0) c0_val = v;
+                    append_composite_i64(key_buf, v);
+                } else if (target_schemas[k].dtype == WarpType::UUID) {
+                    WarpUuid u{};
+                    if (!read_result_col_uuid(probe_keys.columns[k], r, u)) {
+                        any_null = true;
+                        break;
+                    }
+                    append_composite_uuid(key_buf, u);
+                } else {
+                    std::string_view sv;
+                    if (!read_result_col_str(probe_keys.columns[k], r, tmp, sv)) {
+                        any_null = true;
+                        break;
+                    }
+                    append_composite_str(key_buf, sv);
+                }
+            }
+            if (!any_null) {
+                if (col0_int) col0_prefilter.insert(c0_val);
+                str_set.insert(key_buf);
+            }
+        }
+        if (str_set.empty()) return true;
+    }
+
+    auto wal_frames = read_wal_frames(dir_path, m.epoch);
+    WalReplayState wal_st = replay_wal_frames(wal_frames);
+
+    // 1. Scan active segments directly via zero-copy mmap
+    for (const auto& sref : m.segments) {
+        if (sref.num_rows <= sref.deleted_count) continue;
+        std::string seg_dir = dir_path + "/" + sref.rel_dir;
+        auto seg_tm = open_table_meta(seg_dir, m.name);
+
+        // Locate key columns in this segment by immutable col_id first, then legacy name fallback
+        std::vector<MappedSegKeyCol> seg_cols(k_cnt);
+        for (size_t k = 0; k < k_cnt; ++k) {
+            const auto& sc = target_schemas[k];
+            const ColumnMeta* found_cm = nullptr;
+            if (sc.col_id > 0) {
+                for (const auto& cm : seg_tm->columns) {
+                    if (cm.col_id == sc.col_id) { found_cm = &cm; break; }
+                }
+            }
+            if (!found_cm) {
+                int32_t ci = seg_tm->find_col(sc.name);
+                if (ci < 0 && !sc.source_name.empty()) ci = seg_tm->find_col(sc.source_name);
+                if (ci >= 0) found_cm = &seg_tm->columns[static_cast<size_t>(ci)];
+            }
+            // Fall back cleanly on schema-evolved segments missing a key column or with type coercion
+            if (!found_cm || !key_types_compatible(sc.dtype, found_cm->dtype)) {
+                out_rowids.clear();
+                return false;
+            }
+            if (!seg_cols[k].init(*seg_tm, *found_cm)) {
+                out_rowids.clear();
+                return false;
+            }
+        }
+
+        ScopedMmap tomb_map;
+        const uint64_t* tomb_words = nullptr;
+        size_t tomb_nwords = 0;
+        if (!sref.tombstone_file.empty()) {
+            tomb_map = ScopedMmap(seg_dir + "/" + sref.tombstone_file);
+            if (tomb_map.ok && tomb_map.ptr && tomb_map.size >= 8) {
+                tomb_words = reinterpret_cast<const uint64_t*>(tomb_map.ptr);
+                tomb_nwords = tomb_map.size / 8;
+            }
+        }
+        auto wdit = wal_st.seg_deletes.find(sref.seg_id);
+        const std::unordered_set<int64_t>* wal_del =
+            (wdit != wal_st.seg_deletes.end() && !wdit->second.empty()) ? &wdit->second : nullptr;
+
+        auto is_dead = [&](int64_t r) -> bool {
+            if (tomb_words) {
+                size_t w = static_cast<size_t>(r >> 6);
+                if (w < tomb_nwords && ((tomb_words[w] >> (r & 63)) & 1ULL) != 0ULL) return true;
+            }
+            if (wal_del && wal_del->contains(r)) return true;
+            return false;
+        };
+
+        int64_t hi_bits = static_cast<int64_t>(sref.seg_id) << 36;
+        int64_t nrows = seg_tm->num_rows;
+        int64_t rg_size = std::max<int64_t>(1, seg_tm->row_group_size);
+        int64_t n_rgs = (nrows + rg_size - 1) / rg_size;
+
+        if (single_int) {
+            const auto& kc = seg_cols[0];
+            const auto& cm = *kc.cm;
+            bool is_raw_i32 = (cm.phys_encoding == PhysEncoding::RAW &&
+                               (cm.dtype == WarpType::INT32 || cm.dtype == WarpType::DATE32));
+            bool is_raw_i64 = (cm.phys_encoding == PhysEncoding::RAW && !is_raw_i32);
+            const auto* raw32 = is_raw_i32 ? reinterpret_cast<const int32_t*>(kc.data_map.ptr) : nullptr;
+            const auto* raw64 = is_raw_i64 ? reinterpret_cast<const int64_t*>(kc.data_map.ptr) : nullptr;
+
+            for (int64_t rg = 0; rg < n_rgs; ++rg) {
+                if (static_cast<size_t>(rg) < cm.zone_maps.size()) {
+                    const auto& zm = cm.zone_maps[static_cast<size_t>(rg)];
+                    if (zm.has_bounds && !zm.is_float &&
+                        (zm.max_i < i64_set.min_v || zm.min_i > i64_set.max_v)) {
+                        continue;
+                    }
+                }
+                int64_t r0 = rg * rg_size;
+                int64_t r1 = std::min(nrows, r0 + rg_size);
+                if (is_raw_i32 && !cm.has_nulls) {
+                    for (int64_t r = r0; r < r1; ++r) {
+                        int64_t v = static_cast<int64_t>(raw32[r]);
+                        if (i64_set.contains(v) && !is_dead(r)) {
+                            out_rowids.push_back(hi_bits | r);
+                        }
+                    }
+                } else if (is_raw_i64 && !cm.has_nulls) {
+                    for (int64_t r = r0; r < r1; ++r) {
+                        if (i64_set.contains(raw64[r]) && !is_dead(r)) {
+                            out_rowids.push_back(hi_bits | r);
+                        }
+                    }
+                } else {
+                    for (int64_t r = r0; r < r1; ++r) {
+                        int64_t v = kc.read_i64(r);
+                        if (i64_set.contains(v) && !kc.is_null(r) && !is_dead(r)) {
+                            out_rowids.push_back(hi_bits | r);
+                        }
+                    }
+                }
+            }
+        } else if (single_uuid) {
+            const auto& kc = seg_cols[0];
+            const auto& cm = *kc.cm;
+            const auto* raw_u = reinterpret_cast<const WarpUuid*>(kc.data_map.ptr);
+            for (int64_t rg = 0; rg < n_rgs; ++rg) {
+                if (static_cast<size_t>(rg) < cm.zone_maps.size()) {
+                    const auto& zm = cm.zone_maps[static_cast<size_t>(rg)];
+                    if (zm.has_bounds && !zm.is_float &&
+                        (zm.max_i < uuid_set.min_zk || zm.min_i > uuid_set.max_zk)) {
+                        continue;
+                    }
+                }
+                int64_t r0 = rg * rg_size;
+                int64_t r1 = std::min(nrows, r0 + rg_size);
+                for (int64_t r = r0; r < r1; ++r) {
+                    if (uuid_set.contains(raw_u[r]) && !kc.is_null(r) && !is_dead(r)) {
+                        out_rowids.push_back(hi_bits | r);
+                    }
+                }
+            }
+        } else if (single_str) {
+            const auto& kc = seg_cols[0];
+            const auto& cm = *kc.cm;
+            if (cm.phys_encoding == PhysEncoding::DICT_U8 || cm.phys_encoding == PhysEncoding::DICT_U16 ||
+                (cm.phys_encoding == PhysEncoding::RAW && cm.dtype == WarpType::DICT_STRING)) {
+                std::vector<uint8_t> match_code(cm.dict_values.size(), 0);
+                bool any_match = false;
+                for (size_t di = 0; di < cm.dict_values.size(); ++di) {
+                    if (str_set.contains(std::string_view(cm.dict_values[di]))) {
+                        match_code[di] = 1;
+                        any_match = true;
+                    }
+                }
+                if (!any_match) continue;
+                for (int64_t r = 0; r < nrows; ++r) {
+                    uint32_t code = 0;
+                    if (cm.phys_encoding == PhysEncoding::DICT_U8) {
+                        code = kc.data_map.ptr[static_cast<size_t>(r)];
+                    } else if (cm.phys_encoding == PhysEncoding::DICT_U16) {
+                        uint16_t u = 0;
+                        std::memcpy(&u, kc.data_map.ptr + static_cast<size_t>(r) * 2, 2);
+                        code = u;
+                    } else {
+                        int32_t c = 0;
+                        std::memcpy(&c, kc.data_map.ptr + static_cast<size_t>(r) * 4, 4);
+                        if (c < 0) continue;
+                        code = static_cast<uint32_t>(c);
+                    }
+                    if (code < match_code.size() && match_code[code] && !kc.is_null(r) && !is_dead(r)) {
+                        out_rowids.push_back(hi_bits | r);
+                    }
+                }
+            } else {
+                char tmp[12];
+                for (int64_t r = 0; r < nrows; ++r) {
+                    if (kc.is_null(r)) continue;
+                    std::string_view sv = kc.read_str(r, tmp);
+                    if (str_set.contains(sv) && !is_dead(r)) {
+                        out_rowids.push_back(hi_bits | r);
+                    }
+                }
+            }
+        } else {
+            std::string key_buf;
+            char tmp[12];
+            const auto& cm0 = *seg_cols[0].cm;
+            for (int64_t rg = 0; rg < n_rgs; ++rg) {
+                if (col0_int && static_cast<size_t>(rg) < cm0.zone_maps.size()) {
+                    const auto& zm = cm0.zone_maps[static_cast<size_t>(rg)];
+                    if (zm.has_bounds && !zm.is_float &&
+                        (zm.max_i < col0_prefilter.min_v || zm.min_i > col0_prefilter.max_v)) {
+                        continue;
+                    }
+                }
+                int64_t r0 = rg * rg_size;
+                int64_t r1 = std::min(nrows, r0 + rg_size);
+                for (int64_t r = r0; r < r1; ++r) {
+                    if (col0_int) {
+                        int64_t v0 = seg_cols[0].read_i64(r);
+                        if (!col0_prefilter.contains(v0) || seg_cols[0].is_null(r)) continue;
+                    }
+                    key_buf.clear();
+                    bool any_null = false;
+                    for (size_t k = 0; k < k_cnt; ++k) {
+                        if (seg_cols[k].is_null(r)) { any_null = true; break; }
+                        if (is_fast_key_int_type(target_schemas[k].dtype)) {
+                            append_composite_i64(key_buf, seg_cols[k].read_i64(r));
+                        } else if (target_schemas[k].dtype == WarpType::UUID) {
+                            WarpUuid u{};
+                            std::memcpy(&u, seg_cols[k].data_map.ptr + static_cast<size_t>(r) * 16, 16);
+                            append_composite_uuid(key_buf, u);
+                        } else {
+                            append_composite_str(key_buf, seg_cols[k].read_str(r, tmp));
+                        }
+                    }
+                    if (!any_null && str_set.contains(std::string_view(key_buf)) && !is_dead(r)) {
+                        out_rowids.push_back(hi_bits | r);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Scan live WAL frames (assigning exact kRowidWalBit | wal_global_row)
+    std::string key_buf;
+    char tmp[12];
+    for (const auto& entry : wal_st.insert_frame_offsets) {
+        const auto& fr = wal_frames[entry.first].rows;
+        int64_t start_wrow = entry.second;
+        if (fr.num_rows <= 0) continue;
+
+        std::vector<const ResultColumn*> wal_cols(k_cnt, nullptr);
+        for (size_t k = 0; k < k_cnt; ++k) {
+            std::string lo = to_lower(target_schemas[k].name);
+            for (const auto& wc : fr.columns) {
+                if (to_lower(wc.name) == lo) { wal_cols[k] = &wc; break; }
+            }
+            if (!wal_cols[k] || !key_types_compatible(target_schemas[k].dtype, wal_cols[k]->dtype)) {
+                out_rowids.clear();
+                return false;
+            }
+        }
+
+        for (int64_t r = 0; r < fr.num_rows; ++r) {
+            int64_t widx = start_wrow + r;
+            if (static_cast<size_t>(widx) < wal_st.wal_row_deleted.size() &&
+                wal_st.wal_row_deleted[static_cast<size_t>(widx)] != 0) {
+                continue;
+            }
+            if (single_int) {
+                int64_t v = 0;
+                if (read_result_col_i64(*wal_cols[0], static_cast<size_t>(r), target_schemas[0].dtype, v) &&
+                    i64_set.contains(v)) {
+                    out_rowids.push_back(kRowidWalBit | widx);
+                }
+            } else if (single_uuid) {
+                WarpUuid u{};
+                if (read_result_col_uuid(*wal_cols[0], static_cast<size_t>(r), u) &&
+                    uuid_set.contains(u)) {
+                    out_rowids.push_back(kRowidWalBit | widx);
+                }
+            } else if (single_str) {
+                std::string_view sv;
+                if (read_result_col_str(*wal_cols[0], static_cast<size_t>(r), tmp, sv) &&
+                    str_set.contains(sv)) {
+                    out_rowids.push_back(kRowidWalBit | widx);
+                }
+            } else {
+                key_buf.clear();
+                bool any_null = false;
+                for (size_t k = 0; k < k_cnt; ++k) {
+                    if (is_fast_key_int_type(target_schemas[k].dtype)) {
+                        int64_t v = 0;
+                        if (!read_result_col_i64(*wal_cols[k], static_cast<size_t>(r), target_schemas[k].dtype, v)) {
+                            any_null = true;
+                            break;
+                        }
+                        append_composite_i64(key_buf, v);
+                    } else if (target_schemas[k].dtype == WarpType::UUID) {
+                        WarpUuid u{};
+                        if (!read_result_col_uuid(*wal_cols[k], static_cast<size_t>(r), u)) {
+                            any_null = true;
+                            break;
+                        }
+                        append_composite_uuid(key_buf, u);
+                    } else {
+                        std::string_view sv;
+                        if (!read_result_col_str(*wal_cols[k], static_cast<size_t>(r), tmp, sv)) {
+                            any_null = true;
+                            break;
+                        }
+                        append_composite_str(key_buf, sv);
+                    }
+                }
+                if (!any_null && str_set.contains(std::string_view(key_buf))) {
+                    out_rowids.push_back(kRowidWalBit | widx);
+                }
+            }
+        }
+    }
+
+    return true;
 }
 
 V4TxSnapshot v4_capture_snapshot(const std::string& dir_path) {

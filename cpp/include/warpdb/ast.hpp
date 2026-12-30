@@ -52,6 +52,7 @@ struct ExprAst {
         LitTimestamp,
         LitTimestamptz,
         LitTime,
+        LitUuid,
         LitInterval,
         Param,
         Column,

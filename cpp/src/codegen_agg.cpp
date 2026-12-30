@@ -8,7 +8,7 @@ bool Codegen::can_use_fast_4way_global_agg() const {
     for (const auto& a : p_.aggregates) {
         if (a.filter != nullptr || a.distinct) return false;
         if (a.func != "COUNT_STAR" && a.func != "COUNT" && a.func != "SUM" && a.func != "AVG") return false;
-        if (a.arg && (a.arg->nullable || a.arg->dtype == WarpType::GERMAN_STRING)) return false;
+        if (a.arg && (a.arg->nullable || a.arg->dtype == WarpType::GERMAN_STRING || a.arg->dtype == WarpType::UUID)) return false;
     }
     if (p_.probe_filter && p_.probe_filter->nullable) return false;
     if (!probe_stream_lz4_cols_.empty()) return false;
@@ -720,6 +720,8 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
                 gval = "gs_from_timestamp(static_cast<int64_t>(" + av + "), true)";
             } else if (a.arg->dtype == WarpType::TIME) {
                 gval = "gs_from_time(static_cast<int64_t>(" + av + "))";
+            } else if (a.arg->dtype == WarpType::UUID) {
+                gval = "gs_from_uuid(" + av + ")";
             } else {
                 gval = "gs_from_num(double(" + av + "))";
             }
@@ -1607,7 +1609,7 @@ void Codegen::emit_group_key_extract(std::vector<std::string>& stmts) {
         const auto& g = std::get<1>(p_.group_keys[ki]);
         auto [kv, kok] = emit_expr(g, stmts);
         std::string cv = (g->dtype == WarpType::GERMAN_STRING) ? kv : ("static_cast<" + std::string(cpp_type_name(g->dtype)) + ">(" + kv + ")");
-        std::string zv = (g->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (std::string(cpp_type_name(g->dtype)) + "(0)");
+        std::string zv = cpp_zero_val(g->dtype);
         if (g->nullable) {
             stmts.push_back("gk.kv" + std::to_string(ki) + " = (" + kok + ") ? 1 : 0;");
             stmts.push_back("gk.k" + std::to_string(ki) + " = gk.kv" + std::to_string(ki) + " ? " + cv + " : " + zv + ";");
@@ -1993,7 +1995,7 @@ void Codegen::emit_radix_group_agg() {
             auto [av, aok] = emit_expr(a.arg, sub, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
             for (const auto& s : sub) body.push_back(ind_r + s);
             std::string cv = (a.arg->dtype == WarpType::GERMAN_STRING) ? av : ("static_cast<" + std::string(cpp_type_name(a.arg->dtype)) + ">(" + av + ")");
-            std::string zv = (a.arg->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (std::string(cpp_type_name(a.arg->dtype)) + "(0)");
+            std::string zv = cpp_zero_val(a.arg->dtype);
             if (a.arg->nullable || a.filter != nullptr) {
                 body.push_back(ind_r + "ri.vv" + std::to_string(ai) + " = (" + aok + ") ? 1 : 0;");
                 body.push_back(ind_r + "ri.v" + std::to_string(ai) + " = ri.vv" + std::to_string(ai) + " ? " + cv + " : " + zv + ";");
@@ -2234,7 +2236,7 @@ void Codegen::emit_window_pipeline() {
                 WarpType dt = ws.partition_by[pi]->dtype;
                 std::string cv = (dt == WarpType::GERMAN_STRING || is_nested(dt)) ? pv : ("static_cast<" + std::string(cpp_type_name(dt)) + ">(" + pv + ")");
                 if (ws.partition_by[pi]->nullable) {
-                    std::string zv = (dt == WarpType::GERMAN_STRING) ? "GSView{}" : (is_nested(dt) ? "WarpNested{}" : (std::string(cpp_type_name(dt)) + "(0)"));
+                    std::string zv = cpp_zero_val(dt);
                     body.push_back("wr.wpv" + w + "_" + std::to_string(pi) + " = (" + pok + ") ? 1 : 0;");
                     body.push_back("wr.wp" + w + "_" + std::to_string(pi) + " = wr.wpv" + w + "_" + std::to_string(pi) + " ? " + cv + " : " + zv + ";");
                 } else {

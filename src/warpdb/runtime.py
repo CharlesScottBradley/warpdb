@@ -11,6 +11,7 @@ import math
 import re
 import tempfile
 import threading
+import uuid
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
@@ -658,6 +659,8 @@ class Connection:
                     out[sk] = {"__warp_type__": "float64", "v": "-inf" if v.is_signed() else "inf"}
                 else:
                     out[sk] = {"__warp_type__": "decimal", "v": format(v, "f")}
+            elif isinstance(v, uuid.UUID):
+                out[sk] = {"__warp_type__": "uuid", "v": str(v)}
             elif isinstance(v, (bytes, bytearray, memoryview)):
                 out[sk] = {"__warp_type__": "bytes", "hex": bytes(v).hex()}
             elif isinstance(v, datetime.datetime):

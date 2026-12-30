@@ -284,6 +284,7 @@ std::string arrow_format_for(const warpdb::ResultColumn& col, bool large_str) {
         case warpdb::WarpType::DICT_STRING:
         case warpdb::WarpType::GERMAN_STRING:
             return large_str ? "U" : "u";
+        case warpdb::WarpType::UUID: return "w:16";
         case warpdb::WarpType::LIST: return "+l";
         case warpdb::WarpType::STRUCT: return "+s";
         case warpdb::WarpType::MAP: return "+m";
@@ -633,6 +634,16 @@ void import_arrow_column_recursive(
                     dst[i] = (ln > 0) ? warpdb::gs_encode(std::string_view(bytes + o0, ln), rc.blob) : warpdb::GermanString{};
                 }
             }
+        }
+    } else if (fmt == "w:16") {
+        require_buf(1);
+        rc.dtype = warpdb::WarpType::UUID;
+        rc.data.resize(checked_alloc_bytes(n, 16, "Arrow UUID"));
+        if (n > 0) {
+            std::memcpy(
+                rc.data.data(),
+                static_cast<const uint8_t*>(ca->buffers[1]) + checked_mul_i64(off, 16, "Arrow UUID offset"),
+                static_cast<size_t>(n) * 16);
         }
     } else if (fmt == "n") {
         // Null array (e.g. empty list element type)
@@ -1083,6 +1094,18 @@ warpdb::ParamValue decode_json_param(const warpdb::JsonValue& v) {
             pv.dval = static_cast<double>(val);
             return pv;
         }
+        if (wt == "uuid") {
+            pv.dtype = warpdb::WarpType::UUID;
+            const auto& uv = v.at("v");
+            if (uv.is_string()) {
+                warpdb::WarpUuid u = warpdb::parse_uuid_literal(uv.sval);
+                pv.i128val = warpdb::uuid_to_raw128(u);
+                pv.sval = warpdb::format_uuid_literal(u);
+            } else {
+                throw std::runtime_error("Invalid typed uuid parameter value");
+            }
+            return pv;
+        }
         if (wt == "bytes" || wt == "binary") {
             pv.dtype = warpdb::WarpType::GERMAN_STRING;
             if (v.has("hex") && v.at("hex").is_string()) {
@@ -1102,6 +1125,10 @@ warpdb::ParamValue decode_json_param(const warpdb::JsonValue& v) {
 }  // namespace
 
 extern "C" {
+
+uint32_t warpdb_abi_version(void) {
+    return WARPDB_C_ABI_VERSION;
+}
 
 warpdb_session_t* warpdb_open(
     const char* db_dir,
@@ -1207,6 +1234,66 @@ int32_t warpdb_get_allow_local_io(warpdb_session_t* sess) {
     std::lock_guard<std::recursive_mutex> lk(h->mu);
     if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
     return h->impl->allow_local_io() ? 1 : 0;
+}
+
+int32_t warpdb_set_memory_limit(warpdb_session_t* sess, uint64_t limit_bytes) {
+    auto h = lookup_session(sess);
+    if (!h) {
+        set_error("Invalid session");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->set_memory_limit_bytes(limit_bytes);
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_set_temp_dir(warpdb_session_t* sess, const char* dir_path) {
+    auto h = lookup_session(sess);
+    if (!h) {
+        set_error("Invalid session");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        if (dir_path && *dir_path != '\0') {
+            std::string dp(dir_path);
+            warpdb::ensure_dir(dp);
+            h->impl->set_temp_directory(dp);
+        } else {
+            h->impl->set_temp_directory("");
+        }
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_unregister_table(warpdb_session_t* sess, const char* name) {
+    auto h = lookup_session(sess);
+    if (!h || !name || *name == '\0') {
+        set_error("Invalid session or table name");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->unregister_table(name);
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
 }
 
 const char* warpdb_default_backend(warpdb_session_t* sess) {

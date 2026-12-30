@@ -550,7 +550,7 @@ bool Codegen::try_emit_compressed_cmp(
     };
 
     if (cm->phys_encoding == PhysEncoding::FOR_U8 || cm->phys_encoding == PhysEncoding::FOR_U16 || cm->phys_encoding == PhysEncoding::FOR_U32) {
-        if (is_float(le->dtype) || le->dtype == WarpType::DECIMAL128) return false;
+        if (is_float(le->dtype) || le->dtype == WarpType::DECIMAL128 || le->dtype == WarpType::UUID) return false;
         if (is_decimal(ce->dtype) && (!is_decimal(le->dtype) || le->decimal_scale != ce->decimal_scale)) return false;
         if (!is_decimal(ce->dtype) && is_decimal(le->dtype)) return false;
         int64_t hi_t = (cm->phys_encoding == PhysEncoding::FOR_U8) ? 255LL : (cm->phys_encoding == PhysEncoding::FOR_U16 ? 65535LL : 4294967295LL);
@@ -722,6 +722,7 @@ std::string Codegen::as_gs(const ExprIRPtr& child, const std::string& cv) const 
     if (child->dtype == WarpType::TIMESTAMP) return "gs_from_timestamp(static_cast<int64_t>(" + cv + "), false)";
     if (child->dtype == WarpType::TIMESTAMPTZ) return "gs_from_timestamp(static_cast<int64_t>(" + cv + "), true)";
     if (child->dtype == WarpType::TIME) return "gs_from_time(static_cast<int64_t>(" + cv + "))";
+    if (child->dtype == WarpType::UUID) return "gs_from_uuid(" + cv + ")";
     return "gs_from_num(" + to_double_expr(child, cv) + ")";
 }
 
@@ -858,7 +859,7 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 } else {
                     stmts.push_back("bool " + okv + " = (" + idx + " >= 0);");
                 }
-                std::string zero_v = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (is_nested(e->dtype) ? "WarpNested{}" : (std::string(cpp_type_name(e->dtype)) + "(0)"));
+                std::string zero_v = cpp_zero_val(e->dtype);
                 stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + vv + " = " + okv + " ? " + load_val() + " : " + zero_v + ";");
                 return {vv, okv};
             }
@@ -964,7 +965,7 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
             if (sp.func == "CPP_UDAF") {
                 std::string ok = "(" + agg_var + ".a" + ai + "_has != 0)";
                 std::string rv = fresh("udaf_r");
-                std::string zv = (sp.dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (std::string(cpp_type_name(sp.dtype)) + "(0)");
+                std::string zv = cpp_zero_val(sp.dtype);
                 stmts.push_back(std::string(cpp_type_name(sp.dtype)) + " " + rv + " = " + ok + " ? static_cast<" + std::string(cpp_type_name(sp.dtype)) + ">(" + sp.udaf->cpp_fn_name + "::finalize(" + agg_var + ".a" + ai + "_udaf)) : " + zv + ";");
                 return {rv, ok};
             }
@@ -984,7 +985,7 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 return {"_u_elem", ok};
             }
             std::string rv = fresh("uv");
-            stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = " + ok + " ? " + emit_unwrap_from_wn("_u_elem", e->dtype) + " : " + (e->dtype == WarpType::GERMAN_STRING ? "GSView{}" : (std::string(cpp_type_name(e->dtype)) + "(0)")) + ";");
+            stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = " + ok + " ? " + emit_unwrap_from_wn("_u_elem", e->dtype) + " : " + cpp_zero_val(e->dtype) + ";");
             return {rv, ok};
         }
 
@@ -994,7 +995,7 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 return {e->sval, ok};
             }
             std::string rv = fresh("lpv");
-            stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = " + ok + " ? " + emit_unwrap_from_wn(e->sval, e->dtype) + " : " + (e->dtype == WarpType::GERMAN_STRING ? "GSView{}" : (std::string(cpp_type_name(e->dtype)) + "(0)")) + ";");
+            stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = " + ok + " ? " + emit_unwrap_from_wn(e->sval, e->dtype) + " : " + cpp_zero_val(e->dtype) + ";");
             return {rv, ok};
         }
 
@@ -1033,11 +1034,14 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                     stmts.push_back("int64_t " + rv + " = (" + aok + ") ? warp_try_parse_dec64(" + gv + ", " + std::to_string(e->decimal_scale) + ", " + rok + ") : int64_t(0);");
                 } else if (e->dtype == WarpType::DECIMAL128) {
                     stmts.push_back("__int128 " + rv + " = (" + aok + ") ? warp_try_parse_dec128(" + gv + ", " + std::to_string(e->decimal_scale) + ", " + rok + ") : static_cast<__int128>(0);");
+                } else if (e->dtype == WarpType::UUID) {
+                    stmts.push_back("WarpUuid " + rv + " = (" + aok + ") ? warp_try_parse_uuid(" + gv + ", " + rok + ") : WarpUuid{};");
                 } else {
                     stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + "{};");
                 }
                 return {rv, rok};
             }
+            if (e->dtype == WarpType::UUID && e->left->dtype == WarpType::UUID) return {av, aok};
             if (e->dtype == WarpType::BOOL) return {"uint8_t((" + av + ") != 0)", aok};
             if (e->dtype == WarpType::GERMAN_STRING) {
                 return {as_gs(e->left, av), aok};
@@ -1561,6 +1565,44 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 stmts.push_back("double " + sc + " = std::pow(10.0, double(" + rv + "));");
                 return {"(std::round(" + to_double_expr(e->left, lv) + " * " + sc + ") / " + sc + ")", both_ok};
             }
+            if (e->op == "ROUND_DECIMAL") {
+                int32_t src_s = is_decimal(e->left->dtype) ? e->left->decimal_scale : 0;
+                int32_t d_val = static_cast<int32_t>(e->ival);
+                std::string raw_e = "static_cast<__int128>(" + lv + ")";
+                if (d_val >= src_s) {
+                    int32_t up = d_val - src_s;
+                    if (up == 0) return {raw_e, both_ok};
+                    return {"(" + raw_e + " * " + cpp_pow10_i128_lit(up) + ")", both_ok};
+                }
+                if (d_val >= 0) {
+                    int32_t drop = src_s - d_val;
+                    if (drop > 38) return {"static_cast<__int128>(0)", both_ok};
+                    return {"warp_round_div_i128(" + raw_e + ", " + cpp_pow10_i128_lit(drop) + ")", both_ok};
+                }
+                int32_t drop = src_s - d_val;
+                if (drop > 38) return {"static_cast<__int128>(0)", both_ok};
+                return {"(warp_round_div_i128(" + raw_e + ", " + cpp_pow10_i128_lit(drop) + ") * " + cpp_pow10_i128_lit(-d_val) + ")", both_ok};
+            }
+            if (e->dtype == WarpType::DATE32 && (e->op == "+" || e->op == "-")) {
+                std::string sumv = fresh("dsum"), dv = fresh("dv"), dok = fresh("dok");
+                std::string date_e = (e->left->dtype == WarpType::DATE32)
+                    ? ("static_cast<__int128>(static_cast<int32_t>(" + lv + "))")
+                    : ("static_cast<__int128>(static_cast<int32_t>(" + rv + "))");
+                std::string off_e = (e->left->dtype == WarpType::DATE32)
+                    ? ("static_cast<__int128>(static_cast<int64_t>(" + rv + "))")
+                    : ("static_cast<__int128>(static_cast<int64_t>(" + lv + "))");
+                stmts.push_back("__int128 " + sumv + " = (" + date_e + ") " + e->op + " (" + off_e + ");");
+                stmts.push_back("bool " + dok + " = (" + both_ok + ") && (" + sumv + " >= static_cast<__int128>(INT32_MIN)) && (" + sumv + " <= static_cast<__int128>(INT32_MAX));");
+                stmts.push_back("int32_t " + dv + " = " + dok + " ? static_cast<int32_t>(" + sumv + ") : int32_t(0);");
+                return {dv, dok};
+            }
+            if (e->op == "-" && e->left->dtype == WarpType::DATE32 && e->right->dtype == WarpType::DATE32) {
+                std::string diffv = fresh("ddiff"), dv = fresh("ddv"), dok = fresh("ddok");
+                stmts.push_back("int64_t " + diffv + " = static_cast<int64_t>(static_cast<int32_t>(" + lv + ")) - static_cast<int64_t>(static_cast<int32_t>(" + rv + "));");
+                stmts.push_back("bool " + dok + " = (" + both_ok + ") && (" + diffv + " >= static_cast<int64_t>(INT32_MIN)) && (" + diffv + " <= static_cast<int64_t>(INT32_MAX));");
+                stmts.push_back("int32_t " + dv + " = " + dok + " ? static_cast<int32_t>(" + diffv + ") : int32_t(0);");
+                return {dv, dok};
+            }
             if (e->op == "%") {
                 if (is_float(e->dtype)) {
                     std::string ml = fresh("ml"), mr = fresh("mr"), mv = fresh("mv"), mok = fresh("mok");
@@ -1795,7 +1837,7 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
             if (e->op == "GREATEST" || e->op == "LEAST") {
                 std::string rv = fresh("glv"), ro = fresh("glok");
                 std::string ct = cpp_type_name(e->dtype);
-                std::string z = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (is_nested(e->dtype) ? "WarpNested{}" : (ct + "(0)"));
+                std::string z = cpp_zero_val(e->dtype);
                 stmts.push_back(ct + " " + rv + " = " + z + ";");
                 stmts.push_back("bool " + ro + " = false;");
                 bool is_g = (e->op == "GREATEST");
@@ -1814,7 +1856,7 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
             }
             std::string rv = fresh("coalv"), ro = fresh("coalok");
             std::string ct = cpp_type_name(e->dtype);
-            std::string z = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (is_nested(e->dtype) ? "WarpNested{}" : (ct + "(0)"));
+            std::string z = cpp_zero_val(e->dtype);
             stmts.push_back(ct + " " + rv + " = " + z + ";");
             stmts.push_back("bool " + ro + " = false;");
             for (const auto& arg : e->args) {
@@ -1837,7 +1879,7 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
         case ExprIR::Kind::Case: {
             std::string rv = fresh("casev"), ro = fresh("caseok"), dn = fresh("casedn");
             std::string ct = cpp_type_name(e->dtype);
-            std::string z = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (is_nested(e->dtype) ? "WarpNested{}" : (ct + "(0)"));
+            std::string z = cpp_zero_val(e->dtype);
             stmts.push_back(ct + " " + rv + " = " + z + ";");
             stmts.push_back("bool " + ro + " = false;");
             stmts.push_back("bool " + dn + " = false;");
@@ -1981,7 +2023,7 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 stmts.push_back("WarpNested " + wv + " = ((" + aok + ") && (" + iok + ")) ? wn_list_sub(" + av + ", static_cast<int64_t>(" + iv + ")) : wn_null();");
                 if (is_nested(e->dtype)) return {wv, "(" + wv + ".tag != 0)"};
                 std::string rv = fresh("nsv");
-                std::string zv = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (std::string(cpp_type_name(e->dtype)) + "(0)");
+                std::string zv = cpp_zero_val(e->dtype);
                 stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = (" + wv + ".tag != 0) ? " + emit_unwrap_from_wn(wv, e->dtype) + " : " + zv + ";");
                 return {rv, "(" + wv + ".tag != 0)"};
             }
@@ -1991,7 +2033,7 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 stmts.push_back("WarpNested " + wv + " = (" + aok + ") ? wn_field(" + av + ", " + std::to_string(e->ival) + "LL) : wn_null();");
                 if (is_nested(e->dtype)) return {wv, "(" + wv + ".tag != 0)"};
                 std::string rv = fresh("nfv");
-                std::string zv = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (std::string(cpp_type_name(e->dtype)) + "(0)");
+                std::string zv = cpp_zero_val(e->dtype);
                 stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = (" + wv + ".tag != 0) ? " + emit_unwrap_from_wn(wv, e->dtype) + " : " + zv + ";");
                 return {rv, "(" + wv + ".tag != 0)"};
             }
@@ -2006,7 +2048,7 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 stmts.push_back("WarpNested " + wv + " = (" + mok + ") ? wn_map_sub(" + mv + ", " + kw + ") : wn_null();");
                 if (is_nested(e->dtype)) return {wv, "(" + wv + ".tag != 0)"};
                 std::string rv = fresh("nmr");
-                std::string zv = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (std::string(cpp_type_name(e->dtype)) + "(0)");
+                std::string zv = cpp_zero_val(e->dtype);
                 stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = (" + wv + ".tag != 0) ? " + emit_unwrap_from_wn(wv, e->dtype) + " : " + zv + ";");
                 return {rv, "(" + wv + ".tag != 0)"};
             }
@@ -2036,7 +2078,7 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 stmts.push_back("WarpNested " + wv + " = (" + aok + ") ? wn_list_minmax(" + av + ", " + (e->op == "LIST_MAX" ? "true" : "false") + ") : wn_null();");
                 if (is_nested(e->dtype)) return {wv, "(" + wv + ".tag != 0)"};
                 std::string rv = fresh("nlmr");
-                std::string zv = (e->dtype == WarpType::GERMAN_STRING) ? "GSView{}" : (std::string(cpp_type_name(e->dtype)) + "(0)");
+                std::string zv = cpp_zero_val(e->dtype);
                 stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = (" + wv + ".tag != 0) ? " + emit_unwrap_from_wn(wv, e->dtype) + " : " + zv + ";");
                 return {rv, "(" + wv + ".tag != 0)"};
             }
