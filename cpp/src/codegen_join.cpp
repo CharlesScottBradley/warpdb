@@ -2773,11 +2773,18 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
 
     struct SwarCol {
         int32_t col_index = 0;
-        int bits = 8; // 8 or 16
+        int bits = 8; // 8, 16, or 32
+        bool is_signed = false;
         int64_t lo = 0;
         int64_t hi = 255;
         bool has_in = false;
         std::vector<int64_t> in_vals;
+    };
+    auto col_domain = [](int bits, bool is_signed) -> std::pair<int64_t, int64_t> {
+        if (bits == 8) return {0LL, 255LL};
+        if (bits == 16) return {0LL, 65535LL};
+        if (is_signed) return {static_cast<int64_t>(INT32_MIN), static_cast<int64_t>(INT32_MAX)};
+        return {0LL, 4294967295LL};
     };
     std::map<int32_t, SwarCol> swar_cols;
     std::vector<ExprIRPtr> residuals;
@@ -2789,8 +2796,15 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
             c->left->table_slot == 0 && !c->left->col_has_nulls && c->left->dtype != WarpType::GERMAN_STRING && c->left->dtype != WarpType::UUID &&
             !c->args.empty() && c->args.size() <= 4) {
             const ColumnMeta* cm = col_meta_for(0, c->left->col_index);
-            if (cm && !col_is_nullable(cm) && (cm->phys_encoding == PhysEncoding::DICT_U8 || cm->phys_encoding == PhysEncoding::FOR_U8 ||
-                       cm->phys_encoding == PhysEncoding::SCALED_U8)) {
+            const bool is_raw_i32 = (cm && cm->phys_encoding == PhysEncoding::RAW &&
+                                     (cm->dtype == WarpType::INT32 || cm->dtype == WarpType::DATE32));
+            if (cm && !col_is_nullable(cm) &&
+                (cm->phys_encoding == PhysEncoding::DICT_U8 || cm->phys_encoding == PhysEncoding::FOR_U8 ||
+                 cm->phys_encoding == PhysEncoding::SCALED_U8 || cm->phys_encoding == PhysEncoding::FOR_U32 ||
+                 cm->phys_encoding == PhysEncoding::SCALED_I32 || is_raw_i32)) {
+                int in_bits = (cm->phys_encoding == PhysEncoding::FOR_U32 || cm->phys_encoding == PhysEncoding::SCALED_I32 || is_raw_i32) ? 32 : 8;
+                bool in_signed = (cm->phys_encoding == PhysEncoding::SCALED_I32 || is_raw_i32);
+                auto [dom_lo, dom_hi] = col_domain(in_bits, in_signed);
                 bool ok_in = true;
                 std::vector<int64_t> vals;
                 for (const auto& lit : c->args) {
@@ -2801,11 +2815,21 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                     if (cm->phys_encoding == PhysEncoding::DICT_U8) {
                         if (is_float(lit->dtype)) { ok_in = false; break; }
                         if (lit->ival >= 0 && lit->ival <= 255) vals.push_back(lit->ival);
-                    } else if (cm->phys_encoding == PhysEncoding::FOR_U8) {
-                        if (is_float(lit->dtype) || lit->dtype == WarpType::DECIMAL128 || is_decimal(lit->dtype)) { ok_in = false; break; }
+                    } else if (cm->phys_encoding == PhysEncoding::FOR_U8 || cm->phys_encoding == PhysEncoding::FOR_U32) {
+                        if (is_float(lit->dtype) || lit->dtype == WarpType::DECIMAL128 ||
+                            (!is_decimal(c->left->dtype) ? is_decimal(lit->dtype) : (!is_decimal(lit->dtype) || lit->decimal_scale != c->left->decimal_scale))) {
+                            ok_in = false;
+                            break;
+                        }
                         __int128 d = static_cast<__int128>(lit->ival) - static_cast<__int128>(cm->phys_base);
-                        if (d >= 0 && d <= 255) vals.push_back(static_cast<int64_t>(d));
-                    } else {
+                        if (d >= dom_lo && d <= dom_hi) vals.push_back(static_cast<int64_t>(d));
+                    } else if (is_raw_i32) {
+                        if (is_float(lit->dtype) || lit->dtype == WarpType::DECIMAL128 || is_decimal(lit->dtype)) {
+                            ok_in = false;
+                            break;
+                        }
+                        if (lit->ival >= dom_lo && lit->ival <= dom_hi) vals.push_back(lit->ival);
+                    } else if (cm->phys_encoding == PhysEncoding::SCALED_U8) {
                         double lv = is_decimal(lit->dtype)
                             ? (static_cast<double>(lit->i128val) / static_cast<double>(pow10_i128(lit->decimal_scale)))
                             : (is_float(lit->dtype) ? lit->dval : static_cast<double>(lit->ival));
@@ -2816,6 +2840,22 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                             double dv = (cm->phys_scale == 0) ? static_cast<double>(r) : (static_cast<double>(r) / p10);
                             if (dv == lv) { vals.push_back(r); break; }
                         }
+                    } else {
+                        // SCALED_I32
+                        double lv = is_decimal(lit->dtype)
+                            ? (static_cast<double>(lit->i128val) / static_cast<double>(pow10_i128(lit->decimal_scale)))
+                            : (is_float(lit->dtype) ? lit->dval : static_cast<double>(lit->ival));
+                        if (!std::isfinite(lv) || cm->phys_scale < 0 || cm->phys_scale > 4) { ok_in = false; break; }
+                        static constexpr double kPow10[5] = {1.0, 10.0, 100.0, 1000.0, 10000.0};
+                        double p10 = kPow10[cm->phys_scale];
+                        double sc_v = lv * p10;
+                        if (std::fabs(sc_v) > 2147483640.0) { ok_in = false; break; }
+                        int64_t mid = static_cast<int64_t>(std::llround(sc_v));
+                        for (int64_t r = mid - 2; r <= mid + 2; ++r) {
+                            if (r < dom_lo || r > dom_hi) continue;
+                            double dv = (cm->phys_scale == 0) ? static_cast<double>(r) : (static_cast<double>(r) / p10);
+                            if (dv == lv) { vals.push_back(r); break; }
+                        }
                     }
                 }
                 if (ok_in) {
@@ -2823,7 +2863,7 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                     vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
                     auto it = swar_cols.find(c->left->col_index);
                     if (it == swar_cols.end()) {
-                        swar_cols[c->left->col_index] = SwarCol{c->left->col_index, 8, 0, 255, false, {}};
+                        swar_cols[c->left->col_index] = SwarCol{c->left->col_index, in_bits, in_signed, dom_lo, dom_hi, false, {}};
                         it = swar_cols.find(c->left->col_index);
                     }
                     if (!it->second.has_in) {
@@ -2862,17 +2902,22 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                 const ColumnMeta* cm = col_meta_for(0, ce->col_index);
                 if (cm && !col_is_nullable(cm)) {
                     int bits = 0;
+                    bool is_signed = false;
+                    int64_t min_t = 0;
                     int64_t max_t = 0;
                     int64_t r_lo = 0, r_hi = 0;
                     bool ok_int = false;
-                    if (cm->phys_encoding == PhysEncoding::FOR_U8 || cm->phys_encoding == PhysEncoding::FOR_U16) {
+                    if (cm->phys_encoding == PhysEncoding::FOR_U8 || cm->phys_encoding == PhysEncoding::FOR_U16 ||
+                        cm->phys_encoding == PhysEncoding::FOR_U32) {
                         if (!is_float(le->dtype) && le->dtype != WarpType::DECIMAL128 &&
                             (!is_decimal(ce->dtype) ? !is_decimal(le->dtype) : (is_decimal(le->dtype) && le->decimal_scale == ce->decimal_scale))) {
-                            bits = (cm->phys_encoding == PhysEncoding::FOR_U8) ? 8 : 16;
-                            max_t = (bits == 8) ? 255LL : 65535LL;
+                            bits = (cm->phys_encoding == PhysEncoding::FOR_U8) ? 8 : ((cm->phys_encoding == PhysEncoding::FOR_U16) ? 16 : 32);
+                            is_signed = false;
+                            min_t = 0LL;
+                            max_t = (bits == 8) ? 255LL : ((bits == 16) ? 65535LL : 4294967295LL);
                             __int128 diff128 = static_cast<__int128>(le->ival) - static_cast<__int128>(cm->phys_base);
-                            int64_t diff = (diff128 < -1) ? -2 : (diff128 > max_t + 1 ? max_t + 2 : static_cast<int64_t>(diff128));
-                            r_lo = 0; r_hi = max_t;
+                            int64_t diff = (diff128 < -1) ? -2LL : (diff128 > static_cast<__int128>(max_t) + 1 ? (max_t + 2LL) : static_cast<int64_t>(diff128));
+                            r_lo = min_t; r_hi = max_t;
                             if (op == "=") { r_lo = diff; r_hi = diff; }
                             else if (op == "<") { r_hi = diff - 1; }
                             else if (op == "<=") { r_hi = diff; }
@@ -2880,8 +2925,25 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                             else if (op == ">=") { r_lo = diff; }
                             ok_int = true;
                         }
+                    } else if (cm->phys_encoding == PhysEncoding::RAW &&
+                               (cm->dtype == WarpType::INT32 || cm->dtype == WarpType::DATE32)) {
+                        if (!is_float(le->dtype) && le->dtype != WarpType::DECIMAL128 && !is_decimal(le->dtype)) {
+                            bits = 32;
+                            is_signed = true;
+                            min_t = static_cast<int64_t>(INT32_MIN);
+                            max_t = static_cast<int64_t>(INT32_MAX);
+                            int64_t lv = (le->ival < min_t - 1LL) ? (min_t - 2LL)
+                                       : ((le->ival > max_t + 1LL) ? (max_t + 2LL) : le->ival);
+                            r_lo = min_t; r_hi = max_t;
+                            if (op == "=") { r_lo = lv; r_hi = lv; }
+                            else if (op == "<") { r_hi = lv - 1; }
+                            else if (op == "<=") { r_hi = lv; }
+                            else if (op == ">") { r_lo = lv + 1; }
+                            else if (op == ">=") { r_lo = lv; }
+                            ok_int = true;
+                        }
                     } else if (cm->phys_encoding == PhysEncoding::DICT_U8 && op == "=" && !is_float(le->dtype)) {
-                        bits = 8; max_t = 255LL;
+                        bits = 8; is_signed = false; min_t = 0LL; max_t = 255LL;
                         r_lo = le->ival; r_hi = le->ival;
                         ok_int = true;
                     } else if (cm->phys_encoding == PhysEncoding::SCALED_U8) {
@@ -2889,7 +2951,7 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                             ? (static_cast<double>(le->i128val) / static_cast<double>(pow10_i128(le->decimal_scale)))
                             : (is_float(le->dtype) ? le->dval : static_cast<double>(le->ival));
                         if (std::isfinite(lv)) {
-                            bits = 8; max_t = 255LL;
+                            bits = 8; is_signed = false; min_t = 0LL; max_t = 255LL;
                             static constexpr double kPow10[5] = {1.0, 10.0, 100.0, 1000.0, 10000.0};
                             double p10 = (cm->phys_scale >= 0 && cm->phys_scale <= 4) ? kPow10[cm->phys_scale] : std::pow(10.0, cm->phys_scale);
                             auto dec = [&](int64_t r) -> double { return (cm->phys_scale == 0) ? static_cast<double>(r) : (static_cast<double>(r) / p10); };
@@ -2910,11 +2972,58 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                             }
                             ok_int = true;
                         }
+                    } else if (cm->phys_encoding == PhysEncoding::SCALED_I32 && cm->phys_scale >= 0 && cm->phys_scale <= 4) {
+                        double lv = is_decimal(le->dtype)
+                            ? (static_cast<double>(le->i128val) / static_cast<double>(pow10_i128(le->decimal_scale)))
+                            : (is_float(le->dtype) ? le->dval : static_cast<double>(le->ival));
+                        static constexpr double kPow10[5] = {1.0, 10.0, 100.0, 1000.0, 10000.0};
+                        double p10 = kPow10[cm->phys_scale];
+                        if (std::isfinite(lv) && std::fabs(lv * p10) <= 2147483640.0) {
+                            bits = 32; is_signed = true;
+                            min_t = static_cast<int64_t>(INT32_MIN);
+                            max_t = static_cast<int64_t>(INT32_MAX);
+                            auto dec = [&](int64_t r) -> double { return (cm->phys_scale == 0) ? static_cast<double>(r) : (static_cast<double>(r) / p10); };
+                            auto sat = [&](int64_t r) -> bool {
+                                double dv = dec(r);
+                                if (op == "=") return dv == lv;
+                                if (op == "<") return dv < lv;
+                                if (op == "<=") return dv <= lv;
+                                if (op == ">") return dv > lv;
+                                return dv >= lv;
+                            };
+                            int64_t mid = static_cast<int64_t>(std::llround(lv * p10));
+                            if (op == "=") {
+                                r_lo = max_t + 1LL; r_hi = min_t - 1LL;
+                                for (int64_t r = mid - 2; r <= mid + 2; ++r) {
+                                    if (r >= min_t && r <= max_t && sat(r)) {
+                                        if (r < r_lo) r_lo = r;
+                                        if (r > r_hi) r_hi = r;
+                                    }
+                                }
+                                ok_int = true;
+                            } else if (op == "<" || op == "<=") {
+                                int64_t best = min_t - 1LL;
+                                for (int64_t r = mid - 2; r <= mid + 2; ++r) {
+                                    if (r >= min_t && r <= max_t && sat(r)) best = r;
+                                }
+                                if (best >= min_t && sat(best) && (best == max_t || !sat(best + 1))) {
+                                    r_lo = min_t; r_hi = best; ok_int = true;
+                                }
+                            } else {
+                                int64_t best = max_t + 1LL;
+                                for (int64_t r = mid + 2; r >= mid - 2; --r) {
+                                    if (r >= min_t && r <= max_t && sat(r)) best = r;
+                                }
+                                if (best <= max_t && sat(best) && (best == min_t || !sat(best - 1))) {
+                                    r_lo = best; r_hi = max_t; ok_int = true;
+                                }
+                            }
+                        }
                     }
                     if (ok_int) {
                         auto it = swar_cols.find(ce->col_index);
                         if (it == swar_cols.end()) {
-                            swar_cols[ce->col_index] = SwarCol{ce->col_index, bits, 0, max_t, false, {}};
+                            swar_cols[ce->col_index] = SwarCol{ce->col_index, bits, is_signed, min_t, max_t, false, {}};
                             it = swar_cols.find(ce->col_index);
                         }
                         if (r_lo > it->second.lo) it->second.lo = r_lo;
@@ -2955,20 +3064,32 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
         return true;
     }
 
-    std::vector<SwarCol> u8_cols, u16_cols;
+    std::vector<SwarCol> u8_cols, u16_cols, u32_cols;
     int u8_eq_or_in = 0;
+    int u32_selective = 0;
     for (const auto& kv : swar_cols) {
-        int64_t max_t = (kv.second.bits == 8) ? 255LL : 65535LL;
-        if (!kv.second.has_in && kv.second.lo <= 0 && kv.second.hi >= max_t) continue;
+        auto [min_t, max_t] = col_domain(kv.second.bits, kv.second.is_signed);
+        if (!kv.second.has_in && kv.second.lo <= min_t && kv.second.hi >= max_t) continue;
         if (kv.second.bits == 8) {
             if (kv.second.has_in || kv.second.lo == kv.second.hi) ++u8_eq_or_in;
             u8_cols.push_back(kv.second);
-        } else {
+        } else if (kv.second.bits == 16) {
             u16_cols.push_back(kv.second);
+        } else {
+            if (kv.second.has_in || kv.second.lo == kv.second.hi ||
+                (kv.second.lo > min_t && kv.second.hi < max_t)) {
+                ++u32_selective;
+            }
+            u32_cols.push_back(kv.second);
         }
     }
-    if (u8_cols.empty() && u16_cols.empty()) return false;
-    if (has_joins && (!u16_cols.empty() || u8_cols.size() < 2 || u8_eq_or_in < 1)) return false;
+    if (u8_cols.empty() && u16_cols.empty() && u32_cols.empty()) return false;
+    if (u8_cols.empty() && u16_cols.empty()) {
+        if (has_joins && u32_selective < 1) return false;
+        if (!has_joins && u32_selective < 1 && u32_cols.size() < 2) return false;
+    } else if (has_joins && u32_selective < 1 && (!u16_cols.empty() || u8_cols.size() < 2 || u8_eq_or_in < 1)) {
+        return false;
+    }
 
     std::string ind1 = ind + "    ";
     std::string ind2 = ind + "        ";
@@ -2983,6 +3104,14 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
         std::string s = "wv8u16{";
         for (int k = 0; k < 8; ++k) { if (k) s += ","; s += v; }
         return s + "}";
+    };
+    auto splat4_u32 = [](uint32_t val) {
+        std::string v = "uint32_t(" + std::to_string(val) + "U)";
+        return "wv4u32{" + v + "," + v + "," + v + "," + v + "}";
+    };
+    auto splat4_i32 = [](int32_t val) {
+        std::string v = (val == INT32_MIN) ? "int32_t(-2147483647 - 1)" : ("int32_t(" + std::to_string(val) + ")");
+        return "wv4i32{" + v + "," + v + "," + v + "," + v + "}";
     };
     out_ << ind << "{\n";
     if (!u8_cols.empty()) {
@@ -3023,11 +3152,42 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
             }
         }
     }
+    if (!u32_cols.empty()) {
+        out_ << ind1 << "typedef uint32_t wv4u32 __attribute__((vector_size(16), aligned(4)));\n"
+             << ind1 << "typedef int32_t wv4i32 __attribute__((vector_size(16), aligned(4)));\n";
+        for (size_t ui = 0; ui < u32_cols.size(); ++ui) {
+            const auto& sc = u32_cols[ui];
+            auto [min_t, max_t] = col_domain(32, sc.is_signed);
+            std::string pfx = "_v32c" + std::to_string(ui);
+            if (sc.has_in) {
+                for (size_t k = 0; k < sc.in_vals.size(); ++k) {
+                    out_ << ind1 << "const wv4u32 " << pfx << "_" << k << " = "
+                         << splat4_u32(static_cast<uint32_t>(sc.in_vals[k])) << ";\n";
+                }
+            } else if (sc.lo == sc.hi) {
+                out_ << ind1 << "const wv4u32 " << pfx << "_eq = "
+                     << splat4_u32(static_cast<uint32_t>(sc.lo)) << ";\n";
+            } else if (sc.lo <= min_t) {
+                if (sc.is_signed) out_ << ind1 << "const wv4i32 " << pfx << "_hi = " << splat4_i32(static_cast<int32_t>(sc.hi)) << ";\n";
+                else out_ << ind1 << "const wv4u32 " << pfx << "_hi = " << splat4_u32(static_cast<uint32_t>(sc.hi)) << ";\n";
+            } else if (sc.hi >= max_t) {
+                if (sc.is_signed) out_ << ind1 << "const wv4i32 " << pfx << "_lo = " << splat4_i32(static_cast<int32_t>(sc.lo)) << ";\n";
+                else out_ << ind1 << "const wv4u32 " << pfx << "_lo = " << splat4_u32(static_cast<uint32_t>(sc.lo)) << ";\n";
+            } else {
+                // Overflow-free unsigned bias shift handles signed & unsigned closed intervals identically.
+                uint32_t lo_u = static_cast<uint32_t>(sc.lo);
+                uint32_t sp_u = static_cast<uint32_t>(static_cast<uint64_t>(sc.hi - sc.lo));
+                out_ << ind1 << "const wv4u32 " << pfx << "_lo = " << splat4_u32(lo_u) << ";\n"
+                     << ind1 << "const wv4u32 " << pfx << "_sp = " << splat4_u32(sp_u) << ";\n";
+            }
+        }
+    }
     out_ << ind1 << "int64_t _sb = lo;\n"
          << ind1 << "for (; _sb + 16 <= hi; _sb += 16) {\n";
     std::string ind3 = ind2 + "    ";
     bool has_u8 = !u8_cols.empty();
     bool has_u16 = !u16_cols.empty();
+    bool has_u32 = !u32_cols.empty();
     if (has_u8) {
         auto emit_u8_pred = [&](size_t ui, const SwarCol& sc, const std::string& vname) {
             std::string pfx = "_v8c" + std::to_string(ui);
@@ -3090,6 +3250,71 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                  << ind2 << "if (!_smask) continue;\n";
         } else {
             out_ << ind2 << "uint32_t _smask = _m16;\n";
+        }
+    }
+    if (has_u32) {
+        auto u32_uses_signed_vec = [&](const SwarCol& sc) -> bool {
+            if (!sc.is_signed || sc.has_in || sc.lo == sc.hi) return false;
+            auto [min_t, max_t] = col_domain(32, true);
+            return (sc.lo <= min_t || sc.hi >= max_t);
+        };
+        auto emit_u32_pred = [&](size_t ui, const SwarCol& sc, const std::string& vname) {
+            std::string pfx = "_v32c" + std::to_string(ui);
+            auto [min_t, max_t] = col_domain(32, sc.is_signed);
+            if (sc.has_in) {
+                std::string expr = "(";
+                for (size_t k = 0; k < sc.in_vals.size(); ++k) {
+                    if (k) expr += " | ";
+                    expr += "(" + vname + " == " + pfx + "_" + std::to_string(k) + ")";
+                }
+                return expr + ")";
+            }
+            if (sc.lo == sc.hi) return "(" + vname + " == " + pfx + "_eq)";
+            if (sc.lo <= min_t) return "(" + vname + " <= " + pfx + "_hi)";
+            if (sc.hi >= max_t) return "(" + vname + " >= " + pfx + "_lo)";
+            return "((" + vname + " - " + pfx + "_lo) <= " + pfx + "_sp)";
+        };
+        for (size_t ui = 0; ui < u32_cols.size(); ++ui) {
+            const auto& sc = u32_cols[ui];
+            std::string cn = "s0_c" + std::to_string(sc.col_index);
+            const char* vty = u32_uses_signed_vec(sc) ? "wv4i32" : "wv4u32";
+            std::string v0 = "_v32a_" + std::to_string(ui);
+            std::string v1 = "_v32b_" + std::to_string(ui);
+            std::string v2 = "_v32c_" + std::to_string(ui);
+            std::string v3 = "_v32d_" + std::to_string(ui);
+            out_ << ind2 << vty << " " << v0 << ", " << v1 << ", " << v2 << ", " << v3 << "; "
+                 << "warp_memcpy(&" << v0 << ", " << cn << " + _sb, 16); "
+                 << "warp_memcpy(&" << v1 << ", " << cn << " + _sb + 4, 16); "
+                 << "warp_memcpy(&" << v2 << ", " << cn << " + _sb + 8, 16); "
+                 << "warp_memcpy(&" << v3 << ", " << cn << " + _sb + 12, 16);\n";
+            if (ui == 0) {
+                out_ << ind2 << "wv4i32 _vm32_0 = " << emit_u32_pred(ui, sc, v0) << ";\n"
+                     << ind2 << "wv4i32 _vm32_1 = " << emit_u32_pred(ui, sc, v1) << ";\n"
+                     << ind2 << "wv4i32 _vm32_2 = " << emit_u32_pred(ui, sc, v2) << ";\n"
+                     << ind2 << "wv4i32 _vm32_3 = " << emit_u32_pred(ui, sc, v3) << ";\n";
+            } else {
+                out_ << ind2 << "_vm32_0 = _vm32_0 & " << emit_u32_pred(ui, sc, v0) << ";\n"
+                     << ind2 << "_vm32_1 = _vm32_1 & " << emit_u32_pred(ui, sc, v1) << ";\n"
+                     << ind2 << "_vm32_2 = _vm32_2 & " << emit_u32_pred(ui, sc, v2) << ";\n"
+                     << ind2 << "_vm32_3 = _vm32_3 & " << emit_u32_pred(ui, sc, v3) << ";\n";
+            }
+        }
+        out_ << ind2 << "uint64_t _q0, _q1, _q2, _q3, _q4, _q5, _q6, _q7;\n"
+             << ind2 << "warp_memcpy(&_q0, &_vm32_0, 8); warp_memcpy(&_q1, reinterpret_cast<const char*>(&_vm32_0) + 8, 8);\n"
+             << ind2 << "warp_memcpy(&_q2, &_vm32_1, 8); warp_memcpy(&_q3, reinterpret_cast<const char*>(&_vm32_1) + 8, 8);\n"
+             << ind2 << "warp_memcpy(&_q4, &_vm32_2, 8); warp_memcpy(&_q5, reinterpret_cast<const char*>(&_vm32_2) + 8, 8);\n"
+             << ind2 << "warp_memcpy(&_q6, &_vm32_3, 8); warp_memcpy(&_q7, reinterpret_cast<const char*>(&_vm32_3) + 8, 8);\n"
+             << ind2 << "if ((_q0 | _q1 | _q2 | _q3 | _q4 | _q5 | _q6 | _q7) == 0ULL) continue;\n"
+             << ind2 << "uint32_t _m32 = "
+             << "static_cast<uint32_t>((_q0 & 1ULL) | ((_q0 >> 31) & 2ULL) | ((_q1 & 1ULL) << 2) | (((_q1 >> 31) & 2ULL) << 2)) | "
+             << "(static_cast<uint32_t>((_q2 & 1ULL) | ((_q2 >> 31) & 2ULL) | ((_q3 & 1ULL) << 2) | (((_q3 >> 31) & 2ULL) << 2)) << 4) | "
+             << "(static_cast<uint32_t>((_q4 & 1ULL) | ((_q4 >> 31) & 2ULL) | ((_q5 & 1ULL) << 2) | (((_q5 >> 31) & 2ULL) << 2)) << 8) | "
+             << "(static_cast<uint32_t>((_q6 & 1ULL) | ((_q6 >> 31) & 2ULL) | ((_q7 & 1ULL) << 2) | (((_q7 >> 31) & 2ULL) << 2)) << 12);\n";
+        if (has_u8 || has_u16) {
+            out_ << ind2 << "_smask &= _m32;\n"
+                 << ind2 << "if (!_smask) continue;\n";
+        } else {
+            out_ << ind2 << "uint32_t _smask = _m32;\n";
         }
     }
     out_ << ind2 << "while (_smask) {\n"
@@ -3311,13 +3536,14 @@ void Codegen::emit_morsel_scan(
              << "        }\n";
         return;
     }
+    const bool raw_next_rg = (emit_zero_hdr() && !needs_.needs_atomic);
     emit_hoist_join_views("        ");
     hoisted_jviews_ = true;
     out_ << "        for (;;) {\n"
          << "            if (WARP_CANCELLED()) break;\n"
-         << "            size_t pos = next_rg.fetch_add(1, WARP_MO_RELAXED);\n"
+         << "            size_t pos = " << (raw_next_rg ? "__atomic_fetch_add(&next_rg, 1ULL, __ATOMIC_RELAXED)" : "next_rg.fetch_add(1, WARP_MO_RELAXED)") << ";\n"
          << "            if (pos >= _ar_n) break;\n"
-         << "            int64_t lo = static_cast<int64_t>(_ar_p[pos]) * _rgsz;\n"
+         << "            int64_t lo = static_cast<int64_t>(_ar_p ? _ar_p[pos] : static_cast<int32_t>(pos)) * _rgsz;\n"
          << "            int64_t hi = warp_min(_tr0, lo + _rgsz);\n";
     emit_probe_lz4_decode("            ");
     if (bind_rg_out_vec) out_ << "            auto& out_vec = rg_rows[pos];\n";

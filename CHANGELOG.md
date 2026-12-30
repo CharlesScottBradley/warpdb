@@ -2,6 +2,27 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.3.0] - 2026-12-30
+
+### FTLC 0.5.7 Performance Architecture: Vectorized Reductions, SWAR-32 Predicate Masks, Zero-Bloat WJIT Codegen, and Dense-Merge TLS Hoisting
+- **Track 1A: Single-reduction same-width `IntVectorizer` fast path (`cpp/include/warpdb/codegen_internal.hpp`, `cpp/src/codegen_agg.cpp`):**
+  - Added `Codegen::can_use_intvec_global_agg()` and a unit-stride NEON/AVX2 auto-vectorizable fast path inside `emit_fast_4way_global_agg()` for single-reduction, same-width integer `COUNT(*)`/`COUNT`/`SUM` queries (`32`-bit and `64`-bit), chunked at `1,073,741,824` rows per accumulator flush so `int32_t` counters never overflow on oversized row groups while multi-reduction, mixed-width, floating-point, and `__int128` global aggregates retain 4-way unrolled scalar ILP.
+  - Verified ARM64 NEON SIMD emission (`cmge`/`cmgt`/`add.4s`) directly via disassembly; hits `0.935 ms` kernel exec on 60M-row TPC-H SF10 `lineitem` `FOR_U32` scans on Apple Silicon M5 Max (`4.84x` vs. DuckDB) and `1.925 ms` on ARM64 Linux (`2.49x` vs. DuckDB).
+- **Track 1B: Unified `SWAR-32` (`wv4u32` / `wv4i32`) predicate masks (`cpp/src/codegen_join.cpp`, `cpp/src/codegen_agg.cpp`):**
+  - Extended `try_emit_swar_rg_loop()` cleanly with 32-bit portable GNU-vector predicate masks (`wv4u32` / `wv4i32`) covering `FOR_U32`, `RAW INT32`, `RAW DATE32`, `SCALED_I32`, and 1-to-4-element `IN` lists, using overflow-free unsigned `uint32_t` bias subtraction across negative-to-positive signed intervals and preserving 16-row stride early-out after cheaper 8-bit/16-bit masks.
+  - Extended `can_use_fast_4way_global_agg()`'s late-materialization guard so selective 32-bit equality, `IN`, and closed-range global aggregates with extra payload columns route through `SWAR-32` rather than scanning payload memory unconditionally.
+  - Hits `1.084 ms` on SF10 60M-row `l_partkey` closed range (`7.97x` exec vs. DuckDB on macOS, `4.15x` on ARM64 Linux) and `0.948 ms` on 4-key `IN` lists (`15.16x` exec vs. DuckDB on macOS, `7.31x` on ARM64 Linux).
+- **Track 2: Zero-bloat unified single C++23 WJIT codegen (`cpp/include/warpdb/codegen_internal.hpp`, `cpp/src/codegen_{core,agg,join,stage}.cpp`):**
+  - Replaced `load_active_rgs_jit()` heap `WarpVec<int32_t>` copies with a zero-allocation `WarpRgCursor` across single-stage and multi-stage WJIT entry points.
+  - Added `emit_global_agg_direct_jit()` to emit 0-or-1-row WJIT global aggregates directly from stack scalars to `warpdb_host_emit_col`, omitting `OutputRow`, `post_sort_limit`, and `write_output_rows_jit` column transposes.
+  - Backed zero-init global-aggregate `PadAgg` thread-local slots with `ScratchPool` (`warpdb_host_scratch_calloc`) with `memory_limit` enforcement, and extended `CodegenNeeds` with `needs_vec`, `needs_atomic`, and `needs_move_swap` (using raw `__atomic_fetch_add` on `next_rg` when no `WarpAtomic` container is required).
+  - Shrinks simple global-aggregate WJIT binaries by `48%` to `52%` (`8.7 KB` -> `4.2 KB`, `Q06` `8.3 KB` -> `4.3 KB`, `Q14` `8.0 KB` -> `4.2 KB`) and cuts simple cold compile time to `4.56 ms` on macOS (`Q14` `5.0 ms` macOS / `6.1 ms` Linux) with one unified C++23 emitter and zero extra zygote processes.
+- **Dense-array merge TLS hoisting fix (`cpp/src/codegen_core.cpp`, `cpp/src/codegen_agg.cpp`):**
+  - Fixed a `v2.2.1` WJIT regression where calling `warp_has_io_error()` inside the per-slot dense-array merge loops invoked `libwarpcc` TLS lookup on every slot (`100K` to `200K` calls per query on `Q10`, `Q15`, and `Q17`). Added `warp_runtime_error_ptr()`, hoisted the error pointer once outside the merge loop, and sampled every `4096` slots, cutting SF1 `Q17` `warpcc-jit` exec from `21.75 ms` to `1.62 ms` (`13.4x` faster) and SF1 `Q10` from `28.08 ms` to `9.57 ms` (`2.9x` faster) on ARM64 Linux (and `27.41 ms` to `1.72 ms` / `24.14 ms` to `6.32 ms` on macOS).
+- **Locked `v2.3.0` benchmarks & verification (`results/v2_3_{tpch,ftlc057_micro}_{macos,linux_a64}.json`, `docs/milestones/V2_3_VERDICT.md`, `tests/test_v2_3_ftlc057_perf.py`, `bench/run_v2_0_tpch_bench.py`):**
+  - Fixed hardcoded `"2.0.0"` version string in `bench/run_v2_0_tpch_bench.py` to read `warpdb.__version__`.
+  - Verified `0` warnings under `-std=c++23 -O3 -Wall -Wextra -Werror` across `ftlc 0.5.7`, `warpcc v0.3.4`, `clang++`, and `g++`, ARM64 NEON disassembly proofs for Tracks 1A and 1B, `805/805` macOS / `804/804` Linux ARM64 pytest, genuine macOS `UBSan` (`0` findings), genuine Linux `ASan + UBSan` (`0` findings), and zero hard link dependencies on `libwarpcc`.
+
 ## [2.2.3] - 2026-12-30
 
 ### FTLC 0.5.7 & `warpcc v0.3.4` Alignment and Single-Source-of-Truth `deps.env`

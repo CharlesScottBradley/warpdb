@@ -454,6 +454,9 @@ struct CodegenNeeds {
     bool needs_heap = false;
     bool needs_unique = false;
     bool needs_is_sorted = false;
+    bool needs_vec = true;
+    bool needs_atomic = true;
+    bool needs_move_swap = true;
 
     void merge_from(const CodegenNeeds& o) {
         uses_gs |= o.uses_gs;
@@ -485,6 +488,9 @@ struct CodegenNeeds {
         needs_heap |= o.needs_heap;
         needs_unique |= o.needs_unique;
         needs_is_sorted |= o.needs_is_sorted;
+        needs_vec |= o.needs_vec;
+        needs_atomic |= o.needs_atomic;
+        needs_move_swap |= o.needs_move_swap;
     }
 
     bool needs_std_containers() const {
@@ -766,6 +772,26 @@ public:
             }
         }
         needs_ = compute_codegen_needs(p_, opts_, !lazy_out_lz4_cols_.empty(), has_full_lz4);
+        refine_jit_zero_bloat_needs();
+    }
+    void refine_jit_zero_bloat_needs() {
+        if (!emit_zero_hdr() || !is_direct_global_agg_jit()) return;
+        // Direct 1-row global aggregate does not use OutputRow, post_sort_limit, or write_output_rows_jit.
+        if (p_.joins.empty() && agg_is_all_zero_init() && !uses_str_lz4_ &&
+            !needs_.needs_gs_arena && !needs_.needs_gs_basic && !needs_.uses_spill && !uses_nested_) {
+            needs_.needs_sort = false;
+            needs_.needs_heap = false;
+            needs_.needs_unique = false;
+            needs_.needs_is_sorted = false;
+            needs_.needs_vec = false;
+            needs_.needs_atomic = false;
+            needs_.needs_move_swap = false;
+        }
+    }
+    bool is_direct_global_agg_jit() const {
+        return opts_.emit_jit_entry && !is_substage_ && p_.is_aggregate &&
+               p_.group_keys.empty() && !p_.has_windows &&
+               lazy_out_col_.empty() && !uses_nested_;
     }
     const CodegenNeeds& needs() const { return needs_; }
     bool emit_zero_hdr() const { return opts_.emit_jit_entry && !needs_.needs_std_containers(); }
@@ -961,6 +987,7 @@ public:
         int32_t build_override_slot = -1,
         const std::string& build_override_idx = "r_row");
     bool can_use_fast_4way_global_agg() const;
+    bool can_use_intvec_global_agg(int& out_width_bits) const;
     void emit_headers_and_runtime();
     void emit_udfs_and_dicts(bool emit_udfs = true);
     static std::string eq_expr(const std::string& a, const std::string& b, WarpType dt) {
@@ -1065,6 +1092,7 @@ public:
         const std::vector<std::string>& outer_hoist = {});
     void emit_general_global_agg();
     void emit_global_agg_to_rows();
+    void emit_global_agg_direct_jit();
     void emit_group_entry_to_row(const std::string& ind, int64_t topk_push = 0);
     void emit_dense_array_group_agg();
     void emit_group_key_extract(std::vector<std::string>& stmts);
@@ -1139,6 +1167,7 @@ private:
     bool witness_collecting_ = false;
     bool late_collecting_ = false;
     bool hoisted_jviews_ = false;
+    bool is_substage_ = false;
 };
 
 }  // namespace warpdb::codegen_detail

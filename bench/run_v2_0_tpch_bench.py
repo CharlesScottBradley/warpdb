@@ -502,7 +502,7 @@ def main() -> None:
         print(f"SF{sf} SUMMARY:", json.dumps(results[f"sf{sf}"]["summary"]), flush=True)
 
     payload = {
-        "version": "2.0.0",
+        "version": warpdb.__version__,
         "timing_methodology": "symmetric_e2e_fetchall_and_arrow_cold_and_warm",
         "platform": platform.system(),
         "machine": platform.machine(),

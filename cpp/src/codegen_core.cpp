@@ -12,8 +12,10 @@ std::string Codegen::generate() {
     if (p_.is_aggregate) emit_agg_structs();
     if (!p_.joins.empty()) emit_join_structs();
     if (p_.has_windows) emit_window_structs();
-    emit_output_row_struct();
-    emit_output_writer_fn(true);
+    if (!is_direct_global_agg_jit()) {
+        emit_output_row_struct();
+        emit_output_writer_fn(true);
+    }
     if (opts_.emit_jit_entry) emit_jit_entry_fn();
     else emit_main();
     return out_.str();
@@ -307,16 +309,22 @@ return static_cast<double>(ts.tv_sec) * 1000.0 + static_cast<double>(ts.tv_nsec)
 
     if (zero_hdr) {
         out_ << R"(
+template <class T> static inline T warp_min(const T& a, const T& b) { return (b < a) ? b : a; }
+template <class T> static inline T warp_max(const T& a, const T& b) { return (a < b) ? b : a; }
+)";
+        if (needs_.needs_move_swap) {
+            out_ << R"(
 template <class T> struct WarpRemRef { using type = T; };
 template <class T> struct WarpRemRef<T&> { using type = T; };
 template <class T> struct WarpRemRef<T&&> { using type = T; };
 template <class T> static inline typename WarpRemRef<T>::type&& warp_move(T&& x) noexcept {
     return static_cast<typename WarpRemRef<T>::type&&>(x);
 }
-template <class T> static inline T warp_min(const T& a, const T& b) { return (b < a) ? b : a; }
-template <class T> static inline T warp_max(const T& a, const T& b) { return (a < b) ? b : a; }
 template <class T> static inline void warp_swap(T& a, T& b) { T t = warp_move(a); a = warp_move(b); b = warp_move(t); }
-
+)";
+        }
+        if (needs_.needs_atomic) {
+            out_ << R"(
 template <class T> struct WarpAtomic {
     T v;
     WarpAtomic() : v{} {}
@@ -352,7 +360,10 @@ template <class T> struct WarpAtomic {
         return __atomic_compare_exchange_n(&v, &exp, des, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
     }
 };
-
+)";
+        }
+        if (needs_.needs_vec) {
+            out_ << R"(
 static __attribute__((noinline)) void* warp_vec_grow_raw(void* d, size_t& c, size_t nc, size_t esz) {
     size_t cap = c ? (c * 2ULL) : 16ULL;
     if (cap < nc) cap = nc;
@@ -505,6 +516,7 @@ template <class T> struct WarpVec {
     const T& operator[](size_t i) const { return d_[i]; }
 };
 )";
+        }
         if (needs_.needs_heap || needs_.needs_sort) {
             out_ << R"(
 template <class T, class Cmp>
@@ -652,6 +664,9 @@ template <class It, class Cmp> static inline bool warp_is_sorted(It a, It b, Cmp
             out_ << R"(};
 static thread_local WarpCallState* g_cur_call_state = nullptr;
 static thread_local uint32_t g_cur_worker_tid = 0U;
+static inline const int32_t* warp_runtime_error_ptr() {
+    return g_cur_call_state ? &g_cur_call_state->runtime_error : nullptr;
+}
 static inline bool warp_has_io_error() {
     return g_cur_call_state && __atomic_load_n(&g_cur_call_state->runtime_error, __ATOMIC_ACQUIRE) != 0;
 }
@@ -689,6 +704,9 @@ struct WarpCallState {
 };
 static thread_local WarpCallState* g_cur_call_state = nullptr;
 static thread_local uint32_t g_cur_worker_tid = 0U;
+static inline const int32_t* warp_runtime_error_ptr() {
+    return g_cur_call_state ? &g_cur_call_state->runtime_error : nullptr;
+}
 static inline bool warp_has_io_error() {
     return g_cur_call_state && __atomic_load_n(&g_cur_call_state->runtime_error, __ATOMIC_ACQUIRE) != 0;
 }
@@ -751,16 +769,18 @@ WarpParTask task{&warp_par_call<Fn>, static_cast<void*>(&fn), g_cur_call_state};
 warpdb_host_parallel(n, static_cast<void*>(&task));
 }
 
-static __attribute__((noinline)) WarpVec<int32_t> load_active_rgs_jit(const int32_t* ptr, size_t len, bool has_ptr, int64_t total_rows, int64_t rg_size) {
-    WarpVec<int32_t> active_rgs;
-    if (has_ptr) {
-        if (ptr && len > 0) active_rgs.assign(ptr, ptr + len);
-    } else {
-        int32_t total_rgs = total_rows > 0 ? static_cast<int32_t>((total_rows + rg_size - 1) / rg_size) : 0;
-        active_rgs.resize(total_rgs);
-        for (int32_t g = 0; g < total_rgs; ++g) active_rgs[g] = g;
-    }
-    return active_rgs;
+struct WarpRgCursor {
+    const int32_t* ptr;
+    size_t len;
+    inline size_t size() const { return len; }
+    inline bool empty() const { return len == 0; }
+    inline const int32_t* data() const { return ptr; }
+    inline int32_t operator[](size_t pos) const { return ptr ? ptr[pos] : static_cast<int32_t>(pos); }
+};
+static inline WarpRgCursor make_rg_cursor_jit(const int32_t* ptr, size_t len, bool has_ptr, int64_t total_rows, int64_t rg_size) {
+    if (has_ptr) return WarpRgCursor{ptr, ptr ? len : 0ULL};
+    size_t total_rgs = (total_rows > 0 && rg_size > 0) ? static_cast<size_t>((total_rows + rg_size - 1) / rg_size) : 0ULL;
+    return WarpRgCursor{nullptr, total_rgs};
 }
 )";
         if (needs_.needs_hash_mix) {
@@ -791,6 +811,9 @@ warp_memcpy(dst, src, n);
     } else {
         out_ << R"(static volatile uint32_t* g_warp_cancel_ptr = nullptr;
 static int32_t g_warp_runtime_error = 0;
+static inline const int32_t* warp_runtime_error_ptr() {
+    return &g_warp_runtime_error;
+}
 static inline bool warp_has_io_error() {
     return __atomic_load_n(&g_warp_runtime_error, __ATOMIC_ACQUIRE) != 0;
 }
@@ -5078,17 +5101,17 @@ void Codegen::emit_jit_entry_fn() {
 
     if (bake_static_rgs_ && p_.zone_maps.pruned_row_groups > 0 && p_.params.empty()) {
         if (p_.zone_maps.active_rg_indices.empty()) {
-            out_ << "    WarpVec<int32_t> active_rgs = ctx->has_active_rgs ? load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, true, t_rows[0], rg_size) : WarpVec<int32_t>{};\n";
+            out_ << "    WarpRgCursor active_rgs = ctx->has_active_rgs ? make_rg_cursor_jit(ctx->active_rgs, ctx->active_rgs_len, true, t_rows[0], rg_size) : WarpRgCursor{nullptr, 0ULL};\n";
         } else {
             out_ << "    static const int32_t kStaticRgs[] = {";
             for (size_t ri = 0; ri < p_.zone_maps.active_rg_indices.size(); ++ri) {
                 if (ri) out_ << ",";
                 out_ << p_.zone_maps.active_rg_indices[ri];
             }
-            out_ << "};\n    WarpVec<int32_t> active_rgs = ctx->has_active_rgs ? load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, true, t_rows[0], rg_size) : WarpVec<int32_t>(kStaticRgs, kStaticRgs + " << p_.zone_maps.active_rg_indices.size() << "ULL);\n";
+            out_ << "};\n    WarpRgCursor active_rgs = ctx->has_active_rgs ? make_rg_cursor_jit(ctx->active_rgs, ctx->active_rgs_len, true, t_rows[0], rg_size) : WarpRgCursor{kStaticRgs, " << p_.zone_maps.active_rg_indices.size() << "ULL};\n";
         }
     } else {
-        out_ << "    WarpVec<int32_t> active_rgs = load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, ctx->has_active_rgs != 0U, t_rows[0], rg_size);\n";
+        out_ << "    WarpRgCursor active_rgs = make_rg_cursor_jit(ctx->active_rgs, ctx->active_rgs_len, ctx->has_active_rgs != 0U, t_rows[0], rg_size);\n";
     }
     out_ << "    [[maybe_unused]] unsigned req_threads = nthreads;\n"
          << "    if (active_rgs.size() < nthreads && !active_rgs.empty()) nthreads = static_cast<unsigned>(active_rgs.size());\n"
@@ -5106,6 +5129,12 @@ void Codegen::emit_jit_entry_fn() {
     emit_hoist_worker_ptrs("    ", false);
 
     emit_pipeline_dispatch();
+
+    if (is_direct_global_agg_jit()) {
+        out_ << "    if (warp_has_io_error()) return -2;\n"
+             << "    return WARP_CANCELLED() ? 130 : 0;\n}\n";
+        return;
+    }
 
     out_ << "    post_sort_limit(rows);\n";
     if (!lazy_out_lz4_cols_.empty()) {

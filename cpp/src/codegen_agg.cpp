@@ -14,18 +14,180 @@ bool Codegen::can_use_fast_4way_global_agg() const {
     if (!probe_stream_lz4_cols_.empty()) return false;
     if (p_.probe_filter && !is_branchless_safe(p_.probe_filter)) return false;
     for (const auto& a : p_.aggregates) if (a.arg && !is_branchless_safe(a.arg)) return false;
-    // Late Materialization guard: if probe_filter is a selective multi-conjunct AND (>= 3 conjuncts) and
-    // aggregates read extra payload columns not in the filter (e.g. TPC-H Q06 l_extendedprice), short-circuit
-    // branching avoids unconditional DRAM loads on ~98% rejected rows!
+    // Late Materialization guard: if probe_filter is selective (>= 3 conjuncts, or an equality/IN/closed-range
+    // SWAR-eligible predicate when aggregates read extra payload columns not in the filter), yield to
+    // emit_general_global_agg() so SWAR-8/16/32 avoids unconditional DRAM loads on rejected rows.
     if (p_.probe_filter) {
+        int iv_w = 0;
         auto count_and = [](auto&& self, const ExprIRPtr& e) -> int {
             if (!e) return 0;
             if (e->kind == ExprIR::Kind::Binary && e->op == "AND") return self(self, e->left) + self(self, e->right);
             return 1;
         };
         if (count_and(count_and, p_.probe_filter) >= 3) return false;
+        if (!can_use_intvec_global_agg(iv_w)) {
+            std::set<int32_t> filt_cols;
+            for_each_expr(p_.probe_filter, [&](const ExprIRPtr& n) {
+                if (n->kind == ExprIR::Kind::ColRef && n->table_slot == 0) filt_cols.insert(n->col_index);
+            });
+            bool reads_extra_payload = false;
+            for (const auto& a : p_.aggregates) {
+                if (!a.arg) continue;
+                for_each_expr(a.arg, [&](const ExprIRPtr& n) {
+                    if (n->kind == ExprIR::Kind::ColRef && n->table_slot == 0 && !filt_cols.contains(n->col_index)) {
+                        reads_extra_payload = true;
+                    }
+                });
+            }
+            if (reads_extra_payload) {
+                std::map<int32_t, uint8_t> bnd_mask; // bit 0: lower, bit 1: upper, bit 2: eq/in
+                auto collect_sel = [&](auto&& self, const ExprIRPtr& e) -> void {
+                    if (!e) return;
+                    if (e->kind == ExprIR::Kind::Binary && e->op == "AND") {
+                        self(self, e->left); self(self, e->right);
+                        return;
+                    }
+                    auto is_swar_col = [&](const ExprIRPtr& ce) -> bool {
+                        if (!ce || ce->kind != ExprIR::Kind::ColRef || ce->table_slot != 0 || ce->col_has_nulls) return false;
+                        const ColumnMeta* cm = col_meta_for(0, ce->col_index);
+                        if (!cm || col_is_nullable(cm)) return false;
+                        if (cm->phys_encoding == PhysEncoding::FOR_U8 || cm->phys_encoding == PhysEncoding::FOR_U16 ||
+                            cm->phys_encoding == PhysEncoding::FOR_U32 || cm->phys_encoding == PhysEncoding::DICT_U8 ||
+                            cm->phys_encoding == PhysEncoding::SCALED_U8 || cm->phys_encoding == PhysEncoding::SCALED_I32) {
+                            return true;
+                        }
+                        return cm->phys_encoding == PhysEncoding::RAW && (cm->dtype == WarpType::INT32 || cm->dtype == WarpType::DATE32);
+                    };
+                    if (e->kind == ExprIR::Kind::InList && !e->negated && e->args.size() <= 4 && is_swar_col(e->left)) {
+                        bnd_mask[e->left->col_index] |= 4U;
+                    } else if (e->kind == ExprIR::Kind::Binary && e->left && e->right) {
+                        const ExprIRPtr* cp = nullptr;
+                        std::string op = e->op;
+                        if (is_swar_col(e->left) && e->right->kind == ExprIR::Kind::Lit && !e->right->is_null) cp = &e->left;
+                        else if (is_swar_col(e->right) && e->left->kind == ExprIR::Kind::Lit && !e->left->is_null) {
+                            cp = &e->right;
+                            if (op == "<") op = ">"; else if (op == "<=") op = ">=";
+                            else if (op == ">") op = "<"; else if (op == ">=") op = "<=";
+                        }
+                        if (cp) {
+                            if (op == "=") bnd_mask[(*cp)->col_index] |= 4U;
+                            else if (op == ">" || op == ">=") bnd_mask[(*cp)->col_index] |= 1U;
+                            else if (op == "<" || op == "<=") bnd_mask[(*cp)->col_index] |= 2U;
+                        }
+                    }
+                };
+                collect_sel(collect_sel, p_.probe_filter);
+                for (const auto& kv : bnd_mask) {
+                    if ((kv.second & 4U) != 0U || (kv.second & 3U) == 3U) return false;
+                }
+            }
+        }
     }
     return true;
+}
+
+bool Codegen::can_use_intvec_global_agg(int& out_width_bits) const {
+    if (p_.aggregates.size() != 1) return false;
+    auto check_same_width_filter = [&](const ExprIRPtr& filt, int& width) -> bool {
+        bool saw_col = false;
+        auto walk = [&](auto&& self, const ExprIRPtr& e) -> bool {
+            if (!e) return false;
+            if (e->kind != ExprIR::Kind::Binary) return false;
+            if (e->op == "AND" || e->op == "OR") {
+                return self(self, e->left) && self(self, e->right);
+            }
+            if (e->op != "=" && e->op != "!=" && e->op != "<" && e->op != "<=" && e->op != ">" && e->op != ">=") {
+                return false;
+            }
+            if (!e->left || !e->right) return false;
+            auto check_operand = [&](const ExprIRPtr& opnd, const ExprIRPtr& other) -> bool {
+                if (opnd->kind == ExprIR::Kind::ColRef) {
+                    if (opnd->table_slot != 0) return false;
+                    const ColumnMeta* cm = col_meta_for(0, opnd->col_index);
+                    if (!cm || col_is_nullable(cm) || cm->phys_encoding == PhysEncoding::CONSTANT) return false;
+                    if (cm->dtype == WarpType::GERMAN_STRING || cm->dtype == WarpType::UUID ||
+                        is_float(cm->dtype) || cm->dtype == WarpType::DECIMAL128 || is_nested(cm->dtype)) {
+                        return false;
+                    }
+                    int w = 0;
+                    if (cm->phys_encoding == PhysEncoding::FOR_U32) {
+                        if (other->kind != ExprIR::Kind::Lit || other->is_null || is_float(other->dtype) ||
+                            other->dtype == WarpType::DECIMAL128 || is_string(other->dtype) || other->dtype == WarpType::UUID) {
+                            return false;
+                        }
+                        if (is_decimal(opnd->dtype) != is_decimal(other->dtype) ||
+                            (is_decimal(opnd->dtype) && opnd->decimal_scale != other->decimal_scale)) {
+                            return false;
+                        }
+                        w = 32;
+                    } else if (cm->phys_encoding == PhysEncoding::RAW &&
+                               (cm->dtype == WarpType::INT32 || cm->dtype == WarpType::DATE32)) {
+                        if (other->kind == ExprIR::Kind::Lit) {
+                            if (other->is_null || is_float(other->dtype) || other->dtype == WarpType::DECIMAL128 ||
+                                is_string(other->dtype) || other->dtype == WarpType::UUID ||
+                                other->ival < INT32_MIN || other->ival > INT32_MAX) {
+                                return false;
+                            }
+                        } else if (other->kind == ExprIR::Kind::Param) {
+                            if (other->dtype != WarpType::INT32 && other->dtype != WarpType::DATE32) return false;
+                        }
+                        w = 32;
+                    } else if (cm->phys_encoding == PhysEncoding::RAW &&
+                               (cm->dtype == WarpType::INT64 || cm->dtype == WarpType::TIMESTAMP ||
+                                cm->dtype == WarpType::TIMESTAMPTZ || cm->dtype == WarpType::DECIMAL64)) {
+                        if (other->kind == ExprIR::Kind::Lit &&
+                            (other->is_null || is_float(other->dtype) || other->dtype == WarpType::DECIMAL128 ||
+                             is_string(other->dtype) || other->dtype == WarpType::UUID)) {
+                            return false;
+                        }
+                        w = 64;
+                    } else {
+                        return false;
+                    }
+                    if (width == 0) width = w;
+                    else if (width != w) return false;
+                    saw_col = true;
+                    return true;
+                }
+                if (opnd->kind == ExprIR::Kind::Lit) {
+                    return !opnd->is_null && !is_float(opnd->dtype) && opnd->dtype != WarpType::DECIMAL128 &&
+                           !is_string(opnd->dtype) && opnd->dtype != WarpType::UUID;
+                }
+                if (opnd->kind == ExprIR::Kind::Param) {
+                    return !is_float(opnd->dtype) && opnd->dtype != WarpType::DECIMAL128 &&
+                           !is_string(opnd->dtype) && opnd->dtype != WarpType::UUID;
+                }
+                return false;
+            };
+            return check_operand(e->left, e->right) && check_operand(e->right, e->left);
+        };
+        return walk(walk, filt) && saw_col;
+    };
+
+    const auto& a = p_.aggregates[0];
+    if ((a.func == "COUNT_STAR" || a.func == "COUNT") && p_.probe_filter != nullptr) {
+        int fw = 0;
+        if (check_same_width_filter(p_.probe_filter, fw) && (fw == 32 || fw == 64)) {
+            out_width_bits = fw;
+            return true;
+        }
+        return false;
+    }
+    if (a.func == "SUM" && !is_scaled_i128_agg(0) &&
+        (a.dtype == WarpType::INT64 || a.dtype == WarpType::DECIMAL64) &&
+        (agg_elides_has(0) || p_.probe_filter == nullptr) &&
+        a.arg && a.arg->kind == ExprIR::Kind::ColRef && a.arg->table_slot == 0) {
+        const ColumnMeta* acm = col_meta_for(0, a.arg->col_index);
+        if (!acm || col_is_nullable(acm) || acm->phys_encoding != PhysEncoding::RAW) return false;
+        if (acm->dtype != WarpType::INT64 && acm->dtype != WarpType::DECIMAL64) return false;
+        if (p_.probe_filter != nullptr) {
+            int fw = 0;
+            if (!check_same_width_filter(p_.probe_filter, fw) || fw != 64) return false;
+        }
+        out_width_bits = 64;
+        return true;
+    }
+    return false;
 }
 
 bool Codegen::agg_is_all_zero_init() const {
@@ -787,12 +949,101 @@ void Codegen::emit_thread_launch() {
 }
 
 void Codegen::emit_fast_4way_global_agg() {
-    out_ << "    struct alignas(64) PadAgg { AggState st; };\n"
-         << "    WarpVec<PadAgg> locals(nthreads);\n"
-         << "    WarpAtomic<size_t> next_rg{0};\n"
-         << "    auto worker = [&](unsigned tid) {\n"
-         << "        AggState st{};\n";
+    const bool use_scratch_locals = (opts_.emit_jit_entry && agg_is_all_zero_init());
+    const bool raw_next_rg = (emit_zero_hdr() && !needs_.needs_atomic);
+    int intvec_bits = 0;
+    const bool use_intvec = can_use_intvec_global_agg(intvec_bits);
+
+    out_ << "    struct alignas(64) PadAgg { AggState st; };\n";
+    if (use_scratch_locals) {
+        out_ << "    PadAgg* __restrict locals = static_cast<PadAgg*>(warpdb_host_scratch_calloc(ctx->out_handle, 0U, static_cast<size_t>(nthreads) * sizeof(PadAgg), 64ULL));\n"
+             << "    bool locals_heap = false;\n"
+             << "    if (!locals) [[unlikely]] {\n"
+             << "        if (ctx->memory_limit_bytes > 0) { warp_report_io_error(\"warpdb: memory_limit exceeded\"); }\n"
+             << "        else { locals = static_cast<PadAgg*>(warpdb_host_calloc(static_cast<size_t>(nthreads), sizeof(PadAgg))); locals_heap = (locals != nullptr); }\n"
+             << "    }\n";
+    } else {
+        out_ << "    WarpVec<PadAgg> locals(nthreads);\n";
+    }
+    if (raw_next_rg) out_ << "    size_t next_rg = 0;\n";
+    else out_ << "    WarpAtomic<size_t> next_rg{0};\n";
+    out_ << "    auto worker = [&](unsigned tid) {\n";
+    if (use_scratch_locals) out_ << "        if (!locals || warp_has_io_error()) return;\n";
+    out_ << "        AggState st{};\n";
     emit_hoist_worker_ptrs("        ", true);
+
+    if (use_intvec) {
+        const auto& a = p_.aggregates[0];
+        const bool is_cnt = (a.func == "COUNT_STAR" || a.func == "COUNT");
+        if (is_cnt) {
+            out_ << "        int64_t c0_tot = 0;\n";
+        } else {
+            out_ << "        int64_t s0_tot = 0;\n";
+            if (!agg_elides_has(0)) out_ << "        int32_t h0_tot = 0;\n";
+        }
+        out_ << "        for (;;) {\n"
+             << "            if (WARP_CANCELLED()) break;\n"
+             << "            size_t pos = " << (raw_next_rg ? "__atomic_fetch_add(&next_rg, 1ULL, __ATOMIC_RELAXED)" : "next_rg.fetch_add(1, WARP_MO_RELAXED)") << ";\n"
+             << "            if (pos >= _ar_n) break;\n"
+             << "            int64_t lo = static_cast<int64_t>(_ar_p ? _ar_p[pos] : static_cast<int32_t>(pos)) * _rgsz;\n"
+             << "            int64_t hi = warp_min(_tr0, lo + _rgsz);\n";
+        if (is_cnt && intvec_bits == 32) {
+            std::vector<std::string> fs;
+            auto [fv, _] = emit_expr(p_.probe_filter, fs, "i", "st", "gk", "wr", nullptr, true);
+            out_ << "            for (int64_t _b = lo; _b < hi; _b += static_cast<int64_t>(1073741824LL)) {\n"
+                 << "                int64_t _bhi = warp_min<int64_t>(hi, _b + static_cast<int64_t>(1073741824LL));\n"
+                 << "                int32_t _mc = 0;\n"
+                 << "                for (int64_t i = _b; i < _bhi; ++i) {\n";
+            for (const auto& s : fs) out_ << "                    " << s << "\n";
+            out_ << "                    if (" << fv << ") _mc += 1;\n"
+                 << "                }\n"
+                 << "                c0_tot += static_cast<int64_t>(_mc);\n"
+                 << "            }\n";
+        } else if (is_cnt) {
+            std::vector<std::string> fs;
+            auto [fv, _] = emit_expr(p_.probe_filter, fs, "i", "st", "gk", "wr", nullptr, true);
+            out_ << "            int64_t _mc = 0;\n"
+                 << "            for (int64_t i = lo; i < hi; ++i) {\n";
+            for (const auto& s : fs) out_ << "                " << s << "\n";
+            out_ << "                if (" << fv << ") _mc += 1;\n"
+                 << "            }\n"
+                 << "            c0_tot += _mc;\n";
+        } else {
+            std::string col_arr = "s0_c" + std::to_string(a.arg->col_index);
+            out_ << "            int64_t _ms = 0;\n";
+            if (p_.probe_filter) {
+                std::vector<std::string> fs;
+                auto [fv, _] = emit_expr(p_.probe_filter, fs, "i", "st", "gk", "wr", nullptr, true);
+                out_ << "            for (int64_t i = lo; i < hi; ++i) {\n"
+                     << "                int64_t _v = static_cast<int64_t>(" << col_arr << "[i]);\n";
+                for (const auto& s : fs) out_ << "                " << s << "\n";
+                out_ << "                if (" << fv << ") _ms += _v;\n"
+                     << "            }\n";
+            } else {
+                out_ << "            for (int64_t i = lo; i < hi; ++i) {\n"
+                     << "                _ms += static_cast<int64_t>(" << col_arr << "[i]);\n"
+                     << "            }\n";
+                if (!agg_elides_has(0)) out_ << "            if (hi > lo) h0_tot = 1;\n";
+            }
+            out_ << "            s0_tot += _ms;\n";
+        }
+        out_ << "        }\n";
+        if (is_cnt) {
+            out_ << "        st.a0 = c0_tot;\n";
+        } else {
+            out_ << "        st.a0 = s0_tot;\n";
+            if (!agg_elides_has(0)) out_ << "        st.a0_has = h0_tot;\n";
+        }
+        out_ << "        locals[tid].st = st;\n    };\n";
+        emit_thread_launch();
+        out_ << "    AggState final_st{};\n"
+             << (use_scratch_locals ? "    if (locals && !warp_has_io_error()) for (unsigned tid = 0; tid < nthreads; ++tid) final_st.merge(locals[tid].st);\n    if (locals_heap) warpdb_host_free(locals);\n"
+                                    : "    for (unsigned tid = 0; tid < nthreads; ++tid) final_st.merge(locals[tid].st);\n");
+        if (is_direct_global_agg_jit()) emit_global_agg_direct_jit();
+        else emit_global_agg_to_rows();
+        return;
+    }
+
     for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
         const auto& a = p_.aggregates[ai];
         if (a.func == "COUNT_STAR" || a.func == "COUNT") {
@@ -821,9 +1072,9 @@ void Codegen::emit_fast_4way_global_agg() {
     }
     out_ << "        for (;;) {\n"
          << "            if (WARP_CANCELLED()) break;\n"
-         << "            size_t pos = next_rg.fetch_add(1, WARP_MO_RELAXED);\n"
+         << "            size_t pos = " << (raw_next_rg ? "__atomic_fetch_add(&next_rg, 1ULL, __ATOMIC_RELAXED)" : "next_rg.fetch_add(1, WARP_MO_RELAXED)") << ";\n"
          << "            if (pos >= _ar_n) break;\n"
-         << "            int64_t lo = static_cast<int64_t>(_ar_p[pos]) * _rgsz;\n"
+         << "            int64_t lo = static_cast<int64_t>(_ar_p ? _ar_p[pos] : static_cast<int32_t>(pos)) * _rgsz;\n"
          << "            int64_t hi = warp_min(_tr0, lo + _rgsz);\n";
     for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
         const auto& a = p_.aggregates[ai];
@@ -979,10 +1230,13 @@ void Codegen::emit_fast_4way_global_agg() {
             if (agg_has_own_cnt(ai)) out_ << "        st.a" << ai << "_cnt = c" << ai << "_0+c" << ai << "_1+c" << ai << "_2+c" << ai << "_3;\n";
         }
     }
-    out_ << "        locals[tid].st = warp_move(st);\n    };\n";
+    out_ << (agg_is_all_zero_init() ? "        locals[tid].st = st;\n    };\n" : "        locals[tid].st = warp_move(st);\n    };\n");
     emit_thread_launch();
-    out_ << "    AggState final_st{};\n    for (unsigned tid = 0; tid < nthreads; ++tid) final_st.merge(locals[tid].st);\n";
-    emit_global_agg_to_rows();
+    out_ << "    AggState final_st{};\n"
+         << (use_scratch_locals ? "    if (locals && !warp_has_io_error()) for (unsigned tid = 0; tid < nthreads; ++tid) final_st.merge(locals[tid].st);\n    if (locals_heap) warpdb_host_free(locals);\n"
+                                : "    for (unsigned tid = 0; tid < nthreads; ++tid) final_st.merge(locals[tid].st);\n");
+    if (is_direct_global_agg_jit()) emit_global_agg_direct_jit();
+    else emit_global_agg_to_rows();
 }
 
 void Codegen::emit_probe_lz4_decls(const std::string& ind) {
@@ -1008,11 +1262,24 @@ void Codegen::emit_general_global_agg() {
     }
     bool has_outer = has_full_or_right_join();
     if (has_outer) any_morsel_i64 = false;
-    out_ << "    struct alignas(64) PadAgg { AggState st; };\n"
-         << "    WarpVec<PadAgg> locals(nthreads);\n"
-         << "    WarpAtomic<size_t> next_rg{0};\n"
-         << "    auto worker = [&](unsigned tid) {\n"
-         << "        AggState st{};\n";
+    const bool use_scratch_locals = (opts_.emit_jit_entry && agg_is_all_zero_init());
+    const bool raw_next_rg = (emit_zero_hdr() && !needs_.needs_atomic);
+    out_ << "    struct alignas(64) PadAgg { AggState st; };\n";
+    if (use_scratch_locals) {
+        out_ << "    PadAgg* __restrict locals = static_cast<PadAgg*>(warpdb_host_scratch_calloc(ctx->out_handle, 0U, static_cast<size_t>(nthreads) * sizeof(PadAgg), 64ULL));\n"
+             << "    bool locals_heap = false;\n"
+             << "    if (!locals) [[unlikely]] {\n"
+             << "        if (ctx->memory_limit_bytes > 0) { warp_report_io_error(\"warpdb: memory_limit exceeded\"); }\n"
+             << "        else { locals = static_cast<PadAgg*>(warpdb_host_calloc(static_cast<size_t>(nthreads), sizeof(PadAgg))); locals_heap = (locals != nullptr); }\n"
+             << "    }\n";
+    } else {
+        out_ << "    WarpVec<PadAgg> locals(nthreads);\n";
+    }
+    if (raw_next_rg) out_ << "    size_t next_rg = 0;\n";
+    else out_ << "    WarpAtomic<size_t> next_rg{0};\n";
+    out_ << "    auto worker = [&](unsigned tid) {\n";
+    if (use_scratch_locals) out_ << "        if (!locals || warp_has_io_error()) return;\n";
+    out_ << "        AggState st{};\n";
     emit_hoist_worker_ptrs("        ", true);
     emit_probe_lz4_decls("        ");
     std::vector<std::string> body;
@@ -1119,9 +1386,11 @@ void Codegen::emit_general_global_agg() {
         emit_agg_update_lines(body, "st", "");
     }
     emit_morsel_scan(body, false, m_init, m_flush);
-    out_ << "        locals[tid].st = warp_move(st);\n    };\n";
+    out_ << (agg_is_all_zero_init() ? "        locals[tid].st = st;\n    };\n" : "        locals[tid].st = warp_move(st);\n    };\n");
     emit_thread_launch();
-    out_ << "    AggState final_st{};\n    for (unsigned tid = 0; tid < nthreads; ++tid) final_st.merge(locals[tid].st);\n";
+    out_ << "    AggState final_st{};\n"
+         << (use_scratch_locals ? "    if (locals && !warp_has_io_error()) for (unsigned tid = 0; tid < nthreads; ++tid) final_st.merge(locals[tid].st);\n    if (locals_heap) warpdb_host_free(locals);\n"
+                                : "    for (unsigned tid = 0; tid < nthreads; ++tid) final_st.merge(locals[tid].st);\n");
     if (has_full_or_right_join()) {
         std::vector<std::string> obody;
         obody.push_back("AggState& st = final_st;");
@@ -1129,7 +1398,62 @@ void Codegen::emit_general_global_agg() {
         emit_unmatched_outer_joins(obody, "    ");
     }
     if (has_cd) out_ << "    final_st.finalize();\n";
-    emit_global_agg_to_rows();
+    if (is_direct_global_agg_jit()) emit_global_agg_direct_jit();
+    else emit_global_agg_to_rows();
+}
+
+void Codegen::emit_global_agg_direct_jit() {
+    out_ << "    double exec_ms = warp_now_ms() - t_exec_start;\n"
+         << "    if (!WARP_CANCELLED() && !warp_has_io_error()) {\n";
+    bool force_empty = (p_.offset > 0 || (p_.limit.has_value() && *p_.limit == 0));
+    out_ << "        bool _emit_row = " << (force_empty ? "false" : "true") << ";\n";
+    if (p_.having && !force_empty) {
+        std::vector<std::string> hs;
+        auto [hv, hok] = emit_expr(p_.having, hs, "0", "final_st");
+        for (const auto& s : hs) out_ << "        " << s << "\n";
+        out_ << "        if (!((" << hok << ") && ((" << hv << ") != 0))) _emit_row = false;\n";
+    }
+    if (uses_spill_) {
+        out_ << "        warpdb_host_set_meta(ctx->out_handle, _emit_row ? 1LL : 0LL, exec_ms, g_spill_bytes.load(WARP_MO_RELAXED), g_spill_files.load(WARP_MO_RELAXED));\n";
+    } else {
+        out_ << "        warpdb_host_set_meta(ctx->out_handle, _emit_row ? 1LL : 0LL, exec_ms, 0LL, 0);\n";
+    }
+    out_ << "        if (_emit_row) {\n";
+    for (size_t vi = 0; vi < visible_out_indices_.size(); ++vi) {
+        size_t oi = visible_out_indices_[vi];
+        const auto& oc = p_.outputs[oi];
+        out_ << "            {\n";
+        std::vector<std::string> os;
+        auto [ov, ook] = emit_expr(oc.expr, os, "0", "final_st");
+        for (const auto& s : os) out_ << "                " << s << "\n";
+        if (oc.expr->nullable) {
+            out_ << "                uint8_t _ok = (" << ook << ") ? 1U : 0U;\n";
+        }
+        if (oc.expr->dtype == WarpType::GERMAN_STRING) {
+            out_ << "                GSView _g = " << ov << ";\n"
+                 << "                DiskGS _d{};\n"
+                 << "                const char* _bp = nullptr;\n"
+                 << "                size_t _bl = 0;\n";
+            if (oc.expr->nullable) out_ << "                if (_ok) {\n";
+            out_ << "                    _d.len = _g.len; _d.prefix = _g.prefix;\n"
+                 << "                    if (_g.len <= 12U) { _d.offset = 0; warp_memcpy(_d.inline_tail, _g.inline_tail, 8); }\n"
+                 << "                    else { _d.offset = 0; _bp = _g.ptr; _bl = _g.len; }\n";
+            if (oc.expr->nullable) out_ << "                }\n";
+            out_ << "                warpdb_host_emit_col(ctx->out_handle, " << vi << ", &_d, sizeof(DiskGS), "
+                 << (oc.expr->nullable ? "&_ok, 1ULL" : "nullptr, 0ULL") << ", _bp, _bl);\n";
+        } else {
+            std::string ct = cpp_type_name(oc.expr->dtype);
+            out_ << "                " << ct << " _v = static_cast<" << ct << ">(" << ov << ");\n"
+                 << "                warpdb_host_emit_col(ctx->out_handle, " << vi << ", &_v, sizeof(" << ct << "), "
+                 << (oc.expr->nullable ? "&_ok, 1ULL" : "nullptr, 0ULL") << ", nullptr, 0ULL);\n";
+        }
+        out_ << "            }\n";
+    }
+    out_ << "        } else {\n";
+    for (size_t vi = 0; vi < visible_out_indices_.size(); ++vi) {
+        out_ << "            warpdb_host_emit_col(ctx->out_handle, " << vi << ", nullptr, 0ULL, nullptr, 0ULL, nullptr, 0ULL);\n";
+    }
+    out_ << "        }\n    }\n";
 }
 
 void Codegen::emit_global_agg_to_rows() {
@@ -1523,7 +1847,7 @@ void Codegen::emit_dense_array_group_agg() {
                  << "            if (WARP_CANCELLED()) break;\n"
                  << "            size_t pos = next_rg.fetch_add(1, WARP_MO_RELAXED);\n"
                  << "            if (pos >= _ar_n) break;\n"
-                 << "            int64_t lo = static_cast<int64_t>(_ar_p[pos]) * _rgsz;\n"
+                 << "            int64_t lo = static_cast<int64_t>(_ar_p ? _ar_p[pos] : static_cast<int32_t>(pos)) * _rgsz;\n"
                  << "            int64_t hi = warp_min(_tr0, lo + _rgsz);\n"
                  << "            MorselDense ma[" << alloc_span << "ULL]{};\n"
                  << "            for (int64_t i = lo; i < hi; ++i) {\n";
@@ -1558,7 +1882,7 @@ void Codegen::emit_dense_array_group_agg() {
              << "            if (WARP_CANCELLED()) break;\n"
              << "            size_t pos = next_rg.fetch_add(1, WARP_MO_RELAXED);\n"
              << "            if (pos >= _ar_n) break;\n"
-             << "            int64_t lo = static_cast<int64_t>(_ar_p[pos]) * _rgsz;\n"
+             << "            int64_t lo = static_cast<int64_t>(_ar_p ? _ar_p[pos] : static_cast<int32_t>(pos)) * _rgsz;\n"
              << "            int64_t hi = warp_min(_tr0, lo + _rgsz);\n"
              << "            for (int64_t i = lo; i < hi; ++i) {\n";
         std::vector<std::string> pfs, ks, agb;
@@ -1608,13 +1932,14 @@ void Codegen::emit_dense_array_group_agg() {
         out_ << "    unsigned mt = static_cast<unsigned>(warp_max<size_t>(1ULL, warp_min<size_t>(nthreads, (kDenseSpan + 4095ULL) / 4096ULL)));\n"
              << "    WarpVec<WarpVec<OutputRow>> m_rows(mt);\n"
              << "    auto m_worker = [&](unsigned tid) {\n"
-             << "        if (warp_has_io_error()) return;\n"
+             << "        const int32_t* _err_p = warp_runtime_error_ptr();\n"
+             << "        if (_err_p && __atomic_load_n(_err_p, __ATOMIC_ACQUIRE) != 0) return;\n"
              << "        size_t slo = (kDenseSpan * tid) / mt;\n"
              << "        size_t shi = (kDenseSpan * (tid + 1)) / mt;\n"
              << "        auto& rows = m_rows[tid];\n";
         if (dense_topk > 0) out_ << "        rows.reserve(" << dense_topk << "ULL); OutputRowLess _tk_cmp{};\n";
         out_ << "        for (size_t s = slo; s < shi; ++s) {\n"
-             << "            if (warp_has_io_error()) break;\n"
+             << "            if (((s & 4095ULL) == 0ULL) && _err_p && __atomic_load_n(_err_p, __ATOMIC_RELAXED) != 0) [[unlikely]] break;\n"
              << "            uint8_t any = 0; AggState st{};\n"
              << "            for (unsigned t = 0; t < nthreads; ++t) if (d_seen_p[t] && d_seen_p[t][s]) { st.merge(d_aggs_p[t][s]); any = 1; }\n"
              << "            if (!any) continue;\n";
@@ -1628,15 +1953,17 @@ void Codegen::emit_dense_array_group_agg() {
              << "    for (auto& v : m_rows) rows.insert(rows.end(), v.begin(), v.end());\n";
     } else {
         out_ << "    WarpVec<OutputRow> rows; rows.reserve(kDenseSpan);\n"
-             << "    for (size_t s = 0; s < kDenseSpan; ++s) {\n"
-             << "        if (warp_has_io_error()) break;\n"
-             << "        uint8_t any = 0; AggState st{};\n"
-             << "        for (unsigned t = 0; t < nthreads; ++t) if (d_seen_p[t] && d_seen_p[t][s]) { st.merge(d_aggs_p[t][s]); any = 1; }\n"
-             << "        if (!any) continue;\n";
-        if (has_cd) out_ << "        st.finalize();\n";
-        emit_unpack_gk("        ");
-        emit_group_entry_to_row("        ");
-        out_ << "    }\n";
+             << "    const int32_t* _err_p = warp_runtime_error_ptr();\n"
+             << "    if (!_err_p || __atomic_load_n(_err_p, __ATOMIC_ACQUIRE) == 0) {\n"
+             << "        for (size_t s = 0; s < kDenseSpan; ++s) {\n"
+             << "            if (((s & 1023ULL) == 0ULL) && _err_p && __atomic_load_n(_err_p, __ATOMIC_RELAXED) != 0) [[unlikely]] break;\n"
+             << "            uint8_t any = 0; AggState st{};\n"
+             << "            for (unsigned t = 0; t < nthreads; ++t) if (d_seen_p[t] && d_seen_p[t][s]) { st.merge(d_aggs_p[t][s]); any = 1; }\n"
+             << "            if (!any) continue;\n";
+        if (has_cd) out_ << "            st.finalize();\n";
+        emit_unpack_gk("            ");
+        emit_group_entry_to_row("            ");
+        out_ << "        }\n    }\n";
     }
 }
 
@@ -1792,7 +2119,7 @@ void Codegen::emit_sorted_streaming_agg() {
     out_ << "            push_done(gk, st);\n"
          << "        };\n"
          << "        for (size_t pos = rg_lo; pos < rg_hi; ++pos) {\n"
-         << "            int64_t lo = static_cast<int64_t>(_ar_p[pos]) * _rgsz;\n"
+         << "            int64_t lo = static_cast<int64_t>(_ar_p ? _ar_p[pos] : static_cast<int32_t>(pos)) * _rgsz;\n"
          << "            int64_t hi = warp_min(_tr0, lo + _rgsz);\n";
     emit_probe_lz4_decode("            ");
     if (p_.joins.empty()) {
@@ -3001,7 +3328,8 @@ void Codegen::emit_unaggregated_scan() {
         out_ << "    struct _TkSpan { int64_t lo; int64_t hi; };\n"
              << "    WarpVec<_TkSpan> _tk_spans;\n"
              << "    constexpr int64_t _tk_step = 4096LL;\n"
-             << "    for (int32_t _g : active_rgs) {\n"
+             << "    for (size_t _ri = 0; _ri < active_rgs.size(); ++_ri) {\n"
+             << "        int32_t _g = active_rgs[_ri];\n"
              << "        int64_t _glo = static_cast<int64_t>(_g) * rg_size;\n"
              << "        int64_t _ghi = warp_min(t_rows[0], _glo + rg_size);\n"
              << "        for (int64_t _p = _glo; _p < _ghi; _p += _tk_step) _tk_spans.push_back({_p, warp_min(_ghi, _p + _tk_step)});\n"

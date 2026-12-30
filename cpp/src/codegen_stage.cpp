@@ -3,6 +3,7 @@
 namespace warpdb::codegen_detail {
 
 std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiStagePlan& msp, bool is_final, bool global_gs, bool global_spill) {
+    is_substage_ = true;
     uses_gs_ = global_gs;
     uses_spill_ = uses_spill_ || global_spill;
     std::string sid = std::to_string(st.stage_id);
@@ -197,20 +198,20 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
     if (opts_.emit_jit_entry) {
         if (bake_static_rgs_ && !st.slot_inputs[0].is_stage && p_.zone_maps.pruned_row_groups > 0 && msp.params.empty()) {
             if (p_.zone_maps.active_rg_indices.empty()) {
-                out_ << "    WarpVec<int32_t> active_rgs = " << (is_final ? "(ctx->has_active_rgs ? load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, true, t_rows[0], rg_size) : WarpVec<int32_t>{})" : "WarpVec<int32_t>{}") << ";\n";
+                out_ << "    WarpRgCursor active_rgs = " << (is_final ? "(ctx->has_active_rgs ? make_rg_cursor_jit(ctx->active_rgs, ctx->active_rgs_len, true, t_rows[0], rg_size) : WarpRgCursor{nullptr, 0ULL})" : "WarpRgCursor{nullptr, 0ULL}") << ";\n";
             } else {
                 out_ << "    static const int32_t kStaticRgs[] = {";
                 for (size_t ri = 0; ri < p_.zone_maps.active_rg_indices.size(); ++ri) {
                     if (ri) out_ << ",";
                     out_ << p_.zone_maps.active_rg_indices[ri];
                 }
-                out_ << "};\n    WarpVec<int32_t> active_rgs = " << (is_final ? "ctx->has_active_rgs ? load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, true, t_rows[0], rg_size) : " : "")
-                     << "WarpVec<int32_t>(kStaticRgs, kStaticRgs + " << p_.zone_maps.active_rg_indices.size() << "ULL);\n";
+                out_ << "};\n    WarpRgCursor active_rgs = " << (is_final ? "ctx->has_active_rgs ? make_rg_cursor_jit(ctx->active_rgs, ctx->active_rgs_len, true, t_rows[0], rg_size) : " : "")
+                     << "WarpRgCursor{kStaticRgs, " << p_.zone_maps.active_rg_indices.size() << "ULL};\n";
             }
         } else if (!st.slot_inputs[0].is_stage && is_final) {
-            out_ << "    WarpVec<int32_t> active_rgs = load_active_rgs_jit(ctx->active_rgs, ctx->active_rgs_len, ctx->has_active_rgs != 0U, t_rows[0], rg_size);\n";
+            out_ << "    WarpRgCursor active_rgs = make_rg_cursor_jit(ctx->active_rgs, ctx->active_rgs_len, ctx->has_active_rgs != 0U, t_rows[0], rg_size);\n";
         } else {
-            out_ << "    WarpVec<int32_t> active_rgs = load_active_rgs_jit(nullptr, 0, false, t_rows[0], rg_size);\n";
+            out_ << "    WarpRgCursor active_rgs = make_rg_cursor_jit(nullptr, 0, false, t_rows[0], rg_size);\n";
         }
     } else if (bake_static_rgs_ && !st.slot_inputs[0].is_stage && p_.zone_maps.pruned_row_groups > 0 && msp.params.empty()) {
         if (p_.zone_maps.active_rg_indices.empty()) {
@@ -280,6 +281,9 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
 
     codegen_detail::CodegenNeeds all_needs{};
     all_needs.uses_spill = (msp.memory_limit_bytes > 0);
+    all_needs.needs_vec = true;
+    all_needs.needs_atomic = true;
+    all_needs.needs_move_swap = true;
     std::map<std::string, std::shared_ptr<UdfSpec>> all_udfs;
     size_t n_disk = msp.disk_tables.size();
     std::vector<std::map<int32_t, ColumnMeta>> disk_cols(n_disk);

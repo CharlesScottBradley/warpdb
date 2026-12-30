@@ -1,0 +1,64 @@
+{
+  "version": "2.3.0",
+  "platform": "Linux",
+  "machine": "aarch64",
+  "cpu_count": 20,
+  "duckdb_version": "2.0.1",
+  "scale_factor": 10,
+  "cases": {
+    "track1a_cnt_for32": {
+      "duckdb_ms": 4.784,
+      "warpdb_jit_cold_compile_ms": 9.863,
+      "warpdb_jit_warm_e2e_ms": 2.289,
+      "warpdb_jit_warm_exec_ms": 1.925,
+      "warpdb_jit_binary_bytes": 5583,
+      "speedup_e2e_vs_duckdb": 2.09,
+      "speedup_exec_vs_duckdb": 2.49
+    },
+    "track1a_cnt_for32_sel": {
+      "duckdb_ms": 4.554,
+      "warpdb_jit_cold_compile_ms": 5.737,
+      "warpdb_jit_warm_e2e_ms": 2.204,
+      "warpdb_jit_warm_exec_ms": 1.932,
+      "warpdb_jit_binary_bytes": 5583,
+      "speedup_e2e_vs_duckdb": 2.07,
+      "speedup_exec_vs_duckdb": 2.36
+    },
+    "track1b_swar32_range": {
+      "duckdb_ms": 8.678,
+      "warpdb_jit_cold_compile_ms": 6.266,
+      "warpdb_jit_warm_e2e_ms": 2.421,
+      "warpdb_jit_warm_exec_ms": 2.092,
+      "warpdb_jit_binary_bytes": 4439,
+      "speedup_e2e_vs_duckdb": 3.58,
+      "speedup_exec_vs_duckdb": 4.15
+    },
+    "track1b_swar32_eq": {
+      "duckdb_ms": 4.514,
+      "warpdb_jit_cold_compile_ms": 5.969,
+      "warpdb_jit_warm_e2e_ms": 2.167,
+      "warpdb_jit_warm_exec_ms": 1.901,
+      "warpdb_jit_binary_bytes": 4391,
+      "speedup_e2e_vs_duckdb": 2.08,
+      "speedup_exec_vs_duckdb": 2.37
+    },
+    "track1b_swar32_in4": {
+      "duckdb_ms": 14.113,
+      "warpdb_jit_cold_compile_ms": 6.189,
+      "warpdb_jit_warm_e2e_ms": 2.212,
+      "warpdb_jit_warm_exec_ms": 1.93,
+      "warpdb_jit_binary_bytes": 4503,
+      "speedup_e2e_vs_duckdb": 6.38,
+      "speedup_exec_vs_duckdb": 7.31
+    },
+    "track2_simple_global_agg": {
+      "duckdb_ms": 8.364,
+      "warpdb_jit_cold_compile_ms": 8.644,
+      "warpdb_jit_warm_e2e_ms": 4.156,
+      "warpdb_jit_warm_exec_ms": 3.811,
+      "warpdb_jit_binary_bytes": 4279,
+      "speedup_e2e_vs_duckdb": 2.01,
+      "speedup_exec_vs_duckdb": 2.19
+    }
+  }
+}
