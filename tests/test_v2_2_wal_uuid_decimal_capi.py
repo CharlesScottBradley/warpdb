@@ -19,7 +19,21 @@ import pyarrow.parquet as pq
 import pytest
 
 import warpdb
+from conftest import fallback_backend, has_ftlc
+from warpdb.compiler import has_libwarpcc
 from warpdb.native import get_lib
+
+
+def _available_backends() -> list[str]:
+    out = ["eval", fallback_backend()]
+    if has_libwarpcc():
+        out.append("warpcc-jit")
+    if has_ftlc():
+        out.append("ftlc")
+    return out
+
+
+_BACKENDS = _available_backends()
 
 
 def _connect_backend(db_dir: Path, backend: str) -> warpdb.Connection:
@@ -231,7 +245,7 @@ def test_v2_2_fast_mmap_pk_delete_shapes_and_types(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("backend", ["eval", "warpcc", "ftlc"])
+@pytest.mark.parametrize("backend", _BACKENDS)
 def test_v2_2_uuid_end_to_end_all_backends(tmp_path: Path, backend: str):
     u_lo = uuid.UUID("00000000-0000-0000-0000-000000000001")
     u_mid = uuid.UUID("7fffffff-ffff-ffff-ffff-ffffffffffff")
@@ -325,7 +339,7 @@ def test_v2_2_uuid_parquet_roundtrip(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("backend", ["eval", "warpcc", "ftlc"])
+@pytest.mark.parametrize("backend", _BACKENDS)
 def test_v2_2_exact_decimal_round_sum_and_date_arith(tmp_path: Path, backend: str):
     tbl = pa.table(
         {
