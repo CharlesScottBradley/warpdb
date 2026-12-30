@@ -262,7 +262,8 @@ Session::Session(
     cache_dir_ = cache_dir.empty() ? (db_dir_ + "/_cache") : cache_dir;
     ensure_dir(cache_dir_);
     mmap_cache_ = std::make_unique<MmapCache>(512);
-    backend_ = backend.empty() ? pick_default_backend() : to_lower(backend);
+    explicit_backend_ = !backend.empty();
+    backend_ = explicit_backend_ ? to_lower(backend) : pick_default_backend();
     if (backend_ == "jit") backend_ = "warpcc-jit";
 
     // Allocate 64-byte immediately-unlinked kernel SHM cancel flag inherited by workers/children
@@ -1213,6 +1214,25 @@ void Session::set_memory_limit_bytes(uint64_t bytes) {
     if (jit_backend_) jit_backend_->trim_scratch_pool(bytes);
 }
 
+void Session::set_warpcc_paths(const std::string& warpcc_bin, const std::string& libwarpcc_path) {
+    if (!warpcc_bin.empty() && !is_executable_file(warpcc_bin)) {
+        throw std::runtime_error("Configured warpcc binary is not executable: " + warpcc_bin);
+    }
+    if (!libwarpcc_path.empty() && ::access(libwarpcc_path.c_str(), R_OK) != 0) {
+        throw std::runtime_error("Configured libwarpcc library is not readable: " + libwarpcc_path);
+    }
+    bool changed = (warpcc_bin != warpcc_bin_override_) || (libwarpcc_path != libwarpcc_path_override_);
+    warpcc_bin_override_ = warpcc_bin;
+    libwarpcc_path_override_ = libwarpcc_path;
+    if (changed) {
+        jit_backend_.reset();
+    }
+    if (!explicit_backend_) {
+        backend_ = pick_default_backend();
+        if (backend_ == "jit") backend_ = "warpcc-jit";
+    }
+}
+
 void Session::set_temp_directory(const std::string& dir) {
     if (dir.empty()) {
         if (!session_spill_dir_.empty()) {
@@ -1315,11 +1335,20 @@ std::string Session::resolve_compiler(const std::string& backend) const {
         throw std::runtime_error("FTLC binary not found in $WARPDB_FTLC_BIN, $FTLC, ~/.ftlc/bin/ftlc, PATH, or ~/.local/bin/ftlc");
     }
     if (b == "warpcc" || b == "warpcc-jit" || b == "jit") {
+        if (!warpcc_bin_override_.empty()) {
+            if (is_executable_file(warpcc_bin_override_)) return warpcc_bin_override_;
+            throw std::runtime_error("Configured warpcc_bin override is not executable");
+        }
         for (const char* var : {"WARPDB_WARPCC_BIN", "WARPCC_BIN", "WARPCC"}) {
             if (const char* e = std::getenv(var)) {
                 if (*e != '\0' && is_executable_file(e)) return e;
                 throw std::runtime_error(std::string("Configured ") + var + " is not executable");
             }
+        }
+        const void* self_sym = reinterpret_cast<const void*>(&InProcJitBackend::resolve_lib_path);
+        for (const char* rel : {"../bin/warpcc", "../../bin/warpcc", "warpcc"}) {
+            std::string sib = InProcJitBackend::resolve_sibling_path(self_sym, rel);
+            if (!sib.empty() && is_executable_file(sib)) return sib;
         }
         if (const char* h = std::getenv("HOME")) {
             std::string hb = std::string(h) + "/.ftlc/bin/warpcc";
@@ -1333,7 +1362,7 @@ std::string Session::resolve_compiler(const std::string& backend) const {
                 if (is_executable_file(hb)) return hb;
             }
         }
-        throw std::runtime_error("warpcc binary not found in $WARPDB_WARPCC_BIN, $WARPCC_BIN, $WARPCC, ~/.ftlc/bin/warpcc, PATH, or ~/.local/bin/warpcc");
+        throw std::runtime_error("warpcc binary not found in configured path, $WARPDB_WARPCC_BIN, $WARPCC_BIN, $WARPCC, sibling directories, ~/.ftlc/bin/warpcc, PATH, or ~/.local/bin/warpcc");
     }
     if (b == "clang" || b == "clang++") {
         std::string f = find_in_path("clang++");
@@ -1351,7 +1380,7 @@ std::string Session::resolve_compiler(const std::string& backend) const {
 std::string Session::pick_default_backend() const {
     try {
         std::string wbin = resolve_compiler("warpcc");
-        if (InProcJitBackend::is_available(wbin)) return "warpcc-jit";
+        if (InProcJitBackend::is_available(wbin, libwarpcc_path_override_)) return "warpcc-jit";
     } catch (...) {}
     for (const char* b : {"ftlc", "warpcc", "clang", "gcc"}) {
         try { resolve_compiler(b); return b; } catch (...) {}

@@ -798,7 +798,7 @@ bool Session::should_use_inproc_jit(const std::string& backend, bool emit_facts)
     if (b != "warpcc-jit" && b != "jit") return false;
     try {
         std::string wbin = resolve_compiler("warpcc");
-        return InProcJitBackend::is_available(wbin);
+        return InProcJitBackend::is_available(wbin, libwarpcc_path_override_);
     } catch (...) {
         return false;
     }
@@ -807,7 +807,7 @@ bool Session::should_use_inproc_jit(const std::string& backend, bool emit_facts)
 InProcJitBackend* Session::ensure_jit_backend() {
     if (!jit_backend_) {
         std::string wbin = resolve_compiler("warpcc");
-        jit_backend_ = std::make_unique<InProcJitBackend>(wbin, cache_dir_, 64);
+        jit_backend_ = std::make_unique<InProcJitBackend>(wbin, cache_dir_, 64, libwarpcc_path_override_);
     }
     return jit_backend_.get();
 }
@@ -2367,7 +2367,7 @@ ExecResult Session::execute_select_stmt(
             formatted_params.emplace_back(kv.first, format_param_str_for_plans(pit->second, kv.first, kv.second, param_plans));
         }
         std::string wbin = resolve_compiler("warpcc");
-        std::string ckey = hash_hex_128("wjit2|" + compiler_fingerprint(wbin) + "|" + cpp_src);
+        std::string ckey = hash_hex_128("wjit2|" + host_isa_cache_tag() + "|" + compiler_fingerprint(wbin) + "|" + cpp_src);
         int32_t th = (opts.threads > 0) ? opts.threads : threads_;
         JitRunOutcome jout = ensure_jit_backend()->execute(
             cpp_src, ckey, opts.use_cache, plan, cli_tables, plan.cols_used_per_slot,
@@ -2884,7 +2884,7 @@ ExecResult Session::execute_multistage_plan(
             formatted_params.emplace_back(kv.first, format_param_str_for_plans(pit->second, kv.first, kv.second, param_plans));
         }
         std::string wbin = resolve_compiler("warpcc");
-        std::string ckey = hash_hex_128("wjit2|" + compiler_fingerprint(wbin) + "|" + cpp_src);
+        std::string ckey = hash_hex_128("wjit2|" + host_isa_cache_tag() + "|" + compiler_fingerprint(wbin) + "|" + cpp_src);
         int32_t th = (opts.threads > 0) ? opts.threads : threads_;
         JitRunOutcome jout = ensure_jit_backend()->execute(
             cpp_src, ckey, opts.use_cache, final_plan, cli_tables, used_cols,

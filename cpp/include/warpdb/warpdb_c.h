@@ -69,6 +69,13 @@ int32_t warpdb_get_allow_local_io(warpdb_session_t* sess);
 int32_t warpdb_set_memory_limit(warpdb_session_t* sess, uint64_t limit_bytes);
 int32_t warpdb_set_temp_dir(warpdb_session_t* sess, const char* dir_path);
 
+// Configure per-session warpcc compiler binary and libwarpcc shared library paths
+// without mutating process environment variables. Passing NULL or "" clears the override.
+int32_t warpdb_set_warpcc_paths(
+    warpdb_session_t* sess,
+    const char* warpcc_bin,
+    const char* libwarpcc_path);
+
 const char* warpdb_default_backend(warpdb_session_t* sess);
 
 int32_t warpdb_register_table(warpdb_session_t* sess, const char* name, const char* dir_path);

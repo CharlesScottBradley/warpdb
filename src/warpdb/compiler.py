@@ -127,7 +127,17 @@ def has_libwarpcc() -> bool:
             continue
         try:
             lib = ctypes.CDLL(p)
-            if hasattr(lib, "warpcc_jit_create") and hasattr(lib, "warpcc_jit_load_blob"):
+            abi_fn = getattr(lib, "warpcc_jit_abi_version", None)
+            if abi_fn is None:
+                continue
+            abi_fn.restype = ctypes.c_uint32
+            if int(abi_fn()) != 1:
+                continue
+            if (
+                hasattr(lib, "warpcc_jit_opts_init")
+                and hasattr(lib, "warpcc_jit_create")
+                and hasattr(lib, "warpcc_jit_load_blob")
+            ):
                 return True
         except OSError:
             continue

@@ -5,11 +5,14 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if !(defined(__FTLC__) && defined(__linux__))
 #include <dlfcn.h>
+#endif
 #include <fstream>
 #include <sstream>
 #include <pthread.h>
@@ -202,32 +205,63 @@ std::string extract_json_diag_array(const std::string& raw) {
     return djson;
 }
 
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+std::string join_dirname_suffix(const char* fname, const char* rel_suffix) {
+    if (!fname || !*fname || !rel_suffix || !*rel_suffix) return "";
+    const char* slash = std::strrchr(fname, '/');
+    if (!slash) return "";
+    std::string out(fname, static_cast<size_t>(slash - fname));
+    out.push_back('/');
+    out.append(rel_suffix);
+    return out;
+}
+
 void* dlopen_libwarpcc_pinned(const std::string& path) {
+#if defined(__FTLC__) && defined(__linux__)
+    (void)path;
+    return nullptr;
+#else
     static std::mutex mu;
     static std::unordered_map<std::string, void*> cache;
     std::lock_guard<std::mutex> lk(mu);
     auto it = cache.find(path);
     if (it != cache.end()) return it->second;
-    int flags = RTLD_NOW | RTLD_LOCAL;
-#ifdef RTLD_NODELETE
-    flags |= RTLD_NODELETE;
-#endif
-    void* h = ::dlopen(path.c_str(), flags);
+
+    // Validate all required symbols and the runtime ABI version BEFORE pinning with RTLD_NODELETE.
+    void* h = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) return nullptr;
-    if (!::dlsym(h, "warpcc_jit_create")
+
+    auto s_abi = reinterpret_cast<uint32_t (*)(void)>(::dlsym(h, "warpcc_jit_abi_version"));
+    auto s_opts_init = reinterpret_cast<void (*)(WarpccJitOpts*)>(::dlsym(h, "warpcc_jit_opts_init"));
+    if (!s_abi || !s_opts_init
+        || s_abi() != WARPCC_JIT_ABI_VERSION
+        || !::dlsym(h, "warpcc_jit_create")
         || !::dlsym(h, "warpcc_jit_destroy")
         || !::dlsym(h, "warpcc_jit_compile_blob")
         || !::dlsym(h, "warpcc_jit_load_blob")
         || !::dlsym(h, "warpcc_jit_sym")
         || !::dlsym(h, "warpcc_jit_unload")
         || !::dlsym(h, "warpcc_jit_free")) {
+        ::dlclose(h);
         return nullptr;
     }
+#ifdef RTLD_NODELETE
+    // Pin validated handle for process lifetime: libwarpcc's multiplexed TLS registry
+    // installs a process-wide pthread_key_t destructor that fires when host worker
+    // threads exit after Session teardown.
+    (void)::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+#endif
     cache[path] = h;
     return h;
+#endif
 }
 
 bool open_libwarpcc_api(const std::string& path, void*& out_handle,
+                        uint32_t (**av)(void),
+                        void (**oi)(WarpccJitOpts*),
                         WarpccJitCtx* (**c)(const WarpccJitOpts*, char**),
                         void (**d)(WarpccJitCtx*),
                         int (**cb)(WarpccJitCtx*, const char*, size_t, uint8_t**, size_t*, char**),
@@ -236,8 +270,15 @@ bool open_libwarpcc_api(const std::string& path, void*& out_handle,
                         void* (**sy)(const WarpccJitMod*, const char*),
                         void (**ul)(WarpccJitMod*),
                         void (**fr)(void*)) {
+#if defined(__FTLC__) && defined(__linux__)
+    (void)path; (void)out_handle; (void)av; (void)oi; (void)c; (void)d;
+    (void)cb; (void)lb; (void)cl; (void)sy; (void)ul; (void)fr;
+    return false;
+#else
     void* h = dlopen_libwarpcc_pinned(path);
     if (!h) return false;
+    auto s_abi = reinterpret_cast<uint32_t (*)(void)>(::dlsym(h, "warpcc_jit_abi_version"));
+    auto s_oi = reinterpret_cast<void (*)(WarpccJitOpts*)>(::dlsym(h, "warpcc_jit_opts_init"));
     auto s_create = reinterpret_cast<WarpccJitCtx* (*)(const WarpccJitOpts*, char**)>(::dlsym(h, "warpcc_jit_create"));
     auto s_destroy = reinterpret_cast<void (*)(WarpccJitCtx*)>(::dlsym(h, "warpcc_jit_destroy"));
     auto s_cb = reinterpret_cast<int (*)(WarpccJitCtx*, const char*, size_t, uint8_t**, size_t*, char**)>(::dlsym(h, "warpcc_jit_compile_blob"));
@@ -246,10 +287,13 @@ bool open_libwarpcc_api(const std::string& path, void*& out_handle,
     auto s_sym = reinterpret_cast<void* (*)(const WarpccJitMod*, const char*)>(::dlsym(h, "warpcc_jit_sym"));
     auto s_unload = reinterpret_cast<void (*)(WarpccJitMod*)>(::dlsym(h, "warpcc_jit_unload"));
     auto s_free = reinterpret_cast<void (*)(void*)>(::dlsym(h, "warpcc_jit_free"));
-    if (!s_create || !s_destroy || !s_cb || !s_lb || !s_sym || !s_unload || !s_free) {
+    if (!s_abi || !s_oi || s_abi() != WARPCC_JIT_ABI_VERSION
+        || !s_create || !s_destroy || !s_cb || !s_lb || !s_sym || !s_unload || !s_free) {
         return false;
     }
     out_handle = h;
+    *av = s_abi;
+    *oi = s_oi;
     *c = s_create;
     *d = s_destroy;
     *cb = s_cb;
@@ -259,6 +303,7 @@ bool open_libwarpcc_api(const std::string& path, void*& out_handle,
     *ul = s_unload;
     *fr = s_free;
     return true;
+#endif
 }
 
 struct JitOutputCollector {
@@ -294,7 +339,15 @@ static inline size_t warp_malloc_usable_size(void* p) {
 #endif
 }
 
-extern "C" [[maybe_unused]] void warpdb_jit_set_meta_cb(void* h, int64_t num_rows, double exec_ms, int64_t spilled_bytes, int32_t spill_files) {
+} // namespace
+
+#ifdef __FTLC__
+#define WARPDB_JIT_CB_VIS __attribute__((visibility("default")))
+#else
+#define WARPDB_JIT_CB_VIS __attribute__((visibility("hidden")))
+#endif
+
+extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] void warpdb_jit_set_meta_cb(void* h, int64_t num_rows, double exec_ms, int64_t spilled_bytes, int32_t spill_files) {
     auto* c = static_cast<JitOutputCollector*>(h);
     c->table.num_rows = num_rows;
     c->exec_ms = exec_ms;
@@ -303,7 +356,7 @@ extern "C" [[maybe_unused]] void warpdb_jit_set_meta_cb(void* h, int64_t num_row
     c->meta_set = true;
 }
 
-extern "C" [[maybe_unused]] void warpdb_jit_set_error_cb(void* h, const char* msg) {
+extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] void warpdb_jit_set_error_cb(void* h, const char* msg) {
     auto* c = static_cast<JitOutputCollector*>(h);
     if (!c) return;
     std::lock_guard<std::mutex> lk(c->err_mu);
@@ -312,7 +365,7 @@ extern "C" [[maybe_unused]] void warpdb_jit_set_error_cb(void* h, const char* ms
     }
 }
 
-extern "C" [[maybe_unused]] void warpdb_jit_emit_col_cb(
+extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] void warpdb_jit_emit_col_cb(
     void* h, int32_t vis_col_idx,
     const void* data, size_t data_bytes,
     const uint8_t* valid, size_t valid_bytes,
@@ -338,7 +391,7 @@ extern "C" [[maybe_unused]] void warpdb_jit_emit_col_cb(
     }
 }
 
-extern "C" [[maybe_unused]] void warpdb_jit_emit_nested_col_cb(void* h, int32_t vis_col_idx, const void* packed_ptr, size_t packed_bytes) {
+extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] void warpdb_jit_emit_nested_col_cb(void* h, int32_t vis_col_idx, const void* packed_ptr, size_t packed_bytes) {
     auto* c = static_cast<JitOutputCollector*>(h);
     if (vis_col_idx < 0 || static_cast<size_t>(vis_col_idx) >= c->vis_indices.size()) return;
     const auto& oc = c->plan->outputs[c->vis_indices[static_cast<size_t>(vis_col_idx)]];
@@ -351,6 +404,8 @@ extern "C" [[maybe_unused]] void warpdb_jit_emit_nested_col_cb(void* h, int32_t 
         td,
         oc.expr->nullable);
 }
+
+namespace {
 
 using WarpParEntryFn = void (*)(void*, uint32_t);
 thread_local uint32_t g_warp_host_worker_tid = 0U;
@@ -544,11 +599,13 @@ private:
     std::atomic<bool> stop_{false};
 };
 
-extern "C" [[maybe_unused]] uint32_t warpdb_jit_worker_tid_cb() {
+} // namespace
+
+extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] uint32_t warpdb_jit_worker_tid_cb() {
     return g_warp_host_worker_tid;
 }
 
-extern "C" [[maybe_unused]] void warpdb_jit_parallel_cb(uint32_t n, void* task) {
+extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] void warpdb_jit_parallel_cb(uint32_t n, void* task) {
     WarpParEntryFn fn = g_warp_host_par_entry;
     if (!fn) return;
     if (n > 256U) n = 256U;
@@ -607,19 +664,19 @@ extern "C" [[maybe_unused]] void warpdb_jit_parallel_cb(uint32_t n, void* task) 
     g_warp_host_worker_tid = prev;
 }
 
-extern "C" [[maybe_unused]] double warpdb_jit_now_ms_cb() {
+extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] double warpdb_jit_now_ms_cb() {
     auto now = std::chrono::steady_clock::now().time_since_epoch();
     return std::chrono::duration<double, std::milli>(now).count();
 }
-extern "C" [[maybe_unused]] void* warpdb_jit_scratch_alloc_cb(void* h, uint32_t tid, size_t bytes, size_t align) {
+extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] void* warpdb_jit_scratch_alloc_cb(void* h, uint32_t tid, size_t bytes, size_t align) {
     auto* c = static_cast<JitOutputCollector*>(h);
     return (c && c->scratch) ? c->scratch->alloc(tid, bytes, align, false) : nullptr;
 }
-extern "C" [[maybe_unused]] void* warpdb_jit_scratch_calloc_cb(void* h, uint32_t tid, size_t bytes, size_t align) {
+extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] void* warpdb_jit_scratch_calloc_cb(void* h, uint32_t tid, size_t bytes, size_t align) {
     auto* c = static_cast<JitOutputCollector*>(h);
     return (c && c->scratch) ? c->scratch->alloc(tid, bytes, align, true) : nullptr;
 }
-extern "C" [[maybe_unused]] void* warpdb_jit_malloc_cb(size_t n) {
+extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] void* warpdb_jit_malloc_cb(size_t n) {
     QueryMemTracker* tr = g_warp_host_mem_tracker;
     bool track = (tr && tr->scratch && tr->scratch->mem_limit_bytes > 0);
     if (track && tr->scratch->used_bytes.load(std::memory_order_relaxed) + n > tr->scratch->mem_limit_bytes) {
@@ -634,7 +691,7 @@ extern "C" [[maybe_unused]] void* warpdb_jit_malloc_cb(size_t n) {
     }
     return p;
 }
-extern "C" [[maybe_unused]] void warpdb_jit_free_cb(void* p) {
+extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] void warpdb_jit_free_cb(void* p) {
     if (!p) return;
     QueryMemTracker* tr = g_warp_host_mem_tracker;
     if (tr && tr->scratch && tr->scratch->mem_limit_bytes > 0) {
@@ -643,7 +700,7 @@ extern "C" [[maybe_unused]] void warpdb_jit_free_cb(void* p) {
     }
     std::free(p);
 }
-extern "C" [[maybe_unused]] void* warpdb_jit_calloc_cb(size_t nm, size_t sz) {
+extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] void* warpdb_jit_calloc_cb(size_t nm, size_t sz) {
     QueryMemTracker* tr = g_warp_host_mem_tracker;
     bool track = (tr && tr->scratch && tr->scratch->mem_limit_bytes > 0);
     size_t req = (nm > 0 && sz > SIZE_MAX / nm) ? SIZE_MAX : (nm * sz);
@@ -660,7 +717,7 @@ extern "C" [[maybe_unused]] void* warpdb_jit_calloc_cb(size_t nm, size_t sz) {
     }
     return p;
 }
-extern "C" [[maybe_unused]] void* warpdb_jit_realloc_cb(void* p, size_t n) {
+extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] void* warpdb_jit_realloc_cb(void* p, size_t n) {
     QueryMemTracker* tr = g_warp_host_mem_tracker;
     bool track = (tr && tr->scratch && tr->scratch->mem_limit_bytes > 0);
     size_t old_sz = (p && track) ? warp_malloc_usable_size(p) : 0;
@@ -685,35 +742,105 @@ extern "C" [[maybe_unused]] void* warpdb_jit_realloc_cb(void* p, size_t n) {
     }
     return np;
 }
-extern "C" [[maybe_unused]] void* warpdb_jit_aligned_alloc_cb(size_t al, size_t n) {
+extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] void* warpdb_jit_aligned_alloc_cb(size_t al, size_t n) {
     size_t a = sizeof(void*);
     while (a < al && a < (1ULL << 20)) a <<= 1;
     void* p = nullptr;
     if (::posix_memalign(&p, a, n ? n : 1) != 0) return nullptr;
     return p;
 }
-extern "C" [[maybe_unused]] int warpdb_jit_posix_memalign_cb(void** m, size_t a, size_t s) { return ::posix_memalign(m, a, s); }
+extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] int warpdb_jit_posix_memalign_cb(void** m, size_t a, size_t s) { return ::posix_memalign(m, a, s); }
+
+namespace {
+
+struct ResolvedHostSyms {
+    std::vector<WarpccHostSym> syms;
+    bool valid = false;
+};
+
+const ResolvedHostSyms& resolved_warpdb_jit_host_syms() {
+    static const ResolvedHostSyms kResolved = []() {
+        ResolvedHostSyms r;
+#ifdef __FTLC__
+        // FTLC / warpcc represent C++ function pointers (&fn) as compact integer table IDs
+        // rather than raw machine-code addresses. On Linux, FTLC executables also use raw
+        // clone() threads rather than glibc pthreads, so dlopen'ing glibc-linked libwarpcc.so
+        // from an FTLC Linux executable is unsafe (libwarpdb.so is compiled with g++ and
+        // uses real glibc pthreads). Keep static Linux FTLC CLI binaries zero-glibc and
+        // resolve native callback addresses via dlsym(RTLD_DEFAULT, ...) on macOS -rdynamic.
+        struct Spec { const char* host_name; const char* cb_sym; void* keep_alive; };
+        static const Spec kSpecs[] = {
+            {"warpdb_host_emit_col", "warpdb_jit_emit_col_cb", reinterpret_cast<void*>(&warpdb_jit_emit_col_cb)},
+            {"warpdb_host_emit_nested_col", "warpdb_jit_emit_nested_col_cb", reinterpret_cast<void*>(&warpdb_jit_emit_nested_col_cb)},
+            {"warpdb_host_set_meta", "warpdb_jit_set_meta_cb", reinterpret_cast<void*>(&warpdb_jit_set_meta_cb)},
+            {"warpdb_host_set_error", "warpdb_jit_set_error_cb", reinterpret_cast<void*>(&warpdb_jit_set_error_cb)},
+            {"warpdb_host_parallel", "warpdb_jit_parallel_cb", reinterpret_cast<void*>(&warpdb_jit_parallel_cb)},
+            {"warpdb_host_worker_tid", "warpdb_jit_worker_tid_cb", reinterpret_cast<void*>(&warpdb_jit_worker_tid_cb)},
+            {"warpdb_host_now_ms", "warpdb_jit_now_ms_cb", reinterpret_cast<void*>(&warpdb_jit_now_ms_cb)},
+            {"warpdb_host_scratch_alloc", "warpdb_jit_scratch_alloc_cb", reinterpret_cast<void*>(&warpdb_jit_scratch_alloc_cb)},
+            {"warpdb_host_scratch_calloc", "warpdb_jit_scratch_calloc_cb", reinterpret_cast<void*>(&warpdb_jit_scratch_calloc_cb)},
+            {"warpdb_host_malloc", "warpdb_jit_malloc_cb", reinterpret_cast<void*>(&warpdb_jit_malloc_cb)},
+            {"warpdb_host_free", "warpdb_jit_free_cb", reinterpret_cast<void*>(&warpdb_jit_free_cb)},
+            {"warpdb_host_calloc", "warpdb_jit_calloc_cb", reinterpret_cast<void*>(&warpdb_jit_calloc_cb)},
+            {"warpdb_host_realloc", "warpdb_jit_realloc_cb", reinterpret_cast<void*>(&warpdb_jit_realloc_cb)},
+            {"warpdb_host_aligned_alloc", "warpdb_jit_aligned_alloc_cb", reinterpret_cast<void*>(&warpdb_jit_aligned_alloc_cb)},
+            {"warpdb_host_posix_memalign", "warpdb_jit_posix_memalign_cb", reinterpret_cast<void*>(&warpdb_jit_posix_memalign_cb)},
+        };
+#if defined(__linux__)
+        for (const auto& sp : kSpecs) {
+            if (!sp.keep_alive) break;
+        }
+        r.valid = false;
+#else
+        r.syms.reserve(sizeof(kSpecs) / sizeof(kSpecs[0]));
+        bool ok = true;
+        for (const auto& sp : kSpecs) {
+            if (!sp.keep_alive) {
+                ok = false;
+                break;
+            }
+            void* addr = ::dlsym(RTLD_DEFAULT, sp.cb_sym);
+            if (!addr || reinterpret_cast<uintptr_t>(addr) < 0x10000ULL) {
+                ok = false;
+                break;
+            }
+            r.syms.push_back(WarpccHostSym{sp.host_name, addr});
+        }
+        r.valid = ok;
+#endif
+#else
+        r.syms = {
+            {"warpdb_host_emit_col", reinterpret_cast<void*>(&warpdb_jit_emit_col_cb)},
+            {"warpdb_host_emit_nested_col", reinterpret_cast<void*>(&warpdb_jit_emit_nested_col_cb)},
+            {"warpdb_host_set_meta", reinterpret_cast<void*>(&warpdb_jit_set_meta_cb)},
+            {"warpdb_host_set_error", reinterpret_cast<void*>(&warpdb_jit_set_error_cb)},
+            {"warpdb_host_parallel", reinterpret_cast<void*>(&warpdb_jit_parallel_cb)},
+            {"warpdb_host_worker_tid", reinterpret_cast<void*>(&warpdb_jit_worker_tid_cb)},
+            {"warpdb_host_now_ms", reinterpret_cast<void*>(&warpdb_jit_now_ms_cb)},
+            {"warpdb_host_scratch_alloc", reinterpret_cast<void*>(&warpdb_jit_scratch_alloc_cb)},
+            {"warpdb_host_scratch_calloc", reinterpret_cast<void*>(&warpdb_jit_scratch_calloc_cb)},
+            {"warpdb_host_malloc", reinterpret_cast<void*>(&warpdb_jit_malloc_cb)},
+            {"warpdb_host_free", reinterpret_cast<void*>(&warpdb_jit_free_cb)},
+            {"warpdb_host_calloc", reinterpret_cast<void*>(&warpdb_jit_calloc_cb)},
+            {"warpdb_host_realloc", reinterpret_cast<void*>(&warpdb_jit_realloc_cb)},
+            {"warpdb_host_aligned_alloc", reinterpret_cast<void*>(&warpdb_jit_aligned_alloc_cb)},
+            {"warpdb_host_posix_memalign", reinterpret_cast<void*>(&warpdb_jit_posix_memalign_cb)},
+        };
+        r.valid = true;
+#endif
+        return r;
+    }();
+    return kResolved;
+}
+
+bool warpdb_jit_host_syms_ready() {
+    return resolved_warpdb_jit_host_syms().valid;
+}
 
 const WarpccHostSym* warpdb_jit_host_syms(size_t& out_n) {
-    static const WarpccHostSym kSyms[] = {
-        {"warpdb_host_emit_col", reinterpret_cast<void*>(&warpdb_jit_emit_col_cb)},
-        {"warpdb_host_emit_nested_col", reinterpret_cast<void*>(&warpdb_jit_emit_nested_col_cb)},
-        {"warpdb_host_set_meta", reinterpret_cast<void*>(&warpdb_jit_set_meta_cb)},
-        {"warpdb_host_set_error", reinterpret_cast<void*>(&warpdb_jit_set_error_cb)},
-        {"warpdb_host_parallel", reinterpret_cast<void*>(&warpdb_jit_parallel_cb)},
-        {"warpdb_host_worker_tid", reinterpret_cast<void*>(&warpdb_jit_worker_tid_cb)},
-        {"warpdb_host_now_ms", reinterpret_cast<void*>(&warpdb_jit_now_ms_cb)},
-        {"warpdb_host_scratch_alloc", reinterpret_cast<void*>(&warpdb_jit_scratch_alloc_cb)},
-        {"warpdb_host_scratch_calloc", reinterpret_cast<void*>(&warpdb_jit_scratch_calloc_cb)},
-        {"warpdb_host_malloc", reinterpret_cast<void*>(&warpdb_jit_malloc_cb)},
-        {"warpdb_host_free", reinterpret_cast<void*>(&warpdb_jit_free_cb)},
-        {"warpdb_host_calloc", reinterpret_cast<void*>(&warpdb_jit_calloc_cb)},
-        {"warpdb_host_realloc", reinterpret_cast<void*>(&warpdb_jit_realloc_cb)},
-        {"warpdb_host_aligned_alloc", reinterpret_cast<void*>(&warpdb_jit_aligned_alloc_cb)},
-        {"warpdb_host_posix_memalign", reinterpret_cast<void*>(&warpdb_jit_posix_memalign_cb)},
-    };
-    out_n = sizeof(kSyms) / sizeof(kSyms[0]);
-    return kSyms;
+    const auto& r = resolved_warpdb_jit_host_syms();
+    out_n = r.valid ? r.syms.size() : 0U;
+    return r.valid ? r.syms.data() : nullptr;
 }
 
 bool parse_i128_decimal_str(const std::string& s, __int128& out) {
@@ -853,20 +980,65 @@ std::string format_warpdb_compile_error(
     return "WarpDB compilation failed (" + backend + "):\n" + sanitize_diag_paths(raw_stderr_or_diag, tmp_src_path, cache_dir);
 }
 
-std::string InProcJitBackend::resolve_lib_path(const std::string& warpcc_bin) {
+std::string InProcJitBackend::resolve_sibling_path(const void* sym_addr, const char* rel_suffix) {
+    if (!sym_addr || !rel_suffix || !*rel_suffix) return "";
+#if defined(__FTLC__) && defined(__linux__)
+    (void)sym_addr;
+    char exe_buf[PATH_MAX];
+    ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n <= 0) return "";
+    exe_buf[n] = '\0';
+    std::string cand = join_dirname_suffix(exe_buf, rel_suffix);
+    if (!cand.empty() && ::access(cand.c_str(), F_OK) == 0) return cand;
+    return "";
+#else
+    Dl_info dli{};
+    if (::dladdr(sym_addr, &dli) == 0 || !dli.dli_fname || !*dli.dli_fname) return "";
+    char real_buf[PATH_MAX];
+    if (::realpath(dli.dli_fname, real_buf) != nullptr) {
+        std::string cand = join_dirname_suffix(real_buf, rel_suffix);
+        if (!cand.empty() && ::access(cand.c_str(), F_OK) == 0) return cand;
+    }
+    std::string raw = join_dirname_suffix(dli.dli_fname, rel_suffix);
+    if (!raw.empty() && ::access(raw.c_str(), F_OK) == 0) return raw;
+    return "";
+#endif
+}
+
+std::string InProcJitBackend::resolve_lib_path(const std::string& warpcc_bin, const std::string& explicit_lib_path) {
+    if (!explicit_lib_path.empty()) {
+        if (::access(explicit_lib_path.c_str(), R_OK) == 0) return explicit_lib_path;
+        return ""; // Explicit override pointing to missing path disables in-proc JIT cleanly
+    }
     if (const char* env = std::getenv("WARPCC_JIT_LIB")) {
         if (*env == '\0') return "";
         if (::access(env, R_OK) == 0) return std::string(env);
         return ""; // Explicit override pointing to missing path disables in-proc JIT cleanly
     }
     std::vector<std::string> cands;
-    if (!warpcc_bin.empty()) {
-        size_t sl = warpcc_bin.rfind('/');
+    auto push_bin_siblings = [&](const std::string& bin_path) {
+        size_t sl = bin_path.rfind('/');
         if (sl != std::string::npos) {
-            std::string bin_dir = warpcc_bin.substr(0, sl);
+            std::string bin_dir = bin_path.substr(0, sl);
             cands.push_back(bin_dir + "/../lib/" + kLibWarpccName);
             cands.push_back(bin_dir + "/" + kLibWarpccName);
         }
+    };
+    if (!warpcc_bin.empty()) {
+        char real_buf[PATH_MAX];
+        if (::realpath(warpcc_bin.c_str(), real_buf) != nullptr) {
+            push_bin_siblings(real_buf);
+        }
+        push_bin_siblings(warpcc_bin);
+    }
+    // Check sibling to libwarpdb.{dylib,so} (e.g. bundled pg_warp pkglibdir or standalone archive)
+    const void* self_sym = reinterpret_cast<const void*>(&InProcJitBackend::resolve_lib_path);
+    if (std::string s = resolve_sibling_path(self_sym, kLibWarpccName); !s.empty()) {
+        cands.push_back(std::move(s));
+    }
+    std::string rel_lib = std::string("../lib/") + kLibWarpccName;
+    if (std::string s = resolve_sibling_path(self_sym, rel_lib.c_str()); !s.empty()) {
+        cands.push_back(std::move(s));
     }
     if (const char* h = std::getenv("HOME")) {
         cands.push_back(std::string(h) + "/.ftlc/lib/" + kLibWarpccName);
@@ -879,15 +1051,21 @@ std::string InProcJitBackend::resolve_lib_path(const std::string& warpcc_bin) {
     return kLibWarpccName;
 }
 
-bool InProcJitBackend::is_available(const std::string& warpcc_bin) {
+bool InProcJitBackend::is_available(const std::string& warpcc_bin, const std::string& explicit_lib_path) {
+    if (!warpdb_jit_host_syms_ready()) return false;
     if (!warpcc_bin.empty() && ::access(warpcc_bin.c_str(), X_OK) != 0) return false;
-    std::string lib_path = resolve_lib_path(warpcc_bin);
+    std::string lib_path = resolve_lib_path(warpcc_bin, explicit_lib_path);
     if (lib_path.empty()) return false;
     return dlopen_libwarpcc_pinned(lib_path) != nullptr;
 }
 
-InProcJitBackend::InProcJitBackend(std::string warpcc_bin, std::string cache_dir, size_t max_loaded_mods)
+InProcJitBackend::InProcJitBackend(
+    std::string warpcc_bin,
+    std::string cache_dir,
+    size_t max_loaded_mods,
+    std::string libwarpcc_path)
     : warpcc_bin_(std::move(warpcc_bin)),
+      libwarpcc_path_(std::move(libwarpcc_path)),
       cache_dir_(std::move(cache_dir)),
       max_loaded_mods_(max_loaded_mods > 0 ? max_loaded_mods : 16),
       scratch_pool_(std::make_unique<ScratchPool>()) {}
@@ -908,9 +1086,13 @@ InProcJitBackend::~InProcJitBackend() {
 
 void InProcJitBackend::ensure_api_loaded_locked() {
     if (api_.loaded()) return;
-    std::string lib_path = resolve_lib_path(warpcc_bin_);
+    if (!warpdb_jit_host_syms_ready()) {
+        throw std::runtime_error("InProcJitBackend: host C callback addresses are unavailable (rebuild CLI with -rdynamic or use subprocess backend)");
+    }
+    std::string lib_path = resolve_lib_path(warpcc_bin_, libwarpcc_path_);
     if (lib_path.empty()
-        || !open_libwarpcc_api(lib_path, api_.handle, &api_.create, &api_.destroy,
+        || !open_libwarpcc_api(lib_path, api_.handle, &api_.abi_version, &api_.opts_init,
+                               &api_.create, &api_.destroy,
                                &api_.compile_blob, &api_.load_blob, &api_.compile_and_load,
                                &api_.sym, &api_.unload, &api_.free_ptr)) {
         throw std::runtime_error("InProcJitBackend: failed to load libwarpcc (" + lib_path + ")");
@@ -924,6 +1106,7 @@ void InProcJitBackend::ensure_ctx_locked() {
     size_t n_host_syms = 0;
     const WarpccHostSym* host_syms = warpdb_jit_host_syms(n_host_syms);
     WarpccJitOpts opts{};
+    api_.opts_init(&opts);
     opts.warpcc_bin = warpcc_bin_.empty() ? nullptr : warpcc_bin_.c_str();
     opts.opt_level = 3;
     opts.enable_plugins = 1;

@@ -6,23 +6,27 @@ on:
       ftlc_version:
         description: "FTLC release tag to benchmark on x86_64 Linux"
         required: false
-        default: "0.5.0"
+        default: "0.5.6"
       ftlc_sha256:
         description: "Expected SHA-256 hex digest of ftlc-x64-linux release binary (required unless building from warpcc_ref)"
         required: false
-        default: ""
+        default: "91c97fe194d2c23e0bd867b0983c1918a4f867c1cc067c904f2a988d5a6b2004"
       warpcc_ref:
-        description: "Optional pinned warpcc git commit/tag to build from source instead of downloading a release binary"
+        description: "Optional pinned warpcc git tag/commit to build from CharlesScottBradley/warpcc instead of stock FTLC"
         required: false
         default: ""
       scales:
         description: "TPC-H scale factors (comma-separated; free 16 GB runner supports 1)"
         required: false
         default: "1"
+      out_path:
+        description: "Output JSON path for benchmark artifact"
+        required: false
+        default: "/tmp/warpdb_x64_tpch.json"
 
 jobs:
   x64-avx2-bench:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -46,17 +50,19 @@ jobs:
       - name: Install verified FTLC/warpcc x64-linux compiler
         shell: bash
         env:
-          FTLC_VER: ${{ inputs.ftlc_version || '0.5.0' }}
+          FTLC_VER: ${{ inputs.ftlc_version || '0.5.6' }}
           FTLC_SHA256: ${{ inputs.ftlc_sha256 }}
           WARPCC_REF: ${{ inputs.warpcc_ref }}
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.ftlc/bin"
+          mkdir -p "$HOME/.ftlc/bin" "$HOME/.ftlc/lib"
           if [ -n "$WARPCC_REF" ]; then
-            git clone --depth 1 --branch "$WARPCC_REF" https://github.com/rysana-os/ftlc.git /tmp/ftlc-src
-            make -C /tmp/ftlc-src -j"$(nproc)"
-            cp /tmp/ftlc-src/ftlc "$HOME/.ftlc/bin/ftlc"
-            rm -rf /tmp/ftlc-src
+            git clone --depth 1 --branch "$WARPCC_REF" https://github.com/CharlesScottBradley/warpcc.git /tmp/warpcc-src
+            make -C /tmp/warpcc-src -j"$(nproc)" host libjit
+            install -m 755 /tmp/warpcc-src/build/warpcc "$HOME/.ftlc/bin/warpcc"
+            install -m 755 /tmp/warpcc-src/build/warpcc "$HOME/.ftlc/bin/ftlc"
+            install -m 755 /tmp/warpcc-src/build/libwarpcc.so "$HOME/.ftlc/lib/libwarpcc.so"
+            rm -rf /tmp/warpcc-src
           else
             if [ -z "$FTLC_SHA256" ] || ! [[ "$FTLC_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
               echo "ERROR: ftlc_sha256 (64-char SHA-256 hex digest) or warpcc_ref is required; refusing unverified binary download." >&2
@@ -84,13 +90,14 @@ jobs:
 
       - name: Run locked x86_64 AVX2 TPC-H Shootout
         env:
-          SCALES: ${{ inputs.scales || '1,10' }}
+          SCALES: ${{ inputs.scales || '1' }}
+          OUT_PATH: ${{ inputs.out_path || '/tmp/warpdb_x64_tpch.json' }}
         run: |
-          python bench/run_tpch_shootout.py --scales "$SCALES" --include-polars --out results/v1_5_1_tpch_linux_x64.json
+          python bench/run_tpch_shootout.py --scales "$SCALES" --include-polars --out "$OUT_PATH"
 
       - name: Upload locked x86_64 JSON artifact
         uses: actions/upload-artifact@v4
         with:
           name: warpdb-x64-avx2-bench
-          path: results/v1_5_1_tpch_linux_x64.json
+          path: ${{ inputs.out_path || '/tmp/warpdb_x64_tpch.json' }}
           retention-days: 30

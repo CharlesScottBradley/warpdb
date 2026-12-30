@@ -1,7 +1,7 @@
 /* MIT License, see LICENSE
  * Copyright (c) 2026 Charles Scott Bradley
  *
- * libwarpcc: Zero-disk, W^X in-process C23/C++23 JIT library backed by warpcc (FTLC 0.5.5 base).
+ * libwarpcc: Zero-disk, W^X in-process C23/C++23 JIT library backed by warpcc (FTLC 0.5.6 base).
  */
 
 #ifndef WARPCC_JIT_H
@@ -41,7 +41,7 @@ typedef struct WarpccJitOpts {
     /* v0.2 security, isolation & concurrency controls (zero-init gives secure defaults): */
     int                  allow_default_dlsym; /* 0 = closed-world (host_syms + runtime OS only); 1 = allow RTLD_DEFAULT */
     int                  allow_host_includes; /* 0 = embedded stdlib only (--no-host-includes); 1 = allow host #include */
-    int                  compile_timeout_ms;  /* 0 = default (30000 ms), <0 = disable timeout */
+    int                  compile_timeout_ms;  /* 0 = default (30000 ms), <0 = disable client wait (60s server safety cap) */
     int                  max_workers;         /* 0 = default (4 concurrent compiler zygote workers) */
     /* v0.3 language mode (trailing field, zero-init = WARPCC_LANG_CXX23): */
     int                  language;            /* WARPCC_LANG_CXX23 (0) or WARPCC_LANG_C23 (1) */
@@ -51,6 +51,11 @@ typedef struct WarpccJitOpts {
 #endif
 
 #define WARPCC_JIT_OPTS_INIT { NULL, 3, 1, 1, NULL, 0, NULL, 0, 0, 0, 30000, 4, 0 }
+
+#define WARPCC_JIT_ABI_VERSION 1u
+
+/* Return the runtime libwarpcc C ABI version (WARPCC_JIT_ABI_VERSION). */
+uint32_t warpcc_jit_abi_version(void);
 
 /* Populate opts with recommended v0.2 defaults (opt_level=3, plugins=1, closed-world dlsym=0, timeout=30s). */
 void warpcc_jit_opts_init(WarpccJitOpts* opts);

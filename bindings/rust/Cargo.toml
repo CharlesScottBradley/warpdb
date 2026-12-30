@@ -1,6 +1,6 @@
 [package]
 name = "warpdb"
-version = "2.2.1"
+version = "2.2.2"
 edition = "2021"
 description = "Native Rust bindings for WarpDB, an FTLC-powered compiled analytical SQL engine"
 license-file = "LICENSE"

@@ -128,6 +128,9 @@ def _bind_lib_signatures(lib: ctypes.CDLL) -> None:
     if hasattr(lib, "warpdb_abi_version"):
         lib.warpdb_abi_version.argtypes = []
         lib.warpdb_abi_version.restype = ctypes.c_uint32
+    if hasattr(lib, "warpdb_set_warpcc_paths"):
+        lib.warpdb_set_warpcc_paths.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+        lib.warpdb_set_warpcc_paths.restype = ctypes.c_int32
 
     lib.warpdb_open.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_int32]
     lib.warpdb_open.restype = ctypes.c_void_p

@@ -80,7 +80,9 @@ build/warpdb: $(REL_CLI_OBJS) | build
 	$(CXX_SHARED) -std=c++23 -O3 $(REL_CLI_OBJS) -o $@ -pthread $(DL_LIB)
 else
 build/warpdb: $(CLI_SRCS) $(HDRS) | build
-	$(FTLC) -std=c++23 -O3 $(WARN_FLAGS) $(INC_FLAGS) $(CLI_SRCS) -o $@ -pthread $(DL_LIB)
+	@RDYN=""; \
+	if [ "$(UNAME_S)" = "Darwin" ] && "$(FTLC)" --plugins >/dev/null 2>&1; then RDYN="-rdynamic"; fi; \
+	$(FTLC) -std=c++23 -O3 $$RDYN $(WARN_FLAGS) $(INC_FLAGS) $(CLI_SRCS) -o $@ -pthread
 endif
 
 perf-audit: | build

@@ -30,7 +30,7 @@ jobs:
             os_arch: linux-aarch64
             cxx: g++
             lib_ext: so
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             os_arch: linux-x86_64
             cxx: g++
             lib_ext: so
@@ -114,7 +114,7 @@ jobs:
   publish-release:
     name: publish-release
     needs: build-assets
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -159,7 +159,7 @@ jobs:
           - **Standalone CLI & C/ADBC Archives (\`*.tar.gz\`):** Native \`warpdb\` CLI/REPL/pgwire binary, shared libraries (\`libwarpdb\`, \`libwarpdb_adbc\`), and C/ADBC headers (\`include/warpdb/{warpdb_c.h,adbc.h,version.hpp}\`).
           - **Checksums:** \`SHA256SUMS.txt\`.
 
-          See \`CHANGELOG.md\` and \`docs/milestones/V2_0_VERDICT.md\` for full release notes, cold and warm symmetric end-to-end benchmarks, and audit verification details.
+          See \`CHANGELOG.md\` and \`docs/milestones/V2_1_VERDICT.md\` for full release notes, cold and warm symmetric end-to-end benchmarks, and audit verification details.
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

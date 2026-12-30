@@ -158,6 +158,7 @@ public:
     void set_memory_limit_bytes(uint64_t bytes);
     const std::string& temp_directory() const { return temp_directory_; }
     void set_temp_directory(const std::string& dir);
+    void set_warpcc_paths(const std::string& warpcc_bin, const std::string& libwarpcc_path);
     std::string effective_spill_dir();
     int64_t export_parquet_query(
         const std::string& select_sql,
@@ -190,6 +191,8 @@ private:
     std::string db_dir_;
     std::string cache_dir_;
     std::string backend_;
+    std::string warpcc_bin_override_;
+    std::string libwarpcc_path_override_;
     std::string temp_directory_;
     std::string session_spill_dir_;
     std::string shm_fallback_dir_;
@@ -257,6 +260,7 @@ private:
     bool persistent_workers_ = true;
     bool owns_tmp_db_ = false;
     bool allow_local_io_ = true;
+    bool explicit_backend_ = false;
     UdfPolicy udf_policy_ = UdfPolicy::Unrestricted;
     bool in_tx_ = false;
     bool tx_views_modified_ = false;

@@ -1272,6 +1272,29 @@ int32_t warpdb_set_temp_dir(warpdb_session_t* sess, const char* dir_path) {
     }
 }
 
+int32_t warpdb_set_warpcc_paths(
+    warpdb_session_t* sess,
+    const char* warpcc_bin,
+    const char* libwarpcc_path) {
+    auto h = lookup_session(sess);
+    if (!h) {
+        set_error("Invalid session");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->set_warpcc_paths(
+            (warpcc_bin && *warpcc_bin != '\0') ? std::string(warpcc_bin) : std::string(),
+            (libwarpcc_path && *libwarpcc_path != '\0') ? std::string(libwarpcc_path) : std::string());
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
 int32_t warpdb_export_parquet(
     warpdb_session_t* sess,
     const char* select_sql,

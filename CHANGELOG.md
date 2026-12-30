@@ -2,6 +2,25 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.2.2] - 2026-12-30
+
+### FTLC 0.5.6 & `warpcc v0.3.3` Verification, Strict `libwarpcc` ABI Handshake, Per-Session `warpcc` Path Configuration, & CI Hardening
+- **`libwarpcc` loader and ABI hardening (`cpp/include/warpdb/{warpcc_jit.h,exec_backend.hpp}`, `cpp/src/jit_backend.cpp`, `src/warpdb/compiler.py`):**
+  - Synced vendored `warpcc_jit.h` from `warpcc v0.3.3` (MIT License, FTLC `0.5.6` base) with `WARPCC_JIT_ABI_VERSION`, `warpcc_jit_abi_version()`, and `warpcc_jit_opts_init()`.
+  - Updated `dlopen_libwarpcc_pinned()` to load with `RTLD_NOW | RTLD_LOCAL`, validate every required symbol and `warpcc_jit_abi_version() == WARPCC_JIT_ABI_VERSION` (calling `dlclose()` on mismatch), and only pin with `RTLD_NODELETE` after validation succeeds.
+  - Switched `InProcJitBackend::ensure_ctx_locked()` to initialize `WarpccJitOpts` via `warpcc_jit_opts_init(&opts)` and added `warpcc_jit_abi_version()` verification to Python `has_libwarpcc()`.
+  - Added `realpath()` and `dladdr`-based sibling discovery relative to both `warpcc` and `libwarpdb.{dylib,so}` in `InProcJitBackend::resolve_lib_path()` and `Session::resolve_compiler("warpcc")`.
+  - Fixed in-process `warpcc-jit` host callback resolution inside FTLC/`warpcc`-compiled `warpdb` CLI binaries: under `__FTLC__` (where C++ function pointers are compact table IDs rather than raw code addresses), `jit_backend.cpp` now resolves the 15 exported `extern "C"` host callbacks via `dlsym(RTLD_DEFAULT, ...)` (linked with `-rdynamic` when building `build/warpdb` with `warpcc`) and fails closed cleanly to subprocess compilation if native addresses are unavailable.
+- **Thread-safe per-session `warpcc` path API (`cpp/include/warpdb/{warpdb_c.h,runtime.hpp}`, `cpp/src/{capi,runtime_catalog,runtime_exec}.cpp`):**
+  - Added strictly additive `warpdb_set_warpcc_paths(sess, warpcc_bin, libwarpcc_path)` to C ABI v2 so embedded hosts (such as `pg_warp`) configure `warpcc` and `libwarpcc` paths per session without mutating process environment variables (`setenv()`).
+  - Included `host_isa_cache_tag()` in WJIT disk cache keys alongside `compiler_fingerprint(wbin)` so cross-ISA shared cache directories never collide.
+- **CI, release, and benchmark workflow hardening (`.github/workflows/{ci,release,x64_bench}.yml`, `Formula/warpdb.rb`):**
+  - Pinned `ubuntu-24.04` runners across `ci.yml`, `release.yml`, and `x64_bench.yml` to prevent floating glibc ABI drift.
+  - Added a SHA-256-verified `warpcc v0.3.3` build and `warpcc-jit` test gate (covering both zero-header and non-zero-header WJIT paths: spill, nested types, DFA regex, and inline C++23 UDFs) to `ci.yml` alongside the `clang++`/`g++` fallback path.
+  - Fixed `x64_bench.yml` to default to `FTLC 0.5.6` and clone `CharlesScottBradley/warpcc.git` when `warpcc_ref` is specified, and updated `release.yml` and `Formula/warpdb.rb` references cleanly.
+- **Verification (`tests/test_v2_2_2_ftlc056_hardening.py`):**
+  - Verified full C++23 build and test suite under both stock `ftlc 0.5.6` and `warpcc v0.3.3` (Mac M5 Max + ARM64 Linux + UBSan/ASan + `--diff-opt`) plus targeted regressions for `warpdb_set_warpcc_paths()`, symlink/sibling discovery, ABI handshake, and non-zero-header WJIT queries.
+
 ## [2.2.1] - 2026-12-30
 
 ### Red-Team Hardening: v4 Storage/WAL Safety, Exact `DECIMAL128` Overflow Guards, Full `UUID` Parity, Dedicated `warpdb_export_parquet`, & Spill/Memory Guardrails
