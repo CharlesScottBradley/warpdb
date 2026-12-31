@@ -51,7 +51,7 @@ from .runtime import (
 from .storage import ROW_GROUP_SIZE, TableHandle, ingest_object, open_table, write_arrow_table, write_numpy_columns
 from .types import ColumnMeta, WarpType
 
-__version__ = "2.3.1"
+__version__ = "2.3.2"
 
 __all__ = [
     "BINARY",

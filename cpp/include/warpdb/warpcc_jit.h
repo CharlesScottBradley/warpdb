@@ -1,7 +1,7 @@
 /* MIT License, see LICENSE
  * Copyright (c) 2026 Charles Scott Bradley
  *
- * libwarpcc: Zero-disk, W^X in-process C23/C++23 JIT library backed by warpcc (FTLC 0.5.6 base).
+ * libwarpcc: Zero-disk, W^X in-process C23/C++23 JIT library backed by warpcc (FTLC 0.5.10 base).
  */
 
 #ifndef WARPCC_JIT_H

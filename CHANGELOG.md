@@ -2,6 +2,15 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.3.2] - 2026-12-31
+
+### `FTLC 0.5.10` and `warpcc v0.4.0` Runtime Alignment (`deps.env`)
+- **Single-File Runtime Roll-Forward (`deps.env`, `cpp/include/warpdb/warpcc_jit.h`, `cpp/include/warpdb/version.hpp`):** Updated `deps.env` to pin `FTLC_BASE_VERSION="0.5.10"` and `WARPCC_TAG="v0.4.0"` with verified SHA-256 digests across `darwin-arm64`, `linux-aarch64`, and `linux-x86_64`, synced the vendored MIT `warpcc_jit.h` header comment, and aligned `WARPDB_VERSION_{MAJOR,MINOR,PATCH}` macros (`2.3.2`) with zero C ABI or `.warpdb` format changes.
+- **Controlled `warpcc v0.3.5` vs `warpcc v0.4.0` A/B Benchmarks (`results/v2_3_2_tpch_ab_{linux_a64,macos}.json`):**
+  - On 20-core ARM64 Linux (where upstream FTLC `0.5.10` enables bottom-up interprocedural register preservation across calls alongside 16-byte NEON string routines and expanded loop/SLP auto-vectorization), `warpcc-jit` TPC-H SF1 warm end-to-end total improved from `115.74 ms` to `112.15 ms` (`1.032x`, geomean `3.17 -> 3.03 ms`, `1.046x`, with `Q09` `1.24x`, `Q11` `1.20x`, `Q14` `1.14x`, `Q19` `1.32x`) and SF10 warm end-to-end total improved from `466.14 ms` to `458.89 ms` (`1.016x`, `19/22` queries faster, geomean `15.25 -> 14.95 ms`, `1.020x`, with `Q14` `5.15 -> 4.57 ms`, `1.13x`).
+  - On Apple Silicon macOS (18 cores, 3-round interleaved A/B), SF10 warm end-to-end geomean held parity (`19.08 -> 19.17 ms`, `0.995x`, with `Q01` `14.73 -> 11.79 ms` `1.25x` and `Q05` `28.77 -> 23.99 ms` `1.20x`).
+- **Verification:** `0` warnings under `-std=c++23 -O3 -Wall -Wextra -Werror` across `ftlc 0.5.10`, `warpcc v0.4.0`, `clang++`, and `g++`; zero hard link dependencies on `libwarpcc` (`otool -L` / `ldd`); `scripts/fetch_warpcc.sh` SHA-256 verification passing for both `warpcc v0.4.0` and stock `FTLC 0.5.10`; macOS `UBSan` `0` findings; 22/22 TPC-H row-count parity across SF1 and SF10.
+
 ## [2.3.1] - 2026-12-30
 
 ### `warpcc v0.3.5` ARM64 Linux LSE Alignment (`deps.env`)
