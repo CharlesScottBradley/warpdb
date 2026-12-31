@@ -74,6 +74,12 @@ bool write_str_fsst_from_offsets32(
     std::vector<ZoneMap>& out_zones,
     uint64_t max_allowed_bytes = 0);
 
+// Validate a WFST0001 memory buffer (header, symbol lengths <= 8, RG bounds, block payloads).
+bool fsst_validate_buffer(
+    const uint8_t* raw,
+    size_t raw_bytes,
+    int64_t expected_rows);
+
 // Decode a full STR_FSST file into 64-bit offsets + contiguous UTF-8/byte buffer.
 void read_str_fsst_to_offsets64(
     const std::string& data_path,

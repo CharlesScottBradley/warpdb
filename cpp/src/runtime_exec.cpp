@@ -425,6 +425,54 @@ static const std::vector<std::string>* find_param_dict_in_plans(
     return nullptr;
 }
 
+static bool find_param_decimal_in_expr(const ExprIRPtr& e, int32_t param_idx, int32_t& out_p, int32_t& out_s) {
+    if (!e) return false;
+    if (e->kind == ExprIR::Kind::Param && e->param_index == param_idx && is_decimal(e->dtype)) {
+        out_p = e->decimal_precision > 0 ? e->decimal_precision : (e->dtype == WarpType::DECIMAL128 ? 38 : 18);
+        out_s = e->decimal_scale;
+        return true;
+    }
+    if (find_param_decimal_in_expr(e->left, param_idx, out_p, out_s)) return true;
+    if (find_param_decimal_in_expr(e->right, param_idx, out_p, out_s)) return true;
+    for (const auto& a : e->args) if (find_param_decimal_in_expr(a, param_idx, out_p, out_s)) return true;
+    for (const auto& w : e->whens) {
+        if (find_param_decimal_in_expr(w.first, param_idx, out_p, out_s)) return true;
+        if (find_param_decimal_in_expr(w.second, param_idx, out_p, out_s)) return true;
+    }
+    return false;
+}
+
+static bool find_param_decimal_in_plans(
+    int32_t param_idx,
+    const std::vector<const QueryPlan*>& plans,
+    int32_t& out_p,
+    int32_t& out_s) {
+    for (const QueryPlan* qp : plans) {
+        if (!qp) continue;
+        if (find_param_decimal_in_expr(qp->probe_filter, param_idx, out_p, out_s)) return true;
+        if (find_param_decimal_in_expr(qp->post_join_filter, param_idx, out_p, out_s)) return true;
+        if (find_param_decimal_in_expr(qp->having, param_idx, out_p, out_s)) return true;
+        for (const auto& oc : qp->outputs) if (find_param_decimal_in_expr(oc.expr, param_idx, out_p, out_s)) return true;
+        for (const auto& gk : qp->group_keys) if (find_param_decimal_in_expr(std::get<1>(gk), param_idx, out_p, out_s)) return true;
+        for (const auto& ag : qp->aggregates) {
+            if (find_param_decimal_in_expr(ag.arg, param_idx, out_p, out_s)) return true;
+            if (find_param_decimal_in_expr(ag.filter, param_idx, out_p, out_s)) return true;
+        }
+        for (const auto& js : qp->joins) {
+            if (find_param_decimal_in_expr(js.build_filter, param_idx, out_p, out_s)) return true;
+            if (find_param_decimal_in_expr(js.post_filter, param_idx, out_p, out_s)) return true;
+            for (const auto& k : js.probe_keys) if (find_param_decimal_in_expr(k, param_idx, out_p, out_s)) return true;
+            for (const auto& k : js.build_keys) if (find_param_decimal_in_expr(k, param_idx, out_p, out_s)) return true;
+        }
+        for (const auto& ws : qp->windows) {
+            if (find_param_decimal_in_expr(ws.arg, param_idx, out_p, out_s)) return true;
+            for (const auto& p : ws.partition_by) if (find_param_decimal_in_expr(p, param_idx, out_p, out_s)) return true;
+            for (const auto& o : ws.order_by) if (find_param_decimal_in_expr(o.expr, param_idx, out_p, out_s)) return true;
+        }
+    }
+    return false;
+}
+
 std::string format_param_str_for_plans(
     const ParamValue& pv,
     int32_t param_idx,
@@ -465,7 +513,32 @@ std::string format_param_str_for_plans(
         return std::to_string(code);
     }
     if (expected_t == WarpType::GERMAN_STRING) return pv.sval;
-    if (expected_t == WarpType::DECIMAL128) return i128_to_string(pv.i128val);
+    if (is_decimal(expected_t)) {
+        if (is_decimal(pv.dtype)) {
+            return i128_to_string(pv.i128val);
+        }
+        int32_t dp = (expected_t == WarpType::DECIMAL128) ? 38 : 18;
+        int32_t ds = 0;
+        find_param_decimal_in_plans(param_idx, plans, dp, ds);
+        if (!pv.sval.empty()) {
+            __int128 v128 = 0;
+            if (checked_parse_decimal_i128(pv.sval, dp, ds, v128)) {
+                return i128_to_string(v128);
+            }
+        }
+        if (pv.dtype == WarpType::INT32 || pv.dtype == WarpType::INT64) {
+            return i128_to_string(static_cast<__int128>(pv.ival) * pow10_i128(ds));
+        }
+        if (is_float(pv.dtype)) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.17g", pv.dval);
+            __int128 v128 = 0;
+            if (checked_parse_decimal_i128(buf, dp, ds, v128)) {
+                return i128_to_string(v128);
+            }
+        }
+        return i128_to_string(pv.i128val);
+    }
     if (expected_t == WarpType::UUID) {
         if (pv.dtype == WarpType::UUID) return format_uuid_literal(uuid_from_raw128(pv.i128val));
         return format_uuid_literal(parse_uuid_literal(pv.sval));
@@ -1187,7 +1260,7 @@ Session::CompiledRunOutcome Session::run_compiled_binary(
             cmd.push_back("--spill-dir"); cmd.push_back(effective_spill_dir());
         }
         if (!rg_path.empty()) { cmd.push_back("--rg-file"); cmd.push_back(rg_path); }
-        for (const auto& pv : param_cli) { cmd.push_back("--p" + std::to_string(pv.first)); cmd.push_back(pv.second); }
+        for (const auto& pv : param_cli) { cmd.push_back("--p" + std::to_string(pv.first)); cmd.push_back(encode_worker_param(pv.second)); }
 
         auto t0 = std::chrono::steady_clock::now();
         SpawnResult sr = posix_spawn_capture(cmd, false, inherit_fds);
@@ -1216,21 +1289,84 @@ struct ScopeNames {
 
 ScopeNames collect_select_scope(
     const SelectStmt& s,
-    const std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables) {
-    ScopeNames sc;
-    auto add_src = [&](const TableSourceAst& ts) {
-        if (!ts.alias.empty()) sc.aliases.insert(to_lower(ts.alias));
-        if (!ts.table_name.empty()) {
-            sc.aliases.insert(to_lower(ts.table_name));
-            auto it = scope_tables.find(to_lower(ts.table_name));
-            if (it != scope_tables.end()) {
-                for (const auto& cm : it->second->columns) sc.cols.insert(to_lower(cm.name));
+    const std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
+    const std::unordered_map<std::string, std::string>* views = nullptr);
+
+void add_table_source_to_scope(
+    const TableSourceAst& ts,
+    ScopeNames& sc,
+    const std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
+    const std::unordered_map<std::string, std::string>* views = nullptr) {
+    if (!ts.alias.empty()) {
+        sc.aliases.insert(to_lower(ts.alias));
+    } else if (!ts.table_name.empty()) {
+        sc.aliases.insert(to_lower(ts.table_name));
+    }
+    if (!ts.col_aliases.empty()) {
+        for (const auto& ca : ts.col_aliases) {
+            if (!ca.empty()) sc.cols.insert(to_lower(ca));
+        }
+        return;
+    }
+    if (!ts.table_name.empty()) {
+        std::string tl = to_lower(ts.table_name);
+        auto it = scope_tables.find(tl);
+        if (it != scope_tables.end() && it->second) {
+            for (const auto& cm : it->second->columns) sc.cols.insert(to_lower(cm.name));
+            return;
+        }
+        if (views) {
+            auto vit = views->find(tl);
+            if (vit != views->end()) {
+                try {
+                    ParsedStmt vp = parse_sql(vit->second);
+                    if (vp.query && !vp.query->branches.empty() && vp.query->branches[0]) {
+                        const auto& vb = *vp.query->branches[0];
+                        for (size_t idx = 0; idx < vb.items.size(); ++idx) {
+                            const auto& itm = vb.items[idx];
+                            if (itm.expr && itm.expr->kind == ExprAst::Kind::Star) {
+                                ScopeNames vsc = collect_select_scope(vb, scope_tables, views);
+                                sc.cols.insert(vsc.cols.begin(), vsc.cols.end());
+                            } else if (!itm.alias.empty()) {
+                                sc.cols.insert(to_lower(itm.alias));
+                            } else if (itm.expr) {
+                                sc.cols.insert(to_lower(infer_default_col_name(itm.expr, idx)));
+                            }
+                        }
+                    }
+                } catch (...) {}
             }
         }
-    };
+        return;
+    }
+    if (ts.subquery && !ts.subquery->branches.empty() && ts.subquery->branches[0]) {
+        const auto& sb = *ts.subquery->branches[0];
+        for (size_t idx = 0; idx < sb.items.size(); ++idx) {
+            const auto& itm = sb.items[idx];
+            if (itm.expr && itm.expr->kind == ExprAst::Kind::Star) {
+                ScopeNames ssc = collect_select_scope(sb, scope_tables, views);
+                sc.cols.insert(ssc.cols.begin(), ssc.cols.end());
+            } else if (!itm.alias.empty()) {
+                sc.cols.insert(to_lower(itm.alias));
+            } else if (itm.expr) {
+                sc.cols.insert(to_lower(infer_default_col_name(itm.expr, idx)));
+            }
+        }
+        return;
+    }
+    if (!ts.tvf_name.empty()) {
+        sc.cols.insert(to_lower(ts.tvf_name));
+    }
+}
+
+ScopeNames collect_select_scope(
+    const SelectStmt& s,
+    const std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables,
+    const std::unordered_map<std::string, std::string>* views) {
+    ScopeNames sc;
     if (s.has_from) {
-        add_src(s.from);
-        for (const auto& j : s.joins) add_src(j.right);
+        add_table_source_to_scope(s.from, sc, scope_tables, views);
+        for (const auto& j : s.joins) add_table_source_to_scope(j.right, sc, scope_tables, views);
     }
     return sc;
 }
@@ -1250,18 +1386,89 @@ bool expr_ref_is_outer(const ExprAstPtr& col, const ScopeNames& inner, const Sco
 bool expr_has_outer_ref(const ExprAstPtr& e, const ScopeNames& inner, const ScopeNames& outer) {
     if (!e) return false;
     if (e->kind == ExprAst::Kind::Column) return expr_ref_is_outer(e, inner, outer);
-    if (expr_has_outer_ref(e->left, inner, outer) || expr_has_outer_ref(e->right, inner, outer) || expr_has_outer_ref(e->third, inner, outer)) return true;
+    if (e->kind == ExprAst::Kind::Lambda) {
+        ScopeNames lam_inner = inner;
+        if (!e->sval.empty()) {
+            std::string lp = to_lower(e->sval);
+            lam_inner.cols.insert(lp);
+            lam_inner.aliases.insert(lp);
+        }
+        return expr_has_outer_ref(e->left, lam_inner, outer);
+    }
+    if (e->subquery) {
+        auto check_subq = [&](auto&& self, const QueryStmt& sq, const ScopeNames& cur_in) -> bool {
+            for (const auto& c : sq.ctes) {
+                if (c.query && self(self, *c.query, cur_in)) return true;
+            }
+            for (const auto& br : sq.branches) {
+                if (!br) continue;
+                ScopeNames sub_in = cur_in;
+                auto add_al = [&](const TableSourceAst& ts) {
+                    if (!ts.alias.empty()) sub_in.aliases.insert(to_lower(ts.alias));
+                    else if (!ts.table_name.empty()) sub_in.aliases.insert(to_lower(ts.table_name));
+                    for (const auto& ca : ts.col_aliases) if (!ca.empty()) sub_in.cols.insert(to_lower(ca));
+                };
+                if (br->has_from) {
+                    add_al(br->from);
+                    if (br->from.subquery && self(self, *br->from.subquery, sub_in)) return true;
+                    if (expr_has_outer_ref(br->from.unnest_expr, sub_in, outer)) return true;
+                    for (const auto& ta : br->from.tvf_args) if (expr_has_outer_ref(ta, sub_in, outer)) return true;
+                    for (const auto& vr : br->from.values_rows)
+                        for (const auto& vc : vr) if (expr_has_outer_ref(vc, sub_in, outer)) return true;
+                    for (const auto& j : br->joins) {
+                        add_al(j.right);
+                        if (j.right.subquery && self(self, *j.right.subquery, sub_in)) return true;
+                        if (expr_has_outer_ref(j.right.unnest_expr, sub_in, outer)) return true;
+                        for (const auto& ta : j.right.tvf_args) if (expr_has_outer_ref(ta, sub_in, outer)) return true;
+                        for (const auto& vr : j.right.values_rows)
+                            for (const auto& vc : vr) if (expr_has_outer_ref(vc, sub_in, outer)) return true;
+                        if (expr_has_outer_ref(j.on_expr, sub_in, outer)) return true;
+                    }
+                }
+                if (expr_has_outer_ref(br->where_expr, sub_in, outer) ||
+                    expr_has_outer_ref(br->having_expr, sub_in, outer) ||
+                    expr_has_outer_ref(br->qualify_expr, sub_in, outer)) return true;
+                for (const auto& it : br->items) if (expr_has_outer_ref(it.expr, sub_in, outer)) return true;
+                for (const auto& g : br->group_by) if (expr_has_outer_ref(g, sub_in, outer)) return true;
+                for (const auto& o : br->order_by) if (expr_has_outer_ref(o.expr, sub_in, outer)) return true;
+                for (const auto& d : br->distinct_on) if (expr_has_outer_ref(d, sub_in, outer)) return true;
+            }
+            return false;
+        };
+        if (check_subq(check_subq, *e->subquery, inner)) return true;
+    }
+    if (expr_has_outer_ref(e->left, inner, outer) || expr_has_outer_ref(e->right, inner, outer) ||
+        expr_has_outer_ref(e->third, inner, outer) || expr_has_outer_ref(e->filter_expr, inner, outer)) return true;
     for (const auto& a : e->args) if (expr_has_outer_ref(a, inner, outer)) return true;
     for (const auto& w : e->whens) if (expr_has_outer_ref(w.first, inner, outer) || expr_has_outer_ref(w.second, inner, outer)) return true;
+    if (e->window.has_value()) {
+        for (const auto& p : e->window->partition_by) if (expr_has_outer_ref(p, inner, outer)) return true;
+        for (const auto& o : e->window->order_by) if (expr_has_outer_ref(o.expr, inner, outer)) return true;
+    }
     return false;
 }
 
 bool expr_has_inner_ref(const ExprAstPtr& e, const ScopeNames& inner, const ScopeNames& outer) {
     if (!e) return false;
     if (e->kind == ExprAst::Kind::Column) return !expr_ref_is_outer(e, inner, outer);
-    if (expr_has_inner_ref(e->left, inner, outer) || expr_has_inner_ref(e->right, inner, outer) || expr_has_inner_ref(e->third, inner, outer)) return true;
+    if (e->kind == ExprAst::Kind::Lambda) {
+        ScopeNames lam_inner = inner;
+        if (!e->sval.empty()) {
+            std::string lp = to_lower(e->sval);
+            lam_inner.cols.insert(lp);
+            lam_inner.aliases.insert(lp);
+        }
+        return expr_has_inner_ref(e->left, lam_inner, outer);
+    }
+    if (e->subquery) return true;
+    if (expr_has_inner_ref(e->left, inner, outer) || expr_has_inner_ref(e->right, inner, outer) ||
+        expr_has_inner_ref(e->third, inner, outer) || expr_has_inner_ref(e->filter_expr, inner, outer)) return true;
     for (const auto& a : e->args) if (expr_has_inner_ref(a, inner, outer)) return true;
     for (const auto& w : e->whens) if (expr_has_inner_ref(w.first, inner, outer) || expr_has_inner_ref(w.second, inner, outer)) return true;
+    if (e->window.has_value()) {
+        for (const auto& p : e->window->partition_by) if (expr_has_inner_ref(p, inner, outer)) return true;
+        for (const auto& o : e->window->order_by) if (expr_has_inner_ref(o.expr, inner, outer)) return true;
+    }
     return false;
 }
 
@@ -2347,14 +2554,25 @@ ExecResult Session::execute_select_stmt(
         auto wrap_col_coalesce_zero = [&](const ExprAstPtr& root,
                                           const std::string& alias_l,
                                           const std::set<std::string>& zero_cols) -> ExprAstPtr {
-            std::function<ExprAstPtr(const ExprAstPtr&)> rec = [&](const ExprAstPtr& e) -> ExprAstPtr {
+            auto rec = [&](auto&& self, const ExprAstPtr& e, const std::set<std::string>& lam_shadow) -> ExprAstPtr {
                 if (!e) return nullptr;
+                if (e->kind == ExprAst::Kind::Lambda) {
+                    auto c = std::make_shared<ExprAst>(*e);
+                    std::set<std::string> next_sh = lam_shadow;
+                    if (!e->sval.empty()) next_sh.insert(to_lower(e->sval));
+                    c->left = self(self, e->left, next_sh);
+                    return c;
+                }
                 if (e->kind == ExprAst::Kind::Column) {
                     bool match = false;
                     if (!e->table_name.empty()) {
-                        match = (to_lower(e->table_name) == alias_l && zero_cols.contains(to_lower(e->sval)));
+                        std::string tl = to_lower(e->table_name);
+                        if (!lam_shadow.contains(tl)) {
+                            match = (tl == alias_l && zero_cols.contains(to_lower(e->sval)));
+                        }
                     } else {
-                        match = zero_cols.contains(to_lower(e->sval));
+                        std::string cl = to_lower(e->sval);
+                        if (!lam_shadow.contains(cl)) match = zero_cols.contains(cl);
                     }
                     if (match) {
                         auto co = std::make_shared<ExprAst>();
@@ -2370,41 +2588,37 @@ ExecResult Session::execute_select_stmt(
                     return e;
                 }
                 auto c = std::make_shared<ExprAst>(*e);
-                c->left = rec(e->left);
-                c->right = rec(e->right);
-                c->third = rec(e->third);
-                c->filter_expr = rec(e->filter_expr);
-                for (auto& a : c->args) a = rec(a);
-                for (auto& w : c->whens) { w.first = rec(w.first); w.second = rec(w.second); }
+                c->left = self(self, e->left, lam_shadow);
+                c->right = self(self, e->right, lam_shadow);
+                c->third = self(self, e->third, lam_shadow);
+                c->filter_expr = self(self, e->filter_expr, lam_shadow);
+                for (auto& a : c->args) a = self(self, a, lam_shadow);
+                for (auto& w : c->whens) {
+                    w.first = self(self, w.first, lam_shadow);
+                    w.second = self(self, w.second, lam_shadow);
+                }
                 if (c->window.has_value()) {
-                    for (auto& p : c->window->partition_by) p = rec(p);
-                    for (auto& o : c->window->order_by) o.expr = rec(o.expr);
+                    for (auto& p : c->window->partition_by) p = self(self, p, lam_shadow);
+                    for (auto& o : c->window->order_by) o.expr = self(self, o.expr, lam_shadow);
                 }
                 return c;
             };
-            return rec(root);
+            return rec(rec, root, {});
         };
 
         auto collect_prefix_scope = [&](const SelectStmt& s, size_t end_join_exclusive) -> ScopeNames {
             ScopeNames sc;
-            auto add_ts = [&](const TableSourceAst& ts) {
-                if (!ts.alias.empty()) sc.aliases.insert(to_lower(ts.alias));
-                if (!ts.table_name.empty()) {
-                    sc.aliases.insert(to_lower(ts.table_name));
-                    auto it = scope_tables.find(to_lower(ts.table_name));
-                    if (it != scope_tables.end() && it->second) {
-                        for (const auto& cm : it->second->columns) sc.cols.insert(to_lower(cm.name));
-                    }
-                }
-            };
-            add_ts(s.from);
-            for (size_t k = 0; k < end_join_exclusive && k < s.joins.size(); ++k) add_ts(s.joins[k].right);
+            add_table_source_to_scope(s.from, sc, scope_tables, &views_);
+            for (size_t k = 0; k < end_join_exclusive && k < s.joins.size(); ++k) {
+                if (s.joins[k].join_type == "SEMI" || s.joins[k].join_type == "ANTI") continue;
+                add_table_source_to_scope(s.joins[k].right, sc, scope_tables, &views_);
+            }
             return sc;
         };
 
         auto try_decorrelate_lateral = [&](SelectStmt& outer, size_t ji) -> bool {
             auto& j = outer.joins[ji];
-            if (!j.right.is_lateral || !j.right.subquery) return false;
+            if (!j.right.is_lateral || !j.right.subquery || !j.using_cols.empty()) return false;
             if (j.join_type != "CROSS" && j.join_type != "COMMA" && j.join_type != "INNER" && j.join_type != "LEFT") {
                 return false;
             }
@@ -2425,7 +2639,7 @@ ExecResult Session::execute_select_stmt(
             if (select_has_star(outer) || select_has_star(inner)) return false;
 
             ScopeNames outer_sc = collect_prefix_scope(outer, ji);
-            ScopeNames inner_sc = collect_select_scope(inner, scope_tables);
+            ScopeNames inner_sc = collect_select_scope(inner, scope_tables, &views_);
             // If inner FROM/JOIN has derived tables or outer refs in ON, decline Tier 1
             if (inner.from.subquery || !inner.from.file_path.empty() || !inner.from.values_rows.empty() || !inner.from.tvf_name.empty()) {
                 return false;
@@ -2482,6 +2696,12 @@ ExecResult Session::execute_select_stmt(
 
             std::string r_alias = j.right.alias.empty() ? "_lat" : j.right.alias;
             std::string r_alias_l = to_lower(r_alias);
+            std::string ltag = std::to_string(++tmp_seq_);
+            auto lat_key_name = [&](size_t ki) {
+                return "__lat_k_" + ltag + "_" + std::to_string(ki);
+            };
+            std::string lat_rn_name = "__lat_rn_" + ltag;
+            std::string lat_w_alias = "__lat_w_" + ltag;
 
             auto item_out_name = [&](size_t idx) -> std::string {
                 if (idx < j.right.col_aliases.size() && !j.right.col_aliases[idx].empty()) return j.right.col_aliases[idx];
@@ -2499,7 +2719,7 @@ ExecResult Session::execute_select_stmt(
                     auto rc = std::make_shared<ExprAst>();
                     rc->kind = ExprAst::Kind::Column;
                     rc->table_name = r_alias;
-                    rc->sval = "__lat_k" + std::to_string(ki);
+                    rc->sval = lat_key_name(ki);
                     eq->right = rc;
                     on_parts.push_back(std::move(eq));
                 }
@@ -2521,7 +2741,7 @@ ExecResult Session::execute_select_stmt(
                     win_s->items.push_back({inner.items[i].expr, oname});
                 }
                 for (size_t ki = 0; ki < corr_eqs.size(); ++ki) {
-                    win_s->items.push_back({corr_eqs[ki].first, "__lat_k" + std::to_string(ki)});
+                    win_s->items.push_back({corr_eqs[ki].first, lat_key_name(ki)});
                 }
                 auto rn_fn = std::make_shared<ExprAst>();
                 rn_fn->kind = ExprAst::Kind::FuncCall;
@@ -2551,7 +2771,7 @@ ExecResult Session::execute_select_stmt(
                     ws.order_by.push_back(std::move(dummy_ob));
                 }
                 rn_fn->window = std::move(ws);
-                win_s->items.push_back({rn_fn, "__lat_rn"});
+                win_s->items.push_back({rn_fn, lat_rn_name});
 
                 auto win_q = std::make_shared<QueryStmt>();
                 win_q->branches.push_back(std::move(win_s));
@@ -2559,19 +2779,19 @@ ExecResult Session::execute_select_stmt(
                 auto filt_s = std::make_shared<SelectStmt>();
                 filt_s->has_from = true;
                 filt_s->from.subquery = std::move(win_q);
-                filt_s->from.alias = "__lat_w";
+                filt_s->from.alias = lat_w_alias;
                 for (const auto& oname : out_names) {
                     auto c = std::make_shared<ExprAst>();
                     c->kind = ExprAst::Kind::Column;
-                    c->table_name = "__lat_w";
+                    c->table_name = lat_w_alias;
                     c->sval = oname;
                     filt_s->items.push_back({c, oname});
                 }
                 for (size_t ki = 0; ki < corr_eqs.size(); ++ki) {
-                    std::string kn = "__lat_k" + std::to_string(ki);
+                    std::string kn = lat_key_name(ki);
                     auto c = std::make_shared<ExprAst>();
                     c->kind = ExprAst::Kind::Column;
-                    c->table_name = "__lat_w";
+                    c->table_name = lat_w_alias;
                     c->sval = kn;
                     filt_s->items.push_back({c, kn});
                 }
@@ -2580,8 +2800,8 @@ ExecResult Session::execute_select_stmt(
                 le->sval = "<=";
                 auto rnc = std::make_shared<ExprAst>();
                 rnc->kind = ExprAst::Kind::Column;
-                rnc->table_name = "__lat_w";
-                rnc->sval = "__lat_rn";
+                rnc->table_name = lat_w_alias;
+                rnc->sval = lat_rn_name;
                 auto kl = std::make_shared<ExprAst>();
                 kl->kind = ExprAst::Kind::LitInt;
                 kl->ival = *inner.limit;
@@ -2603,6 +2823,22 @@ ExecResult Session::execute_select_stmt(
             // Pattern 1B: Correlated scalar aggregate -> GROUP BY inner_k + LEFT JOIN + COUNT COALESCE(..., 0)
             if (has_agg && inner.group_by.empty() && !inner.group_by_all && !inner.limit.has_value() &&
                 is_trivial_true_ast(j.on_expr)) {
+                // Decline Pattern 1B when subsequent RIGHT/FULL/LATERAL joins or outer subqueries exist
+                for (size_t k = ji + 1; k < outer.joins.size(); ++k) {
+                    if (outer.joins[k].join_type == "RIGHT" || outer.joins[k].join_type == "FULL" ||
+                        outer.joins[k].right.is_lateral) {
+                        return false;
+                    }
+                    if (ast_has_subquery_node(outer.joins[k].on_expr)) return false;
+                }
+                if (ast_has_subquery_node(outer.where_expr) || ast_has_subquery_node(outer.having_expr) ||
+                    ast_has_subquery_node(outer.qualify_expr)) {
+                    return false;
+                }
+                for (const auto& it : outer.items) if (ast_has_subquery_node(it.expr)) return false;
+                for (const auto& ob : outer.order_by) if (ast_has_subquery_node(ob.expr)) return false;
+                for (const auto& d : outer.distinct_on) if (ast_has_subquery_node(d)) return false;
+
                 std::set<std::string> count_cols;
                 for (size_t i = 0; i < inner.items.size(); ++i) {
                     const auto& e = inner.items[i].expr;
@@ -2622,7 +2858,7 @@ ExecResult Session::execute_select_stmt(
                     grp_s->items.push_back({inner.items[i].expr, item_out_name(i)});
                 }
                 for (size_t ki = 0; ki < corr_eqs.size(); ++ki) {
-                    grp_s->items.push_back({corr_eqs[ki].first, "__lat_k" + std::to_string(ki)});
+                    grp_s->items.push_back({corr_eqs[ki].first, lat_key_name(ki)});
                     grp_s->group_by.push_back(corr_eqs[ki].first);
                 }
                 auto new_q = std::make_shared<QueryStmt>();
@@ -2635,13 +2871,32 @@ ExecResult Session::execute_select_stmt(
                 j.on_expr = build_join_on(nullptr);
 
                 if (!count_cols.empty()) {
-                    for (auto& it : outer.items) it.expr = wrap_col_coalesce_zero(it.expr, r_alias_l, count_cols);
+                    std::unordered_set<std::string> outer_out_aliases;
+                    for (auto& it : outer.items) {
+                        if (it.alias.empty() && it.expr && it.expr->kind == ExprAst::Kind::Column) {
+                            it.alias = it.expr->sval;
+                        }
+                        if (!it.alias.empty()) outer_out_aliases.insert(to_lower(it.alias));
+                        it.expr = wrap_col_coalesce_zero(it.expr, r_alias_l, count_cols);
+                    }
                     outer.where_expr = wrap_col_coalesce_zero(outer.where_expr, r_alias_l, count_cols);
                     for (auto& gb : outer.group_by) gb = wrap_col_coalesce_zero(gb, r_alias_l, count_cols);
                     outer.having_expr = wrap_col_coalesce_zero(outer.having_expr, r_alias_l, count_cols);
                     outer.qualify_expr = wrap_col_coalesce_zero(outer.qualify_expr, r_alias_l, count_cols);
-                    for (auto& ob : outer.order_by) ob.expr = wrap_col_coalesce_zero(ob.expr, r_alias_l, count_cols);
-                    for (auto& d : outer.distinct_on) d = wrap_col_coalesce_zero(d, r_alias_l, count_cols);
+                    for (auto& ob : outer.order_by) {
+                        if (ob.expr && ob.expr->kind == ExprAst::Kind::Column && ob.expr->table_name.empty() &&
+                            outer_out_aliases.contains(to_lower(ob.expr->sval))) {
+                            continue;
+                        }
+                        ob.expr = wrap_col_coalesce_zero(ob.expr, r_alias_l, count_cols);
+                    }
+                    for (auto& d : outer.distinct_on) {
+                        if (d && d->kind == ExprAst::Kind::Column && d->table_name.empty() &&
+                            outer_out_aliases.contains(to_lower(d->sval))) {
+                            continue;
+                        }
+                        d = wrap_col_coalesce_zero(d, r_alias_l, count_cols);
+                    }
                     for (size_t k = ji + 1; k < outer.joins.size(); ++k) {
                         outer.joins[k].on_expr = wrap_col_coalesce_zero(outer.joins[k].on_expr, r_alias_l, count_cols);
                     }
@@ -2660,7 +2915,7 @@ ExecResult Session::execute_select_stmt(
                     proj_s->items.push_back({inner.items[i].expr, item_out_name(i)});
                 }
                 for (size_t ki = 0; ki < corr_eqs.size(); ++ki) {
-                    proj_s->items.push_back({corr_eqs[ki].first, "__lat_k" + std::to_string(ki)});
+                    proj_s->items.push_back({corr_eqs[ki].first, lat_key_name(ki)});
                 }
                 auto new_q = std::make_shared<QueryStmt>();
                 new_q->branches.push_back(std::move(proj_s));
@@ -2677,8 +2932,11 @@ ExecResult Session::execute_select_stmt(
         };
 
         auto cell_to_param_val = [](const ResultColumn& col, int64_t r) -> ParamValue {
+            if (is_nested(col.dtype)) {
+                throw std::runtime_error("Nested outer column cannot be passed as scalar LATERAL parameter: " + col.name);
+            }
             ParamValue pv;
-            pv.dtype = col.dtype;
+            pv.dtype = (col.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : col.dtype;
             pv.decimal_precision = col.decimal_precision;
             pv.decimal_scale = col.decimal_scale;
             if (col.nullable && static_cast<size_t>(r) < col.valid.size() && col.valid[static_cast<size_t>(r)] == 0) {
@@ -2701,10 +2959,12 @@ ExecResult Session::execute_select_stmt(
                 case WarpType::DECIMAL64:
                     pv.ival = reinterpret_cast<const int64_t*>(col.data.data())[r];
                     pv.i128val = static_cast<__int128>(pv.ival);
+                    pv.dval = static_cast<double>(pv.i128val) / static_cast<double>(pow10_i128(col.decimal_scale));
                     pv.sval = format_decimal_i128(pv.i128val, col.decimal_scale); break;
                 case WarpType::DECIMAL128:
                     pv.i128val = reinterpret_cast<const __int128*>(col.data.data())[r];
                     pv.ival = static_cast<int64_t>(pv.i128val);
+                    pv.dval = static_cast<double>(pv.i128val) / static_cast<double>(pow10_i128(col.decimal_scale));
                     pv.sval = format_decimal_i128(pv.i128val, col.decimal_scale); break;
                 case WarpType::FLOAT32:
                     pv.dval = reinterpret_cast<const float*>(col.data.data())[r]; break;
@@ -2738,19 +2998,82 @@ ExecResult Session::execute_select_stmt(
             return pv;
         };
 
-        auto append_col_cell_or_null = [](ResultColumn& dst, const ResultColumn& src, int64_t src_row) {
-            if (src_row < 0 || (src.nullable && static_cast<size_t>(src_row) < src.valid.size() && src.valid[static_cast<size_t>(src_row)] == 0)) {
-                dst.valid.push_back(0);
+        auto init_col_skeleton = [](auto&& self, ResultColumn& dst, const ResultColumn& tmpl, const std::string& name) -> void {
+            dst = ResultColumn{};
+            dst.name = name;
+            dst.dtype = (tmpl.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : tmpl.dtype;
+            dst.decimal_precision = tmpl.decimal_precision;
+            dst.decimal_scale = tmpl.decimal_scale;
+            dst.nullable = true;
+            if (dst.dtype == WarpType::LIST || dst.dtype == WarpType::MAP) {
+                int32_t z = 0;
+                const auto* zp = reinterpret_cast<const uint8_t*>(&z);
+                dst.data.insert(dst.data.end(), zp, zp + sizeof(int32_t));
+            }
+            dst.children.resize(tmpl.children.size());
+            for (size_t k = 0; k < tmpl.children.size(); ++k) {
+                self(self, dst.children[k], tmpl.children[k], tmpl.children[k].name);
+            }
+        };
+
+        auto append_col_cell_or_null = [](auto&& self, ResultColumn& dst, const ResultColumn& src, int64_t src_row, size_t& est_bytes) -> void {
+            bool is_null = (src_row < 0 || (src.nullable && static_cast<size_t>(src_row) < src.valid.size() && src.valid[static_cast<size_t>(src_row)] == 0));
+            dst.valid.push_back(is_null ? uint8_t(0) : uint8_t(1));
+            dst.num_values += 1;
+            est_bytes += 1ULL;
+            if (dst.dtype == WarpType::LIST || dst.dtype == WarpType::MAP) {
+                int32_t cur_off = 0;
+                if (dst.data.size() >= sizeof(int32_t)) {
+                    std::memcpy(&cur_off, dst.data.data() + dst.data.size() - sizeof(int32_t), sizeof(int32_t));
+                }
+                int64_t next_off = cur_off;
+                if (!is_null && (src.dtype == WarpType::LIST || src.dtype == WarpType::MAP) &&
+                    src.data.size() >= static_cast<size_t>(src_row + 2) * sizeof(int32_t) &&
+                    !src.children.empty() && !dst.children.empty()) {
+                    const auto* so = reinterpret_cast<const int32_t*>(src.data.data());
+                    int32_t a = so[src_row];
+                    int32_t b = so[src_row + 1];
+                    if (b > a) {
+                        next_off += static_cast<int64_t>(b) - static_cast<int64_t>(a);
+                        if (next_off > static_cast<int64_t>(INT32_MAX)) {
+                            throw std::runtime_error("Nested LIST/MAP offset overflow in LATERAL");
+                        }
+                        for (int32_t j = a; j < b; ++j) {
+                            self(self, dst.children[0], src.children[0], j, est_bytes);
+                        }
+                    }
+                }
+                int32_t no32 = static_cast<int32_t>(next_off);
+                const auto* np = reinterpret_cast<const uint8_t*>(&no32);
+                dst.data.insert(dst.data.end(), np, np + sizeof(int32_t));
+                est_bytes += sizeof(int32_t);
+                return;
+            }
+            if (dst.dtype == WarpType::STRUCT) {
+                for (size_t k = 0; k < dst.children.size(); ++k) {
+                    if (!is_null && k < src.children.size()) {
+                        self(self, dst.children[k], src.children[k], src_row, est_bytes);
+                    } else if (k < src.children.size()) {
+                        self(self, dst.children[k], src.children[k], -1, est_bytes);
+                    } else {
+                        self(self, dst.children[k], dst.children[k], -1, est_bytes);
+                    }
+                }
+                return;
+            }
+            if (is_null) {
                 if (dst.dtype == WarpType::GERMAN_STRING) {
                     GermanString z{};
                     const auto* p = reinterpret_cast<const uint8_t*>(&z);
                     dst.data.insert(dst.data.end(), p, p + sizeof(GermanString));
+                    est_bytes += sizeof(GermanString);
                 } else {
-                    dst.data.resize(dst.data.size() + warp_type_itemsize(dst.dtype), 0);
+                    size_t isz = warp_type_itemsize(dst.dtype);
+                    dst.data.resize(dst.data.size() + isz, 0);
+                    est_bytes += isz;
                 }
                 return;
             }
-            dst.valid.push_back(1);
             if (dst.dtype == WarpType::GERMAN_STRING) {
                 std::string sv;
                 if (src.dtype == WarpType::GERMAN_STRING) {
@@ -2758,15 +3081,53 @@ ExecResult Session::execute_select_stmt(
                 } else if (src.dtype == WarpType::DICT_STRING) {
                     int32_t cd = reinterpret_cast<const int32_t*>(src.data.data())[src_row];
                     if (cd >= 0 && static_cast<size_t>(cd) < src.dict_values.size()) sv = src.dict_values[static_cast<size_t>(cd)];
+                } else if (src.dtype == WarpType::UUID) {
+                    sv = format_uuid_literal(reinterpret_cast<const WarpUuid*>(src.data.data())[src_row]);
+                } else if (src.dtype == WarpType::INTERVAL) {
+                    sv = format_interval_literal(reinterpret_cast<const WarpInterval*>(src.data.data())[src_row]);
                 }
+                size_t blob_before = dst.blob.size();
                 GermanString gs = gs_encode(sv, dst.blob);
                 const auto* p = reinterpret_cast<const uint8_t*>(&gs);
                 dst.data.insert(dst.data.end(), p, p + sizeof(GermanString));
-            } else {
-                size_t isz = warp_type_itemsize(dst.dtype);
-                const uint8_t* p = src.data.data() + static_cast<size_t>(src_row) * isz;
-                dst.data.insert(dst.data.end(), p, p + isz);
+                est_bytes += sizeof(GermanString) + (dst.blob.size() - blob_before);
+                return;
             }
+            size_t dst_sz = warp_type_itemsize(dst.dtype);
+            if (src.dtype == dst.dtype && src.decimal_scale == dst.decimal_scale) {
+                const uint8_t* p = src.data.data() + static_cast<size_t>(src_row) * dst_sz;
+                dst.data.insert(dst.data.end(), p, p + dst_sz);
+                est_bytes += dst_sz;
+                return;
+            }
+            // Safe scalar coercion when dst was widened across LATERAL rows
+            double dv = 0.0;
+            int64_t iv = 0;
+            __int128 i128 = 0;
+            if (src.dtype == WarpType::INT32) { iv = reinterpret_cast<const int32_t*>(src.data.data())[src_row]; dv = static_cast<double>(iv); i128 = iv; }
+            else if (src.dtype == WarpType::INT64 || src.dtype == WarpType::TIMESTAMP || src.dtype == WarpType::TIMESTAMPTZ || src.dtype == WarpType::TIME) { iv = reinterpret_cast<const int64_t*>(src.data.data())[src_row]; dv = static_cast<double>(iv); i128 = iv; }
+            else if (src.dtype == WarpType::DATE32) { iv = reinterpret_cast<const int32_t*>(src.data.data())[src_row]; if (is_timestamp(dst.dtype)) iv *= 86400000000LL; dv = static_cast<double>(iv); i128 = iv; }
+            else if (src.dtype == WarpType::DECIMAL64) { iv = reinterpret_cast<const int64_t*>(src.data.data())[src_row]; i128 = iv; dv = static_cast<double>(iv) / static_cast<double>(pow10_i64(src.decimal_scale)); }
+            else if (src.dtype == WarpType::DECIMAL128) { i128 = reinterpret_cast<const __int128*>(src.data.data())[src_row]; iv = static_cast<int64_t>(i128); dv = static_cast<double>(i128) / static_cast<double>(pow10_i128(src.decimal_scale)); }
+            else if (src.dtype == WarpType::FLOAT32) { dv = reinterpret_cast<const float*>(src.data.data())[src_row]; iv = static_cast<int64_t>(dv); i128 = iv; }
+            else if (src.dtype == WarpType::FLOAT64) { dv = reinterpret_cast<const double*>(src.data.data())[src_row]; iv = static_cast<int64_t>(dv); i128 = iv; }
+            else if (src.dtype == WarpType::BOOL) { iv = src.data[static_cast<size_t>(src_row)]; dv = static_cast<double>(iv); i128 = iv; }
+            size_t off = dst.data.size();
+            dst.data.resize(off + dst_sz, 0);
+            uint8_t* dp = dst.data.data() + off;
+            if (dst.dtype == WarpType::BOOL) { dp[0] = (iv != 0) ? 1 : 0; }
+            else if (dst.dtype == WarpType::INT32 || dst.dtype == WarpType::DATE32) { int32_t v32 = static_cast<int32_t>(iv); std::memcpy(dp, &v32, 4); }
+            else if (dst.dtype == WarpType::INT64 || dst.dtype == WarpType::TIMESTAMP || dst.dtype == WarpType::TIMESTAMPTZ || dst.dtype == WarpType::TIME) std::memcpy(dp, &iv, 8);
+            else if (dst.dtype == WarpType::DECIMAL64 || dst.dtype == WarpType::DECIMAL128) {
+                int32_t src_sc = is_decimal(src.dtype) ? src.decimal_scale : 0;
+                int32_t diff = dst.decimal_scale - src_sc;
+                __int128 v128 = (diff == 0) ? i128 : (diff > 0 ? (i128 * pow10_i128(diff)) : (i128 / pow10_i128(-diff)));
+                if (dst.dtype == WarpType::DECIMAL64) { int64_t v64 = static_cast<int64_t>(v128); std::memcpy(dp, &v64, 8); }
+                else { std::memcpy(dp, &v128, 16); }
+            }
+            else if (dst.dtype == WarpType::FLOAT64) std::memcpy(dp, &dv, 8);
+            else if (dst.dtype == WarpType::FLOAT32) { float fv = static_cast<float>(dv); std::memcpy(dp, &fv, 4); }
+            est_bytes += dst_sz;
         };
 
         auto execute_lateral_tier2 = [&](SelectStmt& outer, size_t ji) {
@@ -2820,7 +3181,10 @@ ExecResult Session::execute_select_stmt(
                 }
             };
             add_left_src(outer.from, 0);
-            for (size_t k = 0; k < ji; ++k) add_left_src(outer.joins[k].right, k + 1);
+            for (size_t k = 0; k < ji; ++k) {
+                if (outer.joins[k].join_type == "SEMI" || outer.joins[k].join_type == "ANTI") continue;
+                add_left_src(outer.joins[k].right, k + 1);
+            }
 
             ExecOptions l_opts = opts;
             l_opts.use_worker = 0;
@@ -2831,10 +3195,41 @@ ExecResult Session::execute_select_stmt(
             extra_compiles += lr.stats.num_compiles;
             const ResultTable& left_rt = lr.table;
 
-            // Step 2: Prepare right-side query (absorbing non-trivial ON predicate cleanly)
+            // Step 2: Prepare right-side query (expanding USING and absorbing non-trivial ON predicate cleanly)
+            ExprAstPtr eff_on = j.on_expr;
+            std::set<std::string> using_cols_l;
+            if (!j.using_cols.empty()) {
+                std::vector<ExprAstPtr> uparts;
+                if (eff_on && !is_trivial_true_ast(eff_on)) uparts.push_back(eff_on);
+                for (const auto& uc : j.using_cols) {
+                    std::string ucl = to_lower(uc);
+                    using_cols_l.insert(ucl);
+                    auto bit = bare_col_to_lidx.find(ucl);
+                    if (bit == bare_col_to_lidx.end() || bit->second.empty()) {
+                        throw std::runtime_error("LATERAL USING column not found on left side: " + uc);
+                    }
+                    const auto& linfo = left_infos[bit->second[0]];
+                    auto lc = std::make_shared<ExprAst>();
+                    lc->kind = ExprAst::Kind::Column;
+                    lc->table_name = linfo.orig_alias_l;
+                    lc->sval = linfo.orig_col;
+                    auto rc = std::make_shared<ExprAst>();
+                    rc->kind = ExprAst::Kind::Column;
+                    rc->table_name = r_alias;
+                    rc->sval = uc;
+                    auto eq = std::make_shared<ExprAst>();
+                    eq->kind = ExprAst::Kind::Binary;
+                    eq->sval = "=";
+                    eq->left = lc;
+                    eq->right = rc;
+                    uparts.push_back(std::move(eq));
+                }
+                eff_on = join_and_ast(uparts);
+            }
+
             TableSourceAst rts = j.right;
             rts.is_lateral = false;
-            if (!is_trivial_true_ast(j.on_expr)) {
+            if (!is_trivial_true_ast(eff_on)) {
                 auto wrap_s = std::make_shared<SelectStmt>();
                 wrap_s->has_from = true;
                 wrap_s->from = rts;
@@ -2843,7 +3238,7 @@ ExecResult Session::execute_select_stmt(
                 st->kind = ExprAst::Kind::Star;
                 st->table_name = r_alias;
                 wrap_s->items.push_back({st, ""});
-                wrap_s->where_expr = j.on_expr;
+                wrap_s->where_expr = eff_on;
                 auto wrap_q = std::make_shared<QueryStmt>();
                 wrap_q->branches.push_back(std::move(wrap_s));
                 rts = TableSourceAst{};
@@ -2874,11 +3269,22 @@ ExecResult Session::execute_select_stmt(
             };
 
             std::function<ExprAstPtr(const ExprAstPtr&, const ScopeNames&)> subst_outer_expr;
-            std::function<QueryStmtPtr(const QueryStmtPtr&)> subst_outer_query;
-            std::function<SelectStmtPtr(const SelectStmtPtr&)> subst_outer_select;
+            std::function<QueryStmtPtr(const QueryStmtPtr&, const ScopeNames&)> subst_outer_query;
+            std::function<SelectStmtPtr(const SelectStmtPtr&, const ScopeNames&)> subst_outer_select;
 
             subst_outer_expr = [&](const ExprAstPtr& e, const ScopeNames& in_sc) -> ExprAstPtr {
                 if (!e) return nullptr;
+                if (e->kind == ExprAst::Kind::Lambda) {
+                    auto c = std::make_shared<ExprAst>(*e);
+                    ScopeNames lam_sc = in_sc;
+                    if (!e->sval.empty()) {
+                        std::string lp = to_lower(e->sval);
+                        lam_sc.cols.insert(lp);
+                        lam_sc.aliases.insert(lp);
+                    }
+                    c->left = subst_outer_expr(e->left, lam_sc);
+                    return c;
+                }
                 if (e->kind == ExprAst::Kind::Column) {
                     if (!e->table_name.empty()) {
                         std::string tl = to_lower(e->table_name);
@@ -2911,19 +3317,27 @@ ExecResult Session::execute_select_stmt(
                     for (auto& p : c->window->partition_by) p = subst_outer_expr(p, in_sc);
                     for (auto& o : c->window->order_by) o.expr = subst_outer_expr(o.expr, in_sc);
                 }
-                if (c->subquery) c->subquery = subst_outer_query(c->subquery);
+                if (c->subquery) c->subquery = subst_outer_query(c->subquery, in_sc);
                 return c;
             };
 
-            subst_outer_select = [&](const SelectStmtPtr& s_in) -> SelectStmtPtr {
+            subst_outer_select = [&](const SelectStmtPtr& s_in, const ScopeNames& parent_sc) -> SelectStmtPtr {
                 if (!s_in) return nullptr;
-                ScopeNames in_sc = collect_select_scope(*s_in, scope_tables);
+                ScopeNames in_sc = parent_sc;
+                ScopeNames local_sc = collect_select_scope(*s_in, scope_tables, &views_);
+                in_sc.aliases.insert(local_sc.aliases.begin(), local_sc.aliases.end());
+                in_sc.cols.insert(local_sc.cols.begin(), local_sc.cols.end());
                 auto s = std::make_shared<SelectStmt>(*s_in);
-                if (s->from.subquery) s->from.subquery = subst_outer_query(s->from.subquery);
-                for (auto& ta : s->from.tvf_args) ta = subst_outer_expr(ta, in_sc);
+                auto subst_ts = [&](TableSourceAst& ts) {
+                    if (ts.subquery) ts.subquery = subst_outer_query(ts.subquery, in_sc);
+                    ts.unnest_expr = subst_outer_expr(ts.unnest_expr, in_sc);
+                    for (auto& ta : ts.tvf_args) ta = subst_outer_expr(ta, in_sc);
+                    for (auto& vr : ts.values_rows)
+                        for (auto& vc : vr) vc = subst_outer_expr(vc, in_sc);
+                };
+                if (s->has_from) subst_ts(s->from);
                 for (auto& ij : s->joins) {
-                    if (ij.right.subquery) ij.right.subquery = subst_outer_query(ij.right.subquery);
-                    for (auto& ta : ij.right.tvf_args) ta = subst_outer_expr(ta, in_sc);
+                    subst_ts(ij.right);
                     ij.on_expr = subst_outer_expr(ij.on_expr, in_sc);
                 }
                 s->where_expr = subst_outer_expr(s->where_expr, in_sc);
@@ -2931,22 +3345,28 @@ ExecResult Session::execute_select_stmt(
                 s->qualify_expr = subst_outer_expr(s->qualify_expr, in_sc);
                 for (auto& it : s->items) it.expr = subst_outer_expr(it.expr, in_sc);
                 for (auto& g : s->group_by) g = subst_outer_expr(g, in_sc);
+                for (auto& gs : s->grouping_sets)
+                    for (auto& ge : gs) ge = subst_outer_expr(ge, in_sc);
                 for (auto& o : s->order_by) o.expr = subst_outer_expr(o.expr, in_sc);
                 for (auto& d : s->distinct_on) d = subst_outer_expr(d, in_sc);
                 return s;
             };
 
-            subst_outer_query = [&](const QueryStmtPtr& q_in) -> QueryStmtPtr {
+            subst_outer_query = [&](const QueryStmtPtr& q_in, const ScopeNames& parent_sc) -> QueryStmtPtr {
                 if (!q_in) return nullptr;
                 auto q = std::make_shared<QueryStmt>(*q_in);
-                for (auto& c : q->ctes) if (c.query) c.query = subst_outer_query(c.query);
-                for (auto& br : q->branches) br = subst_outer_select(br);
+                for (auto& c : q->ctes) if (c.query) c.query = subst_outer_query(c.query, parent_sc);
+                for (auto& br : q->branches) br = subst_outer_select(br, parent_sc);
+                for (auto& ob : q->outer_order_by) ob.expr = subst_outer_expr(ob.expr, parent_sc);
                 return q;
             };
 
             ScopeNames empty_sc;
-            if (rts.subquery) rts.subquery = subst_outer_query(rts.subquery);
+            if (rts.subquery) rts.subquery = subst_outer_query(rts.subquery, empty_sc);
+            rts.unnest_expr = subst_outer_expr(rts.unnest_expr, empty_sc);
             for (auto& ta : rts.tvf_args) ta = subst_outer_expr(ta, empty_sc);
+            for (auto& vr : rts.values_rows)
+                for (auto& vc : vr) vc = subst_outer_expr(vc, empty_sc);
 
             auto run_right_once = [&](const std::map<int32_t, ParamValue>& row_params) -> ResultTable {
                 if (!rts.tvf_name.empty()) {
@@ -2976,6 +3396,7 @@ ExecResult Session::execute_select_stmt(
             bool right_schema_init = false;
             std::vector<std::string> right_orig_names;
             std::vector<std::string> right_uniq_names;
+            std::vector<bool> right_col_all_null;
             size_t n_left = left_rt.columns.size();
             size_t est_bytes = 0;
 
@@ -2984,35 +3405,72 @@ ExecResult Session::execute_select_stmt(
                 right_schema_init = true;
                 size_t n_right = sample_r.columns.size();
                 combined.columns.resize(n_left + n_right);
+                right_col_all_null.assign(n_right, true);
                 for (size_t c = 0; c < n_left; ++c) {
-                    auto& dc = combined.columns[c];
-                    const auto& sc = left_rt.columns[c];
-                    dc.name = left_infos[c].uniq_name;
-                    dc.dtype = (sc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : sc.dtype;
-                    dc.decimal_precision = sc.decimal_precision;
-                    dc.decimal_scale = sc.decimal_scale;
-                    dc.nullable = true;
+                    init_col_skeleton(init_col_skeleton, combined.columns[c], left_rt.columns[c], left_infos[c].uniq_name);
                 }
                 for (size_t c = 0; c < n_right; ++c) {
-                    auto& dc = combined.columns[n_left + c];
                     const auto& sc = sample_r.columns[c];
                     std::string uname = "__lr_" + std::to_string(ji) + "_" + std::to_string(c);
                     right_orig_names.push_back(sc.name);
                     right_uniq_names.push_back(uname);
-                    dc.name = uname;
-                    dc.dtype = (sc.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : sc.dtype;
-                    dc.decimal_precision = sc.decimal_precision;
-                    dc.decimal_scale = sc.decimal_scale;
-                    dc.nullable = true;
+                    init_col_skeleton(init_col_skeleton, combined.columns[n_left + c], sc, uname);
+                }
+            };
+
+            auto ensure_right_schema_compat = [&](const ResultTable& rrt) {
+                if (rrt.columns.size() != right_uniq_names.size()) {
+                    throw std::runtime_error("LATERAL right-side column count changed across outer rows");
+                }
+                for (size_t c = 0; c < rrt.columns.size(); ++c) {
+                    auto& dst = combined.columns[n_left + c];
+                    const auto& src = rrt.columns[c];
+                    WarpType src_eff = (src.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : src.dtype;
+                    bool same_shape = (src_eff == dst.dtype && src.decimal_scale == dst.decimal_scale &&
+                                       (!is_nested(dst.dtype) || src.children.size() == dst.children.size()));
+                    if (same_shape) continue;
+                    if (combined.num_rows == 0) {
+                        init_col_skeleton(init_col_skeleton, dst, src, right_uniq_names[c]);
+                        continue;
+                    }
+                    if (right_col_all_null[c]) {
+                        ResultColumn fresh;
+                        init_col_skeleton(init_col_skeleton, fresh, src, right_uniq_names[c]);
+                        size_t dummy_b = 0;
+                        for (int64_t nr = 0; nr < combined.num_rows; ++nr) {
+                            append_col_cell_or_null(append_col_cell_or_null, fresh, src, -1, dummy_b);
+                        }
+                        dst = std::move(fresh);
+                        continue;
+                    }
+                    if (rrt.num_rows == 0) continue;
+                    // Check if dst is already strictly wider (e.g., dst=INT64, src=INT32)
+                    bool dst_already_wider = (!is_nested(dst.dtype) && !is_nested(src_eff) &&
+                                              promote_numeric(dst.dtype, src_eff) == dst.dtype &&
+                                              (!is_decimal(dst.dtype) || dst.decimal_scale >= src.decimal_scale));
+                    if (dst_already_wider) continue;
+                    // Widen existing combined column cleanly via concat_column_recursive + prefix slice
+                    ResultColumn widened = runtime_detail::concat_column_recursive(
+                        {&dst, &src}, {combined.num_rows, rrt.num_rows});
+                    std::vector<int64_t> keep(static_cast<size_t>(combined.num_rows));
+                    for (int64_t idx = 0; idx < combined.num_rows; ++idx) keep[static_cast<size_t>(idx)] = idx;
+                    dst = runtime_detail::filter_column_recursive(widened, keep);
+                    dst.name = right_uniq_names[c];
+                    dst.nullable = true;
                 }
             };
 
             if (left_rt.num_rows == 0) {
                 std::map<int32_t, ParamValue> null_params = opts.params;
                 for (const auto& bp : bound_outer_params) {
+                    const auto& lcol = left_rt.columns[bp.second];
+                    if (is_nested(lcol.dtype)) {
+                        throw std::runtime_error("Nested outer column cannot be passed as scalar LATERAL parameter: " + lcol.name);
+                    }
                     ParamValue pv;
-                    pv.dtype = left_rt.columns[bp.second].dtype;
-                    if (pv.dtype == WarpType::DICT_STRING) pv.dtype = WarpType::GERMAN_STRING;
+                    pv.dtype = (lcol.dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : lcol.dtype;
+                    pv.decimal_precision = lcol.decimal_precision;
+                    pv.decimal_scale = lcol.decimal_scale;
                     pv.is_null = true;
                     null_params[bp.first] = pv;
                 }
@@ -3027,24 +3485,40 @@ ExecResult Session::execute_select_stmt(
                     }
                     ResultTable rrt = run_right_once(row_params);
                     init_combined_schema(rrt);
+                    ensure_right_schema_compat(rrt);
                     size_t n_right = rrt.columns.size();
                     if (rrt.num_rows == 0) {
                         if (is_left_join) {
-                            for (size_t c = 0; c < n_left; ++c) append_col_cell_or_null(combined.columns[c], left_rt.columns[c], r);
-                            for (size_t c = 0; c < n_right; ++c) append_col_cell_or_null(combined.columns[n_left + c], rrt.columns[c], -1);
+                            for (size_t c = 0; c < n_left; ++c) {
+                                append_col_cell_or_null(append_col_cell_or_null, combined.columns[c], left_rt.columns[c], r, est_bytes);
+                            }
+                            for (size_t c = 0; c < n_right; ++c) {
+                                append_col_cell_or_null(append_col_cell_or_null, combined.columns[n_left + c], rrt.columns[c], -1, est_bytes);
+                            }
                             ++combined.num_rows;
-                            est_bytes += (n_left + n_right) * 16ULL;
+                            if (memory_limit_bytes_ > 0 && est_bytes > memory_limit_bytes_) {
+                                throw std::runtime_error("LATERAL execution exceeded memory_limit");
+                            }
                         }
                     } else {
                         for (int64_t rr_i = 0; rr_i < rrt.num_rows; ++rr_i) {
-                            for (size_t c = 0; c < n_left; ++c) append_col_cell_or_null(combined.columns[c], left_rt.columns[c], r);
-                            for (size_t c = 0; c < n_right; ++c) append_col_cell_or_null(combined.columns[n_left + c], rrt.columns[c], rr_i);
+                            if ((rr_i & 1023) == 0 && is_cancelled()) {
+                                throw std::runtime_error("Query cancelled");
+                            }
+                            for (size_t c = 0; c < n_left; ++c) {
+                                append_col_cell_or_null(append_col_cell_or_null, combined.columns[c], left_rt.columns[c], r, est_bytes);
+                            }
+                            for (size_t c = 0; c < n_right; ++c) {
+                                const auto& sc = rrt.columns[c];
+                                bool cell_null = (sc.nullable && static_cast<size_t>(rr_i) < sc.valid.size() && sc.valid[static_cast<size_t>(rr_i)] == 0);
+                                if (!cell_null) right_col_all_null[c] = false;
+                                append_col_cell_or_null(append_col_cell_or_null, combined.columns[n_left + c], sc, rr_i, est_bytes);
+                            }
                             ++combined.num_rows;
-                            est_bytes += (n_left + n_right) * 16ULL;
+                            if (memory_limit_bytes_ > 0 && est_bytes > memory_limit_bytes_) {
+                                throw std::runtime_error("LATERAL execution exceeded memory_limit");
+                            }
                         }
-                    }
-                    if (memory_limit_bytes_ > 0 && est_bytes > memory_limit_bytes_) {
-                        throw std::runtime_error("LATERAL execution exceeded memory_limit");
                     }
                 }
             }
@@ -3064,7 +3538,9 @@ ExecResult Session::execute_select_stmt(
             for (size_t c = 0; c < right_orig_names.size(); ++c) {
                 std::string cl = to_lower(right_orig_names[c]);
                 qual_remap[r_alias_l + "." + cl] = right_uniq_names[c];
-                bare_remap[cl].push_back(right_uniq_names[c]);
+                if (!using_cols_l.contains(cl)) {
+                    bare_remap[cl].push_back(right_uniq_names[c]);
+                }
             }
 
             // Expand SELECT * / alias.* for absorbed tables while preserving original column names
@@ -3083,6 +3559,7 @@ ExecResult Session::execute_select_stmt(
                         }
                         if (st_l.empty() || st_l == r_alias_l) {
                             for (size_t c = 0; c < right_orig_names.size(); ++c) {
+                                if (st_l.empty() && using_cols_l.contains(to_lower(right_orig_names[c]))) continue;
                                 auto ce = std::make_shared<ExprAst>();
                                 ce->kind = ExprAst::Kind::Column;
                                 ce->table_name = merged_tname;
@@ -3112,41 +3589,112 @@ ExecResult Session::execute_select_stmt(
                 }
             }
 
-            std::function<ExprAstPtr(const ExprAstPtr&)> remap_expr = [&](const ExprAstPtr& e) -> ExprAstPtr {
+            std::function<ExprAstPtr(const ExprAstPtr&, const ScopeNames&)> remap_expr_sc;
+            std::function<void(QueryStmt&, const ScopeNames&)> remap_sub_q;
+
+            remap_expr_sc = [&](const ExprAstPtr& e, const ScopeNames& sh) -> ExprAstPtr {
                 if (!e) return nullptr;
+                if (e->kind == ExprAst::Kind::Lambda) {
+                    auto c = std::make_shared<ExprAst>(*e);
+                    ScopeNames next_sh = sh;
+                    if (!e->sval.empty()) {
+                        std::string lp = to_lower(e->sval);
+                        next_sh.cols.insert(lp);
+                        next_sh.aliases.insert(lp);
+                    }
+                    c->left = remap_expr_sc(e->left, next_sh);
+                    return c;
+                }
                 if (e->kind == ExprAst::Kind::Column) {
                     if (!e->table_name.empty()) {
                         std::string tl = to_lower(e->table_name);
-                        auto it = qual_remap.find(tl + "." + to_lower(e->sval));
-                        if (it != qual_remap.end()) {
-                            auto c = std::make_shared<ExprAst>(*e);
-                            c->table_name = merged_tname;
-                            c->sval = it->second;
-                            return c;
+                        if (!sh.aliases.contains(tl)) {
+                            auto it = qual_remap.find(tl + "." + to_lower(e->sval));
+                            if (it != qual_remap.end()) {
+                                auto c = std::make_shared<ExprAst>(*e);
+                                c->table_name = merged_tname;
+                                c->sval = it->second;
+                                return c;
+                            }
                         }
                     } else {
-                        auto it = bare_remap.find(to_lower(e->sval));
-                        if (it != bare_remap.end() && it->second.size() == 1) {
-                            auto c = std::make_shared<ExprAst>(*e);
-                            c->table_name = merged_tname;
-                            c->sval = it->second[0];
-                            return c;
+                        std::string cl = to_lower(e->sval);
+                        if (!sh.cols.contains(cl)) {
+                            auto it = bare_remap.find(cl);
+                            if (it != bare_remap.end() && it->second.size() == 1) {
+                                auto c = std::make_shared<ExprAst>(*e);
+                                c->table_name = merged_tname;
+                                c->sval = it->second[0];
+                                return c;
+                            }
                         }
                     }
                     return e;
                 }
                 auto c = std::make_shared<ExprAst>(*e);
-                c->left = remap_expr(e->left);
-                c->right = remap_expr(e->right);
-                c->third = remap_expr(e->third);
-                c->filter_expr = remap_expr(e->filter_expr);
-                for (auto& a : c->args) a = remap_expr(a);
-                for (auto& w : c->whens) { w.first = remap_expr(w.first); w.second = remap_expr(w.second); }
+                c->left = remap_expr_sc(e->left, sh);
+                c->right = remap_expr_sc(e->right, sh);
+                c->third = remap_expr_sc(e->third, sh);
+                c->filter_expr = remap_expr_sc(e->filter_expr, sh);
+                for (auto& a : c->args) a = remap_expr_sc(a, sh);
+                for (auto& w : c->whens) {
+                    w.first = remap_expr_sc(w.first, sh);
+                    w.second = remap_expr_sc(w.second, sh);
+                }
                 if (c->window.has_value()) {
-                    for (auto& p : c->window->partition_by) p = remap_expr(p);
-                    for (auto& o : c->window->order_by) o.expr = remap_expr(o.expr);
+                    for (auto& p : c->window->partition_by) p = remap_expr_sc(p, sh);
+                    for (auto& o : c->window->order_by) o.expr = remap_expr_sc(o.expr, sh);
+                }
+                if (c->subquery) {
+                    c->subquery = std::make_shared<QueryStmt>(*c->subquery);
+                    remap_sub_q(*c->subquery, sh);
                 }
                 return c;
+            };
+
+            remap_sub_q = [&](QueryStmt& sq, const ScopeNames& parent_sh) {
+                for (auto& cte : sq.ctes) {
+                    if (cte.query) {
+                        cte.query = std::make_shared<QueryStmt>(*cte.query);
+                        remap_sub_q(*cte.query, parent_sh);
+                    }
+                }
+                for (auto& br : sq.branches) {
+                    if (!br) continue;
+                    ScopeNames sub_sh = parent_sh;
+                    ScopeNames loc_sc = collect_select_scope(*br, scope_tables, &views_);
+                    sub_sh.aliases.insert(loc_sc.aliases.begin(), loc_sc.aliases.end());
+                    sub_sh.cols.insert(loc_sc.cols.begin(), loc_sc.cols.end());
+                    auto remap_ts = [&](TableSourceAst& ts) {
+                        if (ts.subquery) {
+                            ts.subquery = std::make_shared<QueryStmt>(*ts.subquery);
+                            remap_sub_q(*ts.subquery, sub_sh);
+                        }
+                        ts.unnest_expr = remap_expr_sc(ts.unnest_expr, sub_sh);
+                        for (auto& ta : ts.tvf_args) ta = remap_expr_sc(ta, sub_sh);
+                        for (auto& vr : ts.values_rows)
+                            for (auto& vc : vr) vc = remap_expr_sc(vc, sub_sh);
+                    };
+                    if (br->has_from) remap_ts(br->from);
+                    for (auto& ij : br->joins) {
+                        remap_ts(ij.right);
+                        ij.on_expr = remap_expr_sc(ij.on_expr, sub_sh);
+                    }
+                    br->where_expr = remap_expr_sc(br->where_expr, sub_sh);
+                    br->having_expr = remap_expr_sc(br->having_expr, sub_sh);
+                    br->qualify_expr = remap_expr_sc(br->qualify_expr, sub_sh);
+                    for (auto& it : br->items) it.expr = remap_expr_sc(it.expr, sub_sh);
+                    for (auto& g : br->group_by) g = remap_expr_sc(g, sub_sh);
+                    for (auto& gs : br->grouping_sets)
+                        for (auto& ge : gs) ge = remap_expr_sc(ge, sub_sh);
+                    for (auto& o : br->order_by) o.expr = remap_expr_sc(o.expr, sub_sh);
+                    for (auto& d : br->distinct_on) d = remap_expr_sc(d, sub_sh);
+                }
+                for (auto& o : sq.outer_order_by) o.expr = remap_expr_sc(o.expr, parent_sh);
+            };
+
+            auto remap_expr = [&](const ExprAstPtr& e) -> ExprAstPtr {
+                return remap_expr_sc(e, ScopeNames{});
             };
 
             std::unordered_set<std::string> outer_out_aliases;
@@ -3176,19 +3724,13 @@ ExecResult Session::execute_select_stmt(
                 outer.joins[k].on_expr = remap_expr(outer.joins[k].on_expr);
                 if (outer.joins[k].right.is_lateral) {
                     if (outer.joins[k].right.subquery) {
-                        std::function<void(QueryStmt&)> remap_sub_q = [&](QueryStmt& sq) {
-                            for (auto& br : sq.branches) {
-                                if (!br) continue;
-                                br->where_expr = remap_expr(br->where_expr);
-                                br->having_expr = remap_expr(br->having_expr);
-                                for (auto& it : br->items) it.expr = remap_expr(it.expr);
-                                for (auto& g : br->group_by) g = remap_expr(g);
-                                for (auto& o : br->order_by) o.expr = remap_expr(o.expr);
-                            }
-                        };
-                        remap_sub_q(*outer.joins[k].right.subquery);
+                        outer.joins[k].right.subquery = std::make_shared<QueryStmt>(*outer.joins[k].right.subquery);
+                        remap_sub_q(*outer.joins[k].right.subquery, ScopeNames{});
                     }
+                    outer.joins[k].right.unnest_expr = remap_expr(outer.joins[k].right.unnest_expr);
                     for (auto& ta : outer.joins[k].right.tvf_args) ta = remap_expr(ta);
+                    for (auto& vr : outer.joins[k].right.values_rows)
+                        for (auto& vc : vr) vc = remap_expr(vc);
                 }
             }
 
@@ -3228,10 +3770,12 @@ ExecResult Session::execute_select_stmt(
         }
     }
 
-    // Resolve scalar / IN / EXISTS (including correlated decorrelation!) in WHERE, HAVING, SELECT
+    // Resolve scalar / IN / EXISTS (including correlated decorrelation!) in WHERE, HAVING, SELECT, ORDER BY, DISTINCT ON
     resolved.where_expr = resolve_subqueries_in_expr(resolved.where_expr, opts, scope_tables, &resolved, true, &temp_dirs, &extra_compile_ms, &extra_exec_ms, &extra_wall_ms, &extra_compiles);
     resolved.having_expr = resolve_subqueries_in_expr(resolved.having_expr, opts, scope_tables, nullptr, false, &temp_dirs, &extra_compile_ms, &extra_exec_ms, &extra_wall_ms, &extra_compiles);
     for (auto& it : resolved.items) it.expr = resolve_subqueries_in_expr(it.expr, opts, scope_tables, nullptr, false, &temp_dirs, &extra_compile_ms, &extra_exec_ms, &extra_wall_ms, &extra_compiles);
+    for (auto& ob : resolved.order_by) ob.expr = resolve_subqueries_in_expr(ob.expr, opts, scope_tables, nullptr, false, &temp_dirs, &extra_compile_ms, &extra_exec_ms, &extra_wall_ms, &extra_compiles);
+    for (auto& d : resolved.distinct_on) d = resolve_subqueries_in_expr(d, opts, scope_tables, nullptr, false, &temp_dirs, &extra_compile_ms, &extra_exec_ms, &extra_wall_ms, &extra_compiles);
 
     // Tiered Execution: Tiny-Table Zero-Compile Evaluator (VALUES, GENERATE_SERIES, RANGE, small files, and tiny tables in < 1 ms)
     if (auto te = try_execute_tiny_eval(resolved, opts, scope_tables)) {
@@ -3279,7 +3823,7 @@ ExecResult Session::execute_select_stmt(
         JitRunOutcome jout = ensure_jit_backend()->execute(
             cpp_src, ckey, opts.use_cache, plan, cli_tables, plan.cols_used_per_slot,
             plan.params, formatted_params, plan.zone_maps, /*allow_rg_override=*/true,
-            th, memory_limit_bytes_, sp_dir, cancel_flag_ptr_, *mmap_cache_);
+            th, memory_limit_bytes_, sp_dir, cancel_flag_ptr_, *mmap_cache_, nullptr, &opts.params);
         er.table = std::move(jout.table);
         er.stats.backend = jout.backend;
         er.stats.compile_ms = jout.compile_ms + extra_compile_ms;
@@ -3378,6 +3922,23 @@ bool Session::try_build_multistage_plan(
             }
         }
         for (const auto& kv : plan.params) {
+            auto ex = out_msp.params.find(kv.first);
+            if (ex != out_msp.params.end()) {
+                if (ex->second != kv.second) {
+                    return -1; // conflicting param types across stages; fall back cleanly
+                }
+                if (kv.second == WarpType::DICT_STRING) {
+                    std::vector<const QueryPlan*> prev_plans;
+                    prev_plans.reserve(out_msp.stages.size());
+                    for (const auto& prev_st : out_msp.stages) prev_plans.push_back(&prev_st.plan);
+                    const auto* prev_d = find_param_dict_in_plans(kv.first, prev_plans);
+                    std::vector<const QueryPlan*> cur_plans{&plan};
+                    const auto* cur_d = find_param_dict_in_plans(kv.first, cur_plans);
+                    if (prev_d && cur_d && *prev_d != *cur_d) {
+                        return -1; // same param bound to different dictionaries across stages
+                    }
+                }
+            }
             out_msp.params[kv.first] = kv.second;
         }
         if (out_vmeta) {
@@ -3660,6 +4221,12 @@ bool Session::try_build_multistage_plan(
         for (auto& it : resolved.items) {
             if (!lower_expr(it.expr, local_tables, nullptr, false, it.expr)) return false;
         }
+        for (auto& ob : resolved.order_by) {
+            if (!lower_expr(ob.expr, local_tables, nullptr, false, ob.expr)) return false;
+        }
+        for (auto& d : resolved.distinct_on) {
+            if (!lower_expr(d, local_tables, nullptr, false, d)) return false;
+        }
 
         SQLPlanner planner(local_tables, udfs_);
         QueryPlan plan = planner.plan_select(resolved, opts.params);
@@ -3802,7 +4369,7 @@ ExecResult Session::execute_multistage_plan(
             cpp_src, ckey, opts.use_cache, final_plan, cli_tables, used_cols,
             msp.params, formatted_params, msp.root_zone_maps,
             /*allow_rg_override=*/!final_st.slot_inputs[0].is_stage,
-            th, memory_limit_bytes_, sp_dir, cancel_flag_ptr_, *mmap_cache_, &stage_zms);
+            th, memory_limit_bytes_, sp_dir, cancel_flag_ptr_, *mmap_cache_, &stage_zms, &opts.params);
         er.table = std::move(jout.table);
         er.stats.backend = jout.backend;
         er.stats.compile_ms = jout.compile_ms;
@@ -3855,7 +4422,7 @@ static __int128 round_div_i128_rt(__int128 num, __int128 den) {
     return neg ? static_cast<__int128>(static_cast<unsigned __int128>(0) - q) : static_cast<__int128>(q);
 }
 
-static ResultColumn filter_column_recursive(const ResultColumn& sc, const std::vector<int64_t>& keep) {
+ResultColumn filter_column_recursive(const ResultColumn& sc, const std::vector<int64_t>& keep) {
     ResultColumn dc;
     dc.name = sc.name;
     dc.dtype = sc.dtype;
@@ -3934,7 +4501,7 @@ static ResultColumn filter_column_recursive(const ResultColumn& sc, const std::v
     return dc;
 }
 
-static ResultColumn concat_column_recursive(
+ResultColumn concat_column_recursive(
     const std::vector<const ResultColumn*>& srcs,
     const std::vector<int64_t>& src_rows) {
     ResultColumn dc;
@@ -4421,6 +4988,7 @@ static SelectStmtPtr lower_qualify_branch(const SelectStmtPtr& s) {
     auto inner = std::make_shared<SelectStmt>(*s);
     inner->qualify_expr.reset();
     inner->distinct = false;
+    inner->distinct_on.clear();
     inner->order_by.clear();
     inner->order_by_all = false;
     inner->limit.reset();
@@ -4435,6 +5003,7 @@ static SelectStmtPtr lower_qualify_branch(const SelectStmtPtr& s) {
     auto outer = std::make_shared<SelectStmt>();
     outer->has_from = true;
     outer->distinct = s->distinct;
+    outer->distinct_on = s->distinct_on;
     outer->from.subquery = iq;
     outer->from.alias = "__qsub";
     auto star = std::make_shared<ExprAst>();
@@ -4472,6 +5041,7 @@ static QueryStmtPtr lower_grouping_sets_branch(const SelectStmtPtr& s) {
         bs->grouping_sets.clear();
         bs->qualify_expr.reset();
         bs->distinct = false;
+        bs->distinct_on.clear();
         bs->group_by = gs;
         bs->order_by.clear();
         bs->order_by_all = false;
@@ -4634,6 +5204,7 @@ QueryStmt normalize_query_ast(const QueryStmt& in) {
             if (!br->grouping_sets.empty()) {
                 ExprAstPtr saved_qualify = br->qualify_expr;
                 bool saved_distinct = br->distinct;
+                auto saved_distinct_on = br->distinct_on;
                 bool saved_order_all = br->order_by_all;
                 bool saved_order_all_desc = br->order_by_all_desc;
                 auto saved_order = br->order_by;
@@ -4643,6 +5214,7 @@ QueryStmt normalize_query_ast(const QueryStmt& in) {
                 auto base = std::make_shared<SelectStmt>(*br);
                 base->qualify_expr.reset();
                 base->distinct = false;
+                base->distinct_on.clear();
                 base->order_by.clear();
                 base->order_by_all = false;
                 base->limit.reset();
@@ -4651,6 +5223,7 @@ QueryStmt normalize_query_ast(const QueryStmt& in) {
                 auto gs_q = lower_grouping_sets_branch(base);
                 auto wrap = wrap_query_as_select_rt(std::move(gs_q), "__gs_sub");
                 wrap->distinct = saved_distinct;
+                wrap->distinct_on = std::move(saved_distinct_on);
                 wrap->qualify_expr = saved_qualify;
                 wrap->order_by = std::move(saved_order);
                 wrap->order_by_all = saved_order_all;
@@ -4982,6 +5555,10 @@ ExecResult Session::execute_query_stmt(
                 if (has_complex) break;
                 if (ast_has_window_node(ob.expr) || ast_has_subquery_node(ob.expr)) { has_complex = true; break; }
             }
+            for (const auto& d : b0.distinct_on) {
+                if (has_complex) break;
+                if (ast_has_window_node(d) || ast_has_subquery_node(d)) { has_complex = true; break; }
+            }
         }
         prepare_v4_scope_tables(scope_tables, has_complex, &ref_tables);
     }
@@ -5059,6 +5636,8 @@ ExecResult Session::execute_query_stmt(
                 if (ts.subquery && check_q(*ts.subquery)) return true;
                 if (check_e(ts.unnest_expr)) return true;
                 for (const auto& ta : ts.tvf_args) if (check_e(ta)) return true;
+                for (const auto& vr : ts.values_rows)
+                    for (const auto& vc : vr) if (check_e(vc)) return true;
                 return false;
             };
             check_e = [&](const ExprAstPtr& e) -> bool {
@@ -5067,13 +5646,26 @@ ExecResult Session::execute_query_stmt(
                 if (check_e(e->left) || check_e(e->right) || check_e(e->third) || check_e(e->filter_expr)) return true;
                 for (const auto& a : e->args) if (check_e(a)) return true;
                 for (const auto& w : e->whens) if (check_e(w.first) || check_e(w.second)) return true;
+                if (e->window.has_value()) {
+                    for (const auto& p : e->window->partition_by) if (check_e(p)) return true;
+                    for (const auto& o : e->window->order_by) if (check_e(o.expr)) return true;
+                }
                 return false;
             };
             check_q = [&](const QueryStmt& qs) -> bool {
+                bool shadowed = false;
                 for (const auto& c : qs.ctes) {
-                    if (to_lower(c.name) == target_l) return false;
+                    if (qs.recursive && to_lower(c.name) == target_l) {
+                        shadowed = true;
+                        break;
+                    }
                     if (c.query && check_q(*c.query)) return true;
+                    if (to_lower(c.name) == target_l) {
+                        shadowed = true;
+                        break;
+                    }
                 }
+                if (shadowed) return false;
                 for (const auto& br : qs.branches) {
                     if (!br) continue;
                     if (br->has_from && check_ts(br->from)) return true;
@@ -5082,10 +5674,105 @@ ExecResult Session::execute_query_stmt(
                     }
                     if (check_e(br->where_expr) || check_e(br->having_expr) || check_e(br->qualify_expr)) return true;
                     for (const auto& it : br->items) if (check_e(it.expr)) return true;
+                    for (const auto& g : br->group_by) if (check_e(g)) return true;
+                    for (const auto& gs : br->grouping_sets)
+                        for (const auto& ge : gs) if (check_e(ge)) return true;
+                    for (const auto& o : br->order_by) if (check_e(o.expr)) return true;
+                    for (const auto& d : br->distinct_on) if (check_e(d)) return true;
                 }
+                for (const auto& o : qs.outer_order_by) if (check_e(o.expr)) return true;
                 return false;
             };
             return check_q(q);
+        };
+
+        auto select_refs_name = [&](const SelectStmt& s, const std::string& target_l) -> bool {
+            QueryStmt tmp;
+            tmp.branches.push_back(std::make_shared<SelectStmt>(s));
+            return query_refs_name(tmp, target_l);
+        };
+
+        auto validate_recursive_term = [&](const SelectStmt& rt_s, const std::string& cname_l, const std::string& cname_orig) {
+            if (rt_s.distinct || !rt_s.distinct_on.empty() || !rt_s.group_by.empty() || rt_s.group_by_all ||
+                !rt_s.grouping_sets.empty() || rt_s.having_expr || rt_s.limit.has_value() || rt_s.offset > 0) {
+                throw std::runtime_error("WITH RECURSIVE term in CTE '" + cname_orig +
+                                         "' cannot use DISTINCT, GROUP BY, HAVING, LIMIT, or OFFSET");
+            }
+            for (const auto& it : rt_s.items) {
+                if (ast_has_agg_fn(it.expr, &udfs_) || ast_has_window_node(it.expr)) {
+                    throw std::runtime_error("WITH RECURSIVE term in CTE '" + cname_orig +
+                                             "' cannot use aggregate or window functions");
+                }
+            }
+            for (const auto& ob : rt_s.order_by) {
+                if (ast_has_agg_fn(ob.expr, &udfs_) || ast_has_window_node(ob.expr)) {
+                    throw std::runtime_error("WITH RECURSIVE term in CTE '" + cname_orig +
+                                             "' cannot use aggregate or window functions in ORDER BY");
+                }
+            }
+            auto expr_refs_self = [&](const ExprAstPtr& e) -> bool {
+                if (!e) return false;
+                auto s = std::make_shared<SelectStmt>();
+                s->items.push_back({e, ""});
+                return select_refs_name(*s, cname_l);
+            };
+            int self_refs = 0;
+            bool from_is_self = false;
+            if (rt_s.has_from) {
+                if (!rt_s.from.table_name.empty() && to_lower(rt_s.from.table_name) == cname_l) {
+                    ++self_refs;
+                    from_is_self = true;
+                }
+                if (rt_s.from.subquery && query_refs_name(*rt_s.from.subquery, cname_l)) {
+                    throw std::runtime_error("WITH RECURSIVE self-reference inside subquery is not supported in CTE '" + cname_orig + "'");
+                }
+                if (expr_refs_self(rt_s.from.unnest_expr)) {
+                    throw std::runtime_error("WITH RECURSIVE self-reference inside UNNEST is not supported in CTE '" + cname_orig + "'");
+                }
+                for (const auto& ta : rt_s.from.tvf_args) {
+                    if (expr_refs_self(ta)) {
+                        throw std::runtime_error("WITH RECURSIVE self-reference inside TVF is not supported in CTE '" + cname_orig + "'");
+                    }
+                }
+            }
+            for (const auto& j : rt_s.joins) {
+                bool right_is_self = (!j.right.table_name.empty() && to_lower(j.right.table_name) == cname_l);
+                if (right_is_self) {
+                    ++self_refs;
+                    if (j.join_type == "LEFT" || j.join_type == "FULL" || j.join_type == "ANTI") {
+                        throw std::runtime_error("WITH RECURSIVE self-reference on nullable/anti side of " + j.join_type +
+                                                 " JOIN is not permitted in CTE '" + cname_orig + "'");
+                    }
+                }
+                if (from_is_self && (j.join_type == "RIGHT" || j.join_type == "FULL")) {
+                    throw std::runtime_error("WITH RECURSIVE self-reference on nullable side of " + j.join_type +
+                                             " JOIN is not permitted in CTE '" + cname_orig + "'");
+                }
+                if (j.right.subquery && query_refs_name(*j.right.subquery, cname_l)) {
+                    throw std::runtime_error("WITH RECURSIVE self-reference inside subquery is not supported in CTE '" + cname_orig + "'");
+                }
+                if (expr_refs_self(j.on_expr) || expr_refs_self(j.right.unnest_expr)) {
+                    throw std::runtime_error("WITH RECURSIVE self-reference inside subquery expression is not supported in CTE '" + cname_orig + "'");
+                }
+                for (const auto& ta : j.right.tvf_args) {
+                    if (expr_refs_self(ta)) {
+                        throw std::runtime_error("WITH RECURSIVE self-reference inside TVF is not supported in CTE '" + cname_orig + "'");
+                    }
+                }
+            }
+            if (expr_refs_self(rt_s.where_expr) || expr_refs_self(rt_s.qualify_expr)) {
+                throw std::runtime_error("WITH RECURSIVE self-reference inside subquery is not supported in CTE '" + cname_orig + "'");
+            }
+            for (const auto& it : rt_s.items) {
+                if (expr_refs_self(it.expr)) {
+                    throw std::runtime_error("WITH RECURSIVE self-reference inside SELECT subquery is not supported in CTE '" + cname_orig + "'");
+                }
+            }
+            if (self_refs != 1) {
+                throw std::runtime_error("WITH RECURSIVE term in CTE '" + cname_orig +
+                                         "' must contain exactly one direct linear self-reference (found " +
+                                         std::to_string(self_refs) + ")");
+            }
         };
 
         auto normalize_cte_rt = [](ResultTable& rt, const std::vector<std::string>& aliases) {
@@ -5101,6 +5788,7 @@ ExecResult Session::execute_query_stmt(
                     nc.dtype = WarpType::GERMAN_STRING;
                     nc.nullable = col.nullable;
                     nc.valid = col.valid;
+                    nc.num_values = rt.num_rows;
                     nc.data.reserve(static_cast<size_t>(rt.num_rows) * sizeof(GermanString));
                     for (int64_t r = 0; r < rt.num_rows; ++r) {
                         bool is_n = (col.nullable && static_cast<size_t>(r) < col.valid.size() && col.valid[static_cast<size_t>(r)] == 0);
@@ -5119,12 +5807,24 @@ ExecResult Session::execute_query_stmt(
             }
         };
 
-        auto estimate_rt_bytes = [](const ResultTable& rt) -> size_t {
-            size_t tot = 0;
-            for (const auto& col : rt.columns) {
-                tot += col.data.size() + col.blob.size() + col.valid.size();
-            }
+        auto estimate_col_bytes = [](auto&& self, const ResultColumn& col) -> size_t {
+            size_t tot = col.data.size() + col.blob.size() + col.valid.size();
+            for (const auto& ch : col.children) tot += self(self, ch);
             return tot;
+        };
+        auto estimate_rt_bytes = [&](const ResultTable& rt) -> size_t {
+            size_t tot = 0;
+            for (const auto& col : rt.columns) tot += estimate_col_bytes(estimate_col_bytes, col);
+            return tot;
+        };
+
+        struct RecStepGuard {
+            std::string dir;
+            MmapCache* cache = nullptr;
+            ~RecStepGuard() {
+                if (cache && !dir.empty()) cache->invalidate_prefix(dir);
+                if (!dir.empty()) remove_dir_quiet(dir);
+            }
         };
 
         for (const auto& cte : qstmt.ctes) {
@@ -5138,8 +5838,29 @@ ExecResult Session::execute_query_stmt(
                     (cq.set_ops[0] != "UNION" && cq.set_ops[0] != "UNION_ALL")) {
                     throw std::runtime_error("WITH RECURSIVE CTE '" + cte.name + "' requires anchor UNION [ALL] recursive term");
                 }
+                if (select_refs_name(*cq.branches[0], cname_l)) {
+                    throw std::runtime_error("WITH RECURSIVE anchor term cannot reference recursive CTE '" + cte.name + "'");
+                }
+                validate_recursive_term(*cq.branches[1], cname_l, cte.name);
+
+                // Materialize any nested CTEs defined inside the recursive CTE body
+                auto rec_tables = local_tables;
+                for (const auto& ncte : cq.ctes) {
+                    if (!ncte.query) continue;
+                    std::string nname_l = to_lower(ncte.name);
+                    auto ncr = execute_query_stmt(*ncte.query, sub_opts, rec_tables);
+                    cte_compile_ms += ncr.stats.compile_ms;
+                    cte_exec_ms += ncr.stats.exec_ms;
+                    cte_wall_ms += ncr.stats.wall_exec_ms;
+                    cte_compiles += ncr.stats.num_compiles;
+                    normalize_cte_rt(ncr.table, ncte.col_aliases);
+                    std::string ndir = db_dir_ + "/_rncte_" + hash_hex_128(nname_l) + "_" + std::to_string(++tmp_seq_);
+                    cte_dirs.push_back(ndir);
+                    rec_tables[nname_l] = write_result_as_table(ncr.table, ndir, ncte.name);
+                }
+
                 bool dedup = (cq.set_ops[0] == "UNION");
-                auto anchor_res = execute_select_stmt(*cq.branches[0], sub_opts, local_tables);
+                auto anchor_res = execute_select_stmt(*cq.branches[0], sub_opts, rec_tables);
                 cte_compile_ms += anchor_res.stats.compile_ms;
                 cte_exec_ms += anchor_res.stats.exec_ms;
                 cte_wall_ms += anchor_res.stats.wall_exec_ms;
@@ -5147,13 +5868,28 @@ ExecResult Session::execute_query_stmt(
                 ResultTable working = std::move(anchor_res.table);
                 normalize_cte_rt(working, cte.col_aliases);
 
+                // Preserve anchor column names across iterations when cte.col_aliases is empty
+                std::vector<std::string> eff_col_names;
+                if (!cte.col_aliases.empty()) {
+                    eff_col_names = cte.col_aliases;
+                } else {
+                    eff_col_names.reserve(working.columns.size());
+                    for (const auto& col : working.columns) eff_col_names.push_back(col.name);
+                }
+
                 std::unordered_set<std::string> seen;
+                size_t seen_bytes = 0;
                 if (dedup && working.num_rows > 0) {
                     seen.reserve(static_cast<size_t>(working.num_rows) * 2 + 16);
                     std::vector<int64_t> keep;
                     keep.reserve(static_cast<size_t>(working.num_rows));
                     for (int64_t r = 0; r < working.num_rows; ++r) {
-                        if (seen.insert(row_key_string(working, r)).second) keep.push_back(r);
+                        std::string rk = row_key_string(working, r);
+                        size_t rkb = rk.size() + 64ULL;
+                        if (seen.insert(std::move(rk)).second) {
+                            seen_bytes += rkb;
+                            keep.push_back(r);
+                        }
                     }
                     if (keep.size() != static_cast<size_t>(working.num_rows)) {
                         working = filter_rows_by_indices(working, keep);
@@ -5162,58 +5898,96 @@ ExecResult Session::execute_query_stmt(
 
                 std::vector<ResultTable> chunks;
                 size_t accum_bytes = estimate_rt_bytes(working);
+                int64_t total_rows = working.num_rows;
                 chunks.push_back(working);
 
                 constexpr int32_t kMaxRecDepth = 1000;
+                constexpr int64_t kMaxRecRows = 5000000;
+                bool can_early_limit = (cq.outer_order_by.empty() && cq.outer_limit.has_value());
+                int64_t early_limit_target = can_early_limit ? (*cq.outer_limit + cq.outer_offset) : 0;
                 int32_t depth = 0;
                 while (working.num_rows > 0) {
                     if (is_cancelled()) throw std::runtime_error("Query cancelled");
+                    if (can_early_limit && total_rows >= early_limit_target) break;
+                    if (total_rows > kMaxRecRows) {
+                        throw std::runtime_error("WITH RECURSIVE exceeded maximum row limit (" + std::to_string(kMaxRecRows) + ")");
+                    }
                     if (++depth > kMaxRecDepth) {
                         throw std::runtime_error("WITH RECURSIVE exceeded maximum recursion depth (" + std::to_string(kMaxRecDepth) + ")");
                     }
-                    if (memory_limit_bytes_ > 0 && accum_bytes > memory_limit_bytes_) {
+                    if (memory_limit_bytes_ > 0 && (accum_bytes + seen_bytes) > memory_limit_bytes_) {
                         throw std::runtime_error("WITH RECURSIVE exceeded memory_limit");
                     }
 
                     std::string wdir = db_dir_ + "/_rcte_" + hash_hex_128(cname_l) + "_" + std::to_string(++tmp_seq_);
-                    SingleTempDirGuard wguard{wdir};
-                    local_tables[cname_l] = write_result_as_table(working, wdir, cte.name, 65536, /*compress=*/false);
-                    auto step_res = execute_select_stmt(*cq.branches[1], sub_opts, local_tables);
-                    if (mmap_cache_) mmap_cache_->invalidate_prefix(wdir);
+                    RecStepGuard wguard{wdir, mmap_cache_.get()};
+                    rec_tables[cname_l] = write_result_as_table(working, wdir, cte.name, 65536, /*compress=*/false);
+                    auto step_res = execute_select_stmt(*cq.branches[1], sub_opts, rec_tables);
                     cte_compile_ms += step_res.stats.compile_ms;
                     cte_exec_ms += step_res.stats.exec_ms;
                     cte_wall_ms += step_res.stats.wall_exec_ms;
                     cte_compiles += step_res.stats.num_compiles;
 
                     ResultTable next_rt = std::move(step_res.table);
-                    normalize_cte_rt(next_rt, cte.col_aliases);
+                    normalize_cte_rt(next_rt, eff_col_names);
                     if (next_rt.num_rows == 0) break;
                     if (next_rt.columns.size() != chunks[0].columns.size()) {
                         throw std::runtime_error("WITH RECURSIVE column count mismatch in CTE '" + cte.name + "'");
                     }
 
                     bool schema_changed = false;
+                    bool chunks0_already_wider = true;
                     for (size_t ci = 0; ci < next_rt.columns.size(); ++ci) {
-                        if (next_rt.columns[ci].dtype != chunks[0].columns[ci].dtype ||
-                            next_rt.columns[ci].decimal_scale != chunks[0].columns[ci].decimal_scale) {
+                        const auto& c0 = chunks[0].columns[ci];
+                        const auto& cn = next_rt.columns[ci];
+                        if (cn.dtype != c0.dtype || cn.decimal_scale != c0.decimal_scale) {
                             schema_changed = true;
-                            break;
+                            if (is_nested(c0.dtype) || is_nested(cn.dtype) ||
+                                promote_numeric(c0.dtype, cn.dtype) != c0.dtype ||
+                                (is_decimal(c0.dtype) && c0.decimal_scale < cn.decimal_scale)) {
+                                chunks0_already_wider = false;
+                            }
                         }
                     }
                     if (schema_changed) {
-                        ResultTable merged_prev = (chunks.size() == 1) ? std::move(chunks[0]) : concat_results(chunks);
-                        int64_t prev_n = merged_prev.num_rows;
-                        ResultTable widened = concat_results({merged_prev, next_rt});
-                        std::vector<int64_t> prev_idx(static_cast<size_t>(prev_n));
-                        for (int64_t i = 0; i < prev_n; ++i) prev_idx[static_cast<size_t>(i)] = i;
-                        std::vector<int64_t> next_idx(static_cast<size_t>(next_rt.num_rows));
-                        for (int64_t i = 0; i < next_rt.num_rows; ++i) next_idx[static_cast<size_t>(i)] = prev_n + i;
-                        chunks.clear();
-                        chunks.push_back(filter_rows_by_indices(widened, prev_idx));
-                        next_rt = filter_rows_by_indices(widened, next_idx);
-                        if (dedup) {
-                            seen.clear();
-                            for (int64_t i = 0; i < chunks[0].num_rows; ++i) seen.insert(row_key_string(chunks[0], i));
+                        if (chunks0_already_wider) {
+                            // O(next_rt.num_rows) single-batch coercion when chunks[0] already holds the wider type
+                            ResultTable tmpl_one;
+                            tmpl_one.num_rows = 1;
+                            tmpl_one.columns.resize(chunks[0].columns.size());
+                            for (size_t ci = 0; ci < chunks[0].columns.size(); ++ci) {
+                                tmpl_one.columns[ci] = runtime_detail::filter_column_recursive(chunks[0].columns[ci], {0});
+                                tmpl_one.columns[ci].nullable = true;
+                                if (!tmpl_one.columns[ci].valid.empty()) tmpl_one.columns[ci].valid[0] = 1;
+                            }
+                            ResultTable coerced = concat_results({tmpl_one, next_rt});
+                            std::vector<int64_t> keep_n(static_cast<size_t>(next_rt.num_rows));
+                            for (int64_t i = 0; i < next_rt.num_rows; ++i) keep_n[static_cast<size_t>(i)] = 1 + i;
+                            next_rt = filter_rows_by_indices(coerced, keep_n);
+                            normalize_cte_rt(next_rt, eff_col_names);
+                        } else {
+                            ResultTable merged_prev = (chunks.size() == 1) ? std::move(chunks[0]) : concat_results(chunks);
+                            int64_t prev_n = merged_prev.num_rows;
+                            ResultTable widened = concat_results({merged_prev, next_rt});
+                            std::vector<int64_t> prev_idx(static_cast<size_t>(prev_n));
+                            for (int64_t i = 0; i < prev_n; ++i) prev_idx[static_cast<size_t>(i)] = i;
+                            std::vector<int64_t> next_idx(static_cast<size_t>(next_rt.num_rows));
+                            for (int64_t i = 0; i < next_rt.num_rows; ++i) next_idx[static_cast<size_t>(i)] = prev_n + i;
+                            chunks.clear();
+                            chunks.push_back(filter_rows_by_indices(widened, prev_idx));
+                            next_rt = filter_rows_by_indices(widened, next_idx);
+                            normalize_cte_rt(chunks[0], eff_col_names);
+                            normalize_cte_rt(next_rt, eff_col_names);
+                            accum_bytes = estimate_rt_bytes(chunks[0]);
+                            if (dedup) {
+                                seen.clear();
+                                seen_bytes = 0;
+                                for (int64_t i = 0; i < chunks[0].num_rows; ++i) {
+                                    std::string rk = row_key_string(chunks[0], i);
+                                    size_t rkb = rk.size() + 64ULL;
+                                    if (seen.insert(std::move(rk)).second) seen_bytes += rkb;
+                                }
+                            }
                         }
                     }
 
@@ -5221,7 +5995,12 @@ ExecResult Session::execute_query_stmt(
                         std::vector<int64_t> keep;
                         keep.reserve(static_cast<size_t>(next_rt.num_rows));
                         for (int64_t r = 0; r < next_rt.num_rows; ++r) {
-                            if (seen.insert(row_key_string(next_rt, r)).second) keep.push_back(r);
+                            std::string rk = row_key_string(next_rt, r);
+                            size_t rkb = rk.size() + 64ULL;
+                            if (seen.insert(std::move(rk)).second) {
+                                seen_bytes += rkb;
+                                keep.push_back(r);
+                            }
                         }
                         if (keep.empty()) break;
                         if (keep.size() != static_cast<size_t>(next_rt.num_rows)) {
@@ -5229,8 +6008,12 @@ ExecResult Session::execute_query_stmt(
                         }
                     }
 
+                    total_rows += next_rt.num_rows;
+                    if (total_rows > kMaxRecRows) {
+                        throw std::runtime_error("WITH RECURSIVE exceeded maximum row limit (" + std::to_string(kMaxRecRows) + ")");
+                    }
                     accum_bytes += estimate_rt_bytes(next_rt);
-                    if (memory_limit_bytes_ > 0 && accum_bytes > memory_limit_bytes_) {
+                    if (memory_limit_bytes_ > 0 && (accum_bytes + seen_bytes) > memory_limit_bytes_) {
                         throw std::runtime_error("WITH RECURSIVE exceeded memory_limit");
                     }
                     chunks.push_back(next_rt);
@@ -5238,6 +6021,31 @@ ExecResult Session::execute_query_stmt(
                 }
 
                 ResultTable final_rt = (chunks.size() == 1) ? std::move(chunks[0]) : concat_results(chunks);
+                normalize_cte_rt(final_rt, eff_col_names);
+                if (!cq.outer_order_by.empty() || cq.outer_limit.has_value() || cq.outer_offset > 0) {
+                    std::string fdir = db_dir_ + "/_rcte_fin_" + hash_hex_128(cname_l) + "_" + std::to_string(++tmp_seq_);
+                    RecStepGuard fguard{fdir, mmap_cache_.get()};
+                    std::string fname = "_rcte_fin_tmp";
+                    auto fin_tables = rec_tables;
+                    fin_tables[fname] = write_result_as_table(final_rt, fdir, fname);
+                    SelectStmt wrap;
+                    wrap.has_from = true;
+                    wrap.from.table_name = fname;
+                    wrap.from.alias = fname;
+                    auto st = std::make_shared<ExprAst>();
+                    st->kind = ExprAst::Kind::Star;
+                    wrap.items.push_back({st, ""});
+                    wrap.order_by = cq.outer_order_by;
+                    wrap.limit = cq.outer_limit;
+                    wrap.offset = cq.outer_offset;
+                    auto fr = execute_select_stmt(wrap, sub_opts, fin_tables);
+                    cte_compile_ms += fr.stats.compile_ms;
+                    cte_exec_ms += fr.stats.exec_ms;
+                    cte_wall_ms += fr.stats.wall_exec_ms;
+                    cte_compiles += fr.stats.num_compiles;
+                    final_rt = std::move(fr.table);
+                    normalize_cte_rt(final_rt, eff_col_names);
+                }
                 std::string cdir = db_dir_ + "/_cte_" + hash_hex_128(cname_l) + "_" + std::to_string(++tmp_seq_);
                 cte_dirs.push_back(cdir);
                 local_tables[cname_l] = write_result_as_table(final_rt, cdir, cte.name);

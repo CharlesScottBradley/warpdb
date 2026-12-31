@@ -254,9 +254,8 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
     } else {
         out_ << "    std::vector<int32_t> active_rgs = load_active_rgs(nullptr, t_rows[0], rg_size);\n";
     }
-    out_ << "    unsigned nthreads = req_threads;\n"
-         << "    if (active_rgs.size() < nthreads && !active_rgs.empty()) nthreads = static_cast<unsigned>(active_rgs.size());\n"
-         << "    if (nthreads == 0) nthreads = 1;\n";
+    out_ << "    unsigned nthreads = req_threads;\n";
+    emit_sub_morsel_setup();
     for (const auto& fl : full_lz4_cols) {
         size_t fs = std::get<0>(fl);
         int32_t fci = std::get<1>(fl);

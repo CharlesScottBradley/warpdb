@@ -10,11 +10,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "warpdb/alp_codec.hpp"
+#include "warpdb/fsst_codec.hpp"
+
 namespace warpdb {
 
 struct BoundHostTables::OwnedMapping {
     void*  ptr = nullptr;
     size_t bytes = 0;
+    mutable std::atomic<int64_t> validated_key{-1};
 
     OwnedMapping(void* p, size_t b) : ptr(p), bytes(b) {}
     ~OwnedMapping() {
@@ -25,6 +29,27 @@ struct BoundHostTables::OwnedMapping {
 };
 
 namespace {
+
+bool validate_list_offsets_buffer(
+    const void* raw,
+    size_t raw_bytes,
+    int64_t n_rows,
+    int64_t child_rows) {
+    if (n_rows < 0 || child_rows < 0) return false;
+    if (n_rows == 0) return true;
+    if (!raw) return false;
+    size_t need = (static_cast<size_t>(n_rows) + 1ULL) * sizeof(int32_t);
+    if (raw_bytes < need) return false;
+    const auto* offs = static_cast<const int32_t*>(raw);
+    int32_t prev = offs[0];
+    if (prev < 0 || static_cast<int64_t>(prev) > child_rows) return false;
+    for (int64_t i = 1; i <= n_rows; ++i) {
+        int32_t cur = offs[i];
+        if (cur < prev || static_cast<int64_t>(cur) > child_rows) return false;
+        prev = cur;
+    }
+    return true;
+}
 
 int64_t stat_mtime_ns(const struct stat& st) {
 #if defined(__APPLE__)
@@ -189,6 +214,7 @@ MappedSpan MmapCache::map_ro(const std::string& full_path, BoundHostTables& pin_
 void MmapCache::bind_col_recursive(
     const std::string& dir_path,
     const ColumnMeta& cm,
+    int64_t expected_rows,
     WarpHostCol& dst,
     BoundHostTables& out,
     uint64_t shm_gen_id) {
@@ -200,9 +226,41 @@ void MmapCache::bind_col_recursive(
     };
 
     if (!cm.data_file.empty() && cm.phys_encoding != PhysEncoding::CONSTANT && cm.dtype != WarpType::STRUCT) {
+        size_t pins_before = out.pins.size();
         MappedSpan sp = map_ro(join_path(cm.data_file), out, shm_gen_id);
         dst.data = sp.ptr;
         dst.data_bytes = sp.bytes;
+        const BoundHostTables::OwnedMapping* om =
+            (out.pins.size() > pins_before) ? out.pins.back().get() : nullptr;
+
+        if (cm.phys_encoding == PhysEncoding::ALP_F64 || cm.phys_encoding == PhysEncoding::ALP_F32) {
+            bool is_f64 = (cm.phys_encoding == PhysEncoding::ALP_F64);
+            int64_t vkey = (expected_rows << 3) | (is_f64 ? 1LL : 2LL);
+            if (!om || om->validated_key.load(std::memory_order_acquire) != vkey) {
+                if (expected_rows > 0 &&
+                    !alp_validate_buffer(static_cast<const uint8_t*>(sp.ptr), sp.bytes, expected_rows, is_f64)) {
+                    throw std::runtime_error("Corrupt ALP column file: " + join_path(cm.data_file));
+                }
+                if (om) om->validated_key.store(vkey, std::memory_order_release);
+            }
+        } else if (cm.phys_encoding == PhysEncoding::STR_FSST) {
+            int64_t vkey = (expected_rows << 3) | 3LL;
+            if (!om || om->validated_key.load(std::memory_order_acquire) != vkey) {
+                if (expected_rows > 0 &&
+                    !fsst_validate_buffer(static_cast<const uint8_t*>(sp.ptr), sp.bytes, expected_rows)) {
+                    throw std::runtime_error("Corrupt STR_FSST column file: " + join_path(cm.data_file));
+                }
+                if (om) om->validated_key.store(vkey, std::memory_order_release);
+            }
+        } else if (cm.dtype == WarpType::LIST || cm.dtype == WarpType::MAP) {
+            int64_t vkey = (expected_rows << 3) | 4LL;
+            if (!om || om->validated_key.load(std::memory_order_acquire) != vkey) {
+                if (!validate_list_offsets_buffer(sp.ptr, sp.bytes, expected_rows, cm.child_rows)) {
+                    throw std::runtime_error("Corrupt LIST/MAP offset column file: " + join_path(cm.data_file));
+                }
+                if (om) om->validated_key.store(vkey, std::memory_order_release);
+            }
+        }
     }
     if (cm.dtype == WarpType::GERMAN_STRING &&
         cm.phys_encoding != PhysEncoding::STR_LZ4 &&
@@ -231,9 +289,10 @@ void MmapCache::bind_col_recursive(
     if (!cm.children.empty()) {
         out.col_pools.emplace_back(cm.children.size());
         size_t pool_idx = out.col_pools.size() - 1;
+        int64_t ch_rows = (cm.dtype == WarpType::STRUCT) ? expected_rows : cm.child_rows;
         for (size_t k = 0; k < cm.children.size(); ++k) {
             WarpHostCol child_col{};
-            bind_col_recursive(dir_path, cm.children[k], child_col, out, shm_gen_id);
+            bind_col_recursive(dir_path, cm.children[k], ch_rows, child_col, out, shm_gen_id);
             out.col_pools[pool_idx][k] = child_col;
         }
         dst.children = out.col_pools[pool_idx].data();
@@ -257,7 +316,7 @@ void MmapCache::bind_table(
         for (const auto& cm : tm.columns) {
             if (cm.index >= 0 && static_cast<size_t>(cm.index) < out.col_pools[table_pool_idx].size()) {
                 WarpHostCol hc{};
-                bind_col_recursive(tm.path, cm, hc, out, tm.shm_gen_id);
+                bind_col_recursive(tm.path, cm, tm.num_rows, hc, out, tm.shm_gen_id);
                 out.col_pools[table_pool_idx][static_cast<size_t>(cm.index)] = hc;
             }
         }
@@ -265,7 +324,7 @@ void MmapCache::bind_table(
         for (const auto& cm : used_cols) {
             if (cm.index >= 0 && static_cast<size_t>(cm.index) < out.col_pools[table_pool_idx].size()) {
                 WarpHostCol hc{};
-                bind_col_recursive(tm.path, cm, hc, out, tm.shm_gen_id);
+                bind_col_recursive(tm.path, cm, tm.num_rows, hc, out, tm.shm_gen_id);
                 out.col_pools[table_pool_idx][static_cast<size_t>(cm.index)] = hc;
             }
         }

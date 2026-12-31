@@ -31,6 +31,13 @@ bool alp_encode_f32(
     double min_ratio = 1.25,
     uint64_t baseline_bytes = 0);
 
+// Validate a WALP0001 memory buffer (header, vector offset table, bitwidths, exception positions).
+bool alp_validate_buffer(
+    const uint8_t* raw,
+    size_t raw_bytes,
+    int64_t expected_rows,
+    bool is_f64);
+
 // Decode a slice [start_row, start_row + count) from WALP0001 memory buffer.
 bool alp_decode_range_f64(
     const uint8_t* raw,

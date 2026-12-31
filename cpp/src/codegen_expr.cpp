@@ -534,12 +534,16 @@ bool Codegen::try_emit_compressed_cmp(
         return true;
     }
     if (ce->dtype == WarpType::GERMAN_STRING || le->dtype == WarpType::GERMAN_STRING) return false;
+    if (!same_temporal_domain(ce->dtype, le->dtype)) return false;
 
     if (rhs_is_param) {
         std::string pv = "param_" + std::to_string(le->param_index);
         std::string raw = cname + "[" + idx + "]";
         if (cm->phys_encoding == PhysEncoding::DICT_U8 || cm->phys_encoding == PhysEncoding::DICT_U16) {
-            if ((op != "=" && op != "!=") || is_float(le->dtype)) return false;
+            if ((op != "=" && op != "!=") || le->dtype != WarpType::DICT_STRING ||
+                le->dict_values.empty() || le->dict_values != ce->dict_values) {
+                return false;
+            }
             out_val = "(static_cast<int32_t>(" + raw + ") " + (op == "=" ? "==" : "!=") + " static_cast<int32_t>(" + pv + "))";
             return true;
         }
@@ -550,8 +554,6 @@ bool Codegen::try_emit_compressed_cmp(
             std::string cmp_op = (op == "=") ? "==" : op;
             if (cm->phys_base == 0) {
                 out_val = "(static_cast<int64_t>(" + raw + ") " + cmp_op + " static_cast<int64_t>(" + pv + "))";
-            } else if (cm->phys_base > -(1LL << 60) && cm->phys_base < (1LL << 60)) {
-                out_val = "(static_cast<int64_t>(" + raw + ") " + cmp_op + " (static_cast<int64_t>(" + pv + ") - " + cpp_i64_lit(cm->phys_base) + "))";
             } else {
                 out_val = "(static_cast<__int128>(" + raw + ") " + cmp_op + " (static_cast<__int128>(" + pv + ") - static_cast<__int128>(" + cpp_i64_lit(cm->phys_base) + ")))";
             }
@@ -1267,7 +1269,9 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
     int32_t build_override_slot, const std::string& build_override_idx) {
     {
             if (e->op == "JSON_EXTRACT" || e->op == "JSON_EXTRACT_STRING" ||
-                e->op == "JSON_EXTRACT_DOUBLE" || e->op == "JSON_EXTRACT_INT") {
+                e->op == "JSON_EXTRACT_DOUBLE" || e->op == "JSON_EXTRACT_INT" ||
+                e->op == "JSON_ARROW" || e->op == "JSON_ARROW_TEXT" ||
+                e->op == "JSONB_FIELD" || e->op == "JSONB_FIELD_TEXT") {
                 auto [dv, dok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
                 auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
                 std::string res = fresh("jv");
@@ -1279,8 +1283,10 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 } else if (e->op == "JSON_EXTRACT_INT") {
                     stmts.push_back("int64_t " + res + " = (" + in_ok + ") ? warp_json_extract_i64(" + as_gs(e->args[0], dv) + ", " + as_gs(e->args[1], pv) + ", " + jok + ") : 0LL;");
                 } else {
-                    std::string uq = (e->op == "JSON_EXTRACT_STRING") ? "true" : "false";
-                    stmts.push_back("GSView " + res + " = (" + in_ok + ") ? warp_json_extract(" + as_gs(e->args[0], dv) + ", " + as_gs(e->args[1], pv) + ", " + uq + ", " + jok + ") : GSView{};");
+                    std::string uq = (e->op == "JSON_EXTRACT_STRING" || e->op == "JSON_ARROW_TEXT" || e->op == "JSONB_FIELD_TEXT") ? "true" : "false";
+                    int pmode = (e->op == "JSONB_FIELD" || e->op == "JSONB_FIELD_TEXT") ? 0
+                              : ((e->op == "JSON_ARROW" || e->op == "JSON_ARROW_TEXT") ? 1 : 2);
+                    stmts.push_back("GSView " + res + " = (" + in_ok + ") ? warp_json_extract(" + as_gs(e->args[0], dv) + ", " + as_gs(e->args[1], pv) + ", " + uq + ", " + jok + ", " + std::to_string(pmode) + ") : GSView{};");
                 }
                 return {res, jok};
             }
@@ -1346,14 +1352,14 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 auto [dv, dok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
                 auto [iv, iok] = emit_expr(e->args[2], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
                 std::string ok = (sok == "true" && dok == "true" && iok == "true") ? "true" : ("((" + sok + ") && (" + dok + ") && (" + iok + "))");
-                return {"gs_split_part(" + as_gs(e->args[0], sv) + ", " + as_gs(e->args[1], dv) + ", int32_t(" + iv + "))", ok};
+                return {"gs_split_part(" + as_gs(e->args[0], sv) + ", " + as_gs(e->args[1], dv) + ", static_cast<int64_t>(" + iv + "))", ok};
             }
             if (e->op == "LEFT" || e->op == "RIGHT") {
                 auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
                 auto [nv, nok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
                 std::string ok = (sok == "true" && nok == "true") ? "true" : ("((" + sok + ") && (" + nok + "))");
                 std::string fn = (e->op == "LEFT") ? "gs_left" : "gs_right";
-                return {fn + "(" + as_gs(e->args[0], sv) + ", int32_t(" + nv + "))", ok};
+                return {fn + "(" + as_gs(e->args[0], sv) + ", static_cast<int64_t>(" + nv + "))", ok};
             }
             if (e->op == "LPAD" || e->op == "RPAD") {
                 auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
@@ -1361,7 +1367,7 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 auto [pv, pok] = emit_expr(e->args[2], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
                 std::string ok = (sok == "true" && nok == "true" && pok == "true") ? "true" : ("((" + sok + ") && (" + nok + ") && (" + pok + "))");
                 std::string fn = (e->op == "LPAD") ? "gs_lpad" : "gs_rpad";
-                return {fn + "(" + as_gs(e->args[0], sv) + ", int32_t(" + nv + "), " + as_gs(e->args[2], pv) + ")", ok};
+                return {fn + "(" + as_gs(e->args[0], sv) + ", static_cast<int64_t>(" + nv + "), " + as_gs(e->args[2], pv) + ")", ok};
             }
             if (e->op == "CONCAT_WS") {
                 auto [sepv, sepok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
@@ -1528,7 +1534,7 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                         std::string ridx = expr_row_idx(e->args[0]->table_slot, row_var_0, build_override_slot, build_override_idx);
                         std::string sok = e->args[0]->col_has_nulls ? ("(" + cname + "_v[" + ridx + "] != 0)") : "true";
                         auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
-                        std::string lv = "INT32_MAX";
+                        std::string lv = "INT64_MAX";
                         std::string lok = "true";
                         if (e->args.size() >= 3) {
                             auto p3 = emit_expr(e->args[2], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
@@ -1537,17 +1543,17 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                         std::string ok = (sok == "true" && pok == "true" && lok == "true") ? "true" : ("((" + sok + ") && (" + pok + ") && (" + lok + "))");
                         if (ansi_strict && e->args.size() >= 3) {
                             std::string ltmp = fresh("subl");
-                            stmts.push_back("int32_t " + ltmp + " = (" + ok + ") ? int32_t(" + lv + ") : int32_t(0);");
+                            stmts.push_back("int64_t " + ltmp + " = (" + ok + ") ? static_cast<int64_t>(" + lv + ") : int64_t(0);");
                             stmts.push_back("if (" + ok + " && " + ltmp + " < 0) warp_report_io_error(\"negative substring length not allowed\");");
                             lv = ltmp;
                         }
-                        std::string call = "fsst_substr(" + cname + "_fv, " + ridx + ", int32_t(" + pv + "), int32_t(" + lv + "))";
+                        std::string call = "fsst_substr(" + cname + "_fv, " + ridx + ", static_cast<int64_t>(" + pv + "), static_cast<int64_t>(" + lv + "))";
                         return {(ok == "true") ? call : ("((" + ok + ") ? " + call + " : GSView{})"), ok};
                     }
                 }
                 auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
                 auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
-                std::string lv = "INT32_MAX";
+                std::string lv = "INT64_MAX";
                 std::string lok = "true";
                 if (e->args.size() >= 3) {
                     auto p3 = emit_expr(e->args[2], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
@@ -1556,11 +1562,11 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 std::string ok = (sok == "true" && pok == "true" && lok == "true") ? "true" : ("((" + sok + ") && (" + pok + ") && (" + lok + "))");
                 if (ansi_strict && e->args.size() >= 3) {
                     std::string ltmp = fresh("subl");
-                    stmts.push_back("int32_t " + ltmp + " = (" + ok + ") ? int32_t(" + lv + ") : int32_t(0);");
+                    stmts.push_back("int64_t " + ltmp + " = (" + ok + ") ? static_cast<int64_t>(" + lv + ") : int64_t(0);");
                     stmts.push_back("if (" + ok + " && " + ltmp + " < 0) warp_report_io_error(\"negative substring length not allowed\");");
                     lv = ltmp;
                 }
-                return {"gs_substr(" + as_gs(e->args[0], sv) + ", int32_t(" + pv + "), int32_t(" + lv + "))", ok};
+                return {"gs_substr(" + as_gs(e->args[0], sv) + ", static_cast<int64_t>(" + pv + "), static_cast<int64_t>(" + lv + "))", ok};
             }
             if (e->op == "CONCAT_STRICT") {
                 auto [lv, lok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
@@ -1871,8 +1877,11 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 std::string rhs_s = (lit->kind == ExprIR::Kind::Param)
                     ? ("param_" + std::to_string(lit->param_index))
                     : cpp_lit(*lit);
-                if (e->left->dtype == WarpType::GERMAN_STRING) {
-                    checks.push_back("gs_eq(" + vv + ", " + rhs_s + ")");
+                if (e->left->dtype == WarpType::GERMAN_STRING || lit->dtype == WarpType::GERMAN_STRING ||
+                    (e->left->dtype == WarpType::DICT_STRING && lit->dtype == WarpType::DICT_STRING &&
+                     !e->left->dict_values.empty() && !lit->dict_values.empty() &&
+                     e->left->dict_values != lit->dict_values)) {
+                    checks.push_back("gs_eq(" + as_gs(e->left, vv) + ", " + as_gs(lit, rhs_s) + ")");
                 } else if (e->left->dtype == WarpType::UUID) {
                     checks.push_back("warp_uuid_eq(" + vv + ", " + rhs_s + ")");
                 } else if (e->left->dtype == WarpType::INTERVAL) {
@@ -1886,6 +1895,9 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                     std::string sl = rescale_to_dec(e->left, vv, WarpType::DECIMAL128, cs);
                     std::string sr = rescale_to_dec(lit, rhs_s, WarpType::DECIMAL128, cs);
                     checks.push_back("(" + sl + " == " + sr + ")");
+                } else if ((is_timestamp(e->left->dtype) && lit->dtype == WarpType::DATE32) ||
+                           (is_timestamp(lit->dtype) && e->left->dtype == WarpType::DATE32)) {
+                    checks.push_back("(" + to_ts_us(e->left, vv) + " == " + to_ts_us(lit, rhs_s) + ")");
                 } else {
                     checks.push_back("(" + vv + " == " + rhs_s + ")");
                 }
@@ -2298,9 +2310,86 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + " = (" + wv + ".tag != 0) ? " + emit_unwrap_from_wn(wv, e->dtype) + " : " + zv + ";");
                 return {rv, "(" + wv + ".tag != 0)"};
             }
+            struct FlatListRef {
+                std::string pfx;
+                std::string idx;
+                std::string ok;
+                WarpType elem_dt = WarpType::INT32;
+                int64_t child_rows = 0;
+                bool child_has_nulls = false;
+            };
+            auto extract_flat_list = [&](const ExprIRPtr& arg, FlatListRef& out_ref) -> bool {
+                const ColumnMeta* cm = nullptr;
+                if (!is_flat_raw_scalar_list_col(p_, arg, &cm)) return false;
+                out_ref.pfx = "s" + std::to_string(arg->table_slot) + "_c" + std::to_string(arg->col_index);
+                out_ref.idx = expr_row_idx(arg->table_slot, row_var_0, build_override_slot, build_override_idx);
+                out_ref.ok = (cm->has_nulls && !cm->valid_file.empty()) ? ("(" + out_ref.pfx + "_v[" + out_ref.idx + "] != 0)") : "true";
+                out_ref.elem_dt = cm->children[0].dtype;
+                out_ref.child_rows = cm->child_rows;
+                out_ref.child_has_nulls = (cm->children[0].has_nulls && !cm->children[0].valid_file.empty());
+                return true;
+            };
+            auto emit_flat_cmp_expr = [](const std::string& lv, WarpType ldt, const std::string& ev, WarpType edt, int op_code) -> std::string {
+                if (edt == WarpType::GERMAN_STRING) {
+                    if (op_code == 0) return "gs_eq(" + lv + ", " + ev + ")";
+                    if (op_code == 1) return "(!gs_eq(" + lv + ", " + ev + "))";
+                    const char* rel = (op_code == 2) ? "< 0" : ((op_code == 3) ? "<= 0" : ((op_code == 4) ? "> 0" : ">= 0"));
+                    return "(gs_cmp(" + lv + ", " + ev + ") " + std::string(rel) + ")";
+                }
+                if (is_integer(ldt) && is_integer(edt)) {
+                    const char* rel = (op_code == 0) ? "==" : ((op_code == 1) ? "!=" : ((op_code == 2) ? "<" : ((op_code == 3) ? "<=" : ((op_code == 4) ? ">" : ">="))));
+                    return "(static_cast<int64_t>(" + lv + ") " + std::string(rel) + " static_cast<int64_t>(" + ev + "))";
+                }
+                if (is_integer(ldt) && is_float(edt)) {
+                    const char* rel = (op_code == 0) ? "== 0" : ((op_code == 1) ? "!= 0" : ((op_code == 2) ? "< 0" : ((op_code == 3) ? "<= 0" : ((op_code == 4) ? "> 0" : ">= 0"))));
+                    return "(warp_cmp_i64_f64(static_cast<int64_t>(" + lv + "), static_cast<double>(" + ev + ")) " + std::string(rel) + ")";
+                }
+                if (is_float(ldt) && is_integer(edt)) {
+                    const char* rel = (op_code == 0) ? "== 0" : ((op_code == 1) ? "!= 0" : ((op_code == 2) ? "> 0" : ((op_code == 3) ? ">= 0" : ((op_code == 4) ? "< 0" : "<= 0"))));
+                    return "(warp_cmp_i64_f64(static_cast<int64_t>(" + ev + "), static_cast<double>(" + lv + ")) " + std::string(rel) + ")";
+                }
+                // float vs float (matching wn_eq / wn_lt NaN semantics)
+                std::string la = "static_cast<double>(" + lv + ")", eb = "static_cast<double>(" + ev + ")";
+                if (op_code == 0) return "warp_f64_eq(" + la + ", " + eb + ")";
+                if (op_code == 1) return "(!warp_f64_eq(" + la + ", " + eb + "))";
+                if (op_code == 2) return "warp_f64_lt(" + la + ", " + eb + ")";
+                if (op_code == 3) return "(!warp_f64_lt(" + eb + ", " + la + "))";
+                if (op_code == 4) return "warp_f64_lt(" + eb + ", " + la + ")";
+                return "(!warp_f64_lt(" + la + ", " + eb + "))";
+            };
+            auto emit_flat_elem_read = [](const FlatListRef& fr, const std::string& kvar) -> std::string {
+                if (fr.elem_dt == WarpType::GERMAN_STRING) {
+                    return "gs_from_disk(" + fr.pfx + "_ch0[" + kvar + "], " + fr.pfx + "_ch0_b)";
+                }
+                return fr.pfx + "_ch0[" + kvar + "]";
+            };
+            struct ConstFlatLit {
+                std::vector<int64_t> ivals;
+                std::vector<double> dvals;
+                std::vector<std::string> svals;
+                bool has_null = false;
+            };
+            auto extract_const_flat_lit = [&](const ExprIRPtr& arg, WarpType target_edt, ConstFlatLit& out_lit) -> bool {
+                if (!is_const_flat_scalar_list_lit(arg, target_edt)) return false;
+                out_lit = ConstFlatLit{};
+                for (const auto& el : arg->args) {
+                    if (el->kind == ExprIR::Kind::Lit && el->is_null) { out_lit.has_null = true; continue; }
+                    if (target_edt == WarpType::INT32 || target_edt == WarpType::INT64) {
+                        int64_t v = (el->kind == ExprIR::Kind::Lit) ? el->ival : -el->left->ival;
+                        out_lit.ivals.push_back(v);
+                    } else if (target_edt == WarpType::FLOAT32 || target_edt == WarpType::FLOAT64) {
+                        double v = 0.0;
+                        if (el->kind == ExprIR::Kind::Lit) v = is_float(el->dtype) ? el->dval : static_cast<double>(el->ival);
+                        else v = -(is_float(el->left->dtype) ? el->left->dval : static_cast<double>(el->left->ival));
+                        out_lit.dvals.push_back(v);
+                    } else if (target_edt == WarpType::GERMAN_STRING) {
+                        out_lit.svals.push_back(el->sval);
+                    }
+                }
+                return true;
+            };
+
             if (e->kind == ExprIR::Kind::ScalarArrayOp) {
-                auto [av, aok] = emit_expr(e->right, stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
-                std::string lw = wrap_arg(e->left, stmts);
                 int op_code = 0;
                 if (e->op == "=") op_code = 0;
                 else if (e->op == "!=") op_code = 1;
@@ -2309,6 +2398,43 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 else if (e->op == ">") op_code = 4;
                 else if (e->op == ">=") op_code = 5;
                 else throw std::runtime_error("Unsupported ScalarArrayOp operator: " + e->op);
+
+                FlatListRef fr;
+                if (extract_flat_list(e->right, fr) && e->left && flat_scalar_types_compat(e->left->dtype, fr.elem_dt)) {
+                    auto [av, aok] = emit_expr(e->left, stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                    std::string lv = (fr.elem_dt == WarpType::GERMAN_STRING) ? as_gs(e->left, av) : av;
+                    std::string lok = aok;
+                    WarpType ldt = (fr.elem_dt == WarpType::GERMAN_STRING) ? WarpType::GERMAN_STRING : e->left->dtype;
+                    std::string rv = fresh("fsao"), rok = fresh("fsaook");
+                    std::string av0 = fresh("fa"), bv0 = fresh("fb"), sn = fresh("fsn");
+                    stmts.push_back("uint8_t " + rv + " = 0U; bool " + rok + " = false;");
+                    std::ostringstream blk;
+                    blk << "if (" << fr.ok << ") {\n"
+                        << "    int32_t " << av0 << " = " << fr.pfx << "[" << fr.idx << "], " << bv0 << " = " << fr.pfx << "[" << fr.idx << " + 1];\n"
+                        << "    if (" << av0 << " < 0 || " << bv0 << " < " << av0 << " || static_cast<int64_t>(" << bv0 << ") > " << fr.child_rows << "LL) { " << av0 << " = 0; " << bv0 << " = 0; }\n"
+                        << "    if (" << av0 << " == " << bv0 << ") { " << rok << " = true; " << rv << " = " << (e->bval ? "1U" : "0U") << "; }\n"
+                        << "    else if (" << lok << ") {\n"
+                        << "        bool " << sn << " = false; bool _done = false;\n"
+                        << "        for (int32_t _k = " << av0 << "; _k < " << bv0 << "; ++_k) {\n";
+                    if (fr.child_has_nulls) {
+                        blk << "            if (" << fr.pfx << "_ch0_v[_k] == 0) { " << sn << " = true; continue; }\n";
+                    }
+                    std::string cmp = emit_flat_cmp_expr(lv, ldt, emit_flat_elem_read(fr, "_k"), fr.elem_dt, op_code);
+                    if (!e->bval) {
+                        blk << "            if (" << cmp << ") { " << rv << " = 1U; " << rok << " = true; _done = true; break; }\n";
+                    } else {
+                        blk << "            if (!(" << cmp << ")) { " << rv << " = 0U; " << rok << " = true; _done = true; break; }\n";
+                    }
+                    blk << "        }\n"
+                        << "        if (!_done && !" << sn << ") { " << rok << " = true; " << rv << " = " << (e->bval ? "1U" : "0U") << "; }\n"
+                        << "    }\n"
+                        << "}";
+                    stmts.push_back(blk.str());
+                    return {rv, rok};
+                }
+
+                auto [av, aok] = emit_expr(e->right, stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                std::string lw = wrap_arg(e->left, stmts);
                 std::string rv = fresh("sao"), rok = fresh("saook");
                 stmts.push_back("bool " + rok + " = false;");
                 stmts.push_back("uint8_t " + rv + " = wn_scalar_array_op(" + lw + ", true, " + av + ", (" + aok + "), " +
@@ -2316,6 +2442,27 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 return {rv, rok};
             }
             if (e->op == "LIST_CONTAINS") {
+                FlatListRef fr;
+                if (extract_flat_list(e->args[0], fr) && e->args[1] && flat_scalar_types_compat(e->args[1]->dtype, fr.elem_dt)) {
+                    auto [av, aok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
+                    std::string lv = (fr.elem_dt == WarpType::GERMAN_STRING) ? as_gs(e->args[1], av) : av;
+                    std::string lok = aok;
+                    WarpType ldt = (fr.elem_dt == WarpType::GERMAN_STRING) ? WarpType::GERMAN_STRING : e->args[1]->dtype;
+                    std::string rv = fresh("flc"), av0 = fresh("fa"), bv0 = fresh("fb");
+                    stmts.push_back("uint8_t " + rv + " = 0U;");
+                    std::ostringstream blk;
+                    blk << "if ((" << fr.ok << ") && (" << lok << ")) {\n"
+                        << "    int32_t " << av0 << " = " << fr.pfx << "[" << fr.idx << "], " << bv0 << " = " << fr.pfx << "[" << fr.idx << " + 1];\n"
+                        << "    if (" << av0 << " >= 0 && " << bv0 << " > " << av0 << " && static_cast<int64_t>(" << bv0 << ") <= " << fr.child_rows << "LL) {\n"
+                        << "        for (int32_t _k = " << av0 << "; _k < " << bv0 << "; ++_k) {\n";
+                    if (fr.child_has_nulls) blk << "            if (" << fr.pfx << "_ch0_v[_k] == 0) continue;\n";
+                    blk << "            if (" << emit_flat_cmp_expr(lv, ldt, emit_flat_elem_read(fr, "_k"), fr.elem_dt, 0) << ") { " << rv << " = 1U; break; }\n"
+                        << "        }\n"
+                        << "    }\n"
+                        << "}";
+                    stmts.push_back(blk.str());
+                    return {rv, fr.ok};
+                }
                 auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
                 std::string vw = wrap_arg(e->args[1], stmts);
                 std::string rv = fresh("nlc");
@@ -2323,11 +2470,186 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 return {rv, aok};
             }
             if (e->op == "ARRAY_CONTAINS_ALL" || e->op == "ARRAY_OVERLAPS") {
+                const bool is_contains_all = (e->op == "ARRAY_CONTAINS_ALL");
+                FlatListRef f0, f1;
+                bool is_f0 = extract_flat_list(e->args[0], f0);
+                bool is_f1 = extract_flat_list(e->args[1], f1);
+                ConstFlatLit clit;
+                bool is_c1 = is_f0 && !is_f1 && extract_const_flat_lit(e->args[1], f0.elem_dt, clit);
+                bool is_c0 = !is_f0 && is_f1 && extract_const_flat_lit(e->args[0], f1.elem_dt, clit);
+
+                auto emit_const_decl = [&](const std::string& qn, WarpType edt, const ConstFlatLit& cl, size_t& out_n) {
+                    if (edt == WarpType::INT32 || edt == WarpType::INT64) {
+                        out_n = cl.ivals.size();
+                        if (out_n == 0) return;
+                        std::ostringstream d;
+                        d << "static constexpr int64_t " << qn << "[" << out_n << "] = {";
+                        for (size_t qi = 0; qi < out_n; ++qi) { if (qi) d << ","; d << cpp_i64_lit(cl.ivals[qi]); }
+                        d << "};";
+                        stmts.push_back(d.str());
+                    } else if (edt == WarpType::FLOAT32 || edt == WarpType::FLOAT64) {
+                        out_n = cl.dvals.size();
+                        if (out_n == 0) return;
+                        std::ostringstream d;
+                        d << "static constexpr double " << qn << "[" << out_n << "] = {";
+                        for (size_t qi = 0; qi < out_n; ++qi) { if (qi) d << ","; d << cpp_double_lit(cl.dvals[qi]); }
+                        d << "};";
+                        stmts.push_back(d.str());
+                    } else {
+                        out_n = cl.svals.size();
+                        if (out_n == 0) return;
+                        std::ostringstream d;
+                        d << "static const GSView " << qn << "[" << out_n << "] = {";
+                        for (size_t qi = 0; qi < out_n; ++qi) {
+                            if (qi) d << ",";
+                            d << "gs_lit(\"" << cpp_escape(cl.svals[qi]) << "\", " << cl.svals[qi].size() << "U)";
+                        }
+                        d << "};";
+                        stmts.push_back(d.str());
+                    }
+                };
+                auto const_elem_dt = [](WarpType edt) -> WarpType {
+                    if (edt == WarpType::INT32 || edt == WarpType::INT64) return WarpType::INT64;
+                    if (edt == WarpType::FLOAT32 || edt == WarpType::FLOAT64) return WarpType::FLOAT64;
+                    return WarpType::GERMAN_STRING;
+                };
+
+                if ((is_f0 && is_c1) || (is_f1 && is_c0)) {
+                    const FlatListRef& fr = is_f0 ? f0 : f1;
+                    std::string rv = fresh("fla");
+                    if (!is_contains_all) {
+                        // ARRAY_OVERLAPS (commutative)
+                        size_t qn_sz = 0;
+                        std::string qn = fresh("faq");
+                        emit_const_decl(qn, fr.elem_dt, clit, qn_sz);
+                        if (qn_sz == 0) {
+                            stmts.push_back("uint8_t " + rv + " = 0U;");
+                            return {rv, fr.ok};
+                        }
+                        std::string av0 = fresh("fa"), bv0 = fresh("fb");
+                        stmts.push_back("uint8_t " + rv + " = 0U;");
+                        std::ostringstream blk;
+                        blk << "if (" << fr.ok << ") {\n"
+                            << "    int32_t " << av0 << " = " << fr.pfx << "[" << fr.idx << "], " << bv0 << " = " << fr.pfx << "[" << fr.idx << " + 1];\n"
+                            << "    if (" << av0 << " >= 0 && " << bv0 << " > " << av0 << " && static_cast<int64_t>(" << bv0 << ") <= " << fr.child_rows << "LL) {\n"
+                            << "        for (int32_t _k = " << av0 << "; _k < " << bv0 << " && !" << rv << "; ++_k) {\n";
+                        if (fr.child_has_nulls) blk << "            if (" << fr.pfx << "_ch0_v[_k] == 0) continue;\n";
+                        blk << "            auto _el = " << emit_flat_elem_read(fr, "_k") << ";\n"
+                            << "            for (size_t _q = 0; _q < " << qn_sz << "ULL; ++_q) {\n"
+                            << "                if (" << emit_flat_cmp_expr(qn + "[_q]", const_elem_dt(fr.elem_dt), "_el", fr.elem_dt, 0) << ") { " << rv << " = 1U; break; }\n"
+                            << "            }\n"
+                            << "        }\n"
+                            << "    }\n"
+                            << "}";
+                        stmts.push_back(blk.str());
+                        return {rv, fr.ok};
+                    } else if (is_f0 && is_c1) {
+                        // col @> const_lit
+                        if (clit.has_null) {
+                            stmts.push_back("uint8_t " + rv + " = 0U;");
+                            return {rv, fr.ok};
+                        }
+                        size_t qn_sz = 0;
+                        std::string qn = fresh("faq");
+                        emit_const_decl(qn, fr.elem_dt, clit, qn_sz);
+                        if (qn_sz == 0) {
+                            stmts.push_back("uint8_t " + rv + " = (" + fr.ok + ") ? 1U : 0U;");
+                            return {rv, fr.ok};
+                        }
+                        std::string av0 = fresh("fa"), bv0 = fresh("fb");
+                        stmts.push_back("uint8_t " + rv + " = 0U;");
+                        std::ostringstream blk;
+                        blk << "if (" << fr.ok << ") {\n"
+                            << "    int32_t " << av0 << " = " << fr.pfx << "[" << fr.idx << "], " << bv0 << " = " << fr.pfx << "[" << fr.idx << " + 1];\n"
+                            << "    if (" << av0 << " >= 0 && " << bv0 << " > " << av0 << " && static_cast<int64_t>(" << bv0 << ") <= " << fr.child_rows << "LL) {\n"
+                            << "        uint8_t _all = 1U;\n"
+                            << "        for (size_t _q = 0; _q < " << qn_sz << "ULL; ++_q) {\n"
+                            << "            bool _fnd = false;\n"
+                            << "            for (int32_t _k = " << av0 << "; _k < " << bv0 << "; ++_k) {\n";
+                        if (fr.child_has_nulls) blk << "                if (" << fr.pfx << "_ch0_v[_k] == 0) continue;\n";
+                        blk << "                if (" << emit_flat_cmp_expr(qn + "[_q]", const_elem_dt(fr.elem_dt), emit_flat_elem_read(fr, "_k"), fr.elem_dt, 0) << ") { _fnd = true; break; }\n"
+                            << "            }\n"
+                            << "            if (!_fnd) { _all = 0U; break; }\n"
+                            << "        }\n"
+                            << "        " << rv << " = _all;\n"
+                            << "    }\n"
+                            << "}";
+                        stmts.push_back(blk.str());
+                        return {rv, fr.ok};
+                    } else {
+                        // const_lit @> col (i.e. col <@ const_lit)
+                        size_t qn_sz = 0;
+                        std::string qn = fresh("faq");
+                        emit_const_decl(qn, fr.elem_dt, clit, qn_sz);
+                        std::string av0 = fresh("fa"), bv0 = fresh("fb");
+                        stmts.push_back("uint8_t " + rv + " = 0U;");
+                        std::ostringstream blk;
+                        blk << "if (" << fr.ok << ") {\n"
+                            << "    int32_t " << av0 << " = " << fr.pfx << "[" << fr.idx << "], " << bv0 << " = " << fr.pfx << "[" << fr.idx << " + 1];\n"
+                            << "    if (" << av0 << " < 0 || " << bv0 << " < " << av0 << " || static_cast<int64_t>(" << bv0 << ") > " << fr.child_rows << "LL) { " << av0 << " = 0; " << bv0 << " = 0; }\n"
+                            << "    uint8_t _all = 1U;\n"
+                            << "    for (int32_t _k = " << av0 << "; _k < " << bv0 << "; ++_k) {\n";
+                        if (fr.child_has_nulls) blk << "        if (" << fr.pfx << "_ch0_v[_k] == 0) { _all = 0U; break; }\n";
+                        if (qn_sz == 0) {
+                            blk << "        _all = 0U; break;\n";
+                        } else {
+                            blk << "        auto _el = " << emit_flat_elem_read(fr, "_k") << ";\n"
+                                << "        bool _fnd = false;\n"
+                                << "        for (size_t _q = 0; _q < " << qn_sz << "ULL; ++_q) {\n"
+                                << "            if (" << emit_flat_cmp_expr(qn + "[_q]", const_elem_dt(fr.elem_dt), "_el", fr.elem_dt, 0) << ") { _fnd = true; break; }\n"
+                                << "        }\n"
+                                << "        if (!_fnd) { _all = 0U; break; }\n";
+                        }
+                        blk << "    }\n"
+                            << "    " << rv << " = _all;\n"
+                            << "}";
+                        stmts.push_back(blk.str());
+                        return {rv, fr.ok};
+                    }
+                }
+                if (is_f0 && is_f1 && flat_scalar_types_compat(f0.elem_dt, f1.elem_dt)) {
+                    std::string both_ok = (f0.ok == "true" && f1.ok == "true") ? "true" : ("((" + f0.ok + ") && (" + f1.ok + "))");
+                    std::string rv = fresh("flaa"), a0 = fresh("fa"), a1 = fresh("fb"), b0 = fresh("fc"), b1 = fresh("fd");
+                    stmts.push_back("uint8_t " + rv + " = 0U;");
+                    std::ostringstream blk;
+                    blk << "if (" << both_ok << ") {\n"
+                        << "    int32_t " << a0 << " = " << f0.pfx << "[" << f0.idx << "], " << a1 << " = " << f0.pfx << "[" << f0.idx << " + 1];\n"
+                        << "    if (" << a0 << " < 0 || " << a1 << " < " << a0 << " || static_cast<int64_t>(" << a1 << ") > " << f0.child_rows << "LL) { " << a0 << " = 0; " << a1 << " = 0; }\n"
+                        << "    int32_t " << b0 << " = " << f1.pfx << "[" << f1.idx << "], " << b1 << " = " << f1.pfx << "[" << f1.idx << " + 1];\n"
+                        << "    if (" << b0 << " < 0 || " << b1 << " < " << b0 << " || static_cast<int64_t>(" << b1 << ") > " << f1.child_rows << "LL) { " << b0 << " = 0; " << b1 << " = 0; }\n";
+                    if (is_contains_all) {
+                        blk << "    uint8_t _all = 1U;\n"
+                            << "    for (int32_t _kb = " << b0 << "; _kb < " << b1 << "; ++_kb) {\n";
+                        if (f1.child_has_nulls) blk << "        if (" << f1.pfx << "_ch0_v[_kb] == 0) { _all = 0U; break; }\n";
+                        blk << "        auto _eb = " << emit_flat_elem_read(f1, "_kb") << ";\n"
+                            << "        bool _fnd = false;\n"
+                            << "        for (int32_t _ka = " << a0 << "; _ka < " << a1 << "; ++_ka) {\n";
+                        if (f0.child_has_nulls) blk << "            if (" << f0.pfx << "_ch0_v[_ka] == 0) continue;\n";
+                        blk << "            if (" << emit_flat_cmp_expr(emit_flat_elem_read(f0, "_ka"), f0.elem_dt, "_eb", f1.elem_dt, 0) << ") { _fnd = true; break; }\n"
+                            << "        }\n"
+                            << "        if (!_fnd) { _all = 0U; break; }\n"
+                            << "    }\n"
+                            << "    " << rv << " = _all;\n";
+                    } else {
+                        blk << "    for (int32_t _ka = " << a0 << "; _ka < " << a1 << " && !" << rv << "; ++_ka) {\n";
+                        if (f0.child_has_nulls) blk << "        if (" << f0.pfx << "_ch0_v[_ka] == 0) continue;\n";
+                        blk << "        auto _ea = " << emit_flat_elem_read(f0, "_ka") << ";\n"
+                            << "        for (int32_t _kb = " << b0 << "; _kb < " << b1 << "; ++_kb) {\n";
+                        if (f1.child_has_nulls) blk << "            if (" << f1.pfx << "_ch0_v[_kb] == 0) continue;\n";
+                        blk << "            if (" << emit_flat_cmp_expr("_ea", f0.elem_dt, emit_flat_elem_read(f1, "_kb"), f1.elem_dt, 0) << ") { " << rv << " = 1U; break; }\n"
+                            << "        }\n"
+                            << "    }\n";
+                    }
+                    blk << "}";
+                    stmts.push_back(blk.str());
+                    return {rv, both_ok};
+                }
+
                 auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
                 auto [bv, bok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, nullptr, false, build_override_slot, build_override_idx);
                 std::string both_ok = (aok == "true" && bok == "true") ? "true" : ("((" + aok + ") && (" + bok + "))");
                 std::string rv = fresh("nla");
-                std::string fn = (e->op == "ARRAY_CONTAINS_ALL") ? "wn_array_contains_all" : "wn_array_overlaps";
+                std::string fn = is_contains_all ? "wn_array_contains_all" : "wn_array_overlaps";
                 stmts.push_back("uint8_t " + rv + " = (" + both_ok + ") ? " + fn + "(" + av + ", " + bv + ") : uint8_t(0);");
                 return {rv, both_ok};
             }
@@ -2545,10 +2867,13 @@ std::string Codegen::emit_wrap_to_wn(const std::string& val, const std::string& 
     else if (dt == WarpType::BOOL) inner = "wn_bool(" + val + ")";
     else if (dt == WarpType::FLOAT32 || dt == WarpType::FLOAT64) inner = "wn_f64(static_cast<double>(" + val + "))";
     else if (dt == WarpType::DECIMAL128) inner = "wn_i128(" + val + ", " + std::to_string(dec_scale) + ")";
-    else if (dt == WarpType::DECIMAL64) inner = "wn_i64(static_cast<int64_t>(" + val + "), " + std::to_string(dec_scale) + ")";
+    else if (dt == WarpType::DECIMAL64) inner = "wn_i128(static_cast<__int128>(" + val + "), " + std::to_string(dec_scale) + ")";
     else if (dt == WarpType::GERMAN_STRING) inner = "wn_str(" + val + ")";
     else if (dt == WarpType::UUID) inner = "wn_str(gs_from_uuid(" + val + "))";
-    else if (dt == WarpType::INTERVAL) inner = "wn_str(gs_from_interval(" + val + "))";
+    else if (dt == WarpType::INTERVAL) inner = "wn_interval(" + val + ")";
+    else if (dt == WarpType::DATE32) inner = "wn_date(static_cast<int32_t>(" + val + "))";
+    else if (is_timestamp(dt)) inner = "wn_ts(static_cast<int64_t>(" + val + "))";
+    else if (dt == WarpType::TIME) inner = "wn_time(static_cast<int64_t>(" + val + "))";
     else if (dt == WarpType::DICT_STRING && !dict_ref.empty()) {
         inner = "wn_cstr((int32_t(" + val + ") >= 0 && int32_t(" + val + ") < " + std::to_string(dict_len) + ") ? " + dict_ref + "[" + val + "] : \"\")";
     }
@@ -2569,7 +2894,7 @@ std::string Codegen::emit_unwrap_from_wn(const std::string& wvar, WarpType dt) c
         return "([](const WarpNested& _u){ WarpUuid _r{}; bool _ok = false; GSView _g = wn_as_gs(_u); _r = warp_try_parse_uuid(_g, _ok); return _r; }(" + wvar + "))";
     }
     if (dt == WarpType::INTERVAL) {
-        return "([](const WarpNested& _u){ WarpInterval _r{}; bool _ok = false; GSView _g = wn_as_gs(_u); _r = warp_try_parse_interval(_g, _ok); return _r; }(" + wvar + "))";
+        return "wn_as_interval(" + wvar + ")";
     }
     return "static_cast<" + std::string(cpp_type_name(dt)) + ">(wn_as_i64(" + wvar + "))";
 }

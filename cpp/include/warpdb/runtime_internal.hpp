@@ -165,6 +165,10 @@ uint64_t parse_memory_limit_str(const std::string& raw);
 void apply_mem_limit_to_plan(QueryPlan& qp, uint64_t mem_limit_bytes, const std::string& spill_dir);
 V4ColSchema col_def_to_v4(const ColumnDefAst& cd, const std::map<int32_t, ParamValue>& params = {});
 void push_eval_val_to_dml_col(ResultColumn& rc, const EvalVal& v, size_t row_idx);
+ResultColumn filter_column_recursive(const ResultColumn& sc, const std::vector<int64_t>& keep);
+ResultColumn concat_column_recursive(
+    const std::vector<const ResultColumn*>& srcs,
+    const std::vector<int64_t>& src_rows);
 ResultTable concat_results(const std::vector<ResultTable>& parts);
 std::string encode_worker_param(std::string_view s);
 void validate_safe_table_name(std::string_view name);

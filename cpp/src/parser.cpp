@@ -1994,7 +1994,7 @@ private:
                 }
                 auto fn = std::make_shared<ExprAst>();
                 fn->kind = ExprAst::Kind::FuncCall;
-                fn->sval = is_str ? "JSON_EXTRACT_STRING" : "JSON_EXTRACT";
+                fn->sval = is_str ? "JSON_ARROW_TEXT" : "JSON_ARROW";
                 fn->args = {e, rhs};
                 e = fn;
             } else {
@@ -2301,17 +2301,24 @@ private:
                 // First check classic single-unit integer form: INTERVAL '90' DAY or INTERVAL '90 days'
                 const char* p = raw.c_str();
                 while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
-                char* endp = nullptr;
-                int64_t parsed_i = std::strtoll(p, &endp, 10);
-                if (endp != p) {
-                    const char* q = endp;
+                int psign = 1;
+                if (*p == '-' || *p == '+') { psign = (*p == '-') ? -1 : 1; ++p; }
+                const char* dstart = p;
+                while (*p && std::isdigit(static_cast<unsigned char>(*p))) ++p;
+                if (p > dstart) {
+                    const char* q = p;
                     while (*q && std::isspace(static_cast<unsigned char>(*q))) ++q;
+                    uint64_t mag = 0;
+                    int64_t parsed_i = 0;
+                    bool parsed_ok = iv_parse_u64_checked(std::string_view(dstart, static_cast<size_t>(p - dstart)), mag) &&
+                                     iv_apply_sign_i64(mag, psign, parsed_i);
                     if (*q == '\0') {
                         // Bare integer inside quotes: check if followed by a unit keyword (INTERVAL '90' DAY)
                         if (check(TokKind::Ident)) {
                             std::string cand = norm_unit(to_upper(cur().text));
                             if (is_valid_unit(cand)) {
                                 next();
+                                if (!parsed_ok) err("INTERVAL overflow: '" + raw + "'");
                                 val = parsed_i;
                                 unit = cand;
                                 if (!make_single_unit_iv(val, unit, iv)) err("INTERVAL overflow: '" + raw + "'");
@@ -2325,6 +2332,7 @@ private:
                         while (*q && std::isspace(static_cast<unsigned char>(*q))) ++q;
                         if (*q == '\0') {
                             if (is_valid_unit(cand)) {
+                                if (!parsed_ok) err("INTERVAL overflow: '" + raw + "'");
                                 val = parsed_i;
                                 unit = cand;
                                 if (!make_single_unit_iv(val, unit, iv)) err("INTERVAL overflow: '" + raw + "'");
@@ -2341,10 +2349,14 @@ private:
                     }
                 }
             } else if (check(TokKind::IntLit) || ((check(TokKind::Minus) || check(TokKind::Plus)) && cur(1).kind == TokKind::IntLit)) {
-                int64_t sgn = 1;
+                int sgn = 1;
                 if (match(TokKind::Minus)) sgn = -1;
                 else match(TokKind::Plus);
-                val = sgn * std::strtoll(next().text.c_str(), nullptr, 10);
+                std::string num_txt = next().text;
+                uint64_t mag = 0;
+                if (!iv_parse_u64_checked(num_txt, mag) || !iv_apply_sign_i64(mag, sgn, val)) {
+                    err("INTERVAL integer overflow: " + num_txt);
+                }
                 unit = norm_unit(to_upper(parse_ident_name()));
                 if (!is_valid_unit(unit)) err("Unsupported INTERVAL unit: " + unit);
                 if (!make_single_unit_iv(val, unit, iv)) err("INTERVAL overflow");

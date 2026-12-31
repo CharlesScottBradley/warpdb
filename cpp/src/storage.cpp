@@ -770,16 +770,6 @@ static bool try_write_scaled_f64(
             return true;
         }
     }
-    // General FLOAT64 fallback: try bit-exact ALP_F64 before leaving uncompressed RAW.
-    if (n >= 1024) {
-        std::vector<uint8_t> alp_buf;
-        if (alp_encode_f64(data, valid, n, alp_buf, 1.25, static_cast<uint64_t>(n) * 8ULL)) {
-            cm.phys_encoding = PhysEncoding::ALP_F64;
-            cm.phys_scale = 0;
-            write_file_bytes_aligned(path, alp_buf.data(), alp_buf.size());
-            return true;
-        }
-    }
     return false;
 }
 
@@ -1100,17 +1090,9 @@ static void write_column_recursive(
                             wrote_compressed = true;
                         }
                     }
-                    if (!wrote_compressed && n_rows >= 1024) {
-                        std::vector<uint8_t> alp_buf;
-                        if (alp_encode_f32(f32p, vptr, n_rows, alp_buf, 1.25, static_cast<uint64_t>(n_rows) * 4ULL)) {
-                            cm.phys_encoding = PhysEncoding::ALP_F32;
-                            write_file_bytes_aligned(full_data_path, alp_buf.data(), alp_buf.size());
-                            wrote_compressed = true;
-                        }
-                    }
                 }
             }
-            // Also try ALP for float columns with NaN/Inf (where all_b is false because zone maps lack finite bounds)
+            // Single bit-exact ALP fallback for all uncompressed float columns (both finite and NaN/Inf)
             if (!wrote_compressed && n_rows >= 1024 && rc.dtype == WarpType::FLOAT64) {
                 std::vector<uint8_t> alp_buf;
                 if (alp_encode_f64(reinterpret_cast<const double*>(rc.data.data()), vptr, n_rows, alp_buf, 1.25, static_cast<uint64_t>(n_rows) * 8ULL)) {
@@ -1578,6 +1560,10 @@ struct NestedWireReader {
                 break;
             }
             case 8: (void)read_i128(); break;
+            case 9: (void)read_i128(); break;
+            case 10:
+            case 11:
+            case 12: (void)read_i64(); break;
             default: throw std::runtime_error("Unknown nested binary tag");
         }
     }
@@ -1722,7 +1708,7 @@ static void append_wire_value_to_result_col(NestedWireReader& r, ResultColumn& r
 
     // Scalar leaf decoding with clean widening coercions
     auto read_as_i64 = [&]() -> int64_t {
-        if (tag == 2) return r.read_i64();
+        if (tag == 2 || tag == 10 || tag == 11 || tag == 12) return r.read_i64();
         if (tag == 1) return r.read_u8() ? 1 : 0;
         if (tag == 3) return static_cast<int64_t>(r.read_f64());
         if (tag == 8) return static_cast<int64_t>(r.read_i128());
@@ -1731,7 +1717,7 @@ static void append_wire_value_to_result_col(NestedWireReader& r, ResultColumn& r
     };
     auto read_as_f64 = [&]() -> double {
         if (tag == 3) return r.read_f64();
-        if (tag == 2) return static_cast<double>(r.read_i64());
+        if (tag == 2 || tag == 10 || tag == 11 || tag == 12) return static_cast<double>(r.read_i64());
         if (tag == 1) return r.read_u8() ? 1.0 : 0.0;
         if (tag == 8) return static_cast<double>(r.read_i128());
         if (tag == 4) { auto sv = r.read_str(); return std::strtod(std::string(sv).c_str(), nullptr); }
@@ -1777,11 +1763,11 @@ static void append_wire_value_to_result_col(NestedWireReader& r, ResultColumn& r
         }
         case WarpType::INTERVAL: {
             WarpInterval iv{};
-            if (tag == 4) {
+            if (tag == 9 || tag == 8) {
+                iv = interval_from_raw128(r.read_i128());
+            } else if (tag == 4) {
                 auto sv = r.read_str();
                 (void)try_parse_interval_literal(sv, iv);
-            } else if (tag == 8) {
-                iv = interval_from_raw128(r.read_i128());
             } else {
                 r.skip_value_body(tag, depth + 1);
             }
@@ -1793,9 +1779,13 @@ static void append_wire_value_to_result_col(NestedWireReader& r, ResultColumn& r
             std::string_view sv;
             if (tag == 4) sv = r.read_str();
             else if (tag == 2) { tmp = std::to_string(r.read_i64()); sv = tmp; }
+            else if (tag == 10) { tmp = format_date_literal(static_cast<int32_t>(r.read_i64())); sv = tmp; }
+            else if (tag == 11) { tmp = format_timestamp_literal(r.read_i64()); sv = tmp; }
+            else if (tag == 12) { tmp = format_time_literal(r.read_i64()); sv = tmp; }
             else if (tag == 3) { tmp = std::to_string(r.read_f64()); sv = tmp; }
             else if (tag == 1) { tmp = r.read_u8() ? "true" : "false"; sv = tmp; }
             else if (tag == 8) { tmp = i128_to_string(r.read_i128()); sv = tmp; }
+            else if (tag == 9) { tmp = format_interval_literal(interval_from_raw128(r.read_i128())); sv = tmp; }
             else { r.skip_value_body(tag, depth + 1); }
             append_pod_bytes<GermanString>(rc.data, gs_encode(sv, rc.blob));
             break;

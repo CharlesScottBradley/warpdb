@@ -1185,7 +1185,8 @@ JitRunOutcome InProcJitBackend::execute(
     const std::string& spill_dir,
     volatile uint32_t* cancel_flag,
     MmapCache& mmap_cache,
-    const std::vector<ZoneMapStats>* stage_zone_maps) {
+    const std::vector<ZoneMapStats>* stage_zone_maps,
+    const std::map<int32_t, ParamValue>* raw_params) {
     WarpExecEntryFn entry_fn = nullptr;
     WarpParEntryFn par_entry_fn = nullptr;
     std::shared_ptr<PinnedMod> pinned_mod;
@@ -1397,14 +1398,31 @@ JitRunOutcome InProcJitBackend::execute(
         } else if (wt == WarpType::DECIMAL128) {
             hp.kind = 3;
             __int128 v128 = 0;
-            if (!parse_i128_decimal_str(kv.second, v128)) {
+            bool bound_raw = false;
+            if (raw_params) {
+                auto rit = raw_params->find(kv.first);
+                if (rit != raw_params->end() && !rit->second.is_null && rit->second.dtype == WarpType::DECIMAL128) {
+                    v128 = rit->second.i128val;
+                    bound_raw = true;
+                }
+            }
+            if (!bound_raw && !parse_i128_decimal_str(kv.second, v128)) {
                 v128 = static_cast<__int128>(std::strtoll(kv.second.c_str(), nullptr, 10));
             }
             hp.i128_lo = static_cast<uint64_t>(v128);
             hp.i128_hi = static_cast<int64_t>(v128 >> 64);
         } else if (wt == WarpType::UUID) {
             hp.kind = 4;
-            WarpUuid u = parse_uuid_literal(kv.second);
+            WarpUuid u{};
+            bool bound_raw = false;
+            if (raw_params) {
+                auto rit = raw_params->find(kv.first);
+                if (rit != raw_params->end() && !rit->second.is_null && rit->second.dtype == WarpType::UUID) {
+                    u = uuid_from_raw128(rit->second.i128val);
+                    bound_raw = true;
+                }
+            }
+            if (!bound_raw) u = parse_uuid_literal(kv.second);
             uint64_t lo = 0;
             int64_t hi = 0;
             std::memcpy(&lo, u.b, 8);
@@ -1413,7 +1431,16 @@ JitRunOutcome InProcJitBackend::execute(
             hp.i128_hi = hi;
         } else if (wt == WarpType::INTERVAL) {
             hp.kind = 5;
-            WarpInterval iv = parse_interval_literal(kv.second);
+            WarpInterval iv{};
+            bool bound_raw = false;
+            if (raw_params) {
+                auto rit = raw_params->find(kv.first);
+                if (rit != raw_params->end() && !rit->second.is_null && rit->second.dtype == WarpType::INTERVAL) {
+                    iv = interval_from_raw128(rit->second.i128val);
+                    bound_raw = true;
+                }
+            }
+            if (!bound_raw) iv = parse_interval_literal(kv.second);
             uint64_t lo = 0;
             int64_t hi = 0;
             std::memcpy(&lo, &iv, 8);

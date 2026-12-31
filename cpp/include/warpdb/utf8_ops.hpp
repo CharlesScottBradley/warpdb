@@ -22,49 +22,53 @@ inline bool utf8_is_pure_ascii(const char* p, size_t n) {
     return true;
 }
 
-// Advance byte offset `pos` by one UTF-8 codepoint (1 to 4 bytes; valid or malformed bytes advance >= 1).
+// Advance byte offset `pos` by one UTF-8 codepoint (RFC 3629 1..4B sequences; malformed bytes advance >= 1).
 inline size_t utf8_next_cp(const char* p, size_t n, size_t pos) {
     if (pos >= n) return n;
-    if ((static_cast<unsigned char>(p[pos]) & 0x80U) == 0U) return pos + 1ULL;
-    ++pos;
-    while (pos < n && (static_cast<unsigned char>(p[pos]) & 0xC0U) == 0x80U) ++pos;
-    return pos;
+    unsigned char b0 = static_cast<unsigned char>(p[pos]);
+    if (b0 < 0x80U) return pos + 1ULL;
+    size_t seq = 1ULL;
+    if ((b0 & 0xE0U) == 0xC0U) seq = 2ULL;
+    else if ((b0 & 0xF0U) == 0xE0U) seq = 3ULL;
+    else if ((b0 & 0xF8U) == 0xF0U) seq = 4ULL;
+    else return pos + 1ULL;
+    if (pos + seq > n) seq = n - pos;
+    size_t cur = pos + 1ULL;
+    while (cur < pos + seq && (static_cast<unsigned char>(p[cur]) & 0xC0U) == 0x80U) ++cur;
+    return cur;
 }
 
 // Count UTF-8 codepoints in [p, p + n) with an O(n/8) SWAR fast path for pure ASCII.
 inline int32_t utf8_char_count(const char* p, size_t n) {
     if (utf8_is_pure_ascii(p, n)) return static_cast<int32_t>(n);
     int32_t cnt = 0;
-    for (size_t i = 0; i < n; ++i) {
-        if ((static_cast<unsigned char>(p[i]) & 0xC0U) != 0x80U) ++cnt;
-    }
+    for (size_t pos = 0; pos < n; pos = utf8_next_cp(p, n, pos)) ++cnt;
     return cnt;
 }
 
 // Compute byte slice [byte_lo, byte_hi) for 1-based codepoint SUBSTRING(s, start1, cnt).
-// Matches PostgreSQL substr(text, int4, int4) boundary semantics:
-//   s0 = start1 - 1, e0 = s0 + cnt, clamped to [0, cp_len]; cnt <= 0 yields empty slice.
+// Matches PostgreSQL substr(text, int4, int4) boundary semantics with full 64-bit / 128-bit overflow safety.
 inline void utf8_substr_bounds(
     const char* p,
     size_t n,
-    int32_t start1,
-    int32_t cnt,
+    int64_t start1,
+    int64_t cnt,
     size_t& byte_lo,
     size_t& byte_hi) {
     byte_lo = 0;
     byte_hi = 0;
     if (cnt <= 0 || n == 0ULL) return;
-    int64_t s0 = static_cast<int64_t>(start1) - 1;
-    int64_t e0 = s0 + static_cast<int64_t>(cnt);
+    __int128 s0 = static_cast<__int128>(start1) - 1;
+    __int128 e0 = s0 + static_cast<__int128>(cnt);
     if (s0 < 0) s0 = 0;
     if (s0 >= e0) return;
     if (utf8_is_pure_ascii(p, n)) {
-        if (s0 >= static_cast<int64_t>(n)) return;
+        if (s0 >= static_cast<__int128>(n)) return;
         byte_lo = static_cast<size_t>(s0);
-        byte_hi = (e0 > static_cast<int64_t>(n)) ? n : static_cast<size_t>(e0);
+        byte_hi = (e0 > static_cast<__int128>(n)) ? n : static_cast<size_t>(e0);
         return;
     }
-    int64_t cp = 0;
+    __int128 cp = 0;
     size_t pos = 0;
     while (pos < n && cp < s0) {
         pos = utf8_next_cp(p, n, pos);
@@ -79,22 +83,23 @@ inline void utf8_substr_bounds(
     byte_hi = pos;
 }
 
-inline void utf8_left_bounds(const char* p, size_t n, int32_t take_n, size_t& byte_lo, size_t& byte_hi) {
+inline void utf8_left_bounds(const char* p, size_t n, int64_t take_n, size_t& byte_lo, size_t& byte_hi) {
     byte_lo = 0;
     byte_hi = 0;
     if (n == 0ULL || take_n == 0) return;
     if (utf8_is_pure_ascii(p, n)) {
-        int64_t take = (take_n < 0) ? (static_cast<int64_t>(n) + take_n) : static_cast<int64_t>(take_n);
+        __int128 take = (take_n < 0) ? (static_cast<__int128>(n) + static_cast<__int128>(take_n))
+                                     : static_cast<__int128>(take_n);
         if (take <= 0) return;
-        byte_hi = (take >= static_cast<int64_t>(n)) ? n : static_cast<size_t>(take);
+        byte_hi = (take >= static_cast<__int128>(n)) ? n : static_cast<size_t>(take);
         return;
     }
-    int64_t take = take_n;
+    __int128 take = static_cast<__int128>(take_n);
     if (take < 0) {
-        take = static_cast<int64_t>(utf8_char_count(p, n)) + take;
+        take = static_cast<__int128>(utf8_char_count(p, n)) + take;
         if (take <= 0) return;
     }
-    int64_t cp = 0;
+    __int128 cp = 0;
     size_t pos = 0;
     while (pos < n && cp < take) {
         pos = utf8_next_cp(p, n, pos);
@@ -103,14 +108,15 @@ inline void utf8_left_bounds(const char* p, size_t n, int32_t take_n, size_t& by
     byte_hi = pos;
 }
 
-inline void utf8_right_bounds(const char* p, size_t n, int32_t take_n, size_t& byte_lo, size_t& byte_hi) {
+inline void utf8_right_bounds(const char* p, size_t n, int64_t take_n, size_t& byte_lo, size_t& byte_hi) {
     byte_lo = 0;
     byte_hi = 0;
     if (n == 0ULL || take_n == 0) return;
     if (utf8_is_pure_ascii(p, n)) {
-        int64_t take = (take_n < 0) ? (static_cast<int64_t>(n) + take_n) : static_cast<int64_t>(take_n);
+        __int128 take = (take_n < 0) ? (static_cast<__int128>(n) + static_cast<__int128>(take_n))
+                                     : static_cast<__int128>(take_n);
         if (take <= 0) return;
-        if (take >= static_cast<int64_t>(n)) {
+        if (take >= static_cast<__int128>(n)) {
             byte_lo = 0;
             byte_hi = n;
         } else {
@@ -119,16 +125,17 @@ inline void utf8_right_bounds(const char* p, size_t n, int32_t take_n, size_t& b
         }
         return;
     }
-    int64_t total_cp = static_cast<int64_t>(utf8_char_count(p, n));
-    int64_t take = (take_n < 0) ? (total_cp + take_n) : static_cast<int64_t>(take_n);
+    __int128 total_cp = static_cast<__int128>(utf8_char_count(p, n));
+    __int128 take = (take_n < 0) ? (total_cp + static_cast<__int128>(take_n))
+                                 : static_cast<__int128>(take_n);
     if (take <= 0) return;
     if (take >= total_cp) {
         byte_lo = 0;
         byte_hi = n;
         return;
     }
-    int64_t skip = total_cp - take;
-    int64_t cp = 0;
+    __int128 skip = total_cp - take;
+    __int128 cp = 0;
     size_t pos = 0;
     while (pos < n && cp < skip) {
         pos = utf8_next_cp(p, n, pos);

@@ -1,6 +1,7 @@
 #include "warpdb/fsst_codec.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -104,7 +105,7 @@ inline uint16_t find_longest_code(const FsstSymbolTable& tbl, const uint8_t* p, 
         uint32_t h = fsst_hash_u64(w & 0xFFFFFFULL);
         uint16_t best_code = 0xFFFFU;
         uint8_t best_len = 0U;
-        for (size_t probe = 0; probe < 32U; ++probe) {
+        for (size_t probe = 0; probe < FsstSymbolTable::kHashSize; ++probe) {
             const auto& sl = tbl.htab[(h + probe) & (FsstSymbolTable::kHashSize - 1U)];
             if (sl.code == 0xFFFFU) break;
             if (sl.len <= rem && sl.len > best_len) {
@@ -315,7 +316,9 @@ bool write_str_fsst_impl(
     out_zones.assign(static_cast<size_t>(n_rg), ZoneMap{});
     std::vector<std::vector<uint8_t>> rg_blocks(static_cast<size_t>(n_rg));
 
+    std::atomic<bool> payload_overflowed{false};
     auto encode_rg = [&](int64_t g) {
+        if (payload_overflowed.load(std::memory_order_relaxed)) return;
         int64_t lo = g * row_group_size;
         int64_t hi = std::min<int64_t>(n_rows, lo + row_group_size);
         size_t rcnt = static_cast<size_t>(hi - lo);
@@ -329,6 +332,10 @@ bool write_str_fsst_impl(
 
         for (size_t j = 0; j < rcnt; ++j) {
             int64_t r = lo + static_cast<int64_t>(j);
+            if (payload.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+                payload_overflowed.store(true, std::memory_order_relaxed);
+                return;
+            }
             comp_offs[j] = static_cast<uint32_t>(payload.size());
             if (valid && valid[r] == 0) {
                 ++zm.null_count;
@@ -348,6 +355,10 @@ bool write_str_fsst_impl(
             size_t before = payload.size();
             if (len > 0U) {
                 tbl.encode_one(reinterpret_cast<const uint8_t*>(bytes + o0), len, payload);
+            }
+            if (payload.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+                payload_overflowed.store(true, std::memory_order_relaxed);
+                return;
             }
             uint32_t clen = static_cast<uint32_t>(payload.size() - before);
             if (clen > max_clen) max_clen = clen;
@@ -406,6 +417,11 @@ bool write_str_fsst_impl(
         for (auto& th : threads) th.join();
     }
 
+    if (payload_overflowed.load(std::memory_order_relaxed)) {
+        out_zones.clear();
+        return false;
+    }
+
     uint64_t total_size = kWarpFsstHeaderSize + static_cast<uint64_t>(n_rg + 1) * 8ULL;
     for (int64_t g = 0; g < n_rg; ++g) total_size += static_cast<uint64_t>(rg_blocks[static_cast<size_t>(g)].size());
 
@@ -422,7 +438,9 @@ bool write_str_fsst_impl(
     }
     rg_offs[static_cast<size_t>(n_rg)] = cur;
 
-    std::string tmp_path = data_path + ".tmp." + std::to_string(::getpid());
+    static std::atomic<uint64_t> s_fsst_tmp_seq{0};
+    std::string tmp_path = data_path + ".tmp." + std::to_string(::getpid()) + "." +
+                           std::to_string(s_fsst_tmp_seq.fetch_add(1, std::memory_order_relaxed));
     FILE* f = std::fopen(tmp_path.c_str(), "wb");
     if (!f) throw std::runtime_error("Failed to open temp STR_FSST file: " + tmp_path);
 
@@ -551,14 +569,19 @@ void FsstSymbolTable::build_encoder() {
             if (short_code[k2] == 0xFFFFU) short_code[k2] = static_cast<uint16_t>(idx);
         } else if (l >= 3U && l <= 8U) {
             uint32_t h = fsst_hash_u64(v & 0xFFFFFFULL);
-            for (size_t probe = 0; probe < 32U; ++probe) {
+            bool inserted = false;
+            for (size_t probe = 0; probe < kHashSize; ++probe) {
                 auto& sl = htab[(h + probe) & (kHashSize - 1U)];
                 if (sl.code == 0xFFFFU) {
                     sl.val = v;
                     sl.code = static_cast<uint16_t>(idx);
                     sl.len = l;
+                    inserted = true;
                     break;
                 }
+            }
+            if (!inserted) {
+                throw std::runtime_error("FSST encoder hash table unexpectedly full");
             }
         }
     }
@@ -626,6 +649,87 @@ bool write_str_fsst_from_offsets32(
     return write_str_fsst_impl<int32_t>(n_rows, offsets, bytes, valid, data_path, row_group_size, out_zones, max_allowed_bytes);
 }
 
+bool fsst_validate_buffer(
+    const uint8_t* raw,
+    size_t raw_bytes,
+    int64_t expected_rows) {
+    if (expected_rows < 0) return false;
+    if (!raw || raw_bytes < kWarpFsstHeaderSize) return false;
+    uint64_t magic = 0, file_rows = 0, file_rgs = 0, n_rg = 0;
+    uint32_t n_syms = 0;
+    std::memcpy(&magic, raw + 0, 8);
+    std::memcpy(&file_rows, raw + 8, 8);
+    std::memcpy(&file_rgs, raw + 16, 8);
+    std::memcpy(&n_rg, raw + 24, 8);
+    std::memcpy(&n_syms, raw + 32, 4);
+    const uint64_t kMaxI64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    if (magic != kWarpFsstMagic || n_syms > 255U || file_rgs == 0ULL ||
+        file_rgs > kMaxI64 || file_rows > kMaxI64) {
+        return false;
+    }
+    if (file_rows < static_cast<uint64_t>(expected_rows)) return false;
+    uint64_t want_n_rg = (file_rows == 0ULL) ? 0ULL : (1ULL + (file_rows - 1ULL) / file_rgs);
+    if (n_rg != want_n_rg) return false;
+    if (n_rg > (raw_bytes - kWarpFsstHeaderSize) / 8ULL) return false;
+    if (n_rg + 1ULL > (raw_bytes - kWarpFsstHeaderSize) / 8ULL) return false;
+    const size_t table_end = kWarpFsstHeaderSize + static_cast<size_t>(n_rg + 1ULL) * 8ULL;
+    if (table_end > raw_bytes) return false;
+
+    const uint8_t* sym_len = raw + 40ULL + 256ULL * 8ULL;
+    for (size_t c = 0; c < 256U; ++c) {
+        if (sym_len[c] > 8U) return false;
+        if (c >= n_syms && sym_len[c] != 0U) return false;
+    }
+
+    for (uint64_t g = 0; g < n_rg; ++g) {
+        uint64_t bo = 0, be = 0;
+        std::memcpy(&bo, raw + kWarpFsstHeaderSize + static_cast<size_t>(g) * 8ULL, 8);
+        std::memcpy(&be, raw + kWarpFsstHeaderSize + static_cast<size_t>(g + 1ULL) * 8ULL, 8);
+        if (bo < table_end || be > raw_bytes || be < bo + 8ULL) return false;
+        uint64_t rg_lo = g * file_rgs;
+        uint64_t rcnt_u = std::min<uint64_t>(file_rgs, file_rows - rg_lo);
+        size_t bsz = static_cast<size_t>(be - bo);
+        if (rcnt_u > bsz) return false;
+        size_t rcnt_file = static_cast<size_t>(rcnt_u);
+        const uint8_t* blk = raw + bo;
+        uint32_t rg_flags = 0, payload_bytes = 0;
+        std::memcpy(&rg_flags, blk + 0, 4);
+        std::memcpy(&payload_bytes, blk + 4, 4);
+        if ((rg_flags & 1U) != 0U) {
+            size_t n_chk = (rcnt_file + 63U) / 64U + 1U;
+            if (n_chk > (bsz - 8U) / 4U) return false;
+            size_t hdr_sz = 8U + n_chk * 4U + rcnt_file;
+            if (hdr_sz > bsz || static_cast<size_t>(payload_bytes) > bsz - hdr_sz) return false;
+            const uint8_t* chk_p = blk + 8U;
+            const uint8_t* lens = chk_p + n_chk * 4U;
+            uint32_t coff = 0;
+            for (size_t j = 0; j < rcnt_file; ++j) {
+                if ((j & 63U) == 0U) {
+                    uint32_t cv = 0;
+                    std::memcpy(&cv, chk_p + (j >> 6) * 4U, 4);
+                    if (cv != coff) return false;
+                }
+                if (static_cast<uint64_t>(coff) + lens[j] > payload_bytes) return false;
+                coff += lens[j];
+            }
+            if (coff > payload_bytes) return false;
+        } else {
+            if (rcnt_file + 1U > (bsz - 8U) / 4U) return false;
+            size_t hdr_sz = 8U + (rcnt_file + 1U) * 4U;
+            if (hdr_sz > bsz || static_cast<size_t>(payload_bytes) > bsz - hdr_sz) return false;
+            const uint8_t* offs_p = blk + 8U;
+            uint32_t prev = 0;
+            for (size_t j = 0; j <= rcnt_file; ++j) {
+                uint32_t cv = 0;
+                std::memcpy(&cv, offs_p + j * 4U, 4);
+                if (cv < prev || cv > payload_bytes) return false;
+                prev = cv;
+            }
+        }
+    }
+    return true;
+}
+
 void read_str_fsst_to_offsets64(
     const std::string& data_path,
     int64_t n_rows,
@@ -641,26 +745,14 @@ void read_str_fsst_to_offsets64(
     if (!read_whole_file_fsst(data_path, fbuf)) {
         throw std::runtime_error("Failed to read STR_FSST file: " + data_path);
     }
-    if (fbuf.size() < kWarpFsstHeaderSize) throw std::runtime_error("Corrupt STR_FSST header: " + data_path);
-    uint64_t magic = 0, file_rows = 0, file_rgs = 0, n_rg = 0;
-    uint32_t n_syms = 0;
-    std::memcpy(&magic, fbuf.data() + 0, 8);
+    if (!fsst_validate_buffer(fbuf.data(), fbuf.size(), n_rows)) {
+        throw std::runtime_error("Corrupt STR_FSST file: " + data_path);
+    }
+    uint64_t file_rows = 0, file_rgs = 0, n_rg = 0;
     std::memcpy(&file_rows, fbuf.data() + 8, 8);
     std::memcpy(&file_rgs, fbuf.data() + 16, 8);
     std::memcpy(&n_rg, fbuf.data() + 24, 8);
-    std::memcpy(&n_syms, fbuf.data() + 32, 4);
-    if (magic != kWarpFsstMagic || n_syms > 255U || file_rgs == 0ULL) {
-        throw std::runtime_error("Corrupt STR_FSST magic/header: " + data_path);
-    }
-    if (static_cast<uint64_t>(n_rows) > file_rows) {
-        throw std::runtime_error("Truncated STR_FSST row count: " + data_path);
-    }
     (void)row_group_size;
-    if (n_rg > (fbuf.size() - kWarpFsstHeaderSize) / 8ULL) {
-        throw std::runtime_error("Corrupt STR_FSST rg table");
-    }
-    const size_t table_end = kWarpFsstHeaderSize + static_cast<size_t>(n_rg + 1ULL) * 8ULL;
-    if (table_end > fbuf.size()) throw std::runtime_error("Truncated STR_FSST rg table");
 
     uint64_t sym_val[256];
     uint8_t sym_len[256];
@@ -668,41 +760,33 @@ void read_str_fsst_to_offsets64(
     std::memcpy(sym_len, fbuf.data() + 40 + sizeof(sym_val), sizeof(sym_len));
 
     for (uint64_t g = 0; g < n_rg; ++g) {
-        int64_t lo = static_cast<int64_t>(g * file_rgs);
-        if (lo >= n_rows) break;
-        int64_t hi = std::min<int64_t>(n_rows, static_cast<int64_t>(std::min<uint64_t>(file_rows, (g + 1ULL) * file_rgs)));
-        size_t rcnt_file = static_cast<size_t>(std::min<uint64_t>(file_rgs, file_rows - g * file_rgs));
+        uint64_t rg_lo = g * file_rgs;
+        if (rg_lo >= static_cast<uint64_t>(n_rows)) break;
+        int64_t lo = static_cast<int64_t>(rg_lo);
+        int64_t hi = std::min<int64_t>(n_rows, static_cast<int64_t>(std::min<uint64_t>(file_rows, rg_lo + file_rgs)));
+        size_t rcnt_file = static_cast<size_t>(std::min<uint64_t>(file_rgs, file_rows - rg_lo));
         size_t rcnt_want = static_cast<size_t>(hi - lo);
 
-        uint64_t bo = 0, be = 0;
+        uint64_t bo = 0;
         std::memcpy(&bo, fbuf.data() + kWarpFsstHeaderSize + static_cast<size_t>(g) * 8ULL, 8);
-        std::memcpy(&be, fbuf.data() + kWarpFsstHeaderSize + static_cast<size_t>(g + 1ULL) * 8ULL, 8);
-        if (bo < table_end || be > fbuf.size() || be < bo + 8ULL) {
-            throw std::runtime_error("Corrupt STR_FSST block bounds");
-        }
         const uint8_t* blk = fbuf.data() + bo;
-        size_t bsz = static_cast<size_t>(be - bo);
         uint32_t rg_flags = 0, payload_bytes = 0;
         std::memcpy(&rg_flags, blk + 0, 4);
         std::memcpy(&payload_bytes, blk + 4, 4);
 
         if ((rg_flags & 1U) != 0U) {
             size_t n_chk = (rcnt_file + 63U) / 64U + 1U;
-            size_t hdr_sz = 8U + n_chk * 4U + rcnt_file;
-            if (hdr_sz + payload_bytes > bsz) throw std::runtime_error("Corrupt STR_FSST u8 block");
             const uint8_t* lens = blk + 8U + n_chk * 4U;
             const uint8_t* pay = lens + rcnt_file;
             size_t coff = 0;
             for (size_t j = 0; j < rcnt_want; ++j) {
                 out_offsets[static_cast<size_t>(lo) + j] = static_cast<int64_t>(out_bytes.size());
                 uint8_t clen = lens[j];
-                if (coff + clen > payload_bytes) throw std::runtime_error("Corrupt STR_FSST u8 length");
                 if (clen > 0U) fsst_decode_bytes_to_vec(sym_val, sym_len, pay + coff, clen, out_bytes);
                 coff += clen;
             }
         } else {
             size_t hdr_sz = 8U + (rcnt_file + 1U) * 4U;
-            if (hdr_sz + payload_bytes > bsz) throw std::runtime_error("Corrupt STR_FSST u32 block");
             const uint8_t* offs_p = blk + 8U;
             const uint8_t* pay = blk + hdr_sz;
             for (size_t j = 0; j < rcnt_want; ++j) {
@@ -710,7 +794,6 @@ void read_str_fsst_to_offsets64(
                 uint32_t c0 = 0, c1 = 0;
                 std::memcpy(&c0, offs_p + j * 4U, 4);
                 std::memcpy(&c1, offs_p + (j + 1U) * 4U, 4);
-                if (c1 < c0 || c1 > payload_bytes) throw std::runtime_error("Corrupt STR_FSST u32 offset");
                 if (c1 > c0) fsst_decode_bytes_to_vec(sym_val, sym_len, pay + c0, c1 - c0, out_bytes);
             }
         }
@@ -732,24 +815,30 @@ bool fsst_decode_single_from_mem(
     std::memcpy(&file_rgs, raw + 16, 8);
     std::memcpy(&n_rg, raw + 24, 8);
     std::memcpy(&n_syms, raw + 32, 4);
-    if (magic != kWarpFsstMagic || n_syms > 255U || file_rgs == 0ULL) return false;
+    const uint64_t kMaxI64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    if (magic != kWarpFsstMagic || n_syms > 255U || file_rgs == 0ULL ||
+        file_rgs > kMaxI64 || file_rows > kMaxI64) return false;
     if (static_cast<uint64_t>(row_idx) >= file_rows) return false;
+    uint64_t want_n_rg = 1ULL + (file_rows - 1ULL) / file_rgs;
+    if (n_rg != want_n_rg || n_rg + 1ULL > (raw_bytes - kWarpFsstHeaderSize) / 8ULL) return false;
+    const size_t table_end = kWarpFsstHeaderSize + static_cast<size_t>(n_rg + 1ULL) * 8ULL;
+    if (table_end > raw_bytes) return false;
+
     uint64_t g = static_cast<uint64_t>(row_idx) / file_rgs;
     size_t k = static_cast<size_t>(static_cast<uint64_t>(row_idx) % file_rgs);
     if (g >= n_rg) return false;
-    const size_t table_end = kWarpFsstHeaderSize + static_cast<size_t>(n_rg + 1ULL) * 8ULL;
-    if (table_end > raw_bytes) return false;
 
     uint64_t bo = 0, be = 0;
     std::memcpy(&bo, raw + kWarpFsstHeaderSize + static_cast<size_t>(g) * 8ULL, 8);
     std::memcpy(&be, raw + kWarpFsstHeaderSize + static_cast<size_t>(g + 1ULL) * 8ULL, 8);
     if (bo < table_end || be > raw_bytes || be < bo + 8ULL) return false;
 
-    size_t rcnt_file = static_cast<size_t>(std::min<uint64_t>(file_rgs, file_rows - g * file_rgs));
-    if (k >= rcnt_file) return false;
+    uint64_t rcnt_u = std::min<uint64_t>(file_rgs, file_rows - g * file_rgs);
+    size_t bsz = static_cast<size_t>(be - bo);
+    if (rcnt_u > bsz || k >= static_cast<size_t>(rcnt_u)) return false;
+    size_t rcnt_file = static_cast<size_t>(rcnt_u);
 
     const uint8_t* blk = raw + bo;
-    size_t bsz = static_cast<size_t>(be - bo);
     uint32_t rg_flags = 0, payload_bytes = 0;
     std::memcpy(&rg_flags, blk + 0, 4);
     std::memcpy(&payload_bytes, blk + 4, 4);
@@ -758,20 +847,25 @@ bool fsst_decode_single_from_mem(
     size_t clen = 0;
     if ((rg_flags & 1U) != 0U) {
         size_t n_chk = (rcnt_file + 63U) / 64U + 1U;
+        if (n_chk > (bsz - 8U) / 4U) return false;
         size_t hdr_sz = 8U + n_chk * 4U + rcnt_file;
-        if (hdr_sz + payload_bytes > bsz) return false;
+        if (hdr_sz > bsz || static_cast<size_t>(payload_bytes) > bsz - hdr_sz) return false;
         const uint8_t* chk_p = blk + 8U;
         const uint8_t* lens = chk_p + n_chk * 4U;
         const uint8_t* pay = lens + rcnt_file;
         uint32_t off = 0;
         std::memcpy(&off, chk_p + (k >> 6) * 4U, 4);
-        for (size_t j = (k & ~size_t(63U)); j < k; ++j) off += lens[j];
+        for (size_t j = (k & ~size_t(63U)); j < k; ++j) {
+            if (static_cast<uint64_t>(off) + lens[j] > payload_bytes) return false;
+            off += lens[j];
+        }
         clen = lens[k];
-        if (off + clen > payload_bytes) return false;
+        if (static_cast<uint64_t>(off) + clen > payload_bytes) return false;
         cptr = pay + off;
     } else {
+        if (rcnt_file + 1U > (bsz - 8U) / 4U) return false;
         size_t hdr_sz = 8U + (rcnt_file + 1U) * 4U;
-        if (hdr_sz + payload_bytes > bsz) return false;
+        if (hdr_sz > bsz || static_cast<size_t>(payload_bytes) > bsz - hdr_sz) return false;
         const uint8_t* offs_p = blk + 8U;
         const uint8_t* pay = blk + hdr_sz;
         uint32_t c0 = 0, c1 = 0;
@@ -787,6 +881,9 @@ bool fsst_decode_single_from_mem(
     uint8_t sym_len[256];
     std::memcpy(sym_val, raw + 40, sizeof(sym_val));
     std::memcpy(sym_len, raw + 40 + sizeof(sym_val), sizeof(sym_len));
+    for (size_t c = 0; c < 256U; ++c) {
+        if (sym_len[c] > 8U) return false;
+    }
 
     out_str.resize(clen * 8ULL + 8ULL);
     uint8_t* dst = reinterpret_cast<uint8_t*>(out_str.data());
@@ -814,27 +911,17 @@ bool fsst_slice_file_to_gs(
     const uint8_t* valid_slice,
     std::vector<uint8_t>& out_gs_bytes,
     std::vector<char>& out_blob) {
-    if (count == 0) return true;
+    if (count == 0) return start_row >= 0;
     if (start_row < 0 || count < 0 || start_row > n_rows || count > n_rows - start_row) return false;
     (void)row_group_size;
 
     std::vector<uint8_t> fbuf;
     if (!read_whole_file_fsst(data_path, fbuf)) return false;
-    if (fbuf.size() < kWarpFsstHeaderSize) return false;
+    if (!fsst_validate_buffer(fbuf.data(), fbuf.size(), start_row + count)) return false;
 
-    uint64_t magic = 0, file_rows = 0, file_rgs = 0, n_rg = 0;
-    uint32_t n_syms = 0;
-    std::memcpy(&magic, fbuf.data() + 0, 8);
+    uint64_t file_rows = 0, file_rgs = 0;
     std::memcpy(&file_rows, fbuf.data() + 8, 8);
     std::memcpy(&file_rgs, fbuf.data() + 16, 8);
-    std::memcpy(&n_rg, fbuf.data() + 24, 8);
-    std::memcpy(&n_syms, fbuf.data() + 32, 4);
-    if (magic != kWarpFsstMagic || n_syms > 255U || file_rgs == 0ULL ||
-        static_cast<uint64_t>(start_row + count) > file_rows) {
-        return false;
-    }
-    const size_t table_end = kWarpFsstHeaderSize + static_cast<size_t>(n_rg + 1ULL) * 8ULL;
-    if (table_end > fbuf.size()) return false;
 
     uint64_t sym_val[256];
     uint8_t sym_len[256];
@@ -843,30 +930,26 @@ bool fsst_slice_file_to_gs(
 
     out_gs_bytes.reserve(static_cast<size_t>(count) * sizeof(GermanString));
     std::vector<char> dec_tmp;
-    uint64_t g_first = static_cast<uint64_t>(start_row) / file_rgs;
-    uint64_t g_last = static_cast<uint64_t>(start_row + count - 1) / file_rgs;
-    if (g_last >= n_rg) return false;
+    uint64_t ustart = static_cast<uint64_t>(start_row);
+    uint64_t uend = ustart + static_cast<uint64_t>(count);
+    uint64_t g_first = ustart / file_rgs;
+    uint64_t g_last = (uend - 1ULL) / file_rgs;
 
     for (uint64_t g = g_first; g <= g_last; ++g) {
         uint64_t rg_lo = g * file_rgs;
         size_t rcnt_file = static_cast<size_t>(std::min<uint64_t>(file_rgs, file_rows - rg_lo));
-        size_t k_lo = static_cast<size_t>(std::max<uint64_t>(static_cast<uint64_t>(start_row), rg_lo) - rg_lo);
-        size_t k_hi = static_cast<size_t>(std::min<uint64_t>(static_cast<uint64_t>(start_row + count), rg_lo + rcnt_file) - rg_lo);
+        size_t k_lo = static_cast<size_t>(std::max<uint64_t>(ustart, rg_lo) - rg_lo);
+        size_t k_hi = static_cast<size_t>(std::min<uint64_t>(uend, rg_lo + rcnt_file) - rg_lo);
 
-        uint64_t bo = 0, be = 0;
+        uint64_t bo = 0;
         std::memcpy(&bo, fbuf.data() + kWarpFsstHeaderSize + static_cast<size_t>(g) * 8ULL, 8);
-        std::memcpy(&be, fbuf.data() + kWarpFsstHeaderSize + static_cast<size_t>(g + 1ULL) * 8ULL, 8);
-        if (bo < table_end || be > fbuf.size() || be < bo + 8ULL) return false;
         const uint8_t* blk = fbuf.data() + bo;
-        size_t bsz = static_cast<size_t>(be - bo);
         uint32_t rg_flags = 0, payload_bytes = 0;
         std::memcpy(&rg_flags, blk + 0, 4);
         std::memcpy(&payload_bytes, blk + 4, 4);
 
         if ((rg_flags & 1U) != 0U) {
             size_t n_chk = (rcnt_file + 63U) / 64U + 1U;
-            size_t hdr_sz = 8U + n_chk * 4U + rcnt_file;
-            if (hdr_sz + payload_bytes > bsz) return false;
             const uint8_t* chk_p = blk + 8U;
             const uint8_t* lens = chk_p + n_chk * 4U;
             const uint8_t* pay = lens + rcnt_file;
@@ -874,9 +957,8 @@ bool fsst_slice_file_to_gs(
             std::memcpy(&coff, chk_p + (k_lo >> 6) * 4U, 4);
             for (size_t j = (k_lo & ~size_t(63U)); j < k_lo; ++j) coff += lens[j];
             for (size_t k = k_lo; k < k_hi; ++k) {
-                size_t out_i = static_cast<size_t>(rg_lo + k - static_cast<uint64_t>(start_row));
+                size_t out_i = static_cast<size_t>(rg_lo + k - ustart);
                 uint8_t clen = lens[k];
-                if (coff + clen > payload_bytes) return false;
                 if (valid_slice && valid_slice[out_i] == 0) {
                     GermanString z{};
                     out_gs_bytes.insert(out_gs_bytes.end(), reinterpret_cast<const uint8_t*>(&z), reinterpret_cast<const uint8_t*>(&z) + sizeof(GermanString));
@@ -890,15 +972,13 @@ bool fsst_slice_file_to_gs(
             }
         } else {
             size_t hdr_sz = 8U + (rcnt_file + 1U) * 4U;
-            if (hdr_sz + payload_bytes > bsz) return false;
             const uint8_t* offs_p = blk + 8U;
             const uint8_t* pay = blk + hdr_sz;
             for (size_t k = k_lo; k < k_hi; ++k) {
-                size_t out_i = static_cast<size_t>(rg_lo + k - static_cast<uint64_t>(start_row));
+                size_t out_i = static_cast<size_t>(rg_lo + k - ustart);
                 uint32_t c0 = 0, c1 = 0;
                 std::memcpy(&c0, offs_p + k * 4U, 4);
                 std::memcpy(&c1, offs_p + (k + 1U) * 4U, 4);
-                if (c1 < c0 || c1 > payload_bytes) return false;
                 if (valid_slice && valid_slice[out_i] == 0) {
                     GermanString z{};
                     out_gs_bytes.insert(out_gs_bytes.end(), reinterpret_cast<const uint8_t*>(&z), reinterpret_cast<const uint8_t*>(&z) + sizeof(GermanString));

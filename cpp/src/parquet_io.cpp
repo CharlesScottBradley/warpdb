@@ -2512,6 +2512,12 @@ void emit_dremel_value_rec(
     if (col.dtype == WarpType::LIST) {
         const auto* offs = reinterpret_cast<const int32_t*>(col.data.data());
         int32_t a = offs[row], b = offs[row + 1];
+        int64_t ch_n = (!col.children.empty() && col.children[0].num_values >= 0)
+                           ? col.children[0].num_values
+                           : static_cast<int64_t>(col.children.empty() ? 0 : col.children[0].valid.size());
+        if (a < 0 || b < a || (ch_n > 0 && static_cast<int64_t>(b) > ch_n)) {
+            throw std::runtime_error("Corrupt LIST child offsets in Parquet writer");
+        }
         if (b <= a) {
             emit_null_for_subtree(col.children[0], leaf_base, cur_rep, my_def, leaves);
             return;
@@ -2525,6 +2531,12 @@ void emit_dremel_value_rec(
     if (col.dtype == WarpType::MAP) {
         const auto* offs = reinterpret_cast<const int32_t*>(col.data.data());
         int32_t a = offs[row], b = offs[row + 1];
+        int64_t ch_n = (!col.children.empty() && !col.children[0].children.empty() && col.children[0].children[0].num_values >= 0)
+                           ? col.children[0].children[0].num_values
+                           : 0;
+        if (a < 0 || b < a || (ch_n > 0 && static_cast<int64_t>(b) > ch_n)) {
+            throw std::runtime_error("Corrupt MAP child offsets in Parquet writer");
+        }
         size_t kl = count_result_leaves(col.children[0].children[0]);
         if (b <= a) {
             emit_null_for_subtree(col, leaf_base, cur_rep, my_def, leaves);

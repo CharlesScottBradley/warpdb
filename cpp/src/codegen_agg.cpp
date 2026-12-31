@@ -986,12 +986,8 @@ void Codegen::emit_fast_4way_global_agg() {
             out_ << "        int64_t s0_tot = 0;\n";
             if (!agg_elides_has(0)) out_ << "        int32_t h0_tot = 0;\n";
         }
-        out_ << "        for (;;) {\n"
-             << "            if (WARP_CANCELLED()) break;\n"
-             << "            size_t pos = " << (raw_next_rg ? "__atomic_fetch_add(&next_rg, 1ULL, __ATOMIC_RELAXED)" : "next_rg.fetch_add(1, WARP_MO_RELAXED)") << ";\n"
-             << "            if (pos >= _ar_n) break;\n"
-             << "            int64_t lo = static_cast<int64_t>(_ar_p ? _ar_p[pos] : static_cast<int32_t>(pos)) * _rgsz;\n"
-             << "            int64_t hi = warp_min(_tr0, lo + _rgsz);\n";
+        out_ << "        for (;;) {\n";
+        emit_morsel_bounds("            ", raw_next_rg);
         if (is_cnt && intvec_bits == 32) {
             std::vector<std::string> fs;
             auto [fv, _] = emit_expr(p_.probe_filter, fs, "i", "st", "gk", "wr", nullptr, true);
@@ -1075,12 +1071,8 @@ void Codegen::emit_fast_4way_global_agg() {
             if (agg_has_own_cnt(ai)) out_ << "        int64_t c" << ai << "_0=0,c" << ai << "_1=0,c" << ai << "_2=0,c" << ai << "_3=0;\n";
         }
     }
-    out_ << "        for (;;) {\n"
-         << "            if (WARP_CANCELLED()) break;\n"
-         << "            size_t pos = " << (raw_next_rg ? "__atomic_fetch_add(&next_rg, 1ULL, __ATOMIC_RELAXED)" : "next_rg.fetch_add(1, WARP_MO_RELAXED)") << ";\n"
-         << "            if (pos >= _ar_n) break;\n"
-         << "            int64_t lo = static_cast<int64_t>(_ar_p ? _ar_p[pos] : static_cast<int32_t>(pos)) * _rgsz;\n"
-         << "            int64_t hi = warp_min(_tr0, lo + _rgsz);\n";
+    out_ << "        for (;;) {\n";
+    emit_morsel_bounds("            ", raw_next_rg);
     for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
         const auto& a = p_.aggregates[ai];
         if ((a.func == "SUM" || a.func == "AVG") && agg_has_own_sum(ai) && is_scaled_morsel_i64_agg(ai)) {
@@ -1849,13 +1841,9 @@ void Codegen::emit_dense_array_group_agg() {
         m_flush_lines.push_back("}");
 
         if (use_sink) {
-            out_ << "        for (;;) {\n"
-                 << "            if (WARP_CANCELLED()) break;\n"
-                 << "            size_t pos = next_rg.fetch_add(1, WARP_MO_RELAXED);\n"
-                 << "            if (pos >= _ar_n) break;\n"
-                 << "            int64_t lo = static_cast<int64_t>(_ar_p ? _ar_p[pos] : static_cast<int32_t>(pos)) * _rgsz;\n"
-                 << "            int64_t hi = warp_min(_tr0, lo + _rgsz);\n"
-                 << "            MorselDense ma[" << alloc_span << "ULL]{};\n"
+            out_ << "        for (;;) {\n";
+            emit_morsel_bounds("            ", false);
+            out_ << "            MorselDense ma[" << alloc_span << "ULL]{};\n"
                  << "            for (int64_t i = lo; i < hi; ++i) {\n";
             std::vector<std::string> pfs, ks, agb;
             auto [pv, _1] = emit_expr(p_.probe_filter, pfs, "i", "st", "gk", "wr", nullptr, true);
@@ -1884,13 +1872,9 @@ void Codegen::emit_dense_array_group_agg() {
             out_ << "    };\n";
         }
     } else if (use_sink) {
-        out_ << "        for (;;) {\n"
-             << "            if (WARP_CANCELLED()) break;\n"
-             << "            size_t pos = next_rg.fetch_add(1, WARP_MO_RELAXED);\n"
-             << "            if (pos >= _ar_n) break;\n"
-             << "            int64_t lo = static_cast<int64_t>(_ar_p ? _ar_p[pos] : static_cast<int32_t>(pos)) * _rgsz;\n"
-             << "            int64_t hi = warp_min(_tr0, lo + _rgsz);\n"
-             << "            for (int64_t i = lo; i < hi; ++i) {\n";
+        out_ << "        for (;;) {\n";
+        emit_morsel_bounds("            ", false);
+        out_ << "            for (int64_t i = lo; i < hi; ++i) {\n";
         std::vector<std::string> pfs, ks, agb;
         auto [pv, _1] = emit_expr(p_.probe_filter, pfs, "i", "st", "gk", "wr", nullptr, true);
         for (const auto& s : pfs) out_ << "                " << s << "\n";
@@ -3352,7 +3336,8 @@ void Codegen::emit_unaggregated_scan() {
              << "    auto worker = [&](unsigned tid) {\n"
              << "        (void)tid;\n";
     } else {
-        out_ << "    WarpVec<WarpVec<OutputRow>> rg_rows(" << (by_tid ? "nthreads" : "active_rgs.size()") << ");\n"
+        std::string rg_rows_sz = by_tid ? "nthreads" : (can_use_sub_morsel_scan() ? "_sm_total" : "active_rgs.size()");
+        out_ << "    WarpVec<WarpVec<OutputRow>> rg_rows(" << rg_rows_sz << ");\n"
              << "    WarpAtomic<size_t> next_rg{0};\n"
              << "    auto worker = [&](unsigned tid) {\n"
              << "        (void)tid;\n";

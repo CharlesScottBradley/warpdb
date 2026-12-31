@@ -508,6 +508,8 @@ bool can_eval_expr(const ExprIRPtr& e) {
                        e->op == "LPAD" || e->op == "RPAD" ||
                        e->op == "JSON_EXTRACT" || e->op == "JSON_EXTRACT_STRING" ||
                        e->op == "JSON_EXTRACT_DOUBLE" || e->op == "JSON_EXTRACT_INT" ||
+                       e->op == "JSON_ARROW" || e->op == "JSON_ARROW_TEXT" ||
+                       e->op == "JSONB_FIELD" || e->op == "JSONB_FIELD_TEXT" ||
                        e->op == "JSON_ARRAY_ELEM" || e->op == "JSON_ARRAY_ELEM_TEXT" ||
                        e->op == "JSONB_HAS_KEY" || e->op == "JSONB_CONTAINS" ||
                        e->op == "JSON_ARRAY_LENGTH" || e->op == "JSON_TYPEOF");
@@ -1103,8 +1105,9 @@ struct EvalContext {
                     EvalVal b = eval_expr(e->right, row);
                     if (a.is_null || b.is_null) { out.is_null = true; return out; }
                     WarpInterval iv = interval_from_raw128(b.i128);
-                    int64_t dm = (e->op == "TIME_ADD_IV") ? iv.micros : ((iv.micros == INT64_MIN) ? 0 : -iv.micros);
-                    int64_t mod_us = ((a.i64 % 86400000000LL) + (dm % 86400000000LL)) % 86400000000LL;
+                    int64_t rem = iv.micros % 86400000000LL;
+                    int64_t dm = (e->op == "TIME_ADD_IV") ? rem : -rem;
+                    int64_t mod_us = ((a.i64 % 86400000000LL) + dm) % 86400000000LL;
                     if (mod_us < 0) mod_us += 86400000000LL;
                     out.i64 = mod_us;
                     return out;
@@ -1124,12 +1127,11 @@ struct EvalContext {
                     EvalVal b = eval_expr(e->right, row);
                     if (a.is_null || b.is_null) { out.is_null = true; return out; }
                     double fac = ev_as_double(b);
-                    if (e->op == "IV_DIV") {
-                        if (fac == 0.0) { out.is_null = true; return out; }
-                        fac = 1.0 / fac;
-                    }
                     WarpInterval res{};
-                    if (!interval_mul_checked(interval_from_raw128(a.i128), fac, res)) { out.is_null = true; return out; }
+                    bool ok_op = (e->op == "IV_DIV")
+                        ? interval_div_checked(interval_from_raw128(a.i128), fac, res)
+                        : interval_mul_checked(interval_from_raw128(a.i128), fac, res);
+                    if (!ok_op) { out.is_null = true; return out; }
                     out.i128 = interval_to_raw128(res);
                     return out;
                 }
@@ -1263,13 +1265,17 @@ struct EvalContext {
                 std::string s0 = ev_as_str(a0, &e->args[0]->dict_values);
                 if (e->op == "LENGTH") { out.i64 = utf8_char_len(s0); return out; }
                 if (e->op == "JSON_EXTRACT" || e->op == "JSON_EXTRACT_STRING" ||
-                    e->op == "JSON_EXTRACT_DOUBLE" || e->op == "JSON_EXTRACT_INT") {
+                    e->op == "JSON_EXTRACT_DOUBLE" || e->op == "JSON_EXTRACT_INT" ||
+                    e->op == "JSON_ARROW" || e->op == "JSON_ARROW_TEXT" ||
+                    e->op == "JSONB_FIELD" || e->op == "JSONB_FIELD_TEXT") {
                     EvalVal a1 = eval_expr(e->args[1], row);
                     if (a1.is_null) { out.is_null = true; return out; }
                     std::string pth = ev_as_str(a1, &e->args[1]->dict_values);
-                    bool uq = (e->op != "JSON_EXTRACT");
+                    bool uq = (e->op != "JSON_EXTRACT" && e->op != "JSON_ARROW" && e->op != "JSONB_FIELD");
+                    int pmode = (e->op == "JSONB_FIELD" || e->op == "JSONB_FIELD_TEXT") ? 0
+                              : ((e->op == "JSON_ARROW" || e->op == "JSON_ARROW_TEXT") ? 1 : 2);
                     std::string res;
-                    if (!jsonb_extract_path(s0, pth, uq, res)) { out.is_null = true; return out; }
+                    if (!jsonb_extract_path(s0, pth, uq, res, pmode)) { out.is_null = true; return out; }
                     if (e->op == "JSON_EXTRACT_DOUBLE") {
                         double dv = 0.0;
                         if (!try_parse_f64_strict(res, dv)) { out.is_null = true; return out; }
@@ -1334,17 +1340,17 @@ struct EvalContext {
                 if (e->op == "SUBSTRING" || e->op == "ANSI_SUBSTRING") {
                     EvalVal p = eval_expr(e->args[1], row);
                     if (p.is_null) { out.is_null = true; return out; }
-                    int32_t cnt = std::numeric_limits<int32_t>::max();
+                    int64_t cnt = std::numeric_limits<int64_t>::max();
                     if (e->args.size() >= 3) {
                         EvalVal l = eval_expr(e->args[2], row);
                         if (l.is_null) { out.is_null = true; return out; }
-                        cnt = static_cast<int32_t>(l.i64);
+                        cnt = l.i64;
                         if (e->op == "ANSI_SUBSTRING" && cnt < 0) {
                             throw std::runtime_error("negative substring length not allowed");
                         }
                     }
                     size_t blo = 0, bhi = 0;
-                    utf8_substr_bounds(s0.data(), s0.size(), static_cast<int32_t>(p.i64), cnt, blo, bhi);
+                    utf8_substr_bounds(s0.data(), s0.size(), p.i64, cnt, blo, bhi);
                     if (blo >= bhi) { out.str.clear(); return out; }
                     out.str = s0.substr(blo, bhi - blo);
                     return out;
@@ -1379,12 +1385,12 @@ struct EvalContext {
                     EvalVal d = eval_expr(e->args[1], row);
                     EvalVal idx = eval_expr(e->args[2], row);
                     if (d.is_null || idx.is_null) { out.is_null = true; return out; }
-                    int32_t i1 = static_cast<int32_t>(idx.i64);
+                    int64_t i1 = idx.i64;
                     if (i1 <= 0) { out.str.clear(); return out; }
                     std::string ds = ev_as_str(d, &e->args[1]->dict_values);
                     if (ds.empty()) { out.str = (i1 == 1) ? s0 : ""; return out; }
                     size_t pos = 0;
-                    int32_t cur = 1;
+                    int64_t cur = 1;
                     for (;;) {
                         size_t hit = s0.find(ds, pos);
                         size_t end = (hit == std::string::npos) ? s0.size() : hit;
@@ -1398,8 +1404,8 @@ struct EvalContext {
                     EvalVal n = eval_expr(e->args[1], row);
                     if (n.is_null) { out.is_null = true; return out; }
                     size_t blo = 0, bhi = 0;
-                    if (e->op == "LEFT") utf8_left_bounds(s0.data(), s0.size(), static_cast<int32_t>(n.i64), blo, bhi);
-                    else utf8_right_bounds(s0.data(), s0.size(), static_cast<int32_t>(n.i64), blo, bhi);
+                    if (e->op == "LEFT") utf8_left_bounds(s0.data(), s0.size(), n.i64, blo, bhi);
+                    else utf8_right_bounds(s0.data(), s0.size(), n.i64, blo, bhi);
                     if (blo >= bhi) { out.str.clear(); return out; }
                     out.str = s0.substr(blo, bhi - blo);
                     return out;
@@ -1409,14 +1415,36 @@ struct EvalContext {
                     EvalVal p = eval_expr(e->args[2], row);
                     if (n.is_null || p.is_null) { out.is_null = true; return out; }
                     if (n.i64 <= 0) { out.str.clear(); return out; }
-                    size_t tlen = static_cast<size_t>(n.i64);
-                    if (s0.size() >= tlen) { out.str = s0.substr(0, tlen); return out; }
+                    static constexpr int64_t kMaxPadOut = 16LL * 1024LL * 1024LL;
+                    int64_t target_cp = n.i64;
+                    int64_t s_cp = static_cast<int64_t>(utf8_char_count(s0.data(), s0.size()));
+                    if (s_cp >= target_cp) {
+                        size_t blo = 0, bhi = 0;
+                        utf8_left_bounds(s0.data(), s0.size(), target_cp, blo, bhi);
+                        out.str = s0.substr(blo, bhi - blo);
+                        return out;
+                    }
                     std::string ps = ev_as_str(p, &e->args[2]->dict_values);
                     if (ps.empty()) { out.str = s0; return out; }
-                    size_t need = tlen - s0.size();
+                    int64_t need_cp = target_cp - s_cp;
+                    if (need_cp > kMaxPadOut) {
+                        throw std::runtime_error("LPAD/RPAD target length exceeds 16 MiB safety limit");
+                    }
+                    std::vector<std::pair<size_t, size_t>> p_cps;
+                    for (size_t pos = 0; pos < ps.size(); ) {
+                        size_t nxt = utf8_next_cp(ps.data(), ps.size(), pos);
+                        p_cps.emplace_back(pos, nxt - pos);
+                        pos = nxt;
+                    }
                     std::string pad;
-                    pad.reserve(need);
-                    for (size_t i = 0; i < need; ++i) pad.push_back(ps[i % ps.size()]);
+                    size_t n_pc = p_cps.size();
+                    for (int64_t i = 0; i < need_cp; ++i) {
+                        auto [off, clen] = p_cps[static_cast<size_t>(i % static_cast<int64_t>(n_pc))];
+                        if (pad.size() + clen + s0.size() > static_cast<size_t>(kMaxPadOut)) {
+                            throw std::runtime_error("LPAD/RPAD output exceeds 16 MiB safety limit");
+                        }
+                        pad.append(ps, off, clen);
+                    }
                     out.str = (e->op == "LPAD") ? (pad + s0) : (s0 + pad);
                     return out;
                 }
@@ -1819,7 +1847,36 @@ static ExprAstPtr subst_params_for_scalar_ast(
         if (pit == params.end()) { ok = false; return nullptr; }
         const auto& pv = pit->second;
         auto lit = std::make_shared<ExprAst>();
-        if (pv.is_null) { lit->kind = ExprAst::Kind::LitNull; return lit; }
+        if (pv.is_null) {
+            lit->kind = ExprAst::Kind::LitNull;
+            if (pv.dtype == WarpType::INT64) return lit;
+            auto cast = std::make_shared<ExprAst>();
+            cast->kind = ExprAst::Kind::Cast;
+            cast->left = lit;
+            switch (pv.dtype) {
+                case WarpType::BOOL: cast->sval = "BOOLEAN"; return cast;
+                case WarpType::INT32: cast->sval = "INTEGER"; return cast;
+                case WarpType::FLOAT32: cast->sval = "REAL"; return cast;
+                case WarpType::FLOAT64: cast->sval = "DOUBLE"; return cast;
+                case WarpType::DATE32: cast->sval = "DATE"; return cast;
+                case WarpType::TIMESTAMP: cast->sval = "TIMESTAMP"; return cast;
+                case WarpType::TIMESTAMPTZ: cast->sval = "TIMESTAMPTZ"; return cast;
+                case WarpType::TIME: cast->sval = "TIME"; return cast;
+                case WarpType::UUID: cast->sval = "UUID"; return cast;
+                case WarpType::INTERVAL: cast->sval = "INTERVAL"; return cast;
+                case WarpType::GERMAN_STRING:
+                case WarpType::DICT_STRING: cast->sval = "VARCHAR"; return cast;
+                case WarpType::DECIMAL64:
+                case WarpType::DECIMAL128:
+                    cast->sval = "DECIMAL";
+                    cast->cast_precision = (pv.decimal_precision > 0)
+                        ? pv.decimal_precision
+                        : ((pv.dtype == WarpType::DECIMAL128) ? 38 : 18);
+                    cast->cast_scale = pv.decimal_scale;
+                    return cast;
+                default: return lit;
+            }
+        }
         switch (pv.dtype) {
             case WarpType::BOOL:
                 lit->kind = ExprAst::Kind::LitBool; lit->bval = (pv.ival != 0); return lit;
@@ -1843,17 +1900,23 @@ static ExprAstPtr subst_params_for_scalar_ast(
                 lit->kind = ExprAst::Kind::LitInterval; lit->iv_val = interval_from_raw128(pv.i128val); lit->sval = ""; return lit;
             case WarpType::DECIMAL64:
             case WarpType::DECIMAL128: {
-                std::string ds = pv.sval.empty() ? i128_to_string(pv.i128val) : pv.sval;
-                int32_t sc = 0;
-                size_t dot = ds.find('.');
-                if (dot != std::string::npos) sc = static_cast<int32_t>(ds.size() - dot - 1);
+                std::string ds = pv.sval.empty()
+                    ? format_decimal_i128(pv.i128val, pv.decimal_scale)
+                    : pv.sval;
+                int32_t sc = pv.decimal_scale;
+                if (pv.decimal_precision <= 0) {
+                    size_t dot = ds.find('.');
+                    sc = (dot != std::string::npos) ? static_cast<int32_t>(ds.size() - dot - 1) : 0;
+                }
                 auto s = std::make_shared<ExprAst>();
                 s->kind = ExprAst::Kind::LitString;
                 s->sval = ds;
                 lit->kind = ExprAst::Kind::Cast;
                 lit->left = s;
                 lit->sval = "DECIMAL";
-                lit->cast_precision = (pv.dtype == WarpType::DECIMAL128) ? 38 : 18;
+                lit->cast_precision = (pv.decimal_precision > 0)
+                    ? pv.decimal_precision
+                    : ((pv.dtype == WarpType::DECIMAL128) ? 38 : 18);
                 lit->cast_scale = sc;
                 return lit;
             }

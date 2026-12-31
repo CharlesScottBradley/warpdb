@@ -259,22 +259,206 @@ inline bool col_meta_uses_gs_recursive(const ColumnMeta& cm) {
     return false;
 }
 
+inline bool plan_slot_is_outer_nullable(const QueryPlan& p, int32_t slot) {
+    if (slot == 0) {
+        for (const auto& js : p.joins) {
+            if (js.join_type == "RIGHT" || js.join_type == "FULL") return true;
+        }
+        return false;
+    }
+    if (slot > 0 && static_cast<size_t>(slot - 1) < p.joins.size()) {
+        const auto& jt = p.joins[static_cast<size_t>(slot - 1)].join_type;
+        if (jt == "LEFT" || jt == "FULL" || jt == "LEFT_ASOF") return true;
+    }
+    return false;
+}
+
+inline const ColumnMeta* plan_col_meta_for(const QueryPlan& p, int32_t slot, int32_t col_index) {
+    if (slot < 0 || static_cast<size_t>(slot) >= p.cols_used_per_slot.size()) return nullptr;
+    for (const auto& cm : p.cols_used_per_slot[static_cast<size_t>(slot)]) {
+        if (cm.index == col_index) return &cm;
+    }
+    return nullptr;
+}
+
+inline bool is_flat_raw_scalar_list_col(const QueryPlan& p, const ExprIRPtr& arg, const ColumnMeta** out_cm = nullptr) {
+    if (!arg || arg->kind != ExprIR::Kind::ColRef || plan_slot_is_outer_nullable(p, arg->table_slot)) return false;
+    const auto& ltbl = (arg->table_slot == 0) ? p.probe_table : p.joins[static_cast<size_t>(arg->table_slot - 1)].build_table;
+    const ColumnMeta* cm = plan_col_meta_for(p, arg->table_slot, arg->col_index);
+    if (!ltbl || ltbl->is_virtual || !cm || cm->dtype != WarpType::LIST || !cm->parent_valid_files.empty()) return false;
+    if (cm->children.size() != 1 || cm->children[0].phys_encoding != PhysEncoding::RAW) return false;
+    WarpType edt = cm->children[0].dtype;
+    if (edt != WarpType::INT32 && edt != WarpType::INT64 &&
+        edt != WarpType::FLOAT32 && edt != WarpType::FLOAT64 &&
+        edt != WarpType::GERMAN_STRING) {
+        return false;
+    }
+    if (out_cm) *out_cm = cm;
+    return true;
+}
+
+inline bool is_const_flat_vec_lit(const ExprIRPtr& arg) {
+    if (!arg || arg->kind != ExprIR::Kind::NestedFunc || arg->op != "LIST_LIT") return false;
+    if (arg->args.empty() || arg->args.size() > 4096) return false;
+    for (const auto& el : arg->args) {
+        if (!el) return false;
+        if (el->kind == ExprIR::Kind::Lit && !el->is_null && (is_float(el->dtype) || is_integer(el->dtype) || is_decimal(el->dtype))) {
+            continue;
+        }
+        if (el->kind == ExprIR::Kind::Unary && el->op == "-" && el->left && el->left->kind == ExprIR::Kind::Lit &&
+            !el->left->is_null && (is_float(el->left->dtype) || is_integer(el->left->dtype))) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+inline bool flat_scalar_types_compat(WarpType a, WarpType b) {
+    if (is_integer(a) || is_float(a)) return is_integer(b) || is_float(b);
+    if (a == WarpType::GERMAN_STRING || a == WarpType::DICT_STRING) {
+        return b == WarpType::GERMAN_STRING || b == WarpType::DICT_STRING;
+    }
+    return false;
+}
+
+inline bool is_const_flat_scalar_list_lit(const ExprIRPtr& arg, WarpType target_edt) {
+    if (!arg || arg->kind != ExprIR::Kind::NestedFunc || arg->op != "LIST_LIT") return false;
+    if (arg->args.size() > 64) return false;
+    for (const auto& el : arg->args) {
+        if (!el) return false;
+        if (el->kind == ExprIR::Kind::Lit && el->is_null) continue;
+        if (target_edt == WarpType::INT32 || target_edt == WarpType::INT64) {
+            if (el->kind == ExprIR::Kind::Lit && is_integer(el->dtype)) continue;
+            if (el->kind == ExprIR::Kind::Unary && (el->op == "-" || el->op == "NEG") &&
+                el->left && el->left->kind == ExprIR::Kind::Lit && !el->left->is_null && is_integer(el->left->dtype)) {
+                continue;
+            }
+            return false;
+        }
+        if (target_edt == WarpType::FLOAT32 || target_edt == WarpType::FLOAT64) {
+            if (el->kind == ExprIR::Kind::Lit && (is_float(el->dtype) || is_integer(el->dtype))) continue;
+            if (el->kind == ExprIR::Kind::Unary && (el->op == "-" || el->op == "NEG") &&
+                el->left && el->left->kind == ExprIR::Kind::Lit && !el->left->is_null &&
+                (is_float(el->left->dtype) || is_integer(el->left->dtype))) {
+                continue;
+            }
+            return false;
+        }
+        if (target_edt == WarpType::GERMAN_STRING) {
+            if (el->kind == ExprIR::Kind::Lit && el->dtype == WarpType::GERMAN_STRING) continue;
+            return false;
+        }
+        return false;
+    }
+    return true;
+}
+
+inline bool expr_is_flat_list_handled(const QueryPlan& p, const ExprIRPtr& e) {
+    if (!e) return false;
+    if (e->kind == ExprIR::Kind::NestedFunc && e->op == "LIST_LEN" && e->args.size() == 1) {
+        const auto& a0 = e->args[0];
+        if (a0 && a0->kind == ExprIR::Kind::ColRef && !plan_slot_is_outer_nullable(p, a0->table_slot)) {
+            const auto& ltbl = (a0->table_slot == 0) ? p.probe_table : p.joins[static_cast<size_t>(a0->table_slot - 1)].build_table;
+            const ColumnMeta* cm = plan_col_meta_for(p, a0->table_slot, a0->col_index);
+            if (ltbl && !ltbl->is_virtual && cm && cm->parent_valid_files.empty() &&
+                (cm->dtype == WarpType::LIST || cm->dtype == WarpType::MAP)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (e->kind == ExprIR::Kind::NestedFunc &&
+        (e->op == "VEC_DOT" || e->op == "VEC_L2" || e->op == "VEC_COSINE") && e->args.size() == 2) {
+        auto is_vec_col = [&](const ExprIRPtr& a, WarpType& edt) -> bool {
+            const ColumnMeta* cm = nullptr;
+            if (!is_flat_raw_scalar_list_col(p, a, &cm)) return false;
+            if (cm->children[0].has_nulls) return false;
+            edt = cm->children[0].dtype;
+            return edt == WarpType::FLOAT32 || edt == WarpType::FLOAT64;
+        };
+        WarpType e0{}, e1{};
+        bool f0 = is_vec_col(e->args[0], e0);
+        bool f1 = is_vec_col(e->args[1], e1);
+        if (f0 && f1 && e0 == e1) return true;
+        if (f0 && is_const_flat_vec_lit(e->args[1])) return true;
+        if (f1 && is_const_flat_vec_lit(e->args[0])) return true;
+        return false;
+    }
+    if (e->kind == ExprIR::Kind::ScalarArrayOp) {
+        const ColumnMeta* cm = nullptr;
+        if (!is_flat_raw_scalar_list_col(p, e->right, &cm) || !e->left) return false;
+        return flat_scalar_types_compat(e->left->dtype, cm->children[0].dtype);
+    }
+    if (e->kind == ExprIR::Kind::NestedFunc && e->op == "LIST_CONTAINS" && e->args.size() == 2) {
+        const ColumnMeta* cm = nullptr;
+        if (!is_flat_raw_scalar_list_col(p, e->args[0], &cm) || !e->args[1]) return false;
+        return flat_scalar_types_compat(e->args[1]->dtype, cm->children[0].dtype);
+    }
+    if (e->kind == ExprIR::Kind::NestedFunc &&
+        (e->op == "ARRAY_CONTAINS_ALL" || e->op == "ARRAY_OVERLAPS") && e->args.size() == 2) {
+        const ColumnMeta *c0 = nullptr, *c1 = nullptr;
+        bool f0 = is_flat_raw_scalar_list_col(p, e->args[0], &c0);
+        bool f1 = is_flat_raw_scalar_list_col(p, e->args[1], &c1);
+        if (f0 && f1) return flat_scalar_types_compat(c0->children[0].dtype, c1->children[0].dtype);
+        if (f0 && is_const_flat_scalar_list_lit(e->args[1], c0->children[0].dtype)) return true;
+        if (f1 && is_const_flat_scalar_list_lit(e->args[0], c1->children[0].dtype)) return true;
+        return false;
+    }
+    return false;
+}
+
+inline bool expr_needs_warp_nested(const QueryPlan& p, const ExprIRPtr& e) {
+    if (!e) return false;
+    if (expr_is_flat_list_handled(p, e)) {
+        if (e->kind == ExprIR::Kind::ScalarArrayOp) return expr_needs_warp_nested(p, e->left);
+        if (e->op == "LIST_CONTAINS" && e->args.size() == 2) return expr_needs_warp_nested(p, e->args[1]);
+        return false;
+    }
+    if (is_nested(e->dtype) || e->kind == ExprIR::Kind::NestedFunc ||
+        e->kind == ExprIR::Kind::ScalarArrayOp ||
+        e->kind == ExprIR::Kind::UnnestElemRef || e->kind == ExprIR::Kind::LambdaParamRef) {
+        return true;
+    }
+    if (expr_needs_warp_nested(p, e->left) || expr_needs_warp_nested(p, e->right)) {
+        return true;
+    }
+    for (const auto& a : e->args) if (expr_needs_warp_nested(p, a)) return true;
+    for (const auto& w : e->whens) {
+        if (expr_needs_warp_nested(p, w.first) || expr_needs_warp_nested(p, w.second)) return true;
+    }
+    return false;
+}
+
 inline bool plan_uses_nested_types(const QueryPlan& p) {
     if (p.has_unnest) return true;
-    for (const auto& sc : p.cols_used_per_slot) {
-        for (const auto& cm : sc) if (is_nested(cm.dtype)) return true;
+    for (const auto& oc : p.outputs) {
+        if (oc.expr && (is_nested(oc.expr->dtype) || expr_needs_warp_nested(p, oc.expr))) return true;
     }
     for (const auto& j : p.joins) {
         for (WarpType kt : j.key_types) if (is_nested(kt)) return true;
+        for (const auto& k : j.probe_keys) if (expr_needs_warp_nested(p, k)) return true;
+        for (const auto& k : j.build_keys) if (expr_needs_warp_nested(p, k)) return true;
+        if (expr_needs_warp_nested(p, j.build_filter) || expr_needs_warp_nested(p, j.post_filter) ||
+            expr_needs_warp_nested(p, j.asof_probe_expr) || expr_needs_warp_nested(p, j.asof_build_expr)) return true;
+    }
+    for (const auto& gk : p.group_keys) {
+        if (is_nested(std::get<1>(gk)->dtype) || expr_needs_warp_nested(p, std::get<1>(gk))) return true;
     }
     for (const auto& ag : p.aggregates) {
         if (ag.func == "ARRAY_AGG" || is_nested(ag.dtype)) return true;
+        if (expr_needs_warp_nested(p, ag.arg) || expr_needs_warp_nested(p, ag.arg2) || expr_needs_warp_nested(p, ag.filter)) return true;
     }
-    return any_plan_expr(p, [](const ExprIRPtr& e) {
-        return is_nested(e->dtype) || e->kind == ExprIR::Kind::NestedFunc ||
-               e->kind == ExprIR::Kind::ScalarArrayOp ||
-               e->kind == ExprIR::Kind::UnnestElemRef || e->kind == ExprIR::Kind::LambdaParamRef;
-    });
+    for (const auto& ws : p.windows) {
+        if (expr_needs_warp_nested(p, ws.arg) || expr_needs_warp_nested(p, ws.default_expr)) return true;
+        for (const auto& pe : ws.partition_by) if (expr_needs_warp_nested(p, pe)) return true;
+        for (const auto& oe : ws.order_by) if (expr_needs_warp_nested(p, oe.expr)) return true;
+    }
+    if (expr_needs_warp_nested(p, p.probe_filter) || expr_needs_warp_nested(p, p.post_join_filter) ||
+        expr_needs_warp_nested(p, p.having)) {
+        return true;
+    }
+    return false;
 }
 
 inline bool plan_uses_german_strings(const QueryPlan& p) {
@@ -473,6 +657,7 @@ struct CodegenNeeds {
     bool uses_re_plugin = false;
     bool uses_spill = false;
     bool uses_nested = false;
+    bool uses_vec_ops = false;
     bool uses_uuid = false;
     bool uses_interval = false;
     bool needs_udfs = false;
@@ -511,6 +696,7 @@ struct CodegenNeeds {
         uses_re_plugin |= o.uses_re_plugin;
         uses_spill |= o.uses_spill;
         uses_nested |= o.uses_nested;
+        uses_vec_ops |= o.uses_vec_ops;
         uses_uuid |= o.uses_uuid;
         uses_interval |= o.uses_interval;
         needs_udfs |= o.needs_udfs;
@@ -561,11 +747,14 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
     n.uses_spill = (p.memory_limit_bytes > 0);
     n.uses_nested = plan_uses_nested_types(p);
     n.needs_udfs = !p.udfs_used.empty();
+    auto mark_col_types = [&](auto&& self, const ColumnMeta& cm) -> void {
+        if (cm.dtype == WarpType::UUID) n.uses_uuid = true;
+        if (cm.dtype == WarpType::INTERVAL) n.uses_interval = true;
+        if (is_decimal(cm.dtype)) n.needs_dec128_helpers = true;
+        for (const auto& ch : cm.children) self(self, ch);
+    };
     for (const auto& sc : p.cols_used_per_slot) {
-        for (const auto& cm : sc) {
-            if (cm.dtype == WarpType::UUID) n.uses_uuid = true;
-            if (cm.dtype == WarpType::INTERVAL) n.uses_interval = true;
-        }
+        for (const auto& cm : sc) mark_col_types(mark_col_types, cm);
     }
     if (!p.params.empty()) {
         for (const auto& sc : p.cols_used_per_slot) {
@@ -681,6 +870,27 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
         if (is_decimal(e->dtype)) n.needs_dec128_helpers = true;
         if (e->dtype == WarpType::UUID) n.uses_uuid = true;
         if (e->dtype == WarpType::INTERVAL) n.uses_interval = true;
+        if (e->kind == ExprIR::Kind::NestedFunc &&
+            (e->op == "VEC_DOT" || e->op == "VEC_L2" || e->op == "VEC_COSINE")) {
+            n.uses_vec_ops = true;
+            if (e->op == "VEC_L2" || e->op == "VEC_COSINE") n.needs_math = true;
+        }
+        if (e->kind == ExprIR::Kind::ScalarArrayOp ||
+            (e->kind == ExprIR::Kind::NestedFunc &&
+             (e->op == "ARRAY_CONTAINS_ALL" || e->op == "ARRAY_OVERLAPS" || e->op == "LIST_CONTAINS"))) {
+            const ColumnMeta* cm = nullptr;
+            bool has_flt = false;
+            if (e->kind == ExprIR::Kind::ScalarArrayOp) {
+                if (e->left && is_float(e->left->dtype)) has_flt = true;
+                if (is_flat_raw_scalar_list_col(p, e->right, &cm) && is_float(cm->children[0].dtype)) has_flt = true;
+            } else {
+                for (const auto& a : e->args) {
+                    if (a && is_float(a->dtype)) has_flt = true;
+                    if (is_flat_raw_scalar_list_col(p, a, &cm) && is_float(cm->children[0].dtype)) has_flt = true;
+                }
+            }
+            if (has_flt) n.needs_float_helpers = true;
+        }
         if (e->kind == ExprIR::Kind::Like) {
             n.needs_gs_like = true;
         } else if (e->kind == ExprIR::Kind::DateFunc) {
@@ -1173,6 +1383,49 @@ public:
     void emit_probe_pipeline(const std::vector<std::string>& leaf_body, const std::string& ind);
     void emit_join_level(size_t j, const std::vector<std::string>& leaf_body, const std::string& ind, bool fused_j0);
     void emit_thread_launch();
+    bool can_use_sub_morsel_scan() const {
+        if (!probe_stream_lz4_cols_.empty()) return false;
+        if (p_.has_windows || p_.use_sorted_streaming_agg) return false;
+        if (p_.witness.enabled || is_inverted_semi() || has_late_build_inverted() || use_grace_spill_join()) return false;
+        return true;
+    }
+    void emit_sub_morsel_setup() {
+        if (can_use_sub_morsel_scan()) {
+            out_ << "    [[maybe_unused]] size_t _sm_sub = 1ULL;\n"
+                 << "    [[maybe_unused]] int64_t _sm_step = rg_size;\n"
+                 << "    if (active_rgs.size() > 0ULL && active_rgs.size() < static_cast<size_t>(req_threads) && rg_size >= 8192LL && t_rows[0] >= 16384LL) {\n"
+                 << "        size_t _cand = static_cast<size_t>(rg_size / 4096LL);\n"
+                 << "        if (_cand > 1ULL) {\n"
+                 << "            _sm_sub = _cand;\n"
+                 << "            _sm_step = (rg_size + static_cast<int64_t>(_sm_sub) - 1LL) / static_cast<int64_t>(_sm_sub);\n"
+                 << "        }\n"
+                 << "    }\n"
+                 << "    [[maybe_unused]] size_t _sm_total = active_rgs.size() * _sm_sub;\n"
+                 << "    if (_sm_total < nthreads && _sm_total > 0ULL) nthreads = static_cast<unsigned>(_sm_total);\n"
+                 << "    if (nthreads == 0) nthreads = 1;\n";
+        } else {
+            out_ << "    if (active_rgs.size() < nthreads && !active_rgs.empty()) nthreads = static_cast<unsigned>(active_rgs.size());\n"
+                 << "    if (nthreads == 0) nthreads = 1;\n";
+        }
+    }
+    void emit_morsel_bounds(const std::string& ind, bool raw_next_rg) {
+        out_ << ind << "if (WARP_CANCELLED()) break;\n"
+             << ind << "size_t pos = " << (raw_next_rg ? "__atomic_fetch_add(&next_rg, 1ULL, __ATOMIC_RELAXED)" : "next_rg.fetch_add(1, WARP_MO_RELAXED)") << ";\n";
+        if (can_use_sub_morsel_scan()) {
+            out_ << ind << "if (pos >= _sm_total) break;\n"
+                 << ind << "size_t _rgi = (_sm_sub == 1ULL) ? pos : (pos / _sm_sub);\n"
+                 << ind << "size_t _sbi = (_sm_sub == 1ULL) ? 0ULL : (pos % _sm_sub);\n"
+                 << ind << "int64_t _rlo = static_cast<int64_t>(_ar_p ? _ar_p[_rgi] : static_cast<int32_t>(_rgi)) * _rgsz;\n"
+                 << ind << "int64_t _rhi = warp_min(_tr0, _rlo + _rgsz);\n"
+                 << ind << "int64_t lo = _rlo + static_cast<int64_t>(_sbi) * _sm_step;\n"
+                 << ind << "if (lo >= _rhi) continue;\n"
+                 << ind << "int64_t hi = warp_min(_rhi, lo + _sm_step);\n";
+        } else {
+            out_ << ind << "if (pos >= _ar_n) break;\n"
+                 << ind << "int64_t lo = static_cast<int64_t>(_ar_p ? _ar_p[pos] : static_cast<int32_t>(pos)) * _rgsz;\n"
+                 << ind << "int64_t hi = warp_min(_tr0, lo + _rgsz);\n";
+        }
+    }
     void emit_fast_4way_global_agg();
     void emit_probe_lz4_decls(const std::string& ind);
     void emit_probe_lz4_decode(const std::string& ind);

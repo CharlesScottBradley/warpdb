@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -111,19 +112,110 @@ inline bool interval_sub_checked(const WarpInterval& a, const WarpInterval& b, W
 }
 
 inline bool interval_mul_checked(const WarpInterval& a, double factor, WarpInterval& out) {
-    if (!(factor == factor) || factor == __builtin_huge_val() || factor == -__builtin_huge_val()) return false;
+    if (!std::isfinite(factor)) return false;
+    // Exact integer fast path (preserves full 64-bit micros precision without 53-bit double loss)
+    if (std::trunc(factor) == factor && factor >= -9007199254740992.0 && factor <= 9007199254740992.0) {
+        int64_t fi = static_cast<int64_t>(factor);
+        __int128 m128 = static_cast<__int128>(a.months) * static_cast<__int128>(fi);
+        __int128 d128 = static_cast<__int128>(a.days) * static_cast<__int128>(fi);
+        __int128 u128 = static_cast<__int128>(a.micros) * static_cast<__int128>(fi);
+        if (m128 < INT32_MIN || m128 > INT32_MAX || d128 < INT32_MIN || d128 > INT32_MAX ||
+            u128 < static_cast<__int128>(INT64_MIN) || u128 > static_cast<__int128>(INT64_MAX)) {
+            return false;
+        }
+        out = WarpInterval{static_cast<int32_t>(m128), static_cast<int32_t>(d128), static_cast<int64_t>(u128)};
+        return true;
+    }
     double md = static_cast<double>(a.months) * factor;
-    if (md > 2147483647.0 || md < -2147483648.0) return false;
+    if (!std::isfinite(md) || md > 2147483647.0 || md < -2147483648.0) return false;
     int32_t m = static_cast<int32_t>(md);
     double m_rem = md - static_cast<double>(m);
     double dd = static_cast<double>(a.days) * factor + m_rem * 30.0;
-    if (dd > 2147483647.0 || dd < -2147483648.0) return false;
+    if (!std::isfinite(dd) || dd > 2147483647.0 || dd < -2147483648.0) return false;
     int32_t d = static_cast<int32_t>(dd);
     double d_rem = dd - static_cast<double>(d);
     double ud = static_cast<double>(a.micros) * factor + d_rem * 86400000000.0;
-    if (ud > 9.223372036854774e18 || ud < -9.223372036854774e18) return false;
+    if (!std::isfinite(ud) || ud > 9.223372036854774e18 || ud < -9.223372036854774e18) return false;
     int64_t u = (ud >= 0.0) ? static_cast<int64_t>(ud + 0.5) : static_cast<int64_t>(ud - 0.5);
     out = WarpInterval{m, d, u};
+    return true;
+}
+
+inline bool interval_div_checked(const WarpInterval& a, double divisor, WarpInterval& out) {
+    if (!std::isfinite(divisor) || divisor == 0.0) return false;
+    double md = static_cast<double>(a.months) / divisor;
+    if (!std::isfinite(md) || md > 2147483647.0 || md < -2147483648.0) return false;
+    int32_t m = static_cast<int32_t>(md);
+    double m_rem_days = (static_cast<double>(a.months) - static_cast<double>(m) * divisor) * 30.0 / divisor;
+    double dd = static_cast<double>(a.days) / divisor + m_rem_days;
+    if (!std::isfinite(dd) || dd > 2147483647.0 || dd < -2147483648.0) return false;
+    int32_t d = static_cast<int32_t>(dd);
+    double d_rem_us = (dd - static_cast<double>(d)) * 86400000000.0;
+    double ud = static_cast<double>(a.micros) / divisor + d_rem_us;
+    if (!std::isfinite(ud) || ud > 9.223372036854774e18 || ud < -9.223372036854774e18) return false;
+    int64_t u = (ud >= 0.0) ? static_cast<int64_t>(ud + 0.5) : static_cast<int64_t>(ud - 0.5);
+    out = WarpInterval{m, d, u};
+    return true;
+}
+
+inline bool iv_parse_u64_checked(std::string_view s, uint64_t& out) {
+    if (s.empty()) return false;
+    uint64_t acc = 0;
+    for (char ch : s) {
+        if (ch < '0' || ch > '9') return false;
+        uint64_t d = static_cast<uint64_t>(ch - '0');
+        if (__builtin_mul_overflow(acc, 10ULL, &acc) || __builtin_add_overflow(acc, d, &acc)) return false;
+    }
+    out = acc;
+    return true;
+}
+
+inline bool iv_apply_sign_i64(uint64_t mag, int sign, int64_t& out) {
+    if (sign >= 0) {
+        if (mag > static_cast<uint64_t>(INT64_MAX)) return false;
+        out = static_cast<int64_t>(mag);
+        return true;
+    }
+    constexpr uint64_t kMinAbs = static_cast<uint64_t>(INT64_MAX) + 1ULL;
+    if (mag > kMinAbs) return false;
+    if (mag == kMinAbs) { out = INT64_MIN; return true; }
+    out = -static_cast<int64_t>(mag);
+    return true;
+}
+
+inline bool iv_parse_f64_checked(std::string_view s, double& out) {
+    if (s.empty()) return false;
+    bool has_dig = false, has_dot = false;
+    double whole = 0.0, frac = 0.0, div = 1.0;
+    for (char ch : s) {
+        if (ch == '.') {
+            if (has_dot) return false;
+            has_dot = true;
+            continue;
+        }
+        if (ch < '0' || ch > '9') return false;
+        has_dig = true;
+        if (!has_dot) whole = whole * 10.0 + static_cast<double>(ch - '0');
+        else if (div < 1e18) { frac = frac * 10.0 + static_cast<double>(ch - '0'); div *= 10.0; }
+    }
+    if (!has_dig) return false;
+    double v = whole + (frac / div);
+    if (!std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+inline bool iv_f64_to_i64_trunc(double v, int64_t& out) {
+    if (!std::isfinite(v) || v < -9223372036854775808.0 || v >= 9223372036854775808.0) return false;
+    out = static_cast<int64_t>(v);
+    return true;
+}
+
+inline bool iv_f64_to_i64_round(double v, int64_t& out) {
+    if (!std::isfinite(v)) return false;
+    double r = (v >= 0.0) ? (v + 0.5) : (v - 0.5);
+    if (!std::isfinite(r) || r < -9223372036854775808.0 || r >= 9223372036854775808.0) return false;
+    out = static_cast<int64_t>(r);
     return true;
 }
 
@@ -134,15 +226,32 @@ inline bool try_parse_interval_literal(std::string_view s, WarpInterval& out) {
 
     out = WarpInterval{};
     auto add_part = [&](int64_t dm, int64_t dd, int64_t du) -> bool {
-        int64_t nm = static_cast<int64_t>(out.months) + dm;
-        int64_t nd = static_cast<int64_t>(out.days) + dd;
-        int64_t nu = 0;
+        int64_t nm = 0, nd = 0, nu = 0;
+        if (__builtin_add_overflow(static_cast<int64_t>(out.months), dm, &nm)) return false;
+        if (__builtin_add_overflow(static_cast<int64_t>(out.days), dd, &nd)) return false;
         if (nm < INT32_MIN || nm > INT32_MAX || nd < INT32_MIN || nd > INT32_MAX) return false;
         if (__builtin_add_overflow(out.micros, du, &nu)) return false;
         out.months = static_cast<int32_t>(nm);
         out.days = static_cast<int32_t>(nd);
         out.micros = nu;
         return true;
+    };
+
+    auto add_frac_months = [&](double m) -> bool {
+        int64_t mi = 0, di = 0, ui = 0;
+        if (!iv_f64_to_i64_trunc(m, mi)) return false;
+        double dr = (m - static_cast<double>(mi)) * 30.0;
+        if (!iv_f64_to_i64_trunc(dr, di)) return false;
+        double ur = (dr - static_cast<double>(di)) * 86400000000.0;
+        if (!iv_f64_to_i64_round(ur, ui)) return false;
+        return add_part(mi, di, ui);
+    };
+    auto add_frac_days = [&](double dd) -> bool {
+        int64_t di = 0, ui = 0;
+        if (!iv_f64_to_i64_trunc(dd, di)) return false;
+        double ur = (dd - static_cast<double>(di)) * 86400000000.0;
+        if (!iv_f64_to_i64_round(ur, ui)) return false;
+        return add_part(0, di, ui);
     };
 
     // ISO 8601 duration: [+-]P[nY][nM][nW][nD][T[nH][nM][n[.f]S]]
@@ -178,41 +287,53 @@ inline bool try_parse_interval_literal(std::string_view s, WarpInterval& out) {
                 ++iso_pos;
             }
             if (iso_pos == nstart || iso_pos >= s.size()) return false;
-            double v = std::strtod(std::string(s.substr(nstart, iso_pos - nstart)).c_str(), nullptr) * psign;
+            std::string_view num_sv = s.substr(nstart, iso_pos - nstart);
             char des = static_cast<char>(std::toupper(static_cast<unsigned char>(s[iso_pos++])));
             any = true;
-            if (!in_time) {
-                if (des == 'Y') {
-                    double m = v * 12.0;
-                    int64_t mi = static_cast<int64_t>(m);
-                    double dr = (m - static_cast<double>(mi)) * 30.0;
-                    int64_t di = static_cast<int64_t>(dr);
-                    int64_t ui = static_cast<int64_t>((dr - static_cast<double>(di)) * 86400000000.0);
-                    if (!add_part(mi, di, ui)) return false;
-                } else if (des == 'M') {
-                    int64_t mi = static_cast<int64_t>(v);
-                    double dr = (v - static_cast<double>(mi)) * 30.0;
-                    int64_t di = static_cast<int64_t>(dr);
-                    int64_t ui = static_cast<int64_t>((dr - static_cast<double>(di)) * 86400000000.0);
-                    if (!add_part(mi, di, ui)) return false;
-                } else if (des == 'W') {
-                    double dd = v * 7.0;
-                    int64_t di = static_cast<int64_t>(dd);
-                    int64_t ui = static_cast<int64_t>((dd - static_cast<double>(di)) * 86400000000.0);
-                    if (!add_part(0, di, ui)) return false;
-                } else if (des == 'D') {
-                    int64_t di = static_cast<int64_t>(v);
-                    int64_t ui = static_cast<int64_t>((v - static_cast<double>(di)) * 86400000000.0);
-                    if (!add_part(0, di, ui)) return false;
-                } else return false;
+            if (!has_dot) {
+                uint64_t mag = 0;
+                int64_t iv = 0;
+                if (!iv_parse_u64_checked(num_sv, mag) || !iv_apply_sign_i64(mag, psign, iv)) return false;
+                if (!in_time) {
+                    if (des == 'Y') {
+                        int64_t m = 0;
+                        if (__builtin_mul_overflow(iv, 12LL, &m) || !add_part(m, 0, 0)) return false;
+                    } else if (des == 'M') {
+                        if (!add_part(iv, 0, 0)) return false;
+                    } else if (des == 'W') {
+                        int64_t d = 0;
+                        if (__builtin_mul_overflow(iv, 7LL, &d) || !add_part(0, d, 0)) return false;
+                    } else if (des == 'D') {
+                        if (!add_part(0, iv, 0)) return false;
+                    } else return false;
+                } else {
+                    int64_t mul = 0;
+                    if (des == 'H') mul = 3600000000LL;
+                    else if (des == 'M') mul = 60000000LL;
+                    else if (des == 'S') mul = 1000000LL;
+                    else return false;
+                    int64_t u = 0;
+                    if (__builtin_mul_overflow(iv, mul, &u) || !add_part(0, 0, u)) return false;
+                }
             } else {
-                double us = 0.0;
-                if (des == 'H') us = v * 3600000000.0;
-                else if (des == 'M') us = v * 60000000.0;
-                else if (des == 'S') us = v * 1000000.0;
-                else return false;
-                int64_t ui = (us >= 0.0) ? static_cast<int64_t>(us + 0.5) : static_cast<int64_t>(us - 0.5);
-                if (!add_part(0, 0, ui)) return false;
+                double v = 0.0;
+                if (!iv_parse_f64_checked(num_sv, v)) return false;
+                v *= static_cast<double>(psign);
+                if (!in_time) {
+                    if (des == 'Y') { if (!add_frac_months(v * 12.0)) return false; }
+                    else if (des == 'M') { if (!add_frac_months(v)) return false; }
+                    else if (des == 'W') { if (!add_frac_days(v * 7.0)) return false; }
+                    else if (des == 'D') { if (!add_frac_days(v)) return false; }
+                    else return false;
+                } else {
+                    double us = 0.0;
+                    if (des == 'H') us = v * 3600000000.0;
+                    else if (des == 'M') us = v * 60000000.0;
+                    else if (des == 'S') us = v * 1000000.0;
+                    else return false;
+                    int64_t ui = 0;
+                    if (!iv_f64_to_i64_round(us, ui) || !add_part(0, 0, ui)) return false;
+                }
             }
         }
         return any;
@@ -257,36 +378,43 @@ inline bool try_parse_interval_literal(std::string_view s, WarpInterval& out) {
 
         // Check for HH:MM[:SS[.ffffff]] time token
         if (!has_dot && pos < s.size() && s[pos] == ':') {
-            int64_t hh = std::strtoll(std::string(s.substr(nstart, pos - nstart)).c_str(), nullptr, 10);
+            uint64_t hh = 0, mm = 0, ss = 0, frac_us = 0;
+            if (!iv_parse_u64_checked(s.substr(nstart, pos - nstart), hh)) return false;
             ++pos;
             size_t mstart = pos;
             while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) ++pos;
-            if (pos == mstart) return false;
-            int64_t mm = std::strtoll(std::string(s.substr(mstart, pos - mstart)).c_str(), nullptr, 10);
-            int64_t ss = 0;
-            int64_t frac_us = 0;
+            if (!iv_parse_u64_checked(s.substr(mstart, pos - mstart), mm)) return false;
             if (pos < s.size() && s[pos] == ':') {
                 ++pos;
                 size_t sstart = pos;
                 while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) ++pos;
-                if (pos == sstart) return false;
-                ss = std::strtoll(std::string(s.substr(sstart, pos - sstart)).c_str(), nullptr, 10);
+                if (!iv_parse_u64_checked(s.substr(sstart, pos - sstart), ss)) return false;
             }
             if (pos < s.size() && s[pos] == '.') {
                 ++pos;
-                int64_t mul = 100000;
+                uint64_t mul = 100000ULL;
                 while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
-                    if (mul > 0) { frac_us += static_cast<int64_t>(s[pos] - '0') * mul; mul /= 10; }
+                    if (mul > 0ULL) { frac_us += static_cast<uint64_t>(s[pos] - '0') * mul; mul /= 10ULL; }
                     ++pos;
                 }
             }
-            int64_t us = ((hh * 3600LL + mm * 60LL + ss) * 1000000LL + frac_us) * sign;
+            uint64_t h_s = 0, m_s = 0, tot_s = 0, tot_us = 0;
+            if (__builtin_mul_overflow(hh, 3600ULL, &h_s) ||
+                __builtin_mul_overflow(mm, 60ULL, &m_s) ||
+                __builtin_add_overflow(h_s, m_s, &tot_s) ||
+                __builtin_add_overflow(tot_s, ss, &tot_s) ||
+                __builtin_mul_overflow(tot_s, 1000000ULL, &tot_us) ||
+                __builtin_add_overflow(tot_us, frac_us, &tot_us)) {
+                return false;
+            }
+            int64_t us = 0;
+            if (!iv_apply_sign_i64(tot_us, sign, us)) return false;
             if (!add_part(0, 0, us)) return false;
             any = true;
             continue;
         }
 
-        std::string num_str(s.substr(nstart, pos - nstart));
+        std::string_view num_sv = s.substr(nstart, pos - nstart);
         while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
         size_t ustart = pos;
         while (pos < s.size() && std::isalpha(static_cast<unsigned char>(s[pos]))) ++pos;
@@ -295,11 +423,11 @@ inline bool try_parse_interval_literal(std::string_view s, WarpInterval& out) {
             unit.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(s[k]))));
 
         if (unit.empty()) {
-            // Bare number: PostgreSQL interprets bare '0' or 'N' as seconds (unless followed by HH:MM which is days!)
             if (pos < s.size() && (std::isdigit(static_cast<unsigned char>(s[pos])) || s[pos] == '+' || s[pos] == '-')) {
-                // SQL day-time format: '3 04:05:06'
                 if (has_dot) return false;
-                int64_t dv = std::strtoll(num_str.c_str(), nullptr, 10) * sign;
+                uint64_t mag = 0;
+                int64_t dv = 0;
+                if (!iv_parse_u64_checked(num_sv, mag) || !iv_apply_sign_i64(mag, sign, dv)) return false;
                 if (!add_part(0, dv, 0)) return false;
                 any = true;
                 continue;
@@ -320,7 +448,9 @@ inline bool try_parse_interval_literal(std::string_view s, WarpInterval& out) {
         }
 
         if (!has_dot) {
-            int64_t iv = std::strtoll(num_str.c_str(), nullptr, 10) * sign;
+            uint64_t mag = 0;
+            int64_t iv = 0;
+            if (!iv_parse_u64_checked(num_sv, mag) || !iv_apply_sign_i64(mag, sign, iv)) return false;
             if (unit == "YEAR") {
                 int64_t m = 0;
                 if (__builtin_mul_overflow(iv, 12LL, &m) || !add_part(m, 0, 0)) return false;
@@ -343,34 +473,14 @@ inline bool try_parse_interval_literal(std::string_view s, WarpInterval& out) {
                 if (__builtin_mul_overflow(iv, mul, &u) || !add_part(0, 0, u)) return false;
             }
         } else {
-            double v = std::strtod(num_str.c_str(), nullptr) * sign;
-            if (unit == "YEAR") {
-                double m = v * 12.0;
-                int64_t mi = static_cast<int64_t>(m);
-                double dr = (m - static_cast<double>(mi)) * 30.0;
-                int64_t di = static_cast<int64_t>(dr);
-                double ur = (dr - static_cast<double>(di)) * 86400000000.0;
-                int64_t ui = (ur >= 0.0) ? static_cast<int64_t>(ur + 0.5) : static_cast<int64_t>(ur - 0.5);
-                if (!add_part(mi, di, ui)) return false;
-            } else if (unit == "MONTH") {
-                int64_t mi = static_cast<int64_t>(v);
-                double dr = (v - static_cast<double>(mi)) * 30.0;
-                int64_t di = static_cast<int64_t>(dr);
-                double ur = (dr - static_cast<double>(di)) * 86400000000.0;
-                int64_t ui = (ur >= 0.0) ? static_cast<int64_t>(ur + 0.5) : static_cast<int64_t>(ur - 0.5);
-                if (!add_part(mi, di, ui)) return false;
-            } else if (unit == "WEEK") {
-                double dd = v * 7.0;
-                int64_t di = static_cast<int64_t>(dd);
-                double ur = (dd - static_cast<double>(di)) * 86400000000.0;
-                int64_t ui = (ur >= 0.0) ? static_cast<int64_t>(ur + 0.5) : static_cast<int64_t>(ur - 0.5);
-                if (!add_part(0, di, ui)) return false;
-            } else if (unit == "DAY") {
-                int64_t di = static_cast<int64_t>(v);
-                double ur = (v - static_cast<double>(di)) * 86400000000.0;
-                int64_t ui = (ur >= 0.0) ? static_cast<int64_t>(ur + 0.5) : static_cast<int64_t>(ur - 0.5);
-                if (!add_part(0, di, ui)) return false;
-            } else {
+            double v = 0.0;
+            if (!iv_parse_f64_checked(num_sv, v)) return false;
+            v *= static_cast<double>(sign);
+            if (unit == "YEAR") { if (!add_frac_months(v * 12.0)) return false; }
+            else if (unit == "MONTH") { if (!add_frac_months(v)) return false; }
+            else if (unit == "WEEK") { if (!add_frac_days(v * 7.0)) return false; }
+            else if (unit == "DAY") { if (!add_frac_days(v)) return false; }
+            else {
                 double mul = 0.0;
                 if (unit == "HOUR") mul = 3600000000.0;
                 else if (unit == "MINUTE") mul = 60000000.0;
@@ -378,9 +488,8 @@ inline bool try_parse_interval_literal(std::string_view s, WarpInterval& out) {
                 else if (unit == "MILLISECOND") mul = 1000.0;
                 else if (unit == "MICROSECOND") mul = 1.0;
                 else return false;
-                double us = v * mul;
-                int64_t ui = (us >= 0.0) ? static_cast<int64_t>(us + 0.5) : static_cast<int64_t>(us - 0.5);
-                if (!add_part(0, 0, ui)) return false;
+                int64_t ui = 0;
+                if (!iv_f64_to_i64_round(v * mul, ui) || !add_part(0, 0, ui)) return false;
             }
         }
         any = true;
@@ -786,6 +895,11 @@ inline bool is_temporal(WarpType t) {
     return t == WarpType::DATE32 || t == WarpType::TIMESTAMP || t == WarpType::TIMESTAMPTZ || t == WarpType::TIME;
 }
 
+inline bool same_temporal_domain(WarpType a, WarpType b) {
+    if (!is_temporal(a) && !is_temporal(b)) return true;
+    return a == b || (is_timestamp(a) && is_timestamp(b));
+}
+
 inline bool is_decimal(WarpType t) {
     return t == WarpType::DECIMAL64 || t == WarpType::DECIMAL128;
 }
@@ -850,26 +964,39 @@ inline WarpType promote_numeric(WarpType a, WarpType b) {
 }
 
 // Civil calendar conversions (Howard Hinnant algorithm, exact days since 1970-01-01)
+inline bool try_days_from_civil(int64_t y, uint32_t m, uint32_t d, int32_t& out_days) {
+    if (m < 1U || m > 12U || d < 1U || d > 31U) return false;
+    int64_t yy = y - ((m <= 2U) ? 1LL : 0LL);
+    int64_t era = (yy >= 0LL ? yy : yy - 399LL) / 400LL;
+    uint32_t yoe = static_cast<uint32_t>(yy - era * 400LL);
+    uint32_t doy = (153U * (m + (m > 2U ? static_cast<uint32_t>(-3) : 9U)) + 2U) / 5U + d - 1U;
+    uint32_t doe = yoe * 365U + yoe / 4U - yoe / 100U + doy;
+    int64_t era_days = 0, total = 0;
+    if (__builtin_mul_overflow(era, 146097LL, &era_days)) return false;
+    if (__builtin_add_overflow(era_days, static_cast<int64_t>(doe) - 719468LL, &total)) return false;
+    if (total < INT32_MIN || total > INT32_MAX) return false;
+    out_days = static_cast<int32_t>(total);
+    return true;
+}
+
 inline int32_t days_from_civil(int32_t y, uint32_t m, uint32_t d) {
-    y -= (m <= 2) ? 1 : 0;
-    const int32_t era = (y >= 0 ? y : y - 399) / 400;
-    const uint32_t yoe = static_cast<uint32_t>(y - era * 400);
-    const uint32_t doy = (153 * (m + (m > 2 ? static_cast<uint32_t>(-3) : 9)) + 2) / 5 + d - 1;
-    const uint32_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + static_cast<int32_t>(doe) - 719468;
+    int32_t out = 0;
+    if (try_days_from_civil(static_cast<int64_t>(y), m, d, out)) return out;
+    return (y < 0) ? INT32_MIN : INT32_MAX;
 }
 
 inline void civil_from_days(int32_t z, int32_t& y, uint32_t& m, uint32_t& d) {
-    z += 719468;
-    const int32_t era = (z >= 0 ? z : z - 146096) / 146097;
-    const uint32_t doe = static_cast<uint32_t>(z - era * 146097);
-    const uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    y = static_cast<int32_t>(yoe) + era * 400;
-    const uint32_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    const uint32_t mp = (5 * doy + 2) / 153;
-    d = doy - (153 * mp + 2) / 5 + 1;
-    m = mp + (mp < 10 ? 3 : static_cast<uint32_t>(-9));
-    y += (m <= 2) ? 1 : 0;
+    int64_t z64 = static_cast<int64_t>(z) + 719468LL;
+    const int64_t era = (z64 >= 0LL ? z64 : z64 - 146096LL) / 146097LL;
+    const uint32_t doe = static_cast<uint32_t>(z64 - era * 146097LL);
+    const uint32_t yoe = (doe - doe / 1460U + doe / 36524U - doe / 146096U) / 365U;
+    int64_t y64 = static_cast<int64_t>(yoe) + era * 400LL;
+    const uint32_t doy = doe - (365U * yoe + yoe / 4U - yoe / 100U);
+    const uint32_t mp = (5U * doy + 2U) / 153U;
+    d = doy - (153U * mp + 2U) / 5U + 1U;
+    m = mp + (mp < 10U ? 3U : static_cast<uint32_t>(-9));
+    y64 += (m <= 2U) ? 1LL : 0LL;
+    y = static_cast<int32_t>(y64);
 }
 
 inline int32_t parse_date_literal(std::string_view s) {
@@ -890,20 +1017,28 @@ inline std::string format_date_literal(int32_t days) {
     return std::string(buf);
 }
 
-inline int32_t add_months_date(int32_t days, int32_t delta_months) {
+inline bool try_add_months_date(int32_t days, int64_t delta_months, int32_t& out_days) {
     int32_t y = 0;
     uint32_t m = 0, d = 0;
     civil_from_days(days, y, m, d);
-    int32_t total_m = (y * 12) + static_cast<int32_t>(m - 1) + delta_months;
-    int32_t ny = total_m / 12;
-    int32_t nm0 = total_m % 12;
-    if (nm0 < 0) { nm0 += 12; ny -= 1; }
-    uint32_t nm = static_cast<uint32_t>(nm0 + 1);
+    int64_t base_m = static_cast<int64_t>(y) * 12LL + static_cast<int64_t>(m - 1U);
+    int64_t total_m = 0;
+    if (__builtin_add_overflow(base_m, delta_months, &total_m)) return false;
+    int64_t ny = total_m / 12LL;
+    int64_t nm0 = total_m % 12LL;
+    if (nm0 < 0LL) { nm0 += 12LL; ny -= 1LL; }
+    uint32_t nm = static_cast<uint32_t>(nm0 + 1LL);
     static const uint32_t mdays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    bool leap = (ny % 4 == 0 && (ny % 100 != 0 || ny % 400 == 0));
-    uint32_t max_d = mdays[nm - 1] + ((nm == 2 && leap) ? 1U : 0U);
+    bool leap = (ny % 4LL == 0LL && (ny % 100LL != 0LL || ny % 400LL == 0LL));
+    uint32_t max_d = mdays[nm - 1U] + ((nm == 2U && leap) ? 1U : 0U);
     if (d > max_d) d = max_d;
-    return days_from_civil(ny, nm, d);
+    return try_days_from_civil(ny, nm, d, out_days);
+}
+
+inline int32_t add_months_date(int32_t days, int32_t delta_months) {
+    int32_t out = 0;
+    if (try_add_months_date(days, static_cast<int64_t>(delta_months), out)) return out;
+    return (delta_months < 0) ? INT32_MIN : INT32_MAX;
 }
 
 inline int64_t parse_time_literal(std::string_view s) {
@@ -1001,16 +1136,28 @@ inline std::string format_timestamp_literal(int64_t us, bool with_tz = false) {
     return out;
 }
 
-inline int64_t add_months_timestamp(int64_t us, int32_t delta_months) {
+inline bool try_add_months_timestamp(int64_t us, int64_t delta_months, int64_t& out_us) {
     int64_t days = us / 86400000000LL;
     int64_t rem = us % 86400000000LL;
     if (rem < 0) { rem += 86400000000LL; --days; }
-    int32_t nd = add_months_date(static_cast<int32_t>(days), delta_months);
-    return static_cast<int64_t>(nd) * 86400000000LL + rem;
+    if (days < INT32_MIN || days > INT32_MAX) return false;
+    int32_t nd = 0;
+    if (!try_add_months_date(static_cast<int32_t>(days), delta_months, nd)) return false;
+    int64_t base = 0;
+    if (__builtin_mul_overflow(static_cast<int64_t>(nd), 86400000000LL, &base)) return false;
+    if (__builtin_add_overflow(base, rem, &out_us)) return false;
+    return true;
+}
+
+inline int64_t add_months_timestamp(int64_t us, int32_t delta_months) {
+    int64_t out = 0;
+    if (try_add_months_timestamp(us, static_cast<int64_t>(delta_months), out)) return out;
+    return (delta_months < 0) ? INT64_MIN : INT64_MAX;
 }
 
 inline bool date_add_interval_checked(int32_t d, const WarpInterval& iv, int64_t& out_ts_us) {
-    int32_t nd = (iv.months != 0) ? add_months_date(d, iv.months) : d;
+    int32_t nd = d;
+    if (iv.months != 0 && !try_add_months_date(d, static_cast<int64_t>(iv.months), nd)) return false;
     int64_t total_days = static_cast<int64_t>(nd) + static_cast<int64_t>(iv.days);
     int64_t ts = 0;
     if (__builtin_mul_overflow(total_days, 86400000000LL, &ts)) return false;
@@ -1020,7 +1167,8 @@ inline bool date_add_interval_checked(int32_t d, const WarpInterval& iv, int64_t
 }
 
 inline bool timestamp_add_interval_checked(int64_t ts_us, const WarpInterval& iv, int64_t& out_ts_us) {
-    int64_t res = (iv.months != 0) ? add_months_timestamp(ts_us, iv.months) : ts_us;
+    int64_t res = ts_us;
+    if (iv.months != 0 && !try_add_months_timestamp(ts_us, static_cast<int64_t>(iv.months), res)) return false;
     int64_t day_us = 0;
     if (__builtin_mul_overflow(static_cast<int64_t>(iv.days), 86400000000LL, &day_us)) return false;
     if (__builtin_add_overflow(res, day_us, &res)) return false;

@@ -9,6 +9,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 
 #include "warpdb/german_string.hpp"
 
@@ -351,6 +352,9 @@ struct Binder {
     std::vector<LambdaParamBinding> lambda_params;
     int32_t next_synth_col = 10000;
     int32_t next_lambda_id = 0;
+    std::unordered_set<int32_t> param_disallow_dict{};
+    std::unordered_set<int32_t> param_disallow_dec_retype{};
+    std::map<int32_t, std::pair<int32_t, int32_t>> param_decimal_spec{};
 
     const ColumnMeta& lookup_col_meta(int32_t slot, int32_t ci) const {
         auto sit = synth_cols.find({slot, ci});
@@ -453,11 +457,52 @@ struct Binder {
         param_types[p->param_index] = target_dt;
     }
 
+    bool can_retype_float_param_as_decimal(
+        int32_t pid,
+        const ExprIRPtr& peer,
+        WarpType& out_dt,
+        int32_t& out_p,
+        int32_t& out_s) const {
+        if (!param_bindings || !peer || !is_decimal(peer->dtype)) return false;
+        if (param_disallow_dec_retype.contains(pid)) return false;
+        auto it = param_bindings->find(pid);
+        if (it == param_bindings->end() || it->second.is_null) return false;
+        const auto& pv = it->second;
+        if (!is_float(pv.dtype) || pv.sval.empty() || !std::isfinite(pv.dval) ||
+            pv.sval.contains('e') || pv.sval.contains('E')) return false;
+        int32_t idig = 0, sc = 0;
+        if (!parse_decimal_literal_digits(pv.sval, idig, sc)) return false;
+        int32_t pr = idig + sc;
+        if (pr <= 0 || pr > 38) return false;
+        int32_t peer_p = peer->decimal_precision > 0 ? peer->decimal_precision
+                                                     : (peer->dtype == WarpType::DECIMAL128 ? 38 : 18);
+        int32_t peer_int = std::max<int32_t>(1, peer_p - peer->decimal_scale);
+        int32_t use_s = std::max(sc, peer->decimal_scale);
+        int32_t use_p = std::max(idig, peer_int) + use_s;
+        if (use_p > 38) {
+            use_s = sc;
+            use_p = pr;
+        }
+        __int128 v128 = 0;
+        bool exact = false;
+        if (!checked_parse_decimal_i128(pv.sval, use_p, use_s, v128, &exact) || !exact) {
+            use_p = pr;
+            use_s = sc;
+            if (!checked_parse_decimal_i128(pv.sval, use_p, use_s, v128, &exact) || !exact) return false;
+        }
+        out_dt = (use_p <= 18) ? WarpType::DECIMAL64 : WarpType::DECIMAL128;
+        out_p = use_p;
+        out_s = use_s;
+        return true;
+    }
+
     void specialize_param_from_peer(const ExprIRPtr& p, const ExprIRPtr& peer, bool allow_dict_code = true) {
         if (!p || !peer || p->kind != ExprIR::Kind::Param || peer->kind == ExprIR::Kind::Param) return;
+        const bool can_dict = allow_dict_code && !param_disallow_dict.contains(p->param_index);
         if (!is_param_bound(p->param_index)) {
-            if (!allow_dict_code && peer->dtype == WarpType::DICT_STRING) {
+            if (!can_dict && peer->dtype == WarpType::DICT_STRING) {
                 p->dtype = WarpType::GERMAN_STRING;
+                p->dict_values.clear();
                 param_types[p->param_index] = WarpType::GERMAN_STRING;
                 return;
             }
@@ -466,12 +511,29 @@ struct Binder {
             p->decimal_scale = peer->decimal_scale;
             p->dict_values = peer->dict_values;
             param_types[p->param_index] = peer->dtype;
+            if (is_decimal(peer->dtype)) {
+                param_decimal_spec[p->param_index] = {peer->decimal_precision, peer->decimal_scale};
+            }
             if (!peer->dict_values.empty()) param_dict_values[p->param_index] = peer->dict_values;
             return;
         }
-        // Bound string parameter paired with DICT_STRING (= / != only) / temporal / UUID / INTERVAL column: adapt to peer encoding
+        // Bound exact base-10 float parameter (e.g. from auto_param) paired with a DECIMAL peer:
+        // promote to exact DECIMAL so precision and DECIMAL64 SWAR/zone maps are preserved.
+        if (is_float(p->dtype) && is_decimal(peer->dtype)) {
+            WarpType dt = WarpType::DECIMAL64;
+            int32_t dp = 0, ds = 0;
+            if (can_retype_float_param_as_decimal(p->param_index, peer, dt, dp, ds)) {
+                p->dtype = dt;
+                p->decimal_precision = dp;
+                p->decimal_scale = ds;
+                param_types[p->param_index] = dt;
+                param_decimal_spec[p->param_index] = {dp, ds};
+                return;
+            }
+        }
+        // Bound string parameter paired with DICT_STRING (= / != / IN only, homogeneous) / temporal / UUID / INTERVAL column: adapt to peer encoding
         if (p->dtype == WarpType::GERMAN_STRING &&
-            ((allow_dict_code && peer->dtype == WarpType::DICT_STRING) || peer->dtype == WarpType::DATE32 ||
+            ((can_dict && peer->dtype == WarpType::DICT_STRING) || peer->dtype == WarpType::DATE32 ||
              is_timestamp(peer->dtype) || peer->dtype == WarpType::TIME ||
              peer->dtype == WarpType::UUID || peer->dtype == WarpType::INTERVAL)) {
             p->dtype = peer->dtype;
@@ -804,13 +866,22 @@ struct Binder {
                 auto it_pt = param_types.find(e->param_index);
                 if (it_pt != param_types.end()) {
                     e->dtype = it_pt->second;
+                    auto it_ds = param_decimal_spec.find(e->param_index);
+                    if (it_ds != param_decimal_spec.end()) {
+                        e->decimal_precision = it_ds->second.first;
+                        e->decimal_scale = it_ds->second.second;
+                    }
                 } else if (param_bindings) {
                     auto it_pb = param_bindings->find(e->param_index);
                     if (it_pb != param_bindings->end() && it_pb->second.is_null) {
                         e->kind = ExprIR::Kind::Lit;
                         e->is_null = true;
                         e->nullable = true;
-                        e->dtype = WarpType::INT64;
+                        e->dtype = (it_pb->second.dtype == WarpType::DICT_STRING)
+                                       ? WarpType::GERMAN_STRING
+                                       : it_pb->second.dtype;
+                        e->decimal_precision = it_pb->second.decimal_precision;
+                        e->decimal_scale = it_pb->second.decimal_scale;
                         return e;
                     }
                     if (it_pb != param_bindings->end() && !it_pb->second.is_null) {
@@ -826,6 +897,7 @@ struct Binder {
                                     e->decimal_precision = std::min<int32_t>(38, std::max<int32_t>(1, idig + sc));
                                 }
                             }
+                            param_decimal_spec[e->param_index] = {e->decimal_precision, e->decimal_scale};
                         }
                         param_types[e->param_index] = e->dtype;
                     } else {
@@ -1024,6 +1096,9 @@ struct Binder {
                 e->kind = ExprIR::Kind::DateFunc;
                 std::string part = a->sval;
                 if (part == "DOW" || part == "DAYOFWEEK") part = "DOW";
+                if (sub->dtype == WarpType::INTERVAL && part == "DOW") {
+                    throw std::runtime_error("EXTRACT(DOW) is not supported for INTERVAL");
+                }
                 e->op = "EXTRACT_" + part;
                 e->left = sub;
                 e->dtype = (part == "EPOCH" || (part == "SECOND" && sub->dtype == WarpType::INTERVAL))
@@ -1260,8 +1335,21 @@ struct Binder {
                 if (arr->dtype != WarpType::LIST) {
                     throw std::runtime_error("ANY/ALL right-hand side must be an ARRAY/LIST expression");
                 }
+                auto elem_types_compatible = [](WarpType a_dt, WarpType b_dt) -> bool {
+                    if (a_dt == b_dt) return true;
+                    if (is_string(a_dt) && is_string(b_dt)) return true;
+                    if (is_numeric(a_dt) && a_dt != WarpType::BOOL && is_numeric(b_dt) && b_dt != WarpType::BOOL) return true;
+                    if (is_timestamp(a_dt) && is_timestamp(b_dt)) return true;
+                    return false;
+                };
                 if (!arr->nested_type.children.empty()) {
-                    specialize_unbound_param(lhs, arr->nested_type.children[0].dtype);
+                    WarpType et = arr->nested_type.children[0].dtype;
+                    specialize_unbound_param(lhs, et);
+                    if (!(lhs->kind == ExprIR::Kind::Lit && lhs->is_null) && !elem_types_compatible(lhs->dtype, et)) {
+                        throw std::runtime_error("Incompatible types in ANY/ALL: " +
+                                                 std::string(warp_type_name(lhs->dtype)) + " vs ARRAY<" +
+                                                 std::string(warp_type_name(et)) + ">");
+                    }
                 }
                 auto e = std::make_shared<ExprIR>();
                 e->kind = ExprIR::Kind::ScalarArrayOp;
@@ -1329,113 +1417,148 @@ struct Binder {
                 return e;
             }
             case ExprAst::Kind::Binary: {
-                // Handle classic single-unit DATE / TIMESTAMP / TIME +/- INTERVAL cleanly (preserving TPC-H DATE32 folding)
+                // Handle classic single-unit DATE / TIMESTAMP +/- INTERVAL cleanly (preserving TPC-H DATE32 folding).
+                // TIME +/- INTERVAL always routes to TIME_ADD_IV / TIME_SUB_IV for exact modulo-24h wraparound.
                 if ((a->sval == "+" || a->sval == "-") && a->right->kind == ExprAst::Kind::LitInterval &&
                     !a->right->sval.empty()) {
                     auto lhs = bind(a->left, allow_agg, allow_win);
-                    if (lhs->dtype == WarpType::DATE32 || is_timestamp(lhs->dtype) || lhs->dtype == WarpType::TIME) {
-                    int64_t delta = (a->sval == "-") ? -a->right->ival : a->right->ival;
+                    if (lhs->dtype == WarpType::DATE32 || is_timestamp(lhs->dtype)) {
+                    int64_t delta = 0;
+                    bool delta_ok = true;
+                    if (a->sval == "-") {
+                        if (a->right->ival == INT64_MIN) delta_ok = false;
+                        else delta = -a->right->ival;
+                    } else {
+                        delta = a->right->ival;
+                    }
                     std::string unit = a->right->sval;
                     auto unit_us = [&](const std::string& u, int64_t d, int64_t& out_us) -> bool {
-                        if (u == "MICROSECOND") { out_us = d; return true; }
-                        if (u == "MILLISECOND") { out_us = d * 1000LL; return true; }
-                        if (u == "SECOND") { out_us = d * 1000000LL; return true; }
-                        if (u == "MINUTE") { out_us = d * 60000000LL; return true; }
-                        if (u == "HOUR") { out_us = d * 3600000000LL; return true; }
-                        if (u == "DAY") { out_us = d * 86400000000LL; return true; }
-                        if (u == "WEEK") { out_us = d * 7LL * 86400000000LL; return true; }
-                        return false;
+                        int64_t mul = 0;
+                        if (u == "MICROSECOND") mul = 1LL;
+                        else if (u == "MILLISECOND") mul = 1000LL;
+                        else if (u == "SECOND") mul = 1000000LL;
+                        else if (u == "MINUTE") mul = 60000000LL;
+                        else if (u == "HOUR") mul = 3600000000LL;
+                        else if (u == "DAY") mul = 86400000000LL;
+                        else if (u == "WEEK") mul = 7LL * 86400000000LL;
+                        else return false;
+                        return !__builtin_mul_overflow(d, mul, &out_us);
                     };
-                    if (is_timestamp(lhs->dtype)) {
+                    if (delta_ok && is_timestamp(lhs->dtype)) {
                         int64_t dus = 0;
-                        if (lhs->kind == ExprIR::Kind::Lit) {
+                        if (lhs->kind == ExprIR::Kind::Lit && !lhs->is_null) {
                             int64_t v = lhs->ival;
-                            if (unit_us(unit, delta, dus)) v += dus;
-                            else if (unit == "MONTH") v = add_months_timestamp(v, static_cast<int32_t>(delta));
-                            else if (unit == "YEAR") v = add_months_timestamp(v, static_cast<int32_t>(delta * 12));
-                            auto lit = std::make_shared<ExprIR>();
-                            lit->kind = ExprIR::Kind::Lit;
-                            lit->dtype = lhs->dtype;
-                            lit->ival = v;
-                            return lit;
-                        }
-                        auto e = std::make_shared<ExprIR>();
-                        e->kind = ExprIR::Kind::DateFunc;
-                        e->left = lhs;
-                        e->dtype = lhs->dtype;
-                        e->nullable = lhs->nullable;
-                        if (unit_us(unit, delta, dus)) {
-                            e->op = "TS_ADD_US";
-                            e->ival = dus;
+                            bool ok_fold = false;
+                            if (unit_us(unit, delta, dus)) {
+                                ok_fold = !__builtin_add_overflow(v, dus, &v);
+                            } else if (unit == "MONTH") {
+                                ok_fold = try_add_months_timestamp(v, delta, v);
+                            } else if (unit == "YEAR") {
+                                int64_t ym = 0;
+                                ok_fold = !__builtin_mul_overflow(delta, 12LL, &ym) && try_add_months_timestamp(v, ym, v);
+                            }
+                            if (ok_fold) {
+                                auto lit = std::make_shared<ExprIR>();
+                                lit->kind = ExprIR::Kind::Lit;
+                                lit->dtype = lhs->dtype;
+                                lit->ival = v;
+                                return lit;
+                            }
                         } else {
-                            e->op = "TS_ADD_MONTHS";
-                            e->ival = (unit == "YEAR") ? (delta * 12) : delta;
+                            int64_t ym = 0;
+                            if (unit_us(unit, delta, dus)) {
+                                auto e = std::make_shared<ExprIR>();
+                                e->kind = ExprIR::Kind::DateFunc;
+                                e->left = lhs;
+                                e->dtype = lhs->dtype;
+                                e->nullable = lhs->nullable;
+                                e->op = "TS_ADD_US";
+                                e->ival = dus;
+                                return e;
+                            }
+                            if (unit == "MONTH" || (unit == "YEAR" && !__builtin_mul_overflow(delta, 12LL, &ym))) {
+                                auto e = std::make_shared<ExprIR>();
+                                e->kind = ExprIR::Kind::DateFunc;
+                                e->left = lhs;
+                                e->dtype = lhs->dtype;
+                                e->nullable = lhs->nullable;
+                                e->op = "TS_ADD_MONTHS";
+                                e->ival = (unit == "YEAR") ? ym : delta;
+                                return e;
+                            }
                         }
-                        return e;
-                    }
-                    if (lhs->dtype == WarpType::TIME) {
-                        int64_t dus = 0;
-                        if (!unit_us(unit, delta, dus)) throw std::runtime_error("Unsupported INTERVAL unit for TIME: " + unit);
-                        if (lhs->kind == ExprIR::Kind::Lit) {
-                            auto lit = std::make_shared<ExprIR>();
-                            lit->kind = ExprIR::Kind::Lit;
-                            lit->dtype = WarpType::TIME;
-                            lit->ival = lhs->ival + dus;
-                            return lit;
+                    } else if (delta_ok && lhs->dtype == WarpType::DATE32) {
+                        if (unit == "WEEK") {
+                            int64_t wd = 0;
+                            if (!__builtin_mul_overflow(delta, 7LL, &wd)) { unit = "DAY"; delta = wd; }
+                            else delta_ok = false;
                         }
-                        auto e = std::make_shared<ExprIR>();
-                        e->kind = ExprIR::Kind::DateFunc;
-                        e->op = "TS_ADD_US";
-                        e->left = lhs;
-                        e->ival = dus;
-                        e->dtype = WarpType::TIME;
-                        e->nullable = lhs->nullable;
-                        return e;
-                    }
-                    if (unit == "WEEK") { unit = "DAY"; delta *= 7; }
-                    if (unit == "HOUR" || unit == "MINUTE" || unit == "SECOND" || unit == "MILLISECOND" || unit == "MICROSECOND") {
-                        int64_t dus = 0;
-                        unit_us(unit, delta, dus);
-                        if (lhs->kind == ExprIR::Kind::Lit && lhs->dtype == WarpType::DATE32) {
-                            auto lit = std::make_shared<ExprIR>();
-                            lit->kind = ExprIR::Kind::Lit;
-                            lit->dtype = WarpType::TIMESTAMP;
-                            lit->ival = lhs->ival * 86400000000LL + dus;
-                            return lit;
+                        if (delta_ok && (unit == "HOUR" || unit == "MINUTE" || unit == "SECOND" || unit == "MILLISECOND" || unit == "MICROSECOND")) {
+                            int64_t dus = 0;
+                            if (unit_us(unit, delta, dus)) {
+                                if (lhs->kind == ExprIR::Kind::Lit && !lhs->is_null) {
+                                    int64_t base = 0, ts = 0;
+                                    if (!__builtin_mul_overflow(lhs->ival, 86400000000LL, &base) &&
+                                        !__builtin_add_overflow(base, dus, &ts)) {
+                                        auto lit = std::make_shared<ExprIR>();
+                                        lit->kind = ExprIR::Kind::Lit;
+                                        lit->dtype = WarpType::TIMESTAMP;
+                                        lit->ival = ts;
+                                        return lit;
+                                    }
+                                } else {
+                                    auto cast_ts = std::make_shared<ExprIR>();
+                                    cast_ts->kind = ExprIR::Kind::Cast;
+                                    cast_ts->left = lhs;
+                                    cast_ts->dtype = WarpType::TIMESTAMP;
+                                    cast_ts->nullable = lhs->nullable;
+                                    auto e = std::make_shared<ExprIR>();
+                                    e->kind = ExprIR::Kind::DateFunc;
+                                    e->op = "TS_ADD_US";
+                                    e->left = cast_ts;
+                                    e->ival = dus;
+                                    e->dtype = WarpType::TIMESTAMP;
+                                    e->nullable = lhs->nullable;
+                                    return e;
+                                }
+                            }
+                        } else if (delta_ok && (unit == "DAY" || unit == "MONTH" || unit == "YEAR")) {
+                            if (lhs->kind == ExprIR::Kind::Lit && !lhs->is_null) {
+                                int32_t d = static_cast<int32_t>(lhs->ival);
+                                int32_t nd = 0;
+                                bool ok_fold = false;
+                                if (unit == "DAY") {
+                                    int64_t sum = 0;
+                                    if (!__builtin_add_overflow(static_cast<int64_t>(d), delta, &sum) &&
+                                        sum >= INT32_MIN && sum <= INT32_MAX) {
+                                        nd = static_cast<int32_t>(sum);
+                                        ok_fold = true;
+                                    }
+                                } else if (unit == "MONTH") {
+                                    ok_fold = try_add_months_date(d, delta, nd);
+                                } else if (unit == "YEAR") {
+                                    int64_t ym = 0;
+                                    ok_fold = !__builtin_mul_overflow(delta, 12LL, &ym) && try_add_months_date(d, ym, nd);
+                                }
+                                if (ok_fold) {
+                                    auto lit = std::make_shared<ExprIR>();
+                                    lit->kind = ExprIR::Kind::Lit;
+                                    lit->dtype = WarpType::DATE32;
+                                    lit->ival = nd;
+                                    return lit;
+                                }
+                            } else {
+                                auto e = std::make_shared<ExprIR>();
+                                e->kind = ExprIR::Kind::DateFunc;
+                                e->op = (unit == "DAY") ? "ADD_DAYS" : (unit == "MONTH" ? "ADD_MONTHS" : "ADD_YEARS");
+                                e->left = lhs;
+                                e->ival = delta;
+                                e->dtype = WarpType::DATE32;
+                                e->nullable = lhs->nullable;
+                                return e;
+                            }
                         }
-                        auto cast_ts = std::make_shared<ExprIR>();
-                        cast_ts->kind = ExprIR::Kind::Cast;
-                        cast_ts->left = lhs;
-                        cast_ts->dtype = WarpType::TIMESTAMP;
-                        cast_ts->nullable = lhs->nullable;
-                        auto e = std::make_shared<ExprIR>();
-                        e->kind = ExprIR::Kind::DateFunc;
-                        e->op = "TS_ADD_US";
-                        e->left = cast_ts;
-                        e->ival = dus;
-                        e->dtype = WarpType::TIMESTAMP;
-                        e->nullable = lhs->nullable;
-                        return e;
                     }
-                    if (lhs->kind == ExprIR::Kind::Lit && lhs->dtype == WarpType::DATE32) {
-                        int32_t d = static_cast<int32_t>(lhs->ival);
-                        if (unit == "DAY") d += static_cast<int32_t>(delta);
-                        else if (unit == "MONTH") d = add_months_date(d, static_cast<int32_t>(delta));
-                        else if (unit == "YEAR") d = add_months_date(d, static_cast<int32_t>(delta * 12));
-                        auto lit = std::make_shared<ExprIR>();
-                        lit->kind = ExprIR::Kind::Lit;
-                        lit->dtype = WarpType::DATE32;
-                        lit->ival = d;
-                        return lit;
-                    }
-                    auto e = std::make_shared<ExprIR>();
-                    e->kind = ExprIR::Kind::DateFunc;
-                    e->op = (unit == "DAY") ? "ADD_DAYS" : (unit == "MONTH" ? "ADD_MONTHS" : "ADD_YEARS");
-                    e->left = lhs;
-                    e->ival = delta;
-                    e->dtype = WarpType::DATE32;
-                    e->nullable = lhs->nullable;
-                    return e;
                     }
                 }
                 if (a->sval == "@>" || a->sval == "<@" || a->sval == "&&") {
@@ -1444,6 +1567,24 @@ struct Binder {
                     if (lhs->dtype == WarpType::LIST || rhs->dtype == WarpType::LIST || a->sval == "&&") {
                         if (lhs->dtype != WarpType::LIST || rhs->dtype != WarpType::LIST) {
                             throw std::runtime_error("Operator '" + a->sval + "' requires ARRAY/LIST operands");
+                        }
+                        auto elem_types_compatible = [](WarpType a_dt, WarpType b_dt) -> bool {
+                            if (a_dt == b_dt) return true;
+                            if (is_string(a_dt) && is_string(b_dt)) return true;
+                            if (is_numeric(a_dt) && a_dt != WarpType::BOOL && is_numeric(b_dt) && b_dt != WarpType::BOOL) return true;
+                            if (is_timestamp(a_dt) && is_timestamp(b_dt)) return true;
+                            return false;
+                        };
+                        if (!lhs->nested_type.children.empty() && !rhs->nested_type.children.empty()) {
+                            WarpType lt = lhs->nested_type.children[0].dtype;
+                            WarpType rt = rhs->nested_type.children[0].dtype;
+                            bool l_empty = (lhs->kind == ExprIR::Kind::NestedFunc && lhs->op == "LIST_LIT" && lhs->args.empty());
+                            bool r_empty = (rhs->kind == ExprIR::Kind::NestedFunc && rhs->op == "LIST_LIT" && rhs->args.empty());
+                            if (!l_empty && !r_empty && !elem_types_compatible(lt, rt)) {
+                                throw std::runtime_error("Incompatible ARRAY element types for '" + a->sval + "': ARRAY<" +
+                                                         std::string(warp_type_name(lt)) + "> vs ARRAY<" +
+                                                         std::string(warp_type_name(rt)) + ">");
+                            }
                         }
                         auto e = std::make_shared<ExprIR>();
                         e->kind = ExprIR::Kind::NestedFunc;
@@ -1872,6 +2013,11 @@ struct Binder {
                         if (a->args.empty()) throw std::runtime_error(fn + "() OVER (...) requires 1 argument");
                         ws.func = fn;
                         ws.arg = bind(a->args[0], allow_agg, false);
+                        if ((fn == "SUM" || fn == "AVG") &&
+                            (ws.arg->dtype == WarpType::INTERVAL || ws.arg->dtype == WarpType::UUID || is_nested(ws.arg->dtype))) {
+                            throw std::runtime_error(fn + "() OVER (...) is not supported for type " +
+                                                     std::string(warp_type_name(ws.arg->dtype)));
+                        }
                         if (fn == "COUNT") { ws.dtype = WarpType::INT64; ws.nullable = false; }
                         else if (fn == "AVG") { ws.dtype = WarpType::FLOAT64; ws.nullable = true; }
                         else if (fn == "SUM") {
@@ -1983,6 +2129,11 @@ struct Binder {
                         // MIN/MAX are mathematically idempotent under DISTINCT; propagate DISTINCT for SUM/AVG
                         spec.distinct = (a->distinct && fn != "MIN" && fn != "MAX");
                         spec.arg = bind(a->args[0], false, false);
+                        if ((fn == "SUM" || fn == "AVG") &&
+                            (spec.arg->dtype == WarpType::INTERVAL || spec.arg->dtype == WarpType::UUID || is_nested(spec.arg->dtype))) {
+                            throw std::runtime_error(fn + "() is not supported for type " +
+                                                     std::string(warp_type_name(spec.arg->dtype)));
+                        }
                         if (fn == "COUNT") { spec.dtype = WarpType::INT64; spec.nullable = false; }
                         else if (fn == "AVG") { spec.dtype = WarpType::FLOAT64; spec.nullable = true; }
                         else if (fn == "SUM") {
@@ -2275,15 +2426,16 @@ struct Binder {
                 }
 
                 // JSON / JSONB extraction and inspection functions
-                if ((fn == "JSON_EXTRACT" || fn == "JSON_EXTRACT_STRING" || fn == "JSON_EXTRACT_DOUBLE" || fn == "JSON_EXTRACT_INT") && a->args.size() == 2) {
+                if ((fn == "JSON_EXTRACT" || fn == "JSON_EXTRACT_STRING" || fn == "JSON_EXTRACT_DOUBLE" || fn == "JSON_EXTRACT_INT" ||
+                     fn == "JSON_ARROW" || fn == "JSON_ARROW_TEXT" || fn == "JSONB_FIELD" || fn == "JSONB_FIELD_TEXT") && a->args.size() == 2) {
                     auto doc = bind(a->args[0], allow_agg, allow_win);
                     auto pth = bind(a->args[1], allow_agg, allow_win);
                     specialize_unbound_param(doc, WarpType::GERMAN_STRING);
-                    if ((fn == "JSON_EXTRACT" || fn == "JSON_EXTRACT_STRING") &&
+                    if ((fn == "JSON_EXTRACT" || fn == "JSON_EXTRACT_STRING" || fn == "JSON_ARROW" || fn == "JSON_ARROW_TEXT") &&
                         (pth->dtype == WarpType::INT32 || pth->dtype == WarpType::INT64)) {
                         auto e = std::make_shared<ExprIR>();
                         e->kind = ExprIR::Kind::StringFunc;
-                        e->op = (fn == "JSON_EXTRACT_STRING") ? "JSON_ARRAY_ELEM_TEXT" : "JSON_ARRAY_ELEM";
+                        e->op = (fn == "JSON_EXTRACT_STRING" || fn == "JSON_ARROW_TEXT") ? "JSON_ARRAY_ELEM_TEXT" : "JSON_ARRAY_ELEM";
                         e->args = {doc, pth};
                         e->dtype = WarpType::GERMAN_STRING;
                         e->nullable = true;
@@ -2934,6 +3086,93 @@ struct Binder {
     }
 };
 
+void prescan_param_uses_select(const SelectStmt& s, const ExprAstPtr& factored_where, Binder& b) {
+    std::unordered_map<int32_t, int32_t> use_count;
+    std::unordered_map<int32_t, std::string> dict_peer_col;
+
+    auto record_param = [&](int32_t id, const std::string* dict_col_key) {
+        int32_t cnt = ++use_count[id];
+        if (cnt > 1) b.param_disallow_dec_retype.insert(id);
+        if (!dict_col_key) {
+            b.param_disallow_dict.insert(id);
+            return;
+        }
+        auto it = dict_peer_col.find(id);
+        if (it == dict_peer_col.end()) {
+            dict_peer_col.emplace(id, *dict_col_key);
+        } else if (it->second != *dict_col_key) {
+            b.param_disallow_dict.insert(id);
+        }
+    };
+
+    auto make_col_key = [](const ExprAstPtr& e) -> std::string {
+        return to_lower(e->table_name) + "\x01" + to_lower(e->sval);
+    };
+
+    std::function<void(const ExprAstPtr&)> scan = [&](const ExprAstPtr& e) {
+        if (!e) return;
+        if (e->kind == ExprAst::Kind::Param) {
+            record_param(static_cast<int32_t>(e->ival), nullptr);
+            return;
+        }
+        if (e->kind == ExprAst::Kind::Binary && (e->sval == "=" || e->sval == "!=")) {
+            if (e->left && e->right) {
+                if (e->left->kind == ExprAst::Kind::Column && e->right->kind == ExprAst::Kind::Param) {
+                    std::string ck = make_col_key(e->left);
+                    record_param(static_cast<int32_t>(e->right->ival), &ck);
+                    return;
+                }
+                if (e->right->kind == ExprAst::Kind::Column && e->left->kind == ExprAst::Kind::Param) {
+                    std::string ck = make_col_key(e->right);
+                    record_param(static_cast<int32_t>(e->left->ival), &ck);
+                    return;
+                }
+            }
+        }
+        if (e->kind == ExprAst::Kind::InList && e->left && e->left->kind == ExprAst::Kind::Column) {
+            std::string ck = make_col_key(e->left);
+            for (const auto& arg : e->args) {
+                if (arg && arg->kind == ExprAst::Kind::Param) {
+                    record_param(static_cast<int32_t>(arg->ival), &ck);
+                } else {
+                    scan(arg);
+                }
+            }
+            return;
+        }
+        scan(e->left);
+        scan(e->right);
+        scan(e->third);
+        scan(e->filter_expr);
+        for (const auto& a : e->args) scan(a);
+        for (const auto& w : e->whens) {
+            scan(w.first);
+            scan(w.second);
+        }
+        for (const auto& sr : e->star_replace) scan(sr.first);
+        if (e->window.has_value()) {
+            for (const auto& p : e->window->partition_by) scan(p);
+            for (const auto& o : e->window->order_by) scan(o.expr);
+        }
+    };
+
+    for (const auto& it : s.items) scan(it.expr);
+    scan(s.from.unnest_expr);
+    for (const auto& j : s.joins) {
+        scan(j.right.unnest_expr);
+        scan(j.on_expr);
+    }
+    scan(factored_where ? factored_where : s.where_expr);
+    for (const auto& g : s.group_by) scan(g);
+    for (const auto& gs : s.grouping_sets) {
+        for (const auto& g : gs) scan(g);
+    }
+    scan(s.having_expr);
+    scan(s.qualify_expr);
+    for (const auto& o : s.order_by) scan(o.expr);
+    for (const auto& d : s.distinct_on) scan(d);
+}
+
 void collect_cols_and_udfs(
     const ExprIRPtr& e,
     std::vector<std::set<int32_t>>& cols_per_slot,
@@ -3115,6 +3354,23 @@ ZoneMapStats prune_probe_zone_maps(
                     iv = static_cast<int64_t>(pv.i128val);
                     dv = static_cast<double>(iv);
                     return true;
+                }
+                if (is_float(pv.dtype) && !pv.sval.empty() && std::isfinite(pv.dval) &&
+                    !pv.sval.contains('e') && !pv.sval.contains('E')) {
+                    __int128 v128 = 0;
+                    bool exact = false;
+                    if (checked_parse_decimal_i128(pv.sval, 18, col_e->decimal_scale, v128, &exact) &&
+                        v128 >= INT64_MIN && v128 <= INT64_MAX) {
+                        if (exact) {
+                            iv = static_cast<int64_t>(v128);
+                            dv = static_cast<double>(iv);
+                            return true;
+                        }
+                        if (op == "=") {
+                            impossible = true;
+                            return true;
+                        }
+                    }
                 }
                 return false;
             }
@@ -3776,7 +4032,8 @@ ExprIRPtr coalesce_or_intervals(const ExprIRPtr& e) {
                 ce->dtype == WarpType::DECIMAL128 || le->dtype == WarpType::DECIMAL128 ||
                 ce->dtype == WarpType::UUID || le->dtype == WarpType::UUID ||
                 ce->dtype == WarpType::INTERVAL || le->dtype == WarpType::INTERVAL ||
-                ce->dtype == WarpType::BOOL) {
+                ce->dtype == WarpType::BOOL ||
+                !same_temporal_domain(ce->dtype, le->dtype)) {
                 return false;
             }
             if (is_decimal(ce->dtype) && (!is_decimal(le->dtype) || le->decimal_scale != ce->decimal_scale)) return false;
@@ -4200,6 +4457,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         // Probe-bind all ON clauses inside the clique + WHERE to discover single-table filters & equi-join edges
         std::map<int32_t, WarpType> tmp_params;
         Binder probe_b{{}, {}, udfs_, tmp_params, &param_bindings, {}, nullptr, nullptr, {}, nullptr, using_cols_lower, {}, {}, "", "", nullptr, nullptr, nullptr, {}, 10000, 0};
+        prescan_param_uses_select(stmt, factored_where, probe_b);
         for (size_t m = 0; m < M; ++m) probe_b.slots.push_back({nodes[m].alias, nodes[m].table, static_cast<int32_t>(m), false, false});
         for (size_t k = clique_joins; k < raw_joins.size(); ++k) {
             bool is_sa = (raw_joins[k].join_type == "SEMI" || raw_joins[k].join_type == "ANTI");
@@ -4339,6 +4597,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     plan.probe_alias = probe_alias;
 
     Binder binder{{}, {}, udfs_, plan.params, &param_bindings, {}, nullptr, nullptr, {}, nullptr, using_cols_lower, {}, {}, "", "", nullptr, nullptr, nullptr, {}, 10000, 0};
+    prescan_param_uses_select(stmt, factored_where, binder);
     binder.unnest_expr_out = &plan.unnest_expr;
     binder.unnest_elem_type_out = &plan.unnest_elem_type;
     binder.has_unnest_out = &plan.has_unnest;
@@ -4820,6 +5079,14 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         if (ast_contains_agg(it.expr, &udfs_)) has_agg = true;
         if (ast_contains_window(it.expr)) has_win = true;
     }
+    for (const auto& oa : stmt.order_by) {
+        if (ast_contains_agg(oa.expr, &udfs_)) has_agg = true;
+        if (ast_contains_window(oa.expr)) has_win = true;
+    }
+    for (const auto& da : stmt.distinct_on) {
+        if (ast_contains_agg(da, &udfs_)) has_agg = true;
+        if (ast_contains_window(da)) has_win = true;
+    }
     plan.is_aggregate = has_agg;
     plan.has_windows = has_win;
 
@@ -4884,9 +5151,12 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         oc.expr = fold_ir_constants(oc.expr);
     }
 
+    // Freeze visible output count before hidden ORDER BY / DISTINCT ON columns are appended
+    const size_t n_visible_outputs = plan.outputs.size();
+
     // Bind ORDER BY (including ORDER BY ALL [ASC|DESC])
     if (stmt.order_by_all) {
-        for (size_t oi = 0; oi < plan.outputs.size(); ++oi) {
+        for (size_t oi = 0; oi < n_visible_outputs; ++oi) {
             if (!plan.outputs[oi].hidden_order_col) {
                 plan.order_by.push_back({static_cast<int32_t>(oi), stmt.order_by_all_desc, false});
             }
@@ -4894,7 +5164,11 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     }
     for (const auto& oa : stmt.order_by) {
         int32_t col_idx = -1;
-        if (oa.expr->kind == ExprAst::Kind::LitInt && oa.expr->ival >= 1 && static_cast<size_t>(oa.expr->ival) <= plan.outputs.size()) {
+        if (oa.expr->kind == ExprAst::Kind::LitInt) {
+            if (oa.expr->ival < 1 || static_cast<size_t>(oa.expr->ival) > n_visible_outputs) {
+                throw std::runtime_error("ORDER BY position " + std::to_string(oa.expr->ival) +
+                                         " is not in select list (1.." + std::to_string(n_visible_outputs) + ")");
+            }
             col_idx = static_cast<int32_t>(oa.expr->ival - 1);
         } else if (oa.expr->kind == ExprAst::Kind::Column && oa.expr->table_name.empty()) {
             auto it = out_alias_idx.find(to_lower(oa.expr->sval));
@@ -4929,7 +5203,11 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     plan.distinct = stmt.distinct;
     for (const auto& da : stmt.distinct_on) {
         int32_t col_idx = -1;
-        if (da->kind == ExprAst::Kind::LitInt && da->ival >= 1 && static_cast<size_t>(da->ival) <= plan.outputs.size()) {
+        if (da->kind == ExprAst::Kind::LitInt) {
+            if (da->ival < 1 || static_cast<size_t>(da->ival) > n_visible_outputs) {
+                throw std::runtime_error("DISTINCT ON position " + std::to_string(da->ival) +
+                                         " is not in select list (1.." + std::to_string(n_visible_outputs) + ")");
+            }
             col_idx = static_cast<int32_t>(da->ival - 1);
         } else if (da->kind == ExprAst::Kind::Column && da->table_name.empty()) {
             auto it = out_alias_idx.find(to_lower(da->sval));

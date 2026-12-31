@@ -202,12 +202,17 @@ class TableHandle:
                 raw_b = np.fromfile(self.data_path(c), dtype=np.uint8, count=self.num_rows * 16)
                 dt = np.dtype([("months", "<i4"), ("days", "<i4"), ("micros", "<i8")])
                 recs = np.frombuffer(raw_b, dtype=dt, count=self.num_rows)
+                i64_min = -(1 << 63)
+                i64_max = (1 << 63) - 1
                 vals = []
                 for ri in range(self.num_rows):
                     if valid is not None and valid[ri] == 0:
                         vals.append(None)
                     else:
-                        vals.append(pa.MonthDayNano([int(recs[ri]["months"]), int(recs[ri]["days"]), int(recs[ri]["micros"]) * 1000]))
+                        ns = int(recs[ri]["micros"]) * 1000
+                        if ns < i64_min or ns > i64_max:
+                            raise OverflowError("INTERVAL microseconds overflow Arrow MonthDayNano int64 nanoseconds")
+                        vals.append(pa.MonthDayNano([int(recs[ri]["months"]), int(recs[ri]["days"]), ns]))
                 arrays.append(pa.array(vals, type=pa.month_day_nano_interval()))
             else:
                 arrays.append(pa.array(raw, mask=mask))
@@ -703,7 +708,13 @@ def write_arrow_table(
                     continue
                 m = int(item.months)
                 d = int(item.days)
-                u = int(item.nanoseconds // 1000)
+                ns = int(item.nanoseconds)
+                # Truncate toward zero (matching C++ ns / 1000LL) rather than Python floor division
+                u = -((-ns) // 1000) if ns < 0 else (ns // 1000)
+                if m < -(1 << 31) or m > (1 << 31) - 1 or d < -(1 << 31) or d > (1 << 31) - 1:
+                    raise OverflowError("INTERVAL months/days out of int32 range")
+                if u < i64_min or u > i64_max:
+                    raise OverflowError("INTERVAL microseconds out of int64 range")
                 recs[ri]["months"] = m
                 recs[ri]["days"] = d
                 recs[ri]["micros"] = u

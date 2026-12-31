@@ -2206,8 +2206,11 @@ void Codegen::emit_witness_pipeline_build() {
 
     // Pass 4: Filter candidates in parallel using CandMap counts & exact (min, max) witnesses
     out_ << "            auto w_f = [&](unsigned tid) {\n"
-         << "                auto& outv = witness_surv_t[tid];\n"
-         << "                for (const auto& cr : cand_vecs[tid]) {\n"
+         << "                auto& outv = witness_surv_t[tid];\n";
+    if (p_.post_join_filter) {
+        emit_hoist_worker_ptrs("                ", false);
+    }
+    out_ << "                for (const auto& cr : cand_vecs[tid]) {\n"
          << "                    uint64_t h = warp_mix_i64_raw(static_cast<uint64_t>(cr.ckey));\n"
          << "                    const auto* _e = wmap.parts[h >> 58].find_no_bloom(cr.ckey, h);\n"
          << "                    if (!_e) continue;\n"
@@ -2833,13 +2836,18 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                 bool ok_in = true;
                 for (const auto& arg : c->args) {
                     if (!arg || (arg->kind != ExprIR::Kind::Lit && arg->kind != ExprIR::Kind::Param) ||
-                        arg->is_null || arg->dtype == WarpType::GERMAN_STRING || arg->dtype == WarpType::UUID || arg->dtype == WarpType::INTERVAL) {
+                        arg->is_null || arg->dtype == WarpType::GERMAN_STRING || arg->dtype == WarpType::UUID || arg->dtype == WarpType::INTERVAL ||
+                        !same_temporal_domain(c->left->dtype, arg->dtype)) {
                         ok_in = false;
                         break;
                     }
                     if (arg->kind == ExprIR::Kind::Param) has_param_arg = true;
                     if (cm->phys_encoding == PhysEncoding::DICT_U8) {
-                        if (is_float(arg->dtype)) { ok_in = false; break; }
+                        if (arg->dtype != WarpType::DICT_STRING ||
+                            (arg->kind == ExprIR::Kind::Param && (arg->dict_values.empty() || arg->dict_values != c->left->dict_values))) {
+                            ok_in = false;
+                            break;
+                        }
                     } else if (cm->phys_encoding == PhysEncoding::FOR_U8 || cm->phys_encoding == PhysEncoding::FOR_U32) {
                         if (is_float(arg->dtype) || arg->dtype == WarpType::DECIMAL128 ||
                             (!is_decimal(c->left->dtype) ? is_decimal(arg->dtype) : (!is_decimal(arg->dtype) || arg->decimal_scale != c->left->decimal_scale))) {
@@ -2960,7 +2968,8 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
             if (col_p && (*col_p)->table_slot == 0 && !(*col_p)->col_has_nulls &&
                 (*col_p)->dtype != WarpType::GERMAN_STRING && (*lit_p)->dtype != WarpType::GERMAN_STRING &&
                 (*col_p)->dtype != WarpType::UUID && (*lit_p)->dtype != WarpType::UUID &&
-                (*col_p)->dtype != WarpType::INTERVAL && (*lit_p)->dtype != WarpType::INTERVAL) {
+                (*col_p)->dtype != WarpType::INTERVAL && (*lit_p)->dtype != WarpType::INTERVAL &&
+                same_temporal_domain((*col_p)->dtype, (*lit_p)->dtype)) {
                 const ExprIRPtr& ce = *col_p;
                 const ExprIRPtr& le = *lit_p;
                 const ColumnMeta* cm = col_meta_for(0, ce->col_index);
@@ -2991,7 +3000,8 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                                 max_t = static_cast<int64_t>(INT32_MAX);
                                 ok_dyn = true;
                             }
-                        } else if (cm->phys_encoding == PhysEncoding::DICT_U8 && op == "=" && !is_float(le->dtype)) {
+                        } else if (cm->phys_encoding == PhysEncoding::DICT_U8 && op == "=" &&
+                                   le->dtype == WarpType::DICT_STRING && !le->dict_values.empty() && le->dict_values == ce->dict_values) {
                             bits = 8; is_signed = false; min_t = 0LL; max_t = 255LL;
                             ok_dyn = true;
                         } else if (cm->phys_encoding == PhysEncoding::SCALED_U8) {
@@ -3053,7 +3063,7 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                             else if (op == ">=") { r_lo = lv; }
                             ok_int = true;
                         }
-                    } else if (cm->phys_encoding == PhysEncoding::DICT_U8 && op == "=" && !is_float(le->dtype)) {
+                    } else if (cm->phys_encoding == PhysEncoding::DICT_U8 && op == "=" && le->dtype == WarpType::DICT_STRING) {
                         bits = 8; is_signed = false; min_t = 0LL; max_t = 255LL;
                         r_lo = le->ival; r_hi = le->ival;
                         ok_int = true;
@@ -3890,12 +3900,8 @@ void Codegen::emit_morsel_scan(
     const bool raw_next_rg = (emit_zero_hdr() && !needs_.needs_atomic);
     emit_hoist_join_views("        ");
     hoisted_jviews_ = true;
-    out_ << "        for (;;) {\n"
-         << "            if (WARP_CANCELLED()) break;\n"
-         << "            size_t pos = " << (raw_next_rg ? "__atomic_fetch_add(&next_rg, 1ULL, __ATOMIC_RELAXED)" : "next_rg.fetch_add(1, WARP_MO_RELAXED)") << ";\n"
-         << "            if (pos >= _ar_n) break;\n"
-         << "            int64_t lo = static_cast<int64_t>(_ar_p ? _ar_p[pos] : static_cast<int32_t>(pos)) * _rgsz;\n"
-         << "            int64_t hi = warp_min(_tr0, lo + _rgsz);\n";
+    out_ << "        for (;;) {\n";
+    emit_morsel_bounds("            ", raw_next_rg);
     emit_probe_lz4_decode("            ");
     if (bind_rg_out_vec) out_ << "            auto& out_vec = rg_rows[pos];\n";
     for (const auto& s : morsel_init) out_ << "            " << s << "\n";

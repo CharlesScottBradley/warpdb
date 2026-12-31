@@ -384,7 +384,7 @@ bool alp_decode_range_impl(
     int64_t count,
     bool is_f64,
     T* out) {
-    if (count == 0) return true;
+    if (count == 0) return start_row >= 0;
     if (!raw || raw_bytes < 24ULL || start_row < 0 || count < 0) return false;
     uint64_t magic = 0, n_rows = 0;
     uint32_t elem_sz = 0, vsz = 0;
@@ -393,17 +393,20 @@ bool alp_decode_range_impl(
     std::memcpy(&vsz, raw + 12, 4);
     std::memcpy(&n_rows, raw + 16, 8);
     if (magic != kWarpAlpMagic || elem_sz != (is_f64 ? 8U : 4U) || vsz != kWarpAlpVecSize) return false;
-    if (static_cast<uint64_t>(start_row) > n_rows ||
-        static_cast<uint64_t>(count) > n_rows - static_cast<uint64_t>(start_row)) {
-        return false;
-    }
-    uint64_t n_vecs = (n_rows + vsz - 1ULL) / vsz;
+    if (n_rows > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+    uint64_t ustart = static_cast<uint64_t>(start_row);
+    uint64_t ucount = static_cast<uint64_t>(count);
+    if (ustart > n_rows || ucount > n_rows - ustart) return false;
+    uint64_t uend = ustart + ucount;
+    uint64_t n_vecs = (n_rows == 0ULL) ? 0ULL : (1ULL + (n_rows - 1ULL) / vsz);
     if (n_vecs > (raw_bytes - 24ULL) / 8ULL) return false;
+    if (n_vecs == (raw_bytes - 24ULL) / 8ULL) return false; // need n_vecs + 1 offsets
     const size_t table_end = 24ULL + (static_cast<size_t>(n_vecs) + 1ULL) * 8ULL;
     if (table_end > raw_bytes) return false;
 
-    uint64_t v_first = static_cast<uint64_t>(start_row) / vsz;
-    uint64_t v_last = static_cast<uint64_t>(start_row + count - 1) / vsz;
+    uint64_t v_first = ustart / vsz;
+    uint64_t v_last = (uend - 1ULL) / vsz;
+    if (v_last >= n_vecs) return false;
     uint64_t deltas[kWarpAlpVecSize];
     T tmp[kWarpAlpVecSize];
 
@@ -480,9 +483,9 @@ bool alp_decode_range_impl(
         } else {
             return false;
         }
-        uint64_t copy_lo = std::max<uint64_t>(static_cast<uint64_t>(start_row), v_lo);
-        uint64_t copy_hi = std::min<uint64_t>(static_cast<uint64_t>(start_row + count), v_lo + cnt);
-        size_t dst_off = static_cast<size_t>(copy_lo - static_cast<uint64_t>(start_row));
+        uint64_t copy_lo = std::max<uint64_t>(ustart, v_lo);
+        uint64_t copy_hi = std::min<uint64_t>(uend, v_lo + cnt);
+        size_t dst_off = static_cast<size_t>(copy_lo - ustart);
         size_t src_off = static_cast<size_t>(copy_lo - v_lo);
         size_t ncopy = static_cast<size_t>(copy_hi - copy_lo);
         std::memcpy(out + dst_off, tmp + src_off, ncopy * sizeof(T));
@@ -550,11 +553,80 @@ bool alp_decode_range_f32(
     return alp_decode_range_impl<float>(raw, raw_bytes, start_row, count, false, out);
 }
 
+bool alp_validate_buffer(
+    const uint8_t* raw,
+    size_t raw_bytes,
+    int64_t expected_rows,
+    bool is_f64) {
+    if (expected_rows < 0) return false;
+    if (!raw || raw_bytes < 24ULL) return false;
+    uint64_t magic = 0, n_rows = 0;
+    uint32_t elem_sz = 0, vsz = 0;
+    std::memcpy(&magic, raw + 0, 8);
+    std::memcpy(&elem_sz, raw + 8, 4);
+    std::memcpy(&vsz, raw + 12, 4);
+    std::memcpy(&n_rows, raw + 16, 8);
+    const uint32_t want_elem = is_f64 ? 8U : 4U;
+    if (magic != kWarpAlpMagic || elem_sz != want_elem || vsz != kWarpAlpVecSize) return false;
+    if (n_rows > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+    if (n_rows < static_cast<uint64_t>(expected_rows)) return false;
+    uint64_t n_vecs = (n_rows == 0ULL) ? 0ULL : (1ULL + (n_rows - 1ULL) / vsz);
+    if (n_vecs >= (raw_bytes - 24ULL) / 8ULL) {
+        if (n_vecs == 0ULL && raw_bytes >= 32ULL) {
+            // ok
+        } else if (n_vecs + 1ULL > (raw_bytes - 24ULL) / 8ULL) {
+            return false;
+        }
+    }
+    const size_t table_end = 24ULL + (static_cast<size_t>(n_vecs) + 1ULL) * 8ULL;
+    if (table_end > raw_bytes) return false;
+
+    for (uint64_t v = 0; v < n_vecs; ++v) {
+        uint64_t bo = 0, be = 0;
+        std::memcpy(&bo, raw + 24ULL + static_cast<size_t>(v) * 8ULL, 8);
+        std::memcpy(&be, raw + 24ULL + static_cast<size_t>(v + 1ULL) * 8ULL, 8);
+        if (bo < table_end || be > raw_bytes || be <= bo) return false;
+        uint64_t v_lo = v * vsz;
+        size_t cnt = static_cast<size_t>(std::min<uint64_t>(vsz, n_rows - v_lo));
+        size_t bsz = static_cast<size_t>(be - bo);
+        const uint8_t* blk = raw + bo;
+        uint8_t mode = blk[0];
+        if (mode == 0U) {
+            if (bsz < 1ULL + cnt * elem_sz) return false;
+        } else if (mode == 1U) {
+            if (bsz < 16ULL) return false;
+            uint8_t e = blk[1], f = blk[2], bw = blk[3];
+            uint16_t n_exc = 0;
+            std::memcpy(&n_exc, blk + 4, 2);
+            if ((is_f64 && (e > 22U || f > 22U || bw > 64U)) ||
+                (!is_f64 && (e > 10U || f > 10U || bw > 32U)) ||
+                n_exc > cnt) {
+                return false;
+            }
+            size_t pack_b = ((cnt * static_cast<size_t>(bw) + 63ULL) / 64ULL) * 8ULL;
+            size_t exc_b = static_cast<size_t>(n_exc) * (2ULL + elem_sz);
+            if (16ULL + pack_b + exc_b > bsz) return false;
+            const uint8_t* ep = blk + 16ULL + pack_b;
+            int32_t prev_pos = -1;
+            for (uint16_t k = 0; k < n_exc; ++k) {
+                uint16_t pos = 0;
+                std::memcpy(&pos, ep + static_cast<size_t>(k) * 2ULL, 2);
+                if (pos >= cnt || static_cast<int32_t>(pos) <= prev_pos) return false;
+                prev_pos = static_cast<int32_t>(pos);
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool alp_read_file_f64(
     const std::string& path,
     int64_t start_row,
     int64_t count,
     std::vector<double>& out_vals) {
+    if (start_row < 0 || count < 0) return false;
     std::vector<uint8_t> raw;
     if (!read_whole_file_alp(path, raw)) return false;
     out_vals.resize(static_cast<size_t>(count));
@@ -566,6 +638,7 @@ bool alp_read_file_f32(
     int64_t start_row,
     int64_t count,
     std::vector<float>& out_vals) {
+    if (start_row < 0 || count < 0) return false;
     std::vector<uint8_t> raw;
     if (!read_whole_file_alp(path, raw)) return false;
     out_vals.resize(static_cast<size_t>(count));

@@ -349,6 +349,9 @@ void import_arrow_column_recursive(
     rc.nullable = false;
     rc.valid.clear();
 
+    if (ca->null_count > 0 && n > 0 && (ca->n_buffers < 1 || !ca->buffers || !ca->buffers[0])) {
+        throw std::runtime_error("Arrow C array has null_count > 0 without a validity bitmap");
+    }
     if (ca->n_buffers >= 1 && ca->buffers && ca->buffers[0] != nullptr && ca->null_count != 0 && n > 0) {
         const auto* bm = static_cast<const uint8_t*>(ca->buffers[0]);
         rc.valid.resize(static_cast<size_t>(n), 1);
@@ -656,6 +659,10 @@ void import_arrow_column_recursive(
             const uint8_t* src_b = static_cast<const uint8_t*>(ca->buffers[1]) + checked_mul_i64(off, 16, "Arrow INTERVAL offset");
             auto* dst = reinterpret_cast<warpdb::WarpInterval*>(rc.data.data());
             for (int64_t i = 0; i < n; ++i) {
+                if (rc.nullable && static_cast<size_t>(i) < rc.valid.size() && rc.valid[static_cast<size_t>(i)] == 0) {
+                    dst[i] = warpdb::WarpInterval{0, 0, 0};
+                    continue;
+                }
                 int32_t m = 0, d = 0;
                 int64_t ns = 0;
                 std::memcpy(&m, src_b + static_cast<size_t>(i) * 16 + 0, 4);
@@ -687,6 +694,9 @@ void export_arrow_column_recursive(
 
     int64_t null_cnt = 0;
     if (!force_non_nullable && col.nullable && n_rows > 0 && !col.valid.empty()) {
+        if (col.valid.size() < static_cast<size_t>(n_rows)) {
+            throw std::runtime_error("ResultColumn validity buffer shorter than n_rows");
+        }
         size_t nb = static_cast<size_t>((n_rows + 7) / 8);
         c_apriv->validity_bitmap.assign(nb, 0);
         for (int64_t i = 0; i < n_rows; ++i) {
@@ -700,6 +710,9 @@ void export_arrow_column_recursive(
 
     bool use_large_str = false;
     if (col.dtype == warpdb::WarpType::LIST || col.dtype == warpdb::WarpType::MAP) {
+        if (col.children.empty()) {
+            throw std::runtime_error("ResultColumn LIST/MAP missing child column during Arrow export");
+        }
         c_apriv->offsets32.assign(static_cast<size_t>(n_rows + 1), 0);
         int64_t child_n = 0;
         if (col.data.size() >= static_cast<size_t>(n_rows + 1) * sizeof(int32_t)) {
@@ -1149,8 +1162,20 @@ warpdb::ParamValue decode_json_param(const warpdb::JsonValue& v) {
             pv.dtype = warpdb::WarpType::INTERVAL;
             warpdb::WarpInterval iv{};
             if (v.has("months") || v.has("days") || v.has("micros")) {
-                if (v.has("months")) iv.months = static_cast<int32_t>(v.at("months").ival);
-                if (v.has("days")) iv.days = static_cast<int32_t>(v.at("days").ival);
+                if (v.has("months")) {
+                    int64_t mv = v.at("months").ival;
+                    if (mv < std::numeric_limits<int32_t>::min() || mv > std::numeric_limits<int32_t>::max()) {
+                        throw std::runtime_error("INTERVAL parameter months out of int32 range");
+                    }
+                    iv.months = static_cast<int32_t>(mv);
+                }
+                if (v.has("days")) {
+                    int64_t dv = v.at("days").ival;
+                    if (dv < std::numeric_limits<int32_t>::min() || dv > std::numeric_limits<int32_t>::max()) {
+                        throw std::runtime_error("INTERVAL parameter days out of int32 range");
+                    }
+                    iv.days = static_cast<int32_t>(dv);
+                }
                 if (v.has("micros")) iv.micros = v.at("micros").ival;
             } else if (v.has("v") && v.at("v").is_string()) {
                 iv = warpdb::parse_interval_literal(v.at("v").sval);

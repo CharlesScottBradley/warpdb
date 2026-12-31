@@ -80,6 +80,7 @@ private:
     void bind_col_recursive(
         const std::string& dir_path,
         const ColumnMeta& cm,
+        int64_t expected_rows,
         WarpHostCol& dst,
         BoundHostTables& out,
         uint64_t shm_gen_id);

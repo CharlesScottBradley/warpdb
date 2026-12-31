@@ -40,6 +40,7 @@ void scan_max_param_select(const SelectStmt& s, int32_t& max_id) {
     scan_max_param_expr(s.having_expr, max_id);
     scan_max_param_expr(s.qualify_expr, max_id);
     for (const auto& o : s.order_by) scan_max_param_expr(o.expr, max_id);
+    for (const auto& d : s.distinct_on) scan_max_param_expr(d, max_id);
 }
 
 void scan_max_param_query(const QueryStmt& q, int32_t& max_id) {
@@ -50,6 +51,16 @@ void scan_max_param_query(const QueryStmt& q, int32_t& max_id) {
         if (b) scan_max_param_select(*b, max_id);
     }
     for (const auto& o : q.outer_order_by) scan_max_param_expr(o.expr, max_id);
+    if (q.pivot.has_value()) {
+        scan_max_param_source(q.pivot->source, max_id);
+        scan_max_param_expr(q.pivot->on_expr, max_id);
+        for (const auto& v : q.pivot->in_values) scan_max_param_expr(v, max_id);
+        for (const auto& u : q.pivot->using_aggs) scan_max_param_expr(u.expr, max_id);
+        for (const auto& g : q.pivot->group_by) scan_max_param_expr(g, max_id);
+    }
+    if (q.unpivot.has_value()) {
+        scan_max_param_source(q.unpivot->source, max_id);
+    }
 }
 
 void scan_max_param_expr(const ExprAstPtr& e, int32_t& max_id) {
@@ -451,9 +462,45 @@ bool is_builtin_agg_name(const std::string& raw) {
            fn == "FIRST" || fn == "LAST" || fn == "ANY_VALUE";
 }
 
+bool ast_structurally_equal(const ExprAstPtr& a, const ExprAstPtr& b) {
+    if (a == b) return true;
+    if (!a || !b || a->kind != b->kind) return false;
+    if (a->ival != b->ival || a->bval != b->bval || a->negated != b->negated ||
+        a->case_insensitive != b->case_insensitive || a->distinct != b->distinct ||
+        a->cast_precision != b->cast_precision || a->cast_scale != b->cast_scale ||
+        a->sval != b->sval || a->table_name != b->table_name ||
+        a->iv_val.months != b->iv_val.months || a->iv_val.days != b->iv_val.days ||
+        a->iv_val.micros != b->iv_val.micros ||
+        a->subquery != b->subquery || a->window.has_value() != b->window.has_value()) {
+        return false;
+    }
+    if (a->kind == ExprAst::Kind::LitFloat && a->dval != b->dval) return false;
+    if (a->args.size() != b->args.size() || a->whens.size() != b->whens.size() ||
+        a->field_names != b->field_names) {
+        return false;
+    }
+    if (!ast_structurally_equal(a->left, b->left) ||
+        !ast_structurally_equal(a->right, b->right) ||
+        !ast_structurally_equal(a->third, b->third) ||
+        !ast_structurally_equal(a->filter_expr, b->filter_expr)) {
+        return false;
+    }
+    for (size_t i = 0; i < a->args.size(); ++i) {
+        if (!ast_structurally_equal(a->args[i], b->args[i])) return false;
+    }
+    for (size_t i = 0; i < a->whens.size(); ++i) {
+        if (!ast_structurally_equal(a->whens[i].first, b->whens[i].first) ||
+            !ast_structurally_equal(a->whens[i].second, b->whens[i].second)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct Rewriter {
     int32_t next_id = 1;
     bool in_agg_arg = false;
+    const std::vector<ExprAstPtr>* active_group_by = nullptr;
     std::map<int32_t, ParamValue> merged_params;
     std::vector<int32_t> added_ids;
 
@@ -489,7 +536,9 @@ struct Rewriter {
 
     SelectStmtPtr rewrite_select(const SelectStmt& in) {
         bool saved_agg_arg = in_agg_arg;
+        const std::vector<ExprAstPtr>* saved_gb = active_group_by;
         in_agg_arg = false;
+        active_group_by = nullptr;
         auto out = std::make_shared<SelectStmt>(in);
         out->from = rewrite_source(in.from);
         for (auto& j : out->joins) {
@@ -506,18 +555,39 @@ struct Rewriter {
             out->where_expr = factor_or_common_conjuncts_ast(out->where_expr);
             out->where_expr = rewrite_expr(out->where_expr, /*lift=*/true);
         }
+        std::vector<ExprAstPtr> gb_exprs;
+        for (const auto& g : in.group_by) {
+            if (g && g->kind != ExprAst::Kind::Column && g->kind != ExprAst::Kind::LitInt) {
+                gb_exprs.push_back(g);
+            }
+        }
+        for (const auto& gs : in.grouping_sets) {
+            for (const auto& g : gs) {
+                if (g && g->kind != ExprAst::Kind::Column && g->kind != ExprAst::Kind::LitInt) {
+                    gb_exprs.push_back(g);
+                }
+            }
+        }
+        active_group_by = gb_exprs.empty() ? nullptr : &gb_exprs;
         if (out->having_expr) {
             out->having_expr = factor_or_common_conjuncts_ast(out->having_expr);
             out->having_expr = rewrite_expr(out->having_expr, /*lift=*/true);
         }
         if (out->qualify_expr) out->qualify_expr = rewrite_expr(out->qualify_expr, /*lift=*/true);
         // Keep GROUP BY, ORDER BY, LIMIT, OFFSET untouched so ordinals and Top-K plans stay static.
+        active_group_by = saved_gb;
         in_agg_arg = saved_agg_arg;
         return out;
     }
 
     ExprAstPtr rewrite_expr(const ExprAstPtr& e, bool lift) {
         if (!e) return nullptr;
+
+        if (active_group_by != nullptr && !in_agg_arg) {
+            for (const auto& gb : *active_group_by) {
+                if (ast_structurally_equal(e, gb)) return e;
+            }
+        }
 
         if (lift) {
             ParamValue folded;
