@@ -1622,6 +1622,33 @@ std::shared_ptr<TableMeta> Session::pack_result_to_shm(const std::string& name, 
                         cm.is_unique = sorted && uniq;
                         break;
                     }
+                    case WarpType::INTERVAL: {
+                        int64_t n_rg = (nd.n_rows > 0) ? ((nd.n_rows + tm->row_group_size - 1) / tm->row_group_size) : 0;
+                        cm.zone_maps.resize(static_cast<size_t>(n_rg));
+                        const auto* ivs = reinterpret_cast<const WarpInterval*>(rc.data.data());
+                        bool sorted = (vptr == nullptr);
+                        bool uniq = (vptr == nullptr);
+                        for (int64_t g = 0; g < n_rg; ++g) {
+                            int64_t lo = g * tm->row_group_size;
+                            int64_t hi = std::min(nd.n_rows, lo + tm->row_group_size);
+                            ZoneMap zm;
+                            for (int64_t i = lo; i < hi; ++i) {
+                                if (vptr && vptr[i] == 0) { ++zm.null_count; sorted = false; uniq = false; continue; }
+                                int64_t zk = interval_zone_key(ivs[i]);
+                                if (!zm.has_bounds) { zm.has_bounds = true; zm.min_i = zm.max_i = zk; }
+                                else { if (zk < zm.min_i) zm.min_i = zk; if (zk > zm.max_i) zm.max_i = zk; }
+                                if (i > 0 && (sorted || uniq)) {
+                                    int cmp = interval_cmp(ivs[i], ivs[i - 1]);
+                                    if (cmp < 0) { sorted = false; uniq = false; }
+                                    else if (cmp == 0) uniq = false;
+                                }
+                            }
+                            cm.zone_maps[static_cast<size_t>(g)] = zm;
+                        }
+                        cm.is_sorted = sorted;
+                        cm.is_unique = sorted && uniq;
+                        break;
+                    }
                     case WarpType::GERMAN_STRING:
                     case WarpType::LIST:
                     case WarpType::STRUCT:

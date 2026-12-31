@@ -28,6 +28,7 @@ class WarpType(str, Enum):
     STRUCT = "struct"
     MAP = "map"
     UUID = "uuid"
+    INTERVAL = "interval"
 
     @property
     def cpp_type(self) -> str:
@@ -96,6 +97,7 @@ _CPP_TYPES: Dict[WarpType, str] = {
     WarpType.DECIMAL64: "int64_t",
     WarpType.DECIMAL128: "__int128",
     WarpType.UUID: "WarpUuid",
+    WarpType.INTERVAL: "WarpInterval",
     WarpType.LIST: "WarpNested",
     WarpType.STRUCT: "WarpNested",
     WarpType.MAP: "WarpNested",
@@ -116,6 +118,7 @@ _NP_DTYPES: Dict[WarpType, np.dtype] = {
     WarpType.DECIMAL64: np.dtype("<i8"),
     WarpType.DECIMAL128: np.dtype("V16"),
     WarpType.UUID: np.dtype("V16"),
+    WarpType.INTERVAL: np.dtype([("months", "<i4"), ("days", "<i4"), ("micros", "<i8")]),
     WarpType.LIST: np.dtype("<i4"),
     WarpType.STRUCT: np.dtype("u1"),
     WarpType.MAP: np.dtype("<i4"),
@@ -152,6 +155,8 @@ def arrow_type_to_warp(arrow_type: pa.DataType) -> WarpType:
         return WarpType.DICT_STRING
     if pa.types.is_fixed_size_binary(arrow_type) and arrow_type.byte_width == 16:
         return WarpType.UUID
+    if arrow_type == pa.month_day_nano_interval():
+        return WarpType.INTERVAL
     if pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type):
         return WarpType.LIST
     if pa.types.is_struct(arrow_type):
@@ -187,7 +192,9 @@ def sql_type_to_warp(sql_type_name: str) -> WarpType:
         return WarpType.TIME
     if t == "UUID":
         return WarpType.UUID
-    if t in ("VARCHAR", "TEXT", "STRING", "CHAR"):
+    if t == "INTERVAL":
+        return WarpType.INTERVAL
+    if t in ("VARCHAR", "TEXT", "STRING", "CHAR", "JSON", "JSONB"):
         return WarpType.GERMAN_STRING
     raise ValueError(f"Unsupported SQL type: {sql_type_name!r}")
 
@@ -237,6 +244,8 @@ def warp_to_arrow(wt: WarpType, decimal_precision: int = 18, decimal_scale: int 
         return pa.decimal128(decimal_precision or 38, decimal_scale)
     if wt is WarpType.UUID:
         return pa.binary(16)
+    if wt is WarpType.INTERVAL:
+        return pa.month_day_nano_interval()
     if wt in (WarpType.DICT_STRING, WarpType.GERMAN_STRING):
         return pa.string()
     raise ValueError(f"Unknown WarpType: {wt}")

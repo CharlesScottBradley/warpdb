@@ -670,6 +670,20 @@ class Connection:
                 out[sk] = {"__warp_type__": "date32", "v": v.isoformat()}
             elif isinstance(v, datetime.time):
                 out[sk] = {"__warp_type__": "time", "v": v.isoformat()}
+            elif isinstance(v, datetime.timedelta):
+                out[sk] = {
+                    "__warp_type__": "interval",
+                    "months": 0,
+                    "days": int(v.days),
+                    "micros": int(v.seconds) * 1_000_000 + int(v.microseconds),
+                }
+            elif isinstance(v, pa.MonthDayNano):
+                out[sk] = {
+                    "__warp_type__": "interval",
+                    "months": int(v.months),
+                    "days": int(v.days),
+                    "micros": int(v.nanoseconds // 1000),
+                }
             else:
                 out[sk] = v
         return out

@@ -466,7 +466,7 @@ bool deserialize_result_from_wal(const uint8_t* data, size_t len, ResultTable& o
         if (!br.read_str(c.name)) return false;
         uint32_t dt = 0, nul = 0;
         if (!br.read_u32(dt)) return false;
-        if (dt > static_cast<uint32_t>(WarpType::UUID)) return false;
+        if (dt > static_cast<uint32_t>(WarpType::INTERVAL)) return false;
         c.dtype = static_cast<WarpType>(dt);
         if (is_nested(c.dtype)) return false;
         if (!br.read_i32(c.decimal_precision)) return false;
@@ -943,6 +943,10 @@ ResultTable align_result_to_schema(const ResultTable& src, const std::vector<V4C
                         WarpUuid u{};
                         (void)try_parse_uuid_literal(sc.default_str, u);
                         std::memcpy(dst.data.data() + i * 16, &u, 16);
+                    } else if (dst.dtype == WarpType::INTERVAL) {
+                        WarpInterval iv{};
+                        (void)try_parse_interval_literal(sc.default_str, iv);
+                        std::memcpy(dst.data.data() + i * 16, &iv, 16);
                     } else if (dst.dtype == WarpType::FLOAT32) {
                         float v = static_cast<float>(sc.default_f64);
                         std::memcpy(dst.data.data() + i * 4, &v, 4);
@@ -2623,6 +2627,13 @@ std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::str
                         std::memcpy(&ua, kc.data.data() + a * 16, 16);
                         std::memcpy(&ub, kc.data.data() + b * 16, 16);
                         cmp = uuid_cmp(ua, ub);
+                        break;
+                    }
+                    case WarpType::INTERVAL: {
+                        WarpInterval ia, ib;
+                        std::memcpy(&ia, kc.data.data() + a * 16, 16);
+                        std::memcpy(&ib, kc.data.data() + b * 16, 16);
+                        cmp = interval_cmp(ia, ib);
                         break;
                     }
                     default: break;

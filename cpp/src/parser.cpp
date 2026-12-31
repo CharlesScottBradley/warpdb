@@ -51,6 +51,10 @@ enum class TokKind {
     Colon,      // :
     ColonEq,    // :=
     FatArrow,   // =>
+    Question,   // ?
+    AtGt,       // @>
+    LtAt,       // <@
+    AmpAmp,     // &&
 };
 
 struct Token {
@@ -109,8 +113,14 @@ public:
             if (c == '<') {
                 if (peek(1) == '=') { adv(); adv(); push_tok(TokKind::Le, "<=", "<="); continue; }
                 if (peek(1) == '>') { adv(); adv(); push_tok(TokKind::Neq, "<>", "<>"); continue; }
+                if (peek(1) == '@') { adv(); adv(); push_tok(TokKind::LtAt, "<@", "<@"); continue; }
                 adv(); push_tok(TokKind::Lt, "<", "<"); continue;
             }
+            if (c == '@') {
+                if (peek(1) == '>') { adv(); adv(); push_tok(TokKind::AtGt, "@>", "@>"); continue; }
+            }
+            if (c == '&' && peek(1) == '&') { adv(); adv(); push_tok(TokKind::AmpAmp, "&&", "&&"); continue; }
+            if (c == '?') { adv(); push_tok(TokKind::Question, "?", "?"); continue; }
             if (c == '>') {
                 if (peek(1) == '=') { adv(); adv(); push_tok(TokKind::Ge, ">=", ">="); continue; }
                 adv(); push_tok(TokKind::Gt, ">", ">"); continue;
@@ -1001,7 +1011,7 @@ private:
         DepthGuard dg(depth_, cur());
         auto q = std::make_shared<QueryStmt>();
         if (match_kw("WITH")) {
-            match_kw("RECURSIVE");
+            if (match_kw("RECURSIVE")) q->recursive = true;
             for (;;) {
                 CteAst cte;
                 cte.name = parse_ident_name();
@@ -1223,6 +1233,12 @@ private:
 
     TableSourceAst parse_table_source() {
         TableSourceAst ts;
+        if (check_kw("LATERAL") &&
+            (cur(1).kind == TokKind::LParen || check_kw("UNNEST", 1) ||
+             check_kw("GENERATE_SERIES", 1) || check_kw("RANGE", 1))) {
+            next();
+            ts.is_lateral = true;
+        }
         if (match(TokKind::LParen)) {
             ts.subquery = parse_query();
             expect(TokKind::RParen, "')'");
@@ -1367,8 +1383,20 @@ private:
             return s;
         }
         expect_kw("SELECT");
-        if (match_kw("DISTINCT")) s->distinct = true;
-        else match_kw("ALL");
+        if (match_kw("DISTINCT")) {
+            if (match_kw("ON")) {
+                expect(TokKind::LParen, "'('");
+                for (;;) {
+                    s->distinct_on.push_back(parse_expr());
+                    if (!match(TokKind::Comma)) break;
+                }
+                expect(TokKind::RParen, "')'");
+            } else {
+                s->distinct = true;
+            }
+        } else {
+            match_kw("ALL");
+        }
 
         for (;;) {
             SelectItemAst item;
@@ -1767,6 +1795,25 @@ private:
                 }
                 continue;
             }
+            if (match(TokKind::Question)) {
+                auto rhs = parse_additive();
+                auto fn = std::make_shared<ExprAst>();
+                fn->kind = ExprAst::Kind::FuncCall;
+                fn->sval = "JSONB_HAS_KEY";
+                fn->args = {lhs, rhs};
+                lhs = fn;
+                continue;
+            }
+            if (match(TokKind::AtGt) || match(TokKind::LtAt) || match(TokKind::AmpAmp)) {
+                std::string op_s = toks_[i_ - 1].text;
+                auto n = std::make_shared<ExprAst>();
+                n->kind = ExprAst::Kind::Binary;
+                n->sval = op_s;
+                n->left = lhs;
+                n->right = parse_additive();
+                lhs = n;
+                continue;
+            }
             std::string op;
             if (match(TokKind::Eq)) op = "=";
             else if (match(TokKind::Neq)) op = "!=";
@@ -1775,6 +1822,22 @@ private:
             else if (match(TokKind::Gt)) op = ">";
             else if (match(TokKind::Ge)) op = ">=";
             else break;
+
+            if ((check_kw("ANY") || check_kw("SOME") || check_kw("ALL")) && cur(1).kind == TokKind::LParen) {
+                bool is_all = check_kw("ALL");
+                next();
+                expect(TokKind::LParen, "'('");
+                auto arr_e = parse_expr();
+                expect(TokKind::RParen, "')'");
+                auto n = std::make_shared<ExprAst>();
+                n->kind = ExprAst::Kind::ScalarArrayOp;
+                n->sval = op;
+                n->bval = is_all;
+                n->left = lhs;
+                n->right = arr_e;
+                lhs = n;
+                continue;
+            }
 
             auto n = std::make_shared<ExprAst>();
             n->kind = ExprAst::Kind::Binary;
@@ -1914,7 +1977,21 @@ private:
                 e = fa;
             } else if (match(TokKind::Arrow) || match(TokKind::DoubleArrow)) {
                 bool is_str = (toks_[i_ - 1].kind == TokKind::DoubleArrow);
-                auto rhs = parse_primary();
+                ExprAstPtr rhs;
+                if (match(TokKind::Minus)) {
+                    if (check(TokKind::IntLit)) {
+                        rhs = make_int_or_float_lit(next().text, true);
+                    } else {
+                        auto u = std::make_shared<ExprAst>();
+                        u->kind = ExprAst::Kind::Unary;
+                        u->sval = "NEG";
+                        u->left = parse_primary();
+                        rhs = u;
+                    }
+                } else {
+                    match(TokKind::Plus);
+                    rhs = parse_primary();
+                }
                 auto fn = std::make_shared<ExprAst>();
                 fn->kind = ExprAst::Kind::FuncCall;
                 fn->sval = is_str ? "JSON_EXTRACT_STRING" : "JSON_EXTRACT";
@@ -2164,56 +2241,122 @@ private:
             return n;
         }
         if (match_kw("INTERVAL")) {
+            auto make_single_unit_iv = [](int64_t val, const std::string& unit, WarpInterval& out) -> bool {
+                out = WarpInterval{};
+                if (unit == "YEAR") {
+                    int64_t m = 0;
+                    if (__builtin_mul_overflow(val, 12LL, &m) || m < INT32_MIN || m > INT32_MAX) return false;
+                    out.months = static_cast<int32_t>(m);
+                    return true;
+                }
+                if (unit == "MONTH") {
+                    if (val < INT32_MIN || val > INT32_MAX) return false;
+                    out.months = static_cast<int32_t>(val);
+                    return true;
+                }
+                if (unit == "WEEK") {
+                    int64_t d = 0;
+                    if (__builtin_mul_overflow(val, 7LL, &d) || d < INT32_MIN || d > INT32_MAX) return false;
+                    out.days = static_cast<int32_t>(d);
+                    return true;
+                }
+                if (unit == "DAY") {
+                    if (val < INT32_MIN || val > INT32_MAX) return false;
+                    out.days = static_cast<int32_t>(val);
+                    return true;
+                }
+                int64_t mul = 0;
+                if (unit == "HOUR") mul = 3600000000LL;
+                else if (unit == "MINUTE") mul = 60000000LL;
+                else if (unit == "SECOND") mul = 1000000LL;
+                else if (unit == "MILLISECOND") mul = 1000LL;
+                else if (unit == "MICROSECOND") mul = 1LL;
+                else return false;
+                return !__builtin_mul_overflow(val, mul, &out.micros);
+            };
+            auto norm_unit = [](std::string unit) -> std::string {
+                if (unit == "US" || unit == "USEC" || unit == "USECS") return "MICROSECOND";
+                if (unit == "MS" || unit == "MSEC" || unit == "MSECS") return "MILLISECOND";
+                if (!unit.empty() && unit.back() == 'S') unit.pop_back();
+                if (unit == "SEC") return "SECOND";
+                if (unit == "MIN") return "MINUTE";
+                if (unit == "HR") return "HOUR";
+                if (unit == "MON") return "MONTH";
+                if (unit == "YR") return "YEAR";
+                return unit;
+            };
+            auto is_valid_unit = [](const std::string& u) -> bool {
+                return u == "MICROSECOND" || u == "MILLISECOND" || u == "SECOND" ||
+                       u == "MINUTE" || u == "HOUR" || u == "DAY" ||
+                       u == "WEEK" || u == "MONTH" || u == "YEAR";
+            };
+
             int64_t val = 0;
             std::string unit;
+            WarpInterval iv{};
+            bool has_single_unit = false;
+
             if (check(TokKind::StrLit)) {
                 std::string raw = next().text;
+                // First check classic single-unit integer form: INTERVAL '90' DAY or INTERVAL '90 days'
                 const char* p = raw.c_str();
                 while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
                 char* endp = nullptr;
-                val = std::strtoll(p, &endp, 10);
-                if (endp == p) err("Invalid INTERVAL literal: '" + raw + "'");
-                while (*endp && std::isspace(static_cast<unsigned char>(*endp))) ++endp;
-                const char* ustart = endp;
-                while (*endp && std::isalpha(static_cast<unsigned char>(*endp))) ++endp;
-                if (endp > ustart) {
-                    unit = to_upper(std::string(ustart, static_cast<size_t>(endp - ustart)));
-                    while (*endp && std::isspace(static_cast<unsigned char>(*endp))) ++endp;
-                    if (*endp != '\0') err("Unexpected trailing characters in INTERVAL literal: '" + raw + "'");
-                } else {
-                    unit = to_upper(parse_ident_name());
+                int64_t parsed_i = std::strtoll(p, &endp, 10);
+                if (endp != p) {
+                    const char* q = endp;
+                    while (*q && std::isspace(static_cast<unsigned char>(*q))) ++q;
+                    if (*q == '\0') {
+                        // Bare integer inside quotes: check if followed by a unit keyword (INTERVAL '90' DAY)
+                        if (check(TokKind::Ident)) {
+                            std::string cand = norm_unit(to_upper(cur().text));
+                            if (is_valid_unit(cand)) {
+                                next();
+                                val = parsed_i;
+                                unit = cand;
+                                if (!make_single_unit_iv(val, unit, iv)) err("INTERVAL overflow: '" + raw + "'");
+                                has_single_unit = true;
+                            }
+                        }
+                    } else if (std::isalpha(static_cast<unsigned char>(*q))) {
+                        const char* ustart = q;
+                        while (*q && std::isalpha(static_cast<unsigned char>(*q))) ++q;
+                        std::string cand = norm_unit(to_upper(std::string(ustart, static_cast<size_t>(q - ustart))));
+                        while (*q && std::isspace(static_cast<unsigned char>(*q))) ++q;
+                        if (*q == '\0') {
+                            if (is_valid_unit(cand)) {
+                                val = parsed_i;
+                                unit = cand;
+                                if (!make_single_unit_iv(val, unit, iv)) err("INTERVAL overflow: '" + raw + "'");
+                                has_single_unit = true;
+                            } else {
+                                err("Unsupported INTERVAL unit: " + cand);
+                            }
+                        }
+                    }
                 }
-            } else if (check(TokKind::IntLit)) {
-                val = std::strtoll(next().text.c_str(), nullptr, 10);
-                unit = to_upper(parse_ident_name());
-            } else if (match(TokKind::Minus) && check(TokKind::IntLit)) {
-                val = -std::strtoll(next().text.c_str(), nullptr, 10);
-                unit = to_upper(parse_ident_name());
-            } else if (match(TokKind::Plus) && check(TokKind::IntLit)) {
-                val = std::strtoll(next().text.c_str(), nullptr, 10);
-                unit = to_upper(parse_ident_name());
+                if (!has_single_unit) {
+                    if (!try_parse_interval_literal(raw, iv)) {
+                        err("Invalid INTERVAL literal: '" + raw + "'");
+                    }
+                }
+            } else if (check(TokKind::IntLit) || ((check(TokKind::Minus) || check(TokKind::Plus)) && cur(1).kind == TokKind::IntLit)) {
+                int64_t sgn = 1;
+                if (match(TokKind::Minus)) sgn = -1;
+                else match(TokKind::Plus);
+                val = sgn * std::strtoll(next().text.c_str(), nullptr, 10);
+                unit = norm_unit(to_upper(parse_ident_name()));
+                if (!is_valid_unit(unit)) err("Unsupported INTERVAL unit: " + unit);
+                if (!make_single_unit_iv(val, unit, iv)) err("INTERVAL overflow");
+                has_single_unit = true;
             } else {
                 err("Expected interval value");
             }
-            if (unit == "US" || unit == "USEC" || unit == "USECS") unit = "MICROSECOND";
-            else if (unit == "MS" || unit == "MSEC" || unit == "MSECS") unit = "MILLISECOND";
-            else {
-                if (!unit.empty() && unit.back() == 'S') unit.pop_back();
-                if (unit == "SEC") unit = "SECOND";
-                else if (unit == "MIN") unit = "MINUTE";
-                else if (unit == "HR") unit = "HOUR";
-                else if (unit == "MON") unit = "MONTH";
-                else if (unit == "YR") unit = "YEAR";
-            }
-            if (unit != "MICROSECOND" && unit != "MILLISECOND" && unit != "SECOND" &&
-                unit != "MINUTE" && unit != "HOUR" && unit != "DAY" &&
-                unit != "WEEK" && unit != "MONTH" && unit != "YEAR") {
-                err("Unsupported INTERVAL unit: " + unit);
-            }
             auto n = std::make_shared<ExprAst>();
             n->kind = ExprAst::Kind::LitInterval;
-            n->ival = val;
-            n->sval = unit; // MICROSECOND, MILLISECOND, SECOND, MINUTE, HOUR, DAY, WEEK, MONTH, YEAR
+            n->ival = has_single_unit ? val : 0;
+            n->sval = has_single_unit ? unit : "";
+            n->iv_val = iv;
             return n;
         }
         bool is_cast = false;
@@ -2326,11 +2469,26 @@ private:
                             fn->args.push_back(parse_expr());
                             if (match_kw("FOR")) {
                                 fn->args.push_back(parse_expr());
+                                fn->sval = "ANSI_SUBSTRING";
                             }
                         } else if (match(TokKind::Comma)) {
                             for (;;) {
                                 fn->args.push_back(parse_expr());
                                 if (!match(TokKind::Comma)) break;
+                            }
+                        }
+                    } else if (fn->sval == "POSITION") {
+                        // SQL standard POSITION(needle IN haystack) -> STRPOS(haystack, needle)
+                        auto first_arg = parse_additive();
+                        if (match_kw("IN")) {
+                            auto hay_arg = parse_expr();
+                            fn->sval = "STRPOS";
+                            fn->args.push_back(std::move(hay_arg));
+                            fn->args.push_back(std::move(first_arg));
+                        } else {
+                            fn->args.push_back(std::move(first_arg));
+                            while (match(TokKind::Comma)) {
+                                fn->args.push_back(parse_expr());
                             }
                         }
                     } else if (fn->sval == "LIST_TRANSFORM" || fn->sval == "ARRAY_TRANSFORM" ||

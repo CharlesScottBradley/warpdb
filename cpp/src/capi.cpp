@@ -287,6 +287,7 @@ std::string arrow_format_for(const warpdb::ResultColumn& col, bool large_str) {
         case warpdb::WarpType::GERMAN_STRING:
             return large_str ? "U" : "u";
         case warpdb::WarpType::UUID: return "w:16";
+        case warpdb::WarpType::INTERVAL: return "tin";
         case warpdb::WarpType::LIST: return "+l";
         case warpdb::WarpType::STRUCT: return "+s";
         case warpdb::WarpType::MAP: return "+m";
@@ -647,6 +648,22 @@ void import_arrow_column_recursive(
                 static_cast<const uint8_t*>(ca->buffers[1]) + checked_mul_i64(off, 16, "Arrow UUID offset"),
                 static_cast<size_t>(n) * 16);
         }
+    } else if (fmt == "tin") {
+        require_buf(1);
+        rc.dtype = warpdb::WarpType::INTERVAL;
+        rc.data.resize(checked_alloc_bytes(n, 16, "Arrow INTERVAL"));
+        if (n > 0) {
+            const uint8_t* src_b = static_cast<const uint8_t*>(ca->buffers[1]) + checked_mul_i64(off, 16, "Arrow INTERVAL offset");
+            auto* dst = reinterpret_cast<warpdb::WarpInterval*>(rc.data.data());
+            for (int64_t i = 0; i < n; ++i) {
+                int32_t m = 0, d = 0;
+                int64_t ns = 0;
+                std::memcpy(&m, src_b + static_cast<size_t>(i) * 16 + 0, 4);
+                std::memcpy(&d, src_b + static_cast<size_t>(i) * 16 + 4, 4);
+                std::memcpy(&ns, src_b + static_cast<size_t>(i) * 16 + 8, 8);
+                dst[i] = warpdb::WarpInterval{m, d, ns / 1000LL};
+            }
+        }
     } else if (fmt == "n") {
         // Null array (e.g. empty list element type)
         rc.dtype = warpdb::WarpType::INT64;
@@ -812,6 +829,26 @@ void export_arrow_column_recursive(
         const auto* src = reinterpret_cast<const int64_t*>(col.data.data());
         auto* dst = reinterpret_cast<__int128*>(c_apriv->owned_data.data());
         for (int64_t i = 0; i < n_rows; ++i) dst[i] = static_cast<__int128>(src[i]);
+        c_apriv->buffers = {
+            null_cnt > 0 ? c_apriv->validity_bitmap.data() : nullptr,
+            c_apriv->owned_data.data(),
+        };
+    } else if (col.dtype == warpdb::WarpType::INTERVAL) {
+        c_apriv->owned_data.resize(static_cast<size_t>(n_rows) * 16);
+        const auto* src = reinterpret_cast<const warpdb::WarpInterval*>(col.data.data());
+        uint8_t* dst = c_apriv->owned_data.data();
+        for (int64_t i = 0; i < n_rows; ++i) {
+            int64_t ns = 0;
+            bool is_null = (col.nullable && static_cast<size_t>(i) < col.valid.size() && col.valid[static_cast<size_t>(i)] == 0);
+            int32_t m = is_null ? 0 : src[i].months;
+            int32_t d = is_null ? 0 : src[i].days;
+            if (!is_null && __builtin_mul_overflow(src[i].micros, 1000LL, &ns)) {
+                throw std::runtime_error("INTERVAL microseconds overflow Arrow MonthDayNano int64 nanoseconds");
+            }
+            std::memcpy(dst + static_cast<size_t>(i) * 16 + 0, &m, 4);
+            std::memcpy(dst + static_cast<size_t>(i) * 16 + 4, &d, 4);
+            std::memcpy(dst + static_cast<size_t>(i) * 16 + 8, &ns, 8);
+        }
         c_apriv->buffers = {
             null_cnt > 0 ? c_apriv->validity_bitmap.data() : nullptr,
             c_apriv->owned_data.data(),
@@ -1108,6 +1145,22 @@ warpdb::ParamValue decode_json_param(const warpdb::JsonValue& v) {
             }
             return pv;
         }
+        if (wt == "interval") {
+            pv.dtype = warpdb::WarpType::INTERVAL;
+            warpdb::WarpInterval iv{};
+            if (v.has("months") || v.has("days") || v.has("micros")) {
+                if (v.has("months")) iv.months = static_cast<int32_t>(v.at("months").ival);
+                if (v.has("days")) iv.days = static_cast<int32_t>(v.at("days").ival);
+                if (v.has("micros")) iv.micros = v.at("micros").ival;
+            } else if (v.has("v") && v.at("v").is_string()) {
+                iv = warpdb::parse_interval_literal(v.at("v").sval);
+            } else {
+                throw std::runtime_error("Invalid typed interval parameter value");
+            }
+            pv.i128val = warpdb::interval_to_raw128(iv);
+            pv.sval = warpdb::format_interval_literal(iv);
+            return pv;
+        }
         if (wt == "bytes" || wt == "binary") {
             pv.dtype = warpdb::WarpType::GERMAN_STRING;
             if (v.has("hex") && v.at("hex").is_string()) {
@@ -1130,6 +1183,16 @@ extern "C" {
 
 uint32_t warpdb_abi_version(void) {
     return WARPDB_C_ABI_VERSION;
+}
+
+uint64_t warpdb_capabilities(void) {
+    return WARPDB_CAP_UTF8_STR |
+           WARPDB_CAP_INTERVAL |
+           WARPDB_CAP_DISTINCT_ON |
+           WARPDB_CAP_RECURSIVE_CTE |
+           WARPDB_CAP_LATERAL |
+           WARPDB_CAP_JSONB_EXT |
+           WARPDB_CAP_ARRAY_EXT;
 }
 
 warpdb_session_t* warpdb_open(

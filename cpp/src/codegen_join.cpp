@@ -76,7 +76,7 @@ bool Codegen::use_grace_spill_join() const {
     if (js.join_type != "INNER" && js.join_type != "LEFT") return false;
     if (js.key_types.size() != 1) return false;
     WarpType kt = js.key_types[0];
-    if (kt == WarpType::GERMAN_STRING || is_nested(kt) || is_float(kt) || kt == WarpType::DECIMAL128 || kt == WarpType::UUID) return false;
+    if (kt == WarpType::GERMAN_STRING || is_nested(kt) || is_float(kt) || kt == WarpType::DECIMAL128 || kt == WarpType::UUID || kt == WarpType::INTERVAL) return false;
     if (!js.build_table || js.build_table->num_rows <= 0) return false;
     // Trigger 64-partition Grace spill whenever estimated hash table exceeds 1/8 of memory_limit
     return static_cast<uint64_t>(js.build_table->num_rows) * 24ULL > (p_.memory_limit_bytes / 8ULL);
@@ -2817,7 +2817,7 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
     for (const auto& c : conjs) {
         bool absorbed = false;
         if (c->kind == ExprIR::Kind::InList && !c->negated && c->left && c->left->kind == ExprIR::Kind::ColRef &&
-            c->left->table_slot == 0 && !c->left->col_has_nulls && c->left->dtype != WarpType::GERMAN_STRING && c->left->dtype != WarpType::UUID &&
+            c->left->table_slot == 0 && !c->left->col_has_nulls && c->left->dtype != WarpType::GERMAN_STRING && c->left->dtype != WarpType::UUID && c->left->dtype != WarpType::INTERVAL &&
             !c->args.empty() && c->args.size() <= 4) {
             const ColumnMeta* cm = col_meta_for(0, c->left->col_index);
             const bool is_raw_i32 = (cm && cm->phys_encoding == PhysEncoding::RAW &&
@@ -2833,7 +2833,7 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
                 bool ok_in = true;
                 for (const auto& arg : c->args) {
                     if (!arg || (arg->kind != ExprIR::Kind::Lit && arg->kind != ExprIR::Kind::Param) ||
-                        arg->is_null || arg->dtype == WarpType::GERMAN_STRING || arg->dtype == WarpType::UUID) {
+                        arg->is_null || arg->dtype == WarpType::GERMAN_STRING || arg->dtype == WarpType::UUID || arg->dtype == WarpType::INTERVAL) {
                         ok_in = false;
                         break;
                     }
@@ -2959,7 +2959,8 @@ bool Codegen::try_emit_swar_rg_loop(const std::vector<std::string>& body, const 
             }
             if (col_p && (*col_p)->table_slot == 0 && !(*col_p)->col_has_nulls &&
                 (*col_p)->dtype != WarpType::GERMAN_STRING && (*lit_p)->dtype != WarpType::GERMAN_STRING &&
-                (*col_p)->dtype != WarpType::UUID && (*lit_p)->dtype != WarpType::UUID) {
+                (*col_p)->dtype != WarpType::UUID && (*lit_p)->dtype != WarpType::UUID &&
+                (*col_p)->dtype != WarpType::INTERVAL && (*lit_p)->dtype != WarpType::INTERVAL) {
                 const ExprIRPtr& ce = *col_p;
                 const ExprIRPtr& le = *lit_p;
                 const ColumnMeta* cm = col_meta_for(0, ce->col_index);

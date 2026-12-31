@@ -241,6 +241,7 @@ std::string readable_sql_type(const ResultColumn& rc) {
         case WarpType::DICT_STRING:
         case WarpType::GERMAN_STRING: return "VARCHAR";
         case WarpType::UUID: return "UUID";
+        case WarpType::INTERVAL: return "INTERVAL";
         case WarpType::LIST: return "LIST";
         case WarpType::STRUCT: return "STRUCT";
         case WarpType::MAP: return "MAP";
@@ -384,6 +385,13 @@ ResultTable summarize_result_table(const ResultTable& src) {
                 }
                 case WarpType::UUID: {
                     std::string sv = format_uuid_literal(reinterpret_cast<const WarpUuid*>(col.data.data())[r]);
+                    uniq_s.insert(sv);
+                    if (!has_mm) { min_s = max_s = sv; has_mm = true; }
+                    else { if (sv < min_s) min_s = sv; if (sv > max_s) max_s = sv; }
+                    break;
+                }
+                case WarpType::INTERVAL: {
+                    std::string sv = format_interval_literal(reinterpret_cast<const WarpInterval*>(col.data.data())[r]);
                     uniq_s.insert(sv);
                     if (!has_mm) { min_s = max_s = sv; has_mm = true; }
                     else { if (sv < min_s) min_s = sv; if (sv > max_s) max_s = sv; }
@@ -547,6 +555,11 @@ void push_eval_val_to_dml_col(ResultColumn& rc, const EvalVal& v, size_t row_idx
         case WarpType::UUID: {
             WarpUuid u = (v.dtype == WarpType::UUID) ? uuid_from_raw128(v.i128) : parse_uuid_literal(ev_as_str(v));
             append_pod(u);
+            break;
+        }
+        case WarpType::INTERVAL: {
+            WarpInterval iv = (v.dtype == WarpType::INTERVAL) ? interval_from_raw128(v.i128) : parse_interval_literal(ev_as_str(v));
+            append_pod(iv);
             break;
         }
         case WarpType::LIST:

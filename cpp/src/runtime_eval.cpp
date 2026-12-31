@@ -1,4 +1,6 @@
 #include "warpdb/runtime_internal.hpp"
+#include "warpdb/jsonb_ops.hpp"
+#include "warpdb/utf8_ops.hpp"
 #include "warpdb/tombstone.hpp"
 
 #include <algorithm>
@@ -270,6 +272,7 @@ std::string ev_as_str(const EvalVal& v, const std::vector<std::string>* dict_val
     if (v.dtype == WarpType::DECIMAL64) return format_decimal_i128(static_cast<__int128>(v.i64), v.dec_scale);
     if (v.dtype == WarpType::DECIMAL128) return format_decimal_i128(v.i128, v.dec_scale);
     if (v.dtype == WarpType::UUID) return format_uuid_literal(uuid_from_raw128(v.i128));
+    if (v.dtype == WarpType::INTERVAL) return format_interval_literal(interval_from_raw128(v.i128));
     char buf[64];
     int n = std::snprintf(buf, sizeof(buf), "%.15g", ev_as_double(v));
     return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string();
@@ -284,35 +287,11 @@ using runtime_detail::ev_as_str;
 namespace {
 
 bool sql_like_match(std::string_view s, std::string_view p, bool ci) {
-    size_t si = 0, pi = 0;
-    size_t star_p = std::string_view::npos, star_s = 0;
-    auto eq_ch = [ci](char a, char b) {
-        if (!ci) return a == b;
-        return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
-    };
-    while (si < s.size()) {
-        if (pi < p.size() && (p[pi] == '_' || eq_ch(s[si], p[pi]))) {
-            ++si; ++pi;
-        } else if (pi < p.size() && p[pi] == '%') {
-            star_p = pi++;
-            star_s = si;
-        } else if (star_p != std::string_view::npos) {
-            pi = star_p + 1;
-            si = ++star_s;
-        } else {
-            return false;
-        }
-    }
-    while (pi < p.size() && p[pi] == '%') ++pi;
-    return pi == p.size();
+    return utf8_like_match(s, p, ci);
 }
 
 int32_t utf8_char_len(std::string_view s) {
-    int32_t cnt = 0;
-    for (unsigned char c : s) {
-        if ((c & 0xC0U) != 0x80U) ++cnt;
-    }
-    return cnt;
+    return utf8_char_count(s.data(), s.size());
 }
 
 bool try_parse_f64_strict(const std::string& s, double& out) {
@@ -510,6 +489,11 @@ bool can_eval_expr(const ExprIRPtr& e) {
                        e->op == "DATE_TRUNC_HOUR" || e->op == "DATE_TRUNC_MINUTE" || e->op == "DATE_TRUNC_SECOND" ||
                        e->op == "ADD_DAYS" || e->op == "ADD_MONTHS" || e->op == "ADD_YEARS" ||
                        e->op == "TS_ADD_US" || e->op == "TS_ADD_MONTHS" ||
+                       e->op == "DATE_ADD_IV" || e->op == "DATE_SUB_IV" ||
+                       e->op == "TS_ADD_IV" || e->op == "TS_SUB_IV" ||
+                       e->op == "TIME_ADD_IV" || e->op == "TIME_SUB_IV" ||
+                       e->op == "IV_ADD" || e->op == "IV_SUB" || e->op == "IV_MUL" || e->op == "IV_DIV" ||
+                       e->op == "TS_SUB_TS" ||
                        e->op == "DATE_DIFF_MICROSECOND" || e->op == "DATE_DIFF_MILLISECOND" ||
                        e->op == "DATE_DIFF_SECOND" || e->op == "DATE_DIFF_MINUTE" || e->op == "DATE_DIFF_HOUR" ||
                        e->op == "DATE_DIFF_DAY" || e->op == "DATE_DIFF_MONTH" || e->op == "DATE_DIFF_YEAR");
@@ -519,9 +503,14 @@ bool can_eval_expr(const ExprIRPtr& e) {
             bool ok = (e->op == "CONCAT" || e->op == "CONCAT_STRICT" || e->op == "CONCAT_WS" ||
                        e->op == "LENGTH" || e->op == "LOWER" || e->op == "UPPER" ||
                        e->op == "TRIM" || e->op == "LTRIM" || e->op == "RTRIM" ||
-                       e->op == "SUBSTRING" || e->op == "STRPOS" || e->op == "REPLACE" ||
+                       e->op == "SUBSTRING" || e->op == "ANSI_SUBSTRING" || e->op == "STRPOS" || e->op == "REPLACE" ||
                        e->op == "SPLIT_PART" || e->op == "LEFT" || e->op == "RIGHT" ||
-                       e->op == "LPAD" || e->op == "RPAD");
+                       e->op == "LPAD" || e->op == "RPAD" ||
+                       e->op == "JSON_EXTRACT" || e->op == "JSON_EXTRACT_STRING" ||
+                       e->op == "JSON_EXTRACT_DOUBLE" || e->op == "JSON_EXTRACT_INT" ||
+                       e->op == "JSON_ARRAY_ELEM" || e->op == "JSON_ARRAY_ELEM_TEXT" ||
+                       e->op == "JSONB_HAS_KEY" || e->op == "JSONB_CONTAINS" ||
+                       e->op == "JSON_ARRAY_LENGTH" || e->op == "JSON_TYPEOF");
             if (!ok) return false;
             for (const auto& a : e->args) if (!can_eval_expr(a)) return false;
             return true;
@@ -553,6 +542,7 @@ bool can_eval_expr(const ExprIRPtr& e) {
         case ExprIR::Kind::UdfCall:
         case ExprIR::Kind::StageScalarRef:
         case ExprIR::Kind::NestedFunc:
+        case ExprIR::Kind::ScalarArrayOp:
         case ExprIR::Kind::UnnestElemRef:
         case ExprIR::Kind::LambdaParamRef:
             return false;
@@ -582,6 +572,9 @@ int compare_eval_vals(const EvalVal& a, const EvalVal& b, const std::vector<std:
     }
     if (a.dtype == WarpType::UUID && b.dtype == WarpType::UUID) {
         return uuid_cmp(uuid_from_raw128(a.i128), uuid_from_raw128(b.i128));
+    }
+    if (a.dtype == WarpType::INTERVAL && b.dtype == WarpType::INTERVAL) {
+        return interval_cmp(interval_from_raw128(a.i128), interval_from_raw128(b.i128));
     }
     if (a.dtype == WarpType::GERMAN_STRING || b.dtype == WarpType::GERMAN_STRING) {
         std::string sa = ev_as_str(a, da);
@@ -636,6 +629,13 @@ EvalVal coerce_eval_val(const EvalVal& v, WarpType target, int32_t prec, int32_t
         WarpUuid u{};
         if (!try_parse_uuid_literal(ev_as_str(v, src_dict), u)) { out.is_null = true; return out; }
         out.i128 = uuid_to_raw128(u);
+        return out;
+    }
+    if (target == WarpType::INTERVAL) {
+        if (v.dtype == WarpType::INTERVAL) { out.i128 = v.i128; return out; }
+        WarpInterval iv{};
+        if (!try_parse_interval_literal(ev_as_str(v, src_dict), iv)) { out.is_null = true; return out; }
+        out.i128 = interval_to_raw128(iv);
         return out;
     }
     if (target == WarpType::BOOL) {
@@ -751,6 +751,11 @@ std::string eval_val_key_bytes(const EvalVal& v, const std::vector<std::string>*
         case WarpType::UUID:
             k.append(reinterpret_cast<const char*>(&v.i128), 16);
             break;
+        case WarpType::INTERVAL: {
+            __int128 nv = interval_cmp_value(interval_from_raw128(v.i128));
+            k.append(reinterpret_cast<const char*>(&nv), 16);
+            break;
+        }
         default:
             k.append(reinterpret_cast<const char*>(&v.i64), 8);
             break;
@@ -809,6 +814,7 @@ struct EvalContext {
                 v.i64 = static_cast<int64_t>(v.i128);
                 break;
             case WarpType::UUID:
+            case WarpType::INTERVAL:
                 std::memcpy(&v.i128, rc.data.data() + static_cast<size_t>(row) * 16, 16);
                 break;
             case WarpType::FLOAT32:
@@ -855,6 +861,7 @@ struct EvalContext {
                     case WarpType::DECIMAL128:
                         out.i128 = e->i128val; out.i64 = static_cast<int64_t>(e->i128val); break;
                     case WarpType::UUID:
+                    case WarpType::INTERVAL:
                         out.i128 = e->i128val; break;
                     case WarpType::FLOAT32:
                         out.f64 = static_cast<double>(static_cast<float>(e->dval)); break;
@@ -902,6 +909,11 @@ struct EvalContext {
                     case WarpType::UUID: {
                         if (pv.dtype == WarpType::UUID) out.i128 = pv.i128val;
                         else out.i128 = uuid_to_raw128(parse_uuid_literal(pv.sval));
+                        break;
+                    }
+                    case WarpType::INTERVAL: {
+                        if (pv.dtype == WarpType::INTERVAL) out.i128 = pv.i128val;
+                        else out.i128 = interval_to_raw128(parse_interval_literal(pv.sval));
                         break;
                     }
                     case WarpType::FLOAT32:
@@ -1013,6 +1025,12 @@ struct EvalContext {
                         out.i128 = uuid_to_raw128(u);
                         return out;
                     }
+                    if (e->dtype == WarpType::INTERVAL) {
+                        WarpInterval iv{};
+                        if (!try_parse_interval_literal(sv, iv)) { out.is_null = true; return out; }
+                        out.i128 = interval_to_raw128(iv);
+                        return out;
+                    }
                     if (is_decimal(e->dtype)) {
                         __int128 dv = 0;
                         if (!try_parse_dec128_strict(sv, e->decimal_scale, dv)) { out.is_null = true; return out; }
@@ -1053,7 +1071,104 @@ struct EvalContext {
                     out.is_null = true;
                     return out;
                 }
+                if (e->op == "DATE_ADD_IV" || e->op == "DATE_SUB_IV") {
+                    EvalVal b = eval_expr(e->right, row);
+                    if (a.is_null || b.is_null) { out.is_null = true; return out; }
+                    WarpInterval iv = interval_from_raw128(b.i128);
+                    if (e->op == "DATE_SUB_IV") {
+                        WarpInterval neg{};
+                        if (!interval_neg_checked(iv, neg)) { out.is_null = true; return out; }
+                        iv = neg;
+                    }
+                    int64_t ts_out = 0;
+                    if (!date_add_interval_checked(static_cast<int32_t>(a.i64), iv, ts_out)) { out.is_null = true; return out; }
+                    out.i64 = ts_out;
+                    return out;
+                }
+                if (e->op == "TS_ADD_IV" || e->op == "TS_SUB_IV") {
+                    EvalVal b = eval_expr(e->right, row);
+                    if (a.is_null || b.is_null) { out.is_null = true; return out; }
+                    WarpInterval iv = interval_from_raw128(b.i128);
+                    if (e->op == "TS_SUB_IV") {
+                        WarpInterval neg{};
+                        if (!interval_neg_checked(iv, neg)) { out.is_null = true; return out; }
+                        iv = neg;
+                    }
+                    int64_t ts_out = 0;
+                    if (!timestamp_add_interval_checked(a.i64, iv, ts_out)) { out.is_null = true; return out; }
+                    out.i64 = ts_out;
+                    return out;
+                }
+                if (e->op == "TIME_ADD_IV" || e->op == "TIME_SUB_IV") {
+                    EvalVal b = eval_expr(e->right, row);
+                    if (a.is_null || b.is_null) { out.is_null = true; return out; }
+                    WarpInterval iv = interval_from_raw128(b.i128);
+                    int64_t dm = (e->op == "TIME_ADD_IV") ? iv.micros : ((iv.micros == INT64_MIN) ? 0 : -iv.micros);
+                    int64_t mod_us = ((a.i64 % 86400000000LL) + (dm % 86400000000LL)) % 86400000000LL;
+                    if (mod_us < 0) mod_us += 86400000000LL;
+                    out.i64 = mod_us;
+                    return out;
+                }
+                if (e->op == "IV_ADD" || e->op == "IV_SUB") {
+                    EvalVal b = eval_expr(e->right, row);
+                    if (a.is_null || b.is_null) { out.is_null = true; return out; }
+                    WarpInterval res{};
+                    bool ok = (e->op == "IV_ADD")
+                                  ? interval_add_checked(interval_from_raw128(a.i128), interval_from_raw128(b.i128), res)
+                                  : interval_sub_checked(interval_from_raw128(a.i128), interval_from_raw128(b.i128), res);
+                    if (!ok) { out.is_null = true; return out; }
+                    out.i128 = interval_to_raw128(res);
+                    return out;
+                }
+                if (e->op == "IV_MUL" || e->op == "IV_DIV") {
+                    EvalVal b = eval_expr(e->right, row);
+                    if (a.is_null || b.is_null) { out.is_null = true; return out; }
+                    double fac = ev_as_double(b);
+                    if (e->op == "IV_DIV") {
+                        if (fac == 0.0) { out.is_null = true; return out; }
+                        fac = 1.0 / fac;
+                    }
+                    WarpInterval res{};
+                    if (!interval_mul_checked(interval_from_raw128(a.i128), fac, res)) { out.is_null = true; return out; }
+                    out.i128 = interval_to_raw128(res);
+                    return out;
+                }
+                if (e->op == "TS_SUB_TS") {
+                    EvalVal b = eval_expr(e->right, row);
+                    if (a.is_null || b.is_null) { out.is_null = true; return out; }
+                    int64_t diff = 0;
+                    if (__builtin_sub_overflow(a.i64, b.i64, &diff)) { out.is_null = true; return out; }
+                    int64_t d64 = diff / 86400000000LL;
+                    int64_t rem = diff % 86400000000LL;
+                    if (d64 < std::numeric_limits<int32_t>::min() || d64 > std::numeric_limits<int32_t>::max()) {
+                        out.is_null = true; return out;
+                    }
+                    out.i128 = interval_to_raw128(WarpInterval{0, static_cast<int32_t>(d64), rem});
+                    return out;
+                }
                 if (a.is_null) { out.is_null = true; return out; }
+                if (e->left->dtype == WarpType::INTERVAL) {
+                    WarpInterval iv = interval_from_raw128(a.i128);
+                    int32_t yrs = iv.months / 12;
+                    int32_t mons = iv.months % 12;
+                    if (e->op == "EXTRACT_YEAR") { out.i64 = yrs; return out; }
+                    if (e->op == "EXTRACT_MONTH") { out.i64 = mons; return out; }
+                    if (e->op == "EXTRACT_DAY") { out.i64 = iv.days; return out; }
+                    if (e->op == "EXTRACT_HOUR") { out.i64 = iv.micros / 3600000000LL; return out; }
+                    if (e->op == "EXTRACT_MINUTE") { out.i64 = (iv.micros / 60000000LL) % 60LL; return out; }
+                    if (e->op == "EXTRACT_SECOND") { out.f64 = static_cast<double>(iv.micros % 60000000LL) / 1000000.0; return out; }
+                    if (e->op == "EXTRACT_MILLISECOND") { out.i64 = (iv.micros % 60000000LL) / 1000LL; return out; }
+                    if (e->op == "EXTRACT_MICROSECOND") { out.i64 = iv.micros % 60000000LL; return out; }
+                    if (e->op == "EXTRACT_EPOCH") {
+                        out.f64 = static_cast<double>(yrs) * 31557600.0 +
+                                  static_cast<double>(mons) * 2592000.0 +
+                                  static_cast<double>(iv.days) * 86400.0 +
+                                  static_cast<double>(iv.micros) / 1000000.0;
+                        return out;
+                    }
+                    out.is_null = true;
+                    return out;
+                }
                 if (is_timestamp(e->left->dtype)) {
                     int32_t d = static_cast<int32_t>(floor_div_i64(a.i64, 86400000000LL));
                     int32_t yr = 0, mo = 0, dy = 0;
@@ -1147,6 +1262,55 @@ struct EvalContext {
                 if (a0.is_null) { out.is_null = true; return out; }
                 std::string s0 = ev_as_str(a0, &e->args[0]->dict_values);
                 if (e->op == "LENGTH") { out.i64 = utf8_char_len(s0); return out; }
+                if (e->op == "JSON_EXTRACT" || e->op == "JSON_EXTRACT_STRING" ||
+                    e->op == "JSON_EXTRACT_DOUBLE" || e->op == "JSON_EXTRACT_INT") {
+                    EvalVal a1 = eval_expr(e->args[1], row);
+                    if (a1.is_null) { out.is_null = true; return out; }
+                    std::string pth = ev_as_str(a1, &e->args[1]->dict_values);
+                    bool uq = (e->op != "JSON_EXTRACT");
+                    std::string res;
+                    if (!jsonb_extract_path(s0, pth, uq, res)) { out.is_null = true; return out; }
+                    if (e->op == "JSON_EXTRACT_DOUBLE") {
+                        double dv = 0.0;
+                        if (!try_parse_f64_strict(res, dv)) { out.is_null = true; return out; }
+                        out.f64 = dv;
+                    } else if (e->op == "JSON_EXTRACT_INT") {
+                        int64_t iv = 0;
+                        if (!try_parse_i64_strict(res, iv)) { out.is_null = true; return out; }
+                        out.i64 = iv;
+                    } else {
+                        out.str = std::move(res);
+                    }
+                    return out;
+                }
+                if (e->op == "JSON_ARRAY_ELEM" || e->op == "JSON_ARRAY_ELEM_TEXT") {
+                    EvalVal a1 = eval_expr(e->args[1], row);
+                    if (a1.is_null) { out.is_null = true; return out; }
+                    std::string res;
+                    if (!jsonb_array_elem(s0, a1.i64, e->op == "JSON_ARRAY_ELEM_TEXT", res)) { out.is_null = true; return out; }
+                    out.str = std::move(res);
+                    return out;
+                }
+                if (e->op == "JSONB_HAS_KEY" || e->op == "JSONB_CONTAINS") {
+                    EvalVal a1 = eval_expr(e->args[1], row);
+                    if (a1.is_null) { out.is_null = true; return out; }
+                    std::string s1 = ev_as_str(a1, &e->args[1]->dict_values);
+                    bool r = (e->op == "JSONB_HAS_KEY") ? jsonb_has_key(s0, s1) : jsonb_contains(s0, s1);
+                    out.i64 = r ? 1 : 0;
+                    return out;
+                }
+                if (e->op == "JSON_ARRAY_LENGTH") {
+                    int32_t ln = 0;
+                    if (!jsonb_array_length(s0, ln)) { out.is_null = true; return out; }
+                    out.i64 = ln;
+                    return out;
+                }
+                if (e->op == "JSON_TYPEOF") {
+                    std::string tp;
+                    if (!jsonb_typeof(s0, tp)) { out.is_null = true; return out; }
+                    out.str = std::move(tp);
+                    return out;
+                }
                 if (e->op == "LOWER") { out.str = to_lower(s0); return out; }
                 if (e->op == "UPPER") { out.str = to_upper(s0); return out; }
                 if (e->op == "TRIM" || e->op == "LTRIM" || e->op == "RTRIM") {
@@ -1167,31 +1331,29 @@ struct EvalContext {
                     out.str = s0.substr(lo, hi - lo);
                     return out;
                 }
-                if (e->op == "SUBSTRING") {
+                if (e->op == "SUBSTRING" || e->op == "ANSI_SUBSTRING") {
                     EvalVal p = eval_expr(e->args[1], row);
                     if (p.is_null) { out.is_null = true; return out; }
-                    int64_t cnt = std::numeric_limits<int32_t>::max();
+                    int32_t cnt = std::numeric_limits<int32_t>::max();
                     if (e->args.size() >= 3) {
                         EvalVal l = eval_expr(e->args[2], row);
                         if (l.is_null) { out.is_null = true; return out; }
                         cnt = static_cast<int32_t>(l.i64);
+                        if (e->op == "ANSI_SUBSTRING" && cnt < 0) {
+                            throw std::runtime_error("negative substring length not allowed");
+                        }
                     }
-                    if (cnt <= 0) { out.str.clear(); return out; }
-                    int64_t s_idx = static_cast<int64_t>(static_cast<int32_t>(p.i64)) - 1;
-                    int64_t e_idx = s_idx + cnt;
-                    if (s_idx < 0) s_idx = 0;
-                    if (e_idx > static_cast<int64_t>(s0.size())) e_idx = static_cast<int64_t>(s0.size());
-                    if (s_idx >= e_idx) { out.str.clear(); return out; }
-                    out.str = s0.substr(static_cast<size_t>(s_idx), static_cast<size_t>(e_idx - s_idx));
+                    size_t blo = 0, bhi = 0;
+                    utf8_substr_bounds(s0.data(), s0.size(), static_cast<int32_t>(p.i64), cnt, blo, bhi);
+                    if (blo >= bhi) { out.str.clear(); return out; }
+                    out.str = s0.substr(blo, bhi - blo);
                     return out;
                 }
                 if (e->op == "STRPOS") {
                     EvalVal n = eval_expr(e->args[1], row);
                     if (n.is_null) { out.is_null = true; return out; }
                     std::string ns = ev_as_str(n, &e->args[1]->dict_values);
-                    if (ns.empty()) { out.i64 = 1; return out; }
-                    size_t pos = s0.find(ns);
-                    out.i64 = (pos == std::string::npos) ? 0 : static_cast<int32_t>(pos + 1);
+                    out.i64 = utf8_strpos(s0, ns);
                     return out;
                 }
                 if (e->op == "REPLACE") {
@@ -1235,11 +1397,11 @@ struct EvalContext {
                 if (e->op == "LEFT" || e->op == "RIGHT") {
                     EvalVal n = eval_expr(e->args[1], row);
                     if (n.is_null) { out.is_null = true; return out; }
-                    int64_t take = (n.i64 < 0) ? (static_cast<int64_t>(s0.size()) + n.i64) : n.i64;
-                    if (take <= 0) { out.str.clear(); return out; }
-                    if (take >= static_cast<int64_t>(s0.size())) { out.str = s0; return out; }
-                    if (e->op == "LEFT") out.str = s0.substr(0, static_cast<size_t>(take));
-                    else out.str = s0.substr(s0.size() - static_cast<size_t>(take));
+                    size_t blo = 0, bhi = 0;
+                    if (e->op == "LEFT") utf8_left_bounds(s0.data(), s0.size(), static_cast<int32_t>(n.i64), blo, bhi);
+                    else utf8_right_bounds(s0.data(), s0.size(), static_cast<int32_t>(n.i64), blo, bhi);
+                    if (blo >= bhi) { out.str.clear(); return out; }
+                    out.str = s0.substr(blo, bhi - blo);
                     return out;
                 }
                 if (e->op == "LPAD" || e->op == "RPAD") {
@@ -1270,6 +1432,11 @@ struct EvalContext {
                 if (e->op == "NEG") {
                     out = a;
                     if (is_float(a.dtype)) out.f64 = -a.f64;
+                    else if (a.dtype == WarpType::INTERVAL) {
+                        WarpInterval neg{};
+                        if (!interval_neg_checked(interval_from_raw128(a.i128), neg)) { out.is_null = true; return out; }
+                        out.i128 = interval_to_raw128(neg);
+                    }
                     else if (a.dtype == WarpType::DECIMAL128) { out.i128 = neg_i128(a.i128); out.i64 = static_cast<int64_t>(out.i128); }
                     else if (a.dtype == WarpType::INT32 || a.dtype == WarpType::DATE32) { out.i64 = neg_i32(static_cast<int32_t>(a.i64)); out.i128 = static_cast<__int128>(out.i64); }
                     else { out.i64 = neg_i64(a.i64); out.i128 = static_cast<__int128>(out.i64); }
@@ -1596,7 +1763,8 @@ void append_eval_cell(ResultColumn& rc, const EvalVal& v) {
             break;
         }
         case WarpType::DECIMAL128:
-        case WarpType::UUID: {
+        case WarpType::UUID:
+        case WarpType::INTERVAL: {
             __int128 x = v.i128;
             rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&x), reinterpret_cast<const uint8_t*>(&x) + 16);
             break;
@@ -1671,6 +1839,8 @@ static ExprAstPtr subst_params_for_scalar_ast(
                 lit->kind = ExprAst::Kind::LitTime; lit->ival = pv.ival; lit->sval = format_time_literal(pv.ival); return lit;
             case WarpType::UUID:
                 lit->kind = ExprAst::Kind::LitUuid; lit->sval = format_uuid_literal(uuid_from_raw128(pv.i128val)); return lit;
+            case WarpType::INTERVAL:
+                lit->kind = ExprAst::Kind::LitInterval; lit->iv_val = interval_from_raw128(pv.i128val); lit->sval = ""; return lit;
             case WarpType::DECIMAL64:
             case WarpType::DECIMAL128: {
                 std::string ds = pv.sval.empty() ? i128_to_string(pv.i128val) : pv.sval;
@@ -1769,7 +1939,7 @@ std::optional<ExecResult> Session::try_execute_const_or_parquet_fastpath(
     if (opts.emit_facts) return std::nullopt;
     if (!stmt.joins.empty() || !stmt.group_by.empty() || !stmt.grouping_sets.empty() ||
         stmt.group_by_all || stmt.order_by_all || stmt.having_expr || stmt.qualify_expr ||
-        !stmt.order_by.empty() || stmt.distinct || stmt.from.subquery || stmt.from.unnest_expr != nullptr) {
+        !stmt.order_by.empty() || stmt.distinct || !stmt.distinct_on.empty() || stmt.from.subquery || stmt.from.unnest_expr != nullptr) {
         return std::nullopt;
     }
     auto t0 = std::chrono::steady_clock::now();
@@ -1859,7 +2029,7 @@ std::optional<ExecResult> Session::try_execute_table_fastpath(
     const std::unordered_map<std::string, std::shared_ptr<TableMeta>>& scope_tables) {
     if (opts.emit_facts || !stmt.has_from || stmt.where_expr || !stmt.joins.empty() ||
         !stmt.group_by.empty() || !stmt.grouping_sets.empty() || stmt.group_by_all || stmt.order_by_all ||
-        stmt.having_expr || stmt.qualify_expr || !stmt.order_by.empty() || stmt.distinct ||
+        stmt.having_expr || stmt.qualify_expr || !stmt.order_by.empty() || stmt.distinct || !stmt.distinct_on.empty() ||
         stmt.from.subquery || stmt.from.unnest_expr != nullptr || !stmt.from.file_path.empty() ||
         stmt.from.table_name.empty()) {
         return std::nullopt;
@@ -2230,7 +2400,7 @@ std::optional<ExecResult> Session::try_execute_tiny_eval(
         }
     } else {
         out_rows.reserve(static_cast<size_t>(std::min<int64_t>(eval_rows, 256)));
-        bool can_early_limit = (plan.order_by.empty() && !plan.distinct && plan.limit.has_value());
+        bool can_early_limit = (plan.order_by.empty() && !plan.distinct && plan.distinct_on_cols.empty() && plan.limit.has_value());
         int64_t stop_at = can_early_limit ? (*plan.limit + plan.offset) : -1;
         for (int64_t r = 0; r < eval_rows; ++r) {
             if (tombstones.is_deleted(r)) continue;
@@ -2287,6 +2457,28 @@ std::optional<ExecResult> Session::try_execute_tiny_eval(
             }
             return false;
         });
+    }
+
+    // Apply DISTINCT ON (keep first row per key in ORDER BY order)
+    if (!plan.distinct_on_cols.empty() && !out_rows.empty()) {
+        std::unordered_set<std::string> seen;
+        seen.reserve(out_rows.size() * 2 + 16);
+        std::vector<std::vector<EvalVal>> dedup;
+        dedup.reserve(out_rows.size());
+        for (auto& rv : out_rows) {
+            std::string rk;
+            for (int32_t ci : plan.distinct_on_cols) {
+                size_t c = static_cast<size_t>(ci);
+                std::string kb = eval_val_key_bytes(rv[c], &plan.outputs[c].dict_values);
+                uint32_t kl = static_cast<uint32_t>(kb.size());
+                rk.append(reinterpret_cast<const char*>(&kl), 4);
+                rk.append(kb);
+            }
+            if (seen.insert(std::move(rk)).second) {
+                dedup.push_back(std::move(rv));
+            }
+        }
+        out_rows = std::move(dedup);
     }
 
     // Apply OFFSET and LIMIT

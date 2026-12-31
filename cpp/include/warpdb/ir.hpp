@@ -82,6 +82,7 @@ struct ExprIR {
         Coalesce,
         Case,
         InList,
+        ScalarArrayOp,
         Like,
         UdfCall,
         StringFunc,
@@ -254,6 +255,7 @@ struct QueryPlan {
     std::vector<WindowSpec> windows;
     std::vector<OutputCol> outputs;
     std::vector<OrderItem> order_by;
+    std::vector<int32_t> distinct_on_cols;
     std::optional<int64_t> limit;
     int64_t offset = 0;
     std::vector<std::vector<ColumnMeta>> cols_used_per_slot;

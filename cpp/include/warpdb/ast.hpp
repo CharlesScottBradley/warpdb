@@ -63,6 +63,7 @@ struct ExprAst {
         Between,
         InList,
         InSubquery,
+        ScalarArrayOp,
         ExistsSubquery,
         ScalarSubquery,
         Like,
@@ -80,6 +81,7 @@ struct ExprAst {
 
     int64_t ival = 0;
     double dval = 0.0;
+    WarpInterval iv_val{};
     std::string sval;       // string literal, op name, func name, interval unit, col name, cast target
     std::string table_name; // optional qualifier for Column / Star
     ExprAstPtr left;
@@ -122,6 +124,7 @@ struct TableSourceAst {
     std::vector<ExprAstPtr> tvf_args;
     int64_t time_travel_version = -1;  // Delta VERSION AS OF / version => N
     int64_t time_travel_snapshot = -1; // Iceberg SNAPSHOT AS OF / snapshot_id => ID
+    bool is_lateral = false;
 };
 
 struct JoinAst {
@@ -141,6 +144,7 @@ struct SelectStmt {
     ExprAstPtr having_expr;
     ExprAstPtr qualify_expr; // QUALIFY <pred>
     std::vector<OrderAst> order_by;
+    std::vector<ExprAstPtr> distinct_on;
     std::optional<int64_t> limit;
     int64_t offset = 0;
     bool distinct = false;
@@ -180,6 +184,7 @@ struct QueryStmt {
     int64_t outer_offset = 0;
     std::optional<PivotAst> pivot;
     std::optional<UnpivotAst> unpivot;
+    bool recursive = false;
 };
 
 struct CreateUdfStmt {

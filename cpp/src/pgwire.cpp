@@ -68,6 +68,7 @@ constexpr int32_t kOidTimestamp = 1114;
 constexpr int32_t kOidTimestamptz = 1184;
 constexpr int32_t kOidNumeric = 1700;
 constexpr int32_t kOidUuid = 2950;
+constexpr int32_t kOidInterval = 1186;
 
 constexpr int32_t kPgEpochDateOffsetDays = 10957;                  // 2000-01-01 - 1970-01-01
 constexpr int64_t kPgEpochTimestampOffsetUs = 946684800000000LL;   // 2000-01-01 00:00:00 UTC in us
@@ -86,6 +87,7 @@ int32_t warp_type_to_pg_oid(WarpType dt) {
         case WarpType::DECIMAL64:
         case WarpType::DECIMAL128: return kOidNumeric;
         case WarpType::UUID: return kOidUuid;
+        case WarpType::INTERVAL: return kOidInterval;
         case WarpType::DICT_STRING:
         case WarpType::GERMAN_STRING:
         case WarpType::LIST:
@@ -107,6 +109,7 @@ int16_t warp_type_to_pg_size(WarpType dt) {
         case WarpType::TIMESTAMP:
         case WarpType::TIMESTAMPTZ: return 8;
         case WarpType::UUID: return 16;
+        case WarpType::INTERVAL: return 16;
         default: return -1;
     }
 }
@@ -357,6 +360,15 @@ void encode_cell_pg_binary(const ResultColumn& col, int64_t row, std::vector<uin
             dst.insert(dst.end(), p, p + 16);
             break;
         }
+        case WarpType::INTERVAL: {
+            WarpInterval iv{};
+            std::memcpy(&iv, col.data.data() + static_cast<size_t>(row) * 16, 16);
+            // PostgreSQL binary interval wire layout: int64 time (us), int32 day, int32 month (big-endian)
+            put_i64_be(dst, iv.micros);
+            put_i32_be(dst, iv.days);
+            put_i32_be(dst, iv.months);
+            break;
+        }
         default: {
             std::string s = format_cell_pg_text(col, row);
             dst.insert(dst.end(), reinterpret_cast<const uint8_t*>(s.data()), reinterpret_cast<const uint8_t*>(s.data() + s.size()));
@@ -529,6 +541,7 @@ std::string warp_type_to_pg_typename(WarpType dt, int32_t prec = 0, int32_t scal
             if (prec > 0) return "numeric(" + std::to_string(prec) + "," + std::to_string(scale) + ")";
             return "numeric";
         case WarpType::UUID: return "uuid";
+        case WarpType::INTERVAL: return "interval";
         case WarpType::DICT_STRING:
         case WarpType::GERMAN_STRING: return "text";
         case WarpType::LIST: return "json";
@@ -1944,6 +1957,22 @@ ParamValue decode_pg_param(const uint8_t* data, int32_t len, int16_t fmt, int32_
             pv.sval = format_uuid_literal(u);
             return pv;
         }
+        if (oid == kOidInterval && len == 16) {
+            auto be_u32 = [](const uint8_t* p) -> uint32_t {
+                return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+                       (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+            };
+            uint64_t hi = be_u32(data);
+            uint64_t lo = be_u32(data + 4);
+            WarpInterval iv{};
+            iv.micros = static_cast<int64_t>((hi << 32) | lo);
+            iv.days = static_cast<int32_t>(be_u32(data + 8));
+            iv.months = static_cast<int32_t>(be_u32(data + 12));
+            pv.dtype = WarpType::INTERVAL;
+            pv.i128val = interval_to_raw128(iv);
+            pv.sval = format_interval_literal(iv);
+            return pv;
+        }
     }
 
     // Text format (or binary UTF-8 text); guard len == 0 so data == nullptr is never passed to std::string
@@ -1993,6 +2022,13 @@ ParamValue decode_pg_param(const uint8_t* data, int32_t len, int16_t fmt, int32_
         pv.dtype = WarpType::UUID;
         pv.i128val = uuid_to_raw128(u);
         pv.sval = format_uuid_literal(u);
+        return pv;
+    }
+    if (oid == kOidInterval) {
+        WarpInterval iv = parse_interval_literal(txt);
+        pv.dtype = WarpType::INTERVAL;
+        pv.i128val = interval_to_raw128(iv);
+        pv.sval = format_interval_literal(iv);
         return pv;
     }
     if (oid == kOidText || oid == kOidVarchar) {

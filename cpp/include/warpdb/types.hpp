@@ -29,7 +29,427 @@ enum class WarpType : int32_t {
     STRUCT = 14,
     MAP = 15,
     UUID = 16,
+    INTERVAL = 17,
 };
+
+struct WarpInterval {
+    int32_t months = 0;
+    int32_t days = 0;
+    int64_t micros = 0;
+};
+static_assert(sizeof(WarpInterval) == 16, "WarpInterval must be 16 bytes");
+
+inline __int128 interval_cmp_value(const WarpInterval& a) {
+    return static_cast<__int128>(a.months) * (30LL * 86400000000LL) +
+           static_cast<__int128>(a.days) * 86400000000LL +
+           static_cast<__int128>(a.micros);
+}
+
+inline bool interval_eq(const WarpInterval& a, const WarpInterval& b) {
+    return interval_cmp_value(a) == interval_cmp_value(b);
+}
+
+inline int interval_cmp(const WarpInterval& a, const WarpInterval& b) {
+    __int128 va = interval_cmp_value(a);
+    __int128 vb = interval_cmp_value(b);
+    return (va < vb) ? -1 : ((va > vb) ? 1 : 0);
+}
+
+inline uint64_t interval_hash(const WarpInterval& a) {
+    __int128 v = interval_cmp_value(a);
+    uint64_t lo = static_cast<uint64_t>(v);
+    uint64_t hi = static_cast<uint64_t>(static_cast<unsigned __int128>(v) >> 64);
+    uint64_t h = lo ^ (hi * 0x9e3779b97f4a7c15ULL);
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL;
+    return h ^ (h >> 33);
+}
+
+inline int64_t interval_zone_key(const WarpInterval& a) {
+    __int128 v = interval_cmp_value(a);
+    if (v > static_cast<__int128>(INT64_MAX)) return INT64_MAX;
+    if (v < static_cast<__int128>(INT64_MIN)) return INT64_MIN;
+    return static_cast<int64_t>(v);
+}
+
+inline __int128 interval_to_raw128(const WarpInterval& iv) {
+    __int128 v = 0;
+    __builtin_memcpy(&v, &iv, 16);
+    return v;
+}
+
+inline WarpInterval interval_from_raw128(__int128 v) {
+    WarpInterval iv{};
+    __builtin_memcpy(static_cast<void*>(&iv), &v, 16);
+    return iv;
+}
+
+inline bool interval_add_checked(const WarpInterval& a, const WarpInterval& b, WarpInterval& out) {
+    int32_t m = 0, d = 0;
+    int64_t u = 0;
+    if (__builtin_add_overflow(a.months, b.months, &m)) return false;
+    if (__builtin_add_overflow(a.days, b.days, &d)) return false;
+    if (__builtin_add_overflow(a.micros, b.micros, &u)) return false;
+    out = WarpInterval{m, d, u};
+    return true;
+}
+
+inline bool interval_neg_checked(const WarpInterval& a, WarpInterval& out) {
+    if (a.months == INT32_MIN || a.days == INT32_MIN || a.micros == INT64_MIN) return false;
+    out = WarpInterval{-a.months, -a.days, -a.micros};
+    return true;
+}
+
+inline bool interval_sub_checked(const WarpInterval& a, const WarpInterval& b, WarpInterval& out) {
+    int32_t m = 0, d = 0;
+    int64_t u = 0;
+    if (__builtin_sub_overflow(a.months, b.months, &m)) return false;
+    if (__builtin_sub_overflow(a.days, b.days, &d)) return false;
+    if (__builtin_sub_overflow(a.micros, b.micros, &u)) return false;
+    out = WarpInterval{m, d, u};
+    return true;
+}
+
+inline bool interval_mul_checked(const WarpInterval& a, double factor, WarpInterval& out) {
+    if (!(factor == factor) || factor == __builtin_huge_val() || factor == -__builtin_huge_val()) return false;
+    double md = static_cast<double>(a.months) * factor;
+    if (md > 2147483647.0 || md < -2147483648.0) return false;
+    int32_t m = static_cast<int32_t>(md);
+    double m_rem = md - static_cast<double>(m);
+    double dd = static_cast<double>(a.days) * factor + m_rem * 30.0;
+    if (dd > 2147483647.0 || dd < -2147483648.0) return false;
+    int32_t d = static_cast<int32_t>(dd);
+    double d_rem = dd - static_cast<double>(d);
+    double ud = static_cast<double>(a.micros) * factor + d_rem * 86400000000.0;
+    if (ud > 9.223372036854774e18 || ud < -9.223372036854774e18) return false;
+    int64_t u = (ud >= 0.0) ? static_cast<int64_t>(ud + 0.5) : static_cast<int64_t>(ud - 0.5);
+    out = WarpInterval{m, d, u};
+    return true;
+}
+
+inline bool try_parse_interval_literal(std::string_view s, WarpInterval& out) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    if (s.empty()) return false;
+
+    out = WarpInterval{};
+    auto add_part = [&](int64_t dm, int64_t dd, int64_t du) -> bool {
+        int64_t nm = static_cast<int64_t>(out.months) + dm;
+        int64_t nd = static_cast<int64_t>(out.days) + dd;
+        int64_t nu = 0;
+        if (nm < INT32_MIN || nm > INT32_MAX || nd < INT32_MIN || nd > INT32_MAX) return false;
+        if (__builtin_add_overflow(out.micros, du, &nu)) return false;
+        out.months = static_cast<int32_t>(nm);
+        out.days = static_cast<int32_t>(nd);
+        out.micros = nu;
+        return true;
+    };
+
+    // ISO 8601 duration: [+-]P[nY][nM][nW][nD][T[nH][nM][n[.f]S]]
+    size_t iso_pos = 0;
+    int iso_sign = 1;
+    if (s[0] == '-' || s[0] == '+') {
+        iso_sign = (s[0] == '-') ? -1 : 1;
+        iso_pos = 1;
+    }
+    if (iso_pos < s.size() && (s[iso_pos] == 'P' || s[iso_pos] == 'p')) {
+        ++iso_pos;
+        bool in_time = false;
+        bool any = false;
+        while (iso_pos < s.size()) {
+            if (s[iso_pos] == 'T' || s[iso_pos] == 't') {
+                if (in_time) return false;
+                in_time = true;
+                ++iso_pos;
+                continue;
+            }
+            int psign = iso_sign;
+            if (s[iso_pos] == '-' || s[iso_pos] == '+') {
+                if (s[iso_pos] == '-') psign = -psign;
+                ++iso_pos;
+            }
+            size_t nstart = iso_pos;
+            bool has_dot = false;
+            while (iso_pos < s.size() && (std::isdigit(static_cast<unsigned char>(s[iso_pos])) || s[iso_pos] == '.')) {
+                if (s[iso_pos] == '.') {
+                    if (has_dot) return false;
+                    has_dot = true;
+                }
+                ++iso_pos;
+            }
+            if (iso_pos == nstart || iso_pos >= s.size()) return false;
+            double v = std::strtod(std::string(s.substr(nstart, iso_pos - nstart)).c_str(), nullptr) * psign;
+            char des = static_cast<char>(std::toupper(static_cast<unsigned char>(s[iso_pos++])));
+            any = true;
+            if (!in_time) {
+                if (des == 'Y') {
+                    double m = v * 12.0;
+                    int64_t mi = static_cast<int64_t>(m);
+                    double dr = (m - static_cast<double>(mi)) * 30.0;
+                    int64_t di = static_cast<int64_t>(dr);
+                    int64_t ui = static_cast<int64_t>((dr - static_cast<double>(di)) * 86400000000.0);
+                    if (!add_part(mi, di, ui)) return false;
+                } else if (des == 'M') {
+                    int64_t mi = static_cast<int64_t>(v);
+                    double dr = (v - static_cast<double>(mi)) * 30.0;
+                    int64_t di = static_cast<int64_t>(dr);
+                    int64_t ui = static_cast<int64_t>((dr - static_cast<double>(di)) * 86400000000.0);
+                    if (!add_part(mi, di, ui)) return false;
+                } else if (des == 'W') {
+                    double dd = v * 7.0;
+                    int64_t di = static_cast<int64_t>(dd);
+                    int64_t ui = static_cast<int64_t>((dd - static_cast<double>(di)) * 86400000000.0);
+                    if (!add_part(0, di, ui)) return false;
+                } else if (des == 'D') {
+                    int64_t di = static_cast<int64_t>(v);
+                    int64_t ui = static_cast<int64_t>((v - static_cast<double>(di)) * 86400000000.0);
+                    if (!add_part(0, di, ui)) return false;
+                } else return false;
+            } else {
+                double us = 0.0;
+                if (des == 'H') us = v * 3600000000.0;
+                else if (des == 'M') us = v * 60000000.0;
+                else if (des == 'S') us = v * 1000000.0;
+                else return false;
+                int64_t ui = (us >= 0.0) ? static_cast<int64_t>(us + 0.5) : static_cast<int64_t>(us - 0.5);
+                if (!add_part(0, 0, ui)) return false;
+            }
+        }
+        return any;
+    }
+
+    // PostgreSQL / SQL standard multi-part format: [sign]N unit ... [[sign]HH:MM[:SS[.fff]]] [ago]
+    bool ago = false;
+    if (s.size() >= 3) {
+        std::string tail3;
+        for (size_t i = s.size() - 3; i < s.size(); ++i)
+            tail3.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(s[i]))));
+        if (tail3 == "ago" && (s.size() == 3 || std::isspace(static_cast<unsigned char>(s[s.size() - 4])))) {
+            ago = true;
+            s.remove_suffix(3);
+            while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+        }
+    }
+    if (s.empty()) return false;
+
+    size_t pos = 0;
+    bool any = false;
+    while (pos < s.size()) {
+        while (pos < s.size() && (std::isspace(static_cast<unsigned char>(s[pos])) || s[pos] == ',')) ++pos;
+        if (pos >= s.size()) break;
+
+        int sign = 1;
+        if (s[pos] == '-' || s[pos] == '+') {
+            sign = (s[pos] == '-') ? -1 : 1;
+            ++pos;
+            while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+        }
+        size_t nstart = pos;
+        bool has_dot = false;
+        while (pos < s.size() && (std::isdigit(static_cast<unsigned char>(s[pos])) || s[pos] == '.')) {
+            if (s[pos] == '.') {
+                if (has_dot) return false;
+                has_dot = true;
+            }
+            ++pos;
+        }
+        if (pos == nstart) return false;
+
+        // Check for HH:MM[:SS[.ffffff]] time token
+        if (!has_dot && pos < s.size() && s[pos] == ':') {
+            int64_t hh = std::strtoll(std::string(s.substr(nstart, pos - nstart)).c_str(), nullptr, 10);
+            ++pos;
+            size_t mstart = pos;
+            while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) ++pos;
+            if (pos == mstart) return false;
+            int64_t mm = std::strtoll(std::string(s.substr(mstart, pos - mstart)).c_str(), nullptr, 10);
+            int64_t ss = 0;
+            int64_t frac_us = 0;
+            if (pos < s.size() && s[pos] == ':') {
+                ++pos;
+                size_t sstart = pos;
+                while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) ++pos;
+                if (pos == sstart) return false;
+                ss = std::strtoll(std::string(s.substr(sstart, pos - sstart)).c_str(), nullptr, 10);
+            }
+            if (pos < s.size() && s[pos] == '.') {
+                ++pos;
+                int64_t mul = 100000;
+                while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+                    if (mul > 0) { frac_us += static_cast<int64_t>(s[pos] - '0') * mul; mul /= 10; }
+                    ++pos;
+                }
+            }
+            int64_t us = ((hh * 3600LL + mm * 60LL + ss) * 1000000LL + frac_us) * sign;
+            if (!add_part(0, 0, us)) return false;
+            any = true;
+            continue;
+        }
+
+        std::string num_str(s.substr(nstart, pos - nstart));
+        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+        size_t ustart = pos;
+        while (pos < s.size() && std::isalpha(static_cast<unsigned char>(s[pos]))) ++pos;
+        std::string unit;
+        for (size_t k = ustart; k < pos; ++k)
+            unit.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(s[k]))));
+
+        if (unit.empty()) {
+            // Bare number: PostgreSQL interprets bare '0' or 'N' as seconds (unless followed by HH:MM which is days!)
+            if (pos < s.size() && (std::isdigit(static_cast<unsigned char>(s[pos])) || s[pos] == '+' || s[pos] == '-')) {
+                // SQL day-time format: '3 04:05:06'
+                if (has_dot) return false;
+                int64_t dv = std::strtoll(num_str.c_str(), nullptr, 10) * sign;
+                if (!add_part(0, dv, 0)) return false;
+                any = true;
+                continue;
+            }
+            unit = "SECOND";
+        }
+        if (unit == "US" || unit == "USEC" || unit == "USECS" || unit == "MICROSEC" || unit == "MICROSECS") unit = "MICROSECOND";
+        else if (unit == "MS" || unit == "MSEC" || unit == "MSECS" || unit == "MILLISEC" || unit == "MILLISECS") unit = "MILLISECOND";
+        else {
+            if (unit.size() > 1 && unit.back() == 'S') unit.pop_back();
+            if (unit == "SEC" || unit == "S") unit = "SECOND";
+            else if (unit == "MIN" || unit == "M") unit = "MINUTE";
+            else if (unit == "HR" || unit == "H") unit = "HOUR";
+            else if (unit == "D") unit = "DAY";
+            else if (unit == "W") unit = "WEEK";
+            else if (unit == "MON") unit = "MONTH";
+            else if (unit == "YR" || unit == "Y") unit = "YEAR";
+        }
+
+        if (!has_dot) {
+            int64_t iv = std::strtoll(num_str.c_str(), nullptr, 10) * sign;
+            if (unit == "YEAR") {
+                int64_t m = 0;
+                if (__builtin_mul_overflow(iv, 12LL, &m) || !add_part(m, 0, 0)) return false;
+            } else if (unit == "MONTH") {
+                if (!add_part(iv, 0, 0)) return false;
+            } else if (unit == "WEEK") {
+                int64_t d = 0;
+                if (__builtin_mul_overflow(iv, 7LL, &d) || !add_part(0, d, 0)) return false;
+            } else if (unit == "DAY") {
+                if (!add_part(0, iv, 0)) return false;
+            } else {
+                int64_t mul = 0;
+                if (unit == "HOUR") mul = 3600000000LL;
+                else if (unit == "MINUTE") mul = 60000000LL;
+                else if (unit == "SECOND") mul = 1000000LL;
+                else if (unit == "MILLISECOND") mul = 1000LL;
+                else if (unit == "MICROSECOND") mul = 1LL;
+                else return false;
+                int64_t u = 0;
+                if (__builtin_mul_overflow(iv, mul, &u) || !add_part(0, 0, u)) return false;
+            }
+        } else {
+            double v = std::strtod(num_str.c_str(), nullptr) * sign;
+            if (unit == "YEAR") {
+                double m = v * 12.0;
+                int64_t mi = static_cast<int64_t>(m);
+                double dr = (m - static_cast<double>(mi)) * 30.0;
+                int64_t di = static_cast<int64_t>(dr);
+                double ur = (dr - static_cast<double>(di)) * 86400000000.0;
+                int64_t ui = (ur >= 0.0) ? static_cast<int64_t>(ur + 0.5) : static_cast<int64_t>(ur - 0.5);
+                if (!add_part(mi, di, ui)) return false;
+            } else if (unit == "MONTH") {
+                int64_t mi = static_cast<int64_t>(v);
+                double dr = (v - static_cast<double>(mi)) * 30.0;
+                int64_t di = static_cast<int64_t>(dr);
+                double ur = (dr - static_cast<double>(di)) * 86400000000.0;
+                int64_t ui = (ur >= 0.0) ? static_cast<int64_t>(ur + 0.5) : static_cast<int64_t>(ur - 0.5);
+                if (!add_part(mi, di, ui)) return false;
+            } else if (unit == "WEEK") {
+                double dd = v * 7.0;
+                int64_t di = static_cast<int64_t>(dd);
+                double ur = (dd - static_cast<double>(di)) * 86400000000.0;
+                int64_t ui = (ur >= 0.0) ? static_cast<int64_t>(ur + 0.5) : static_cast<int64_t>(ur - 0.5);
+                if (!add_part(0, di, ui)) return false;
+            } else if (unit == "DAY") {
+                int64_t di = static_cast<int64_t>(v);
+                double ur = (v - static_cast<double>(di)) * 86400000000.0;
+                int64_t ui = (ur >= 0.0) ? static_cast<int64_t>(ur + 0.5) : static_cast<int64_t>(ur - 0.5);
+                if (!add_part(0, di, ui)) return false;
+            } else {
+                double mul = 0.0;
+                if (unit == "HOUR") mul = 3600000000.0;
+                else if (unit == "MINUTE") mul = 60000000.0;
+                else if (unit == "SECOND") mul = 1000000.0;
+                else if (unit == "MILLISECOND") mul = 1000.0;
+                else if (unit == "MICROSECOND") mul = 1.0;
+                else return false;
+                double us = v * mul;
+                int64_t ui = (us >= 0.0) ? static_cast<int64_t>(us + 0.5) : static_cast<int64_t>(us - 0.5);
+                if (!add_part(0, 0, ui)) return false;
+            }
+        }
+        any = true;
+    }
+    if (!any) return false;
+    if (ago) {
+        WarpInterval neg{};
+        if (!interval_neg_checked(out, neg)) return false;
+        out = neg;
+    }
+    return true;
+}
+
+inline WarpInterval parse_interval_literal(std::string_view s) {
+    WarpInterval iv{};
+    if (!try_parse_interval_literal(s, iv)) {
+        throw std::runtime_error("Invalid INTERVAL literal: " + std::string(s));
+    }
+    return iv;
+}
+
+inline std::string format_interval_literal(const WarpInterval& iv) {
+    std::string out;
+    auto append_space = [&]() { if (!out.empty()) out.push_back(' '); };
+    int32_t yrs = iv.months / 12;
+    int32_t mons = iv.months % 12;
+    if (yrs != 0) {
+        append_space();
+        out += std::to_string(yrs) + ((yrs == 1 || yrs == -1) ? " year" : " years");
+    }
+    if (mons != 0) {
+        append_space();
+        out += std::to_string(mons) + ((mons == 1 || mons == -1) ? " mon" : " mons");
+    }
+    if (iv.days != 0) {
+        append_space();
+        out += std::to_string(iv.days) + ((iv.days == 1 || iv.days == -1) ? " day" : " days");
+    }
+    if (iv.micros != 0 || out.empty()) {
+        append_space();
+        bool neg = iv.micros < 0;
+        uint64_t au = neg ? (static_cast<uint64_t>(-(iv.micros + 1)) + 1ULL) : static_cast<uint64_t>(iv.micros);
+        uint64_t tot_s = au / 1000000ULL;
+        uint64_t frac = au % 1000000ULL;
+        uint64_t hh = tot_s / 3600ULL;
+        uint64_t mm = (tot_s % 3600ULL) / 60ULL;
+        uint64_t ss = tot_s % 60ULL;
+        char buf[64];
+        if (frac == 0ULL) {
+            std::snprintf(buf, sizeof(buf), "%s%02llu:%02llu:%02llu",
+                          neg ? "-" : "",
+                          static_cast<unsigned long long>(hh),
+                          static_cast<unsigned long long>(mm),
+                          static_cast<unsigned long long>(ss));
+            out += buf;
+        } else {
+            std::snprintf(buf, sizeof(buf), "%s%02llu:%02llu:%02llu.%06llu",
+                          neg ? "-" : "",
+                          static_cast<unsigned long long>(hh),
+                          static_cast<unsigned long long>(mm),
+                          static_cast<unsigned long long>(ss),
+                          static_cast<unsigned long long>(frac));
+            std::string ts(buf);
+            while (ts.size() > 1 && ts.back() == '0') ts.pop_back();
+            out += ts;
+        }
+    }
+    return out;
+}
 
 struct WarpUuid {
     uint8_t b[16]{};
@@ -178,6 +598,7 @@ inline const char* warp_type_name(WarpType t) {
         case WarpType::STRUCT: return "struct";
         case WarpType::MAP: return "map";
         case WarpType::UUID: return "uuid";
+        case WarpType::INTERVAL: return "interval";
     }
     return "int64";
 }
@@ -201,6 +622,7 @@ inline WarpType parse_warp_type(std::string_view name) {
     if (lo == "struct") return WarpType::STRUCT;
     if (lo == "map") return WarpType::MAP;
     if (lo == "uuid") return WarpType::UUID;
+    if (lo == "interval") return WarpType::INTERVAL;
     throw std::runtime_error("Unsupported WarpType: " + std::string(name));
 }
 
@@ -218,7 +640,8 @@ inline WarpType sql_type_to_warp(std::string_view name) {
     if (u == "TIMESTAMPTZ" || u == "TIMESTAMP WITH TIME ZONE") return WarpType::TIMESTAMPTZ;
     if (u == "TIME" || u == "TIME64") return WarpType::TIME;
     if (u == "UUID") return WarpType::UUID;
-    if (u == "VARCHAR" || u == "TEXT" || u == "STRING" || u == "CHAR") return WarpType::GERMAN_STRING;
+    if (u == "INTERVAL") return WarpType::INTERVAL;
+    if (u == "VARCHAR" || u == "TEXT" || u == "STRING" || u == "CHAR" || u == "JSON" || u == "JSONB") return WarpType::GERMAN_STRING;
     if (u == "LIST" || u == "ARRAY" || (u.size() >= 2 && u.substr(u.size() - 2) == "[]") || u.rfind("LIST", 0) == 0 || u.rfind("ARRAY", 0) == 0) return WarpType::LIST;
     if (u == "STRUCT" || u.rfind("STRUCT", 0) == 0) return WarpType::STRUCT;
     if (u == "MAP" || u.rfind("MAP", 0) == 0) return WarpType::MAP;
@@ -241,6 +664,7 @@ inline const char* cpp_type_name(WarpType t) {
         case WarpType::DECIMAL64: return "int64_t";
         case WarpType::DECIMAL128: return "__int128";
         case WarpType::UUID: return "WarpUuid";
+        case WarpType::INTERVAL: return "WarpInterval";
         case WarpType::LIST:
         case WarpType::STRUCT:
         case WarpType::MAP: return "WarpNested";
@@ -264,6 +688,7 @@ inline size_t warp_type_itemsize(WarpType t) {
         case WarpType::DECIMAL64: return 8;
         case WarpType::DECIMAL128: return 16;
         case WarpType::UUID: return 16;
+        case WarpType::INTERVAL: return 16;
         case WarpType::LIST: return 4;
         case WarpType::STRUCT: return 0;
         case WarpType::MAP: return 4;
@@ -405,6 +830,7 @@ inline __int128 pow10_i128(int32_t s) {
 inline WarpType promote_numeric(WarpType a, WarpType b) {
     if (a == b) return a;
     if (a == WarpType::UUID || b == WarpType::UUID) return WarpType::GERMAN_STRING;
+    if (a == WarpType::INTERVAL || b == WarpType::INTERVAL) return WarpType::GERMAN_STRING;
     if (a == WarpType::GERMAN_STRING || b == WarpType::GERMAN_STRING) return WarpType::GERMAN_STRING;
     if (a == WarpType::DICT_STRING || b == WarpType::DICT_STRING) return WarpType::GERMAN_STRING;
     if (is_timestamp(a) && (is_timestamp(b) || b == WarpType::DATE32)) return (a == WarpType::TIMESTAMPTZ || b == WarpType::TIMESTAMPTZ) ? WarpType::TIMESTAMPTZ : WarpType::TIMESTAMP;
@@ -581,6 +1007,26 @@ inline int64_t add_months_timestamp(int64_t us, int32_t delta_months) {
     if (rem < 0) { rem += 86400000000LL; --days; }
     int32_t nd = add_months_date(static_cast<int32_t>(days), delta_months);
     return static_cast<int64_t>(nd) * 86400000000LL + rem;
+}
+
+inline bool date_add_interval_checked(int32_t d, const WarpInterval& iv, int64_t& out_ts_us) {
+    int32_t nd = (iv.months != 0) ? add_months_date(d, iv.months) : d;
+    int64_t total_days = static_cast<int64_t>(nd) + static_cast<int64_t>(iv.days);
+    int64_t ts = 0;
+    if (__builtin_mul_overflow(total_days, 86400000000LL, &ts)) return false;
+    if (__builtin_add_overflow(ts, iv.micros, &ts)) return false;
+    out_ts_us = ts;
+    return true;
+}
+
+inline bool timestamp_add_interval_checked(int64_t ts_us, const WarpInterval& iv, int64_t& out_ts_us) {
+    int64_t res = (iv.months != 0) ? add_months_timestamp(ts_us, iv.months) : ts_us;
+    int64_t day_us = 0;
+    if (__builtin_mul_overflow(static_cast<int64_t>(iv.days), 86400000000LL, &day_us)) return false;
+    if (__builtin_add_overflow(res, day_us, &res)) return false;
+    if (__builtin_add_overflow(res, iv.micros, &res)) return false;
+    out_ts_us = res;
+    return true;
 }
 
 inline std::string i128_to_string(__int128 v) {

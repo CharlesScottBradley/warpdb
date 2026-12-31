@@ -198,6 +198,17 @@ class TableHandle:
                         null_count=null_cnt,
                     )
                 )
+            elif c.dtype is WarpType.INTERVAL:
+                raw_b = np.fromfile(self.data_path(c), dtype=np.uint8, count=self.num_rows * 16)
+                dt = np.dtype([("months", "<i4"), ("days", "<i4"), ("micros", "<i8")])
+                recs = np.frombuffer(raw_b, dtype=dt, count=self.num_rows)
+                vals = []
+                for ri in range(self.num_rows):
+                    if valid is not None and valid[ri] == 0:
+                        vals.append(None)
+                    else:
+                        vals.append(pa.MonthDayNano([int(recs[ri]["months"]), int(recs[ri]["days"]), int(recs[ri]["micros"]) * 1000]))
+                arrays.append(pa.array(vals, type=pa.month_day_nano_interval()))
             else:
                 arrays.append(pa.array(raw, mask=mask))
         return pa.Table.from_arrays(arrays, names=names)
@@ -677,6 +688,29 @@ def write_arrow_table(
                         eq = (pairs[:-1, 0] == pairs[1:, 0]) & (pairs[:-1, 1] == pairs[1:, 1])
                         is_sorted = bool(np.all(lt | eq))
                         is_unique = bool(np.all(lt))
+            _write_aligned_array(dest_dir / data_file, raw_b)
+        elif wt is WarpType.INTERVAL:
+            if arr.type != pa.month_day_nano_interval():
+                arr = arr.cast(pa.month_day_nano_interval())
+            dt = np.dtype([("months", "<i4"), ("days", "<i4"), ("micros", "<i8")])
+            recs = np.zeros(num_rows, dtype=dt)
+            zkeys = np.zeros(num_rows, dtype=np.int64)
+            py_vals = arr.to_pylist()
+            i64_min = -(1 << 63)
+            i64_max = (1 << 63) - 1
+            for ri, item in enumerate(py_vals):
+                if item is None:
+                    continue
+                m = int(item.months)
+                d = int(item.days)
+                u = int(item.nanoseconds // 1000)
+                recs[ri]["months"] = m
+                recs[ri]["days"] = d
+                recs[ri]["micros"] = u
+                zk = m * (30 * 86400_000_000) + d * 86400_000_000 + u
+                zkeys[ri] = i64_max if zk > i64_max else (i64_min if zk < i64_min else zk)
+            raw_b = recs.view(np.uint8)
+            zones = _compute_zone_maps(zkeys, valid_np, row_group_size, is_float=False)
             _write_aligned_array(dest_dir / data_file, raw_b)
         else:
             if has_nulls:

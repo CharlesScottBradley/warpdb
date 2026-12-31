@@ -8,7 +8,7 @@ bool Codegen::can_use_fast_4way_global_agg() const {
     for (const auto& a : p_.aggregates) {
         if (a.filter != nullptr || a.distinct) return false;
         if (a.func != "COUNT_STAR" && a.func != "COUNT" && a.func != "SUM" && a.func != "AVG") return false;
-        if (a.arg && (a.arg->nullable || a.arg->dtype == WarpType::GERMAN_STRING || a.arg->dtype == WarpType::UUID)) return false;
+        if (a.arg && (a.arg->nullable || a.arg->dtype == WarpType::GERMAN_STRING || a.arg->dtype == WarpType::UUID || a.arg->dtype == WarpType::INTERVAL)) return false;
     }
     if (p_.probe_filter && p_.probe_filter->nullable) return false;
     if (!probe_stream_lz4_cols_.empty()) return false;
@@ -108,14 +108,14 @@ bool Codegen::can_use_intvec_global_agg(int& out_width_bits) const {
                     if (opnd->table_slot != 0) return false;
                     const ColumnMeta* cm = col_meta_for(0, opnd->col_index);
                     if (!cm || col_is_nullable(cm) || cm->phys_encoding == PhysEncoding::CONSTANT) return false;
-                    if (cm->dtype == WarpType::GERMAN_STRING || cm->dtype == WarpType::UUID ||
+                    if (cm->dtype == WarpType::GERMAN_STRING || cm->dtype == WarpType::UUID || cm->dtype == WarpType::INTERVAL ||
                         is_float(cm->dtype) || cm->dtype == WarpType::DECIMAL128 || is_nested(cm->dtype)) {
                         return false;
                     }
                     int w = 0;
                     if (cm->phys_encoding == PhysEncoding::FOR_U32) {
                         if (other->kind != ExprIR::Kind::Lit || other->is_null || is_float(other->dtype) ||
-                            other->dtype == WarpType::DECIMAL128 || is_string(other->dtype) || other->dtype == WarpType::UUID) {
+                            other->dtype == WarpType::DECIMAL128 || is_string(other->dtype) || other->dtype == WarpType::UUID || other->dtype == WarpType::INTERVAL) {
                             return false;
                         }
                         if (is_decimal(opnd->dtype) != is_decimal(other->dtype) ||
@@ -127,7 +127,7 @@ bool Codegen::can_use_intvec_global_agg(int& out_width_bits) const {
                                (cm->dtype == WarpType::INT32 || cm->dtype == WarpType::DATE32)) {
                         if (other->kind == ExprIR::Kind::Lit) {
                             if (other->is_null || is_float(other->dtype) || other->dtype == WarpType::DECIMAL128 ||
-                                is_string(other->dtype) || other->dtype == WarpType::UUID ||
+                                is_string(other->dtype) || other->dtype == WarpType::UUID || other->dtype == WarpType::INTERVAL ||
                                 other->ival < INT32_MIN || other->ival > INT32_MAX) {
                                 return false;
                             }
@@ -140,7 +140,7 @@ bool Codegen::can_use_intvec_global_agg(int& out_width_bits) const {
                                 cm->dtype == WarpType::TIMESTAMPTZ || cm->dtype == WarpType::DECIMAL64)) {
                         if (other->kind == ExprIR::Kind::Lit &&
                             (other->is_null || is_float(other->dtype) || other->dtype == WarpType::DECIMAL128 ||
-                             is_string(other->dtype) || other->dtype == WarpType::UUID)) {
+                             is_string(other->dtype) || other->dtype == WarpType::UUID || other->dtype == WarpType::INTERVAL)) {
                             return false;
                         }
                         w = 64;
@@ -154,11 +154,11 @@ bool Codegen::can_use_intvec_global_agg(int& out_width_bits) const {
                 }
                 if (opnd->kind == ExprIR::Kind::Lit) {
                     return !opnd->is_null && !is_float(opnd->dtype) && opnd->dtype != WarpType::DECIMAL128 &&
-                           !is_string(opnd->dtype) && opnd->dtype != WarpType::UUID;
+                           !is_string(opnd->dtype) && opnd->dtype != WarpType::UUID && opnd->dtype != WarpType::INTERVAL;
                 }
                 if (opnd->kind == ExprIR::Kind::Param) {
                     return !is_float(opnd->dtype) && opnd->dtype != WarpType::DECIMAL128 &&
-                           !is_string(opnd->dtype) && opnd->dtype != WarpType::UUID;
+                           !is_string(opnd->dtype) && opnd->dtype != WarpType::UUID && opnd->dtype != WarpType::INTERVAL;
                 }
                 return false;
             };
@@ -905,6 +905,8 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
                 gval = "gs_from_time(static_cast<int64_t>(" + av + "))";
             } else if (a.arg->dtype == WarpType::UUID) {
                 gval = "gs_from_uuid(" + av + ")";
+            } else if (a.arg->dtype == WarpType::INTERVAL) {
+                gval = "gs_from_interval(" + av + ")";
             } else {
                 gval = "gs_from_num(double(" + av + "))";
             }
@@ -1615,7 +1617,7 @@ void Codegen::emit_dense_array_group_agg() {
     };
 
     int64_t dense_topk = (!p_.order_by.empty() && p_.limit.has_value() && (*p_.limit + p_.offset) > 0 &&
-                          (*p_.limit + p_.offset) <= 4096 && !p_.distinct)
+                          (*p_.limit + p_.offset) <= 4096 && !p_.distinct && p_.distinct_on_cols.empty())
                              ? (*p_.limit + p_.offset)
                              : 0;
     if (use_shared_atomic_i64) {
@@ -2519,7 +2521,7 @@ void Codegen::emit_radix_group_agg() {
              << "            }\n";
     }
     int64_t radix_topk = (!p_.order_by.empty() && p_.limit.has_value() && (*p_.limit + p_.offset) > 0 &&
-                          (*p_.limit + p_.offset) <= 4096 && !p_.distinct)
+                          (*p_.limit + p_.offset) <= 4096 && !p_.distinct && p_.distinct_on_cols.empty())
                              ? (*p_.limit + p_.offset)
                              : 0;
     if (radix_topk > 0) {
@@ -3274,7 +3276,7 @@ void Codegen::emit_window_pipeline() {
 
     // Convert WinRow -> OutputRow (pushing Top-K heap into each parallel partition when ORDER BY + small LIMIT)
     bool can_topn_push = (!p_.order_by.empty() && p_.limit.has_value() && (*p_.limit + p_.offset) > 0 &&
-                          (*p_.limit + p_.offset) <= 4096 && !p_.distinct);
+                          (*p_.limit + p_.offset) <= 4096 && !p_.distinct && p_.distinct_on_cols.empty());
     int64_t topk = can_topn_push ? (*p_.limit + p_.offset) : 0;
     if (can_topn_push) {
         out_ << "            auto& outv = wp_out[pid]; outv.reserve(" << topk << "ULL);\n"
@@ -3317,8 +3319,8 @@ void Codegen::emit_window_pipeline() {
 void Codegen::emit_unaggregated_scan() {
     bool fuse_topk = (!p_.order_by.empty() && p_.limit.has_value() &&
                       (*p_.limit + p_.offset) > 0 && (*p_.limit + p_.offset) <= 4096 &&
-                      !p_.distinct && !has_full_or_right_join());
-    bool stream_ext_sort = (!fuse_topk && can_spill_external_sort() && !p_.distinct && !has_full_or_right_join());
+                      !p_.distinct && p_.distinct_on_cols.empty() && !has_full_or_right_join());
+    bool stream_ext_sort = (!fuse_topk && can_spill_external_sort() && !p_.distinct && p_.distinct_on_cols.empty() && !has_full_or_right_join());
     bool sub_morsel_topk = (fuse_topk && p_.joins.empty() && probe_stream_lz4_cols_.empty() &&
                             !p_.has_unnest && !p_.witness.enabled && !is_inverted_semi() &&
                             !has_late_build_inverted() && !use_grace_spill_join());

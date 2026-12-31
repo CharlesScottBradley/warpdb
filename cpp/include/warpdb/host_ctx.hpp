@@ -37,7 +37,7 @@ struct WarpHostTable {
 
 struct WarpHostParam {
     int32_t     id;
-    int32_t     kind; // 0=int64, 1=double, 2=string, 3=int128
+    int32_t     kind; // 0=int64, 1=double, 2=string, 3=int128, 4=uuid, 5=interval
     int64_t     ival;
     double      dval;
     const char* sval;

@@ -83,6 +83,7 @@ inline std::string cpp_i64_lit(int64_t v) {
 inline std::string cpp_zero_val(WarpType dt) {
     if (dt == WarpType::GERMAN_STRING) return "GSView{}";
     if (dt == WarpType::UUID) return "WarpUuid{}";
+    if (dt == WarpType::INTERVAL) return "WarpInterval{}";
     if (is_nested(dt)) return "WarpNested{}";
     return std::string(cpp_type_name(dt)) + "(0)";
 }
@@ -123,6 +124,11 @@ inline std::string cpp_lit(const ExprIR& e) {
             s += "}}";
             return s;
         }
+        case WarpType::INTERVAL: {
+            WarpInterval iv = interval_from_raw128(e.i128val);
+            return "WarpInterval{int32_t(" + std::to_string(iv.months) + "), int32_t(" +
+                   std::to_string(iv.days) + "), " + cpp_i64_lit(iv.micros) + "}";
+        }
         case WarpType::FLOAT32:
             return "static_cast<float>(" + cpp_double_lit(e.dval) + ")";
         case WarpType::FLOAT64:
@@ -149,6 +155,7 @@ inline std::string init_min_val(WarpType dt) {
         case WarpType::DECIMAL64: return "INT64_MAX";
         case WarpType::DECIMAL128: return "((static_cast<__int128>(0x7FFFFFFFFFFFFFFFLL) << 64) | static_cast<__int128>(0xFFFFFFFFFFFFFFFFULL))";
         case WarpType::UUID: return "WarpUuid{{255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255}}";
+        case WarpType::INTERVAL: return "WarpInterval{INT32_MAX, INT32_MAX, INT64_MAX}";
         case WarpType::FLOAT32: return "__builtin_huge_valf()";
         case WarpType::FLOAT64: return "__builtin_huge_val()";
         case WarpType::BOOL: return "uint8_t(1)";
@@ -172,6 +179,7 @@ inline std::string init_max_val(WarpType dt) {
         case WarpType::DECIMAL64: return "INT64_MIN";
         case WarpType::DECIMAL128: return "(-((static_cast<__int128>(0x7FFFFFFFFFFFFFFFLL) << 64) | static_cast<__int128>(0xFFFFFFFFFFFFFFFFULL)) - 1)";
         case WarpType::UUID: return "WarpUuid{{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}}";
+        case WarpType::INTERVAL: return "WarpInterval{INT32_MIN, INT32_MIN, INT64_MIN}";
         case WarpType::FLOAT32: return "(-__builtin_huge_valf())";
         case WarpType::FLOAT64: return "(-__builtin_huge_val())";
         case WarpType::BOOL: return "uint8_t(0)";
@@ -264,6 +272,7 @@ inline bool plan_uses_nested_types(const QueryPlan& p) {
     }
     return any_plan_expr(p, [](const ExprIRPtr& e) {
         return is_nested(e->dtype) || e->kind == ExprIR::Kind::NestedFunc ||
+               e->kind == ExprIR::Kind::ScalarArrayOp ||
                e->kind == ExprIR::Kind::UnnestElemRef || e->kind == ExprIR::Kind::LambdaParamRef;
     });
 }
@@ -350,7 +359,9 @@ inline bool plan_uses_op_prefix(const QueryPlan& p, std::string_view pfx) {
     });
 }
 
-inline bool plan_uses_json_funcs(const QueryPlan& p) { return plan_uses_op_prefix(p, "JSON_"); }
+inline bool plan_uses_json_funcs(const QueryPlan& p) {
+    return plan_uses_op_prefix(p, "JSON_") || plan_uses_op_prefix(p, "JSONB_");
+}
 inline bool plan_uses_regex_funcs(const QueryPlan& p) { return plan_uses_op_prefix(p, "REGEXP_"); }
 
 inline bool re_plugin_pattern_compatible(std::string_view pat) {
@@ -463,6 +474,7 @@ struct CodegenNeeds {
     bool uses_spill = false;
     bool uses_nested = false;
     bool uses_uuid = false;
+    bool uses_interval = false;
     bool needs_udfs = false;
     bool needs_math = false;
     bool needs_tombstone = false;
@@ -500,6 +512,7 @@ struct CodegenNeeds {
         uses_spill |= o.uses_spill;
         uses_nested |= o.uses_nested;
         uses_uuid |= o.uses_uuid;
+        uses_interval |= o.uses_interval;
         needs_udfs |= o.needs_udfs;
         needs_math |= o.needs_math;
         needs_tombstone |= o.needs_tombstone;
@@ -549,7 +562,10 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
     n.uses_nested = plan_uses_nested_types(p);
     n.needs_udfs = !p.udfs_used.empty();
     for (const auto& sc : p.cols_used_per_slot) {
-        for (const auto& cm : sc) if (cm.dtype == WarpType::UUID) n.uses_uuid = true;
+        for (const auto& cm : sc) {
+            if (cm.dtype == WarpType::UUID) n.uses_uuid = true;
+            if (cm.dtype == WarpType::INTERVAL) n.uses_interval = true;
+        }
     }
     if (!p.params.empty()) {
         for (const auto& sc : p.cols_used_per_slot) {
@@ -566,6 +582,7 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
         if (kv.second == WarpType::GERMAN_STRING) n.uses_gs = true;
         if (is_decimal(kv.second)) n.needs_dec128_helpers = true;
         if (kv.second == WarpType::UUID) n.uses_uuid = true;
+        if (kv.second == WarpType::INTERVAL) n.uses_interval = true;
     }
     if (p.probe_table && !p.probe_table->tombstone_file.empty() && !p.probe_table->is_virtual) n.needs_tombstone = true;
     for (const auto& j : p.joins) {
@@ -580,7 +597,7 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
     for (const auto& gk : p.group_keys) {
         if (is_float(std::get<1>(gk)->dtype)) n.needs_float_helpers = true;
     }
-    if (!p.joins.empty() || !p.group_keys.empty() || p.distinct || p.has_windows || n.uses_gs || n.uses_nested) {
+    if (!p.joins.empty() || !p.group_keys.empty() || p.distinct || !p.distinct_on_cols.empty() || p.has_windows || n.uses_gs || n.uses_nested) {
         n.needs_hash_mix = true;
     }
     for (const auto& ag : p.aggregates) {
@@ -618,7 +635,7 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
             }
         }
     }
-    if (p.distinct) {
+    if (p.distinct || !p.distinct_on_cols.empty()) {
         n.needs_sort = true;
         n.needs_unique = true;
         for (const auto& oc : p.outputs) if (is_float(oc.expr->dtype)) n.needs_float_helpers = true;
@@ -631,6 +648,7 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
             if (ws.arg && is_float(ws.arg->dtype)) n.needs_float_helpers = true;
             if (ws.arg && is_decimal(ws.arg->dtype)) n.needs_dec128_helpers = true;
             if (ws.arg && ws.arg->dtype == WarpType::UUID) n.uses_uuid = true;
+            if (ws.arg && ws.arg->dtype == WarpType::INTERVAL) n.uses_interval = true;
         }
     }
     if (has_lazy_lz4) { n.needs_sort = true; }
@@ -657,10 +675,12 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
     for (const auto& oc : p.outputs) {
         if (is_decimal(oc.expr->dtype)) n.needs_dec128_helpers = true;
         if (oc.expr->dtype == WarpType::UUID) n.uses_uuid = true;
+        if (oc.expr->dtype == WarpType::INTERVAL) n.uses_interval = true;
     }
     for_each_plan_expr(p, [&](const ExprIRPtr& e) {
         if (is_decimal(e->dtype)) n.needs_dec128_helpers = true;
         if (e->dtype == WarpType::UUID) n.uses_uuid = true;
+        if (e->dtype == WarpType::INTERVAL) n.uses_interval = true;
         if (e->kind == ExprIR::Kind::Like) {
             n.needs_gs_like = true;
         } else if (e->kind == ExprIR::Kind::DateFunc) {
@@ -764,11 +784,24 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
                 n.needs_gs_arena = true;
                 n.needs_gs_basic = true;
             }
+            if (e->left && e->right &&
+                ((e->left->dtype == WarpType::INTERVAL && is_string(e->right->dtype)) ||
+                 (e->right->dtype == WarpType::INTERVAL && is_string(e->left->dtype)))) {
+                n.uses_interval = true;
+                n.uses_gs = true;
+                n.needs_gs_arena = true;
+                n.needs_gs_basic = true;
+            }
         } else if (e->kind == ExprIR::Kind::Coalesce || e->kind == ExprIR::Kind::Case) {
             if (e->dtype == WarpType::GERMAN_STRING) {
                 auto mark_if_uuid = [&](const ExprIRPtr& ch) {
                     if (ch && ch->dtype == WarpType::UUID) {
                         n.uses_uuid = true;
+                        n.uses_gs = true;
+                        n.needs_gs_arena = true;
+                        n.needs_gs_basic = true;
+                    } else if (ch && ch->dtype == WarpType::INTERVAL) {
+                        n.uses_interval = true;
                         n.uses_gs = true;
                         n.needs_gs_arena = true;
                         n.needs_gs_basic = true;
@@ -785,6 +818,10 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
         n.needs_dec128_helpers = true;
     }
     if (n.needs_dec128_helpers) n.needs_int_neg_abs = true;
+    if (n.uses_interval) {
+        n.uses_date = true;
+        n.needs_date_civil = true;
+    }
     return n;
 }
 
@@ -1045,6 +1082,7 @@ public:
     static std::string eq_expr(const std::string& a, const std::string& b, WarpType dt) {
         if (dt == WarpType::GERMAN_STRING) return "gs_eq(" + a + ", " + b + ")";
         if (dt == WarpType::UUID) return "warp_uuid_eq(" + a + ", " + b + ")";
+        if (dt == WarpType::INTERVAL) return "warp_interval_eq(" + a + ", " + b + ")";
         if (is_nested(dt)) return "wn_eq(" + a + ", " + b + ")";
         if (dt == WarpType::FLOAT32) return "warp_f32_eq(" + a + ", " + b + ")";
         if (dt == WarpType::FLOAT64) return "warp_f64_eq(" + a + ", " + b + ")";
@@ -1053,6 +1091,7 @@ public:
     static std::string lt_expr(const std::string& a, const std::string& b, WarpType dt) {
         if (dt == WarpType::GERMAN_STRING) return "(gs_cmp(" + a + ", " + b + ") < 0)";
         if (dt == WarpType::UUID) return "(warp_uuid_cmp(" + a + ", " + b + ") < 0)";
+        if (dt == WarpType::INTERVAL) return "(warp_interval_cmp(" + a + ", " + b + ") < 0)";
         if (is_nested(dt)) return "wn_lt(" + a + ", " + b + ")";
         if (dt == WarpType::FLOAT32) return "warp_f32_lt(" + a + ", " + b + ")";
         if (dt == WarpType::FLOAT64) return "warp_f64_lt(" + a + ", " + b + ")";
@@ -1061,6 +1100,7 @@ public:
     static std::string gt_expr(const std::string& a, const std::string& b, WarpType dt) {
         if (dt == WarpType::GERMAN_STRING) return "(gs_cmp(" + a + ", " + b + ") > 0)";
         if (dt == WarpType::UUID) return "(warp_uuid_cmp(" + a + ", " + b + ") > 0)";
+        if (dt == WarpType::INTERVAL) return "(warp_interval_cmp(" + a + ", " + b + ") > 0)";
         if (is_nested(dt)) return "wn_lt(" + b + ", " + a + ")";
         if (dt == WarpType::FLOAT32) return "warp_f32_lt(" + b + ", " + a + ")";
         if (dt == WarpType::FLOAT64) return "warp_f64_lt(" + b + ", " + a + ")";
@@ -1071,6 +1111,8 @@ public:
             os << "    h = warp_mix64(h ^ gs_hash(" << expr << "));\n";
         } else if (dt == WarpType::UUID) {
             os << "    h = warp_mix64(h ^ warp_uuid_hash(" << expr << "));\n";
+        } else if (dt == WarpType::INTERVAL) {
+            os << "    h = warp_mix64(h ^ warp_interval_hash(" << expr << "));\n";
         } else if (is_nested(dt)) {
             os << "    h = warp_mix64(h ^ wn_hash(" << expr << "));\n";
         } else if (dt == WarpType::DECIMAL128) {

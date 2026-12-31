@@ -272,22 +272,28 @@ def test_v2_cooperative_cancel_in_jit_and_recovery(tmp_path: Path) -> None:
         "k": pa.array(rng.integers(0, 100_000, size=n, dtype=np.int64)),
         "v": pa.array(rng.uniform(1.0, 50.0, size=n)),
     }))
-    q = "SELECT k, SUM(EXP(v * 0.01) + LOG(v + 1.0) + POW(v + 1.0, 0.41) + POW(v + 2.0, 0.71)) FROM big GROUP BY k"
+    q = (
+        "SELECT k, SUM(EXP(v * 0.01) + LOG(v + 1.0) + POW(v + 1.0, 0.41) "
+        "+ POW(v + 2.0, 0.71) + POW(v + 3.0, 0.37) + POW(v + 4.0, 0.63)) FROM big GROUP BY k"
+    )
     warm = con.sql(q)
     assert warm.stats.backend == "warpcc-jit"
     assert warm.num_rows > 0
 
     err_box: list[str] = []
+    started = threading.Event()
 
     def _worker() -> None:
         try:
+            started.set()
             con.sql(q, threads=1)
         except Exception as exc:
             err_box.append(str(exc))
 
     th = threading.Thread(target=_worker)
     th.start()
-    time.sleep(0.02)
+    assert started.wait(timeout=5.0)
+    time.sleep(0.005)
     t0 = time.perf_counter()
     con.cancel()
     th.join(timeout=5.0)

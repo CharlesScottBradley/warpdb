@@ -89,6 +89,15 @@ V4ColSchema col_def_to_v4(const ColumnDefAst& cd, const std::map<int32_t, ParamV
                 sc.default_f64 = 0.0;
                 sc.default_str = format_uuid_literal(uid);
                 return sc;
+            } else if (sc.dtype == WarpType::INTERVAL) {
+                if (dv.dtype != WarpType::INTERVAL && !is_string(dv.dtype)) {
+                    throw std::runtime_error("Invalid DEFAULT value for INTERVAL column '" + sc.name + "'");
+                }
+                WarpInterval iv = (dv.dtype == WarpType::INTERVAL) ? interval_from_raw128(dv.i128) : parse_interval_literal(dv.str);
+                sc.default_i64 = 0;
+                sc.default_f64 = 0.0;
+                sc.default_str = format_interval_literal(iv);
+                return sc;
             } else {
                 sc.default_i64 = ev_as_int64(dv);
             }

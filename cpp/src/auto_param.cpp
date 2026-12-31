@@ -159,6 +159,13 @@ bool try_fold_literal(const ExprAstPtr& e, ParamValue& out) {
             out.sval = format_uuid_literal(u);
             return true;
         }
+        case ExprAst::Kind::LitInterval: {
+            out = ParamValue{};
+            out.dtype = WarpType::INTERVAL;
+            out.i128val = interval_to_raw128(e->iv_val);
+            out.sval = format_interval_literal(e->iv_val);
+            return true;
+        }
         case ExprAst::Kind::Unary: {
             if (e->sval != "NEG" && e->sval != "-") return false;
             ParamValue sub;
@@ -226,6 +233,15 @@ bool try_fold_literal(const ExprAstPtr& e, ParamValue& out) {
                 out.sval = format_uuid_literal(u);
                 return true;
             }
+            if (target == WarpType::INTERVAL && e->left && e->left->kind == ExprAst::Kind::LitString) {
+                WarpInterval wiv{};
+                if (!try_parse_interval_literal(e->left->sval, wiv)) return false;
+                out = ParamValue{};
+                out.dtype = WarpType::INTERVAL;
+                out.i128val = interval_to_raw128(wiv);
+                out.sval = format_interval_literal(wiv);
+                return true;
+            }
             if (is_decimal(target) && e->left) {
                 int32_t prec = e->cast_precision;
                 int32_t scale = e->cast_scale;
@@ -270,6 +286,40 @@ bool try_fold_literal(const ExprAstPtr& e, ParamValue& out) {
             if ((e->sval == "+" || e->sval == "-") && e->right->kind == ExprAst::Kind::LitInterval) {
                 ParamValue lhs;
                 if (!try_fold_literal(e->left, lhs)) return false;
+                if (e->right->sval.empty()) {
+                    WarpInterval wiv = e->right->iv_val;
+                    if (e->sval == "-") {
+                        WarpInterval neg{};
+                        if (!interval_neg_checked(wiv, neg)) return false;
+                        wiv = neg;
+                    }
+                    if (lhs.dtype == WarpType::DATE32) {
+                        int64_t ts_out = 0;
+                        if (!date_add_interval_checked(static_cast<int32_t>(lhs.ival), wiv, ts_out)) return false;
+                        out = ParamValue{};
+                        out.dtype = WarpType::TIMESTAMP;
+                        out.ival = ts_out;
+                        return true;
+                    }
+                    if (is_timestamp(lhs.dtype)) {
+                        int64_t ts_out = 0;
+                        if (!timestamp_add_interval_checked(lhs.ival, wiv, ts_out)) return false;
+                        out = ParamValue{};
+                        out.dtype = lhs.dtype;
+                        out.ival = ts_out;
+                        return true;
+                    }
+                    if (lhs.dtype == WarpType::INTERVAL) {
+                        WarpInterval res{};
+                        if (!interval_add_checked(interval_from_raw128(lhs.i128val), wiv, res)) return false;
+                        out = ParamValue{};
+                        out.dtype = WarpType::INTERVAL;
+                        out.i128val = interval_to_raw128(res);
+                        out.sval = format_interval_literal(res);
+                        return true;
+                    }
+                    return false;
+                }
                 int64_t delta = e->right->ival;
                 if (e->sval == "-") {
                     if (delta == std::numeric_limits<int64_t>::min()) return false;
@@ -418,6 +468,7 @@ struct Rewriter {
     }
 
     QueryStmt rewrite_query(const QueryStmt& in) {
+        if (in.recursive) return in;
         QueryStmt out = in;
         for (auto& c : out.ctes) {
             if (c.query) c.query = std::make_shared<QueryStmt>(rewrite_query(*c.query));
@@ -430,7 +481,7 @@ struct Rewriter {
 
     TableSourceAst rewrite_source(const TableSourceAst& in) {
         TableSourceAst out = in;
-        if (out.subquery) {
+        if (out.subquery && !out.is_lateral) {
             out.subquery = std::make_shared<QueryStmt>(rewrite_query(*out.subquery));
         }
         return out;
@@ -443,7 +494,7 @@ struct Rewriter {
         out->from = rewrite_source(in.from);
         for (auto& j : out->joins) {
             j.right = rewrite_source(j.right);
-            if (j.on_expr) j.on_expr = rewrite_expr(j.on_expr, /*lift=*/true);
+            if (j.on_expr && !j.right.is_lateral) j.on_expr = rewrite_expr(j.on_expr, /*lift=*/true);
         }
         // SELECT items stay literal (preserves analyze_scaled_i128, formulas, output types,
         // and SELECT/GROUP BY structural equivalence), while recursing into aggregate CASE
@@ -508,7 +559,7 @@ struct Rewriter {
                     }
                 }
                 auto c = std::make_shared<ExprAst>(*e);
-                if (e->right && e->right->kind == ExprAst::Kind::LitInterval) {
+                if ((e->sval == "+" || e->sval == "-") && e->right && e->right->kind == ExprAst::Kind::LitInterval) {
                     // Column +/- INTERVAL: keep interval literal, recurse left without breaking interval semantics.
                     c->left = rewrite_expr(e->left, /*lift=*/false);
                     return c;
@@ -629,6 +680,13 @@ struct Rewriter {
                 auto c = std::make_shared<ExprAst>(*e);
                 c->left = rewrite_expr(e->left, /*lift=*/false);
                 if (c->subquery) c->subquery = std::make_shared<QueryStmt>(rewrite_query(*c->subquery));
+                return c;
+            }
+
+            case ExprAst::Kind::ScalarArrayOp: {
+                auto c = std::make_shared<ExprAst>(*e);
+                c->left = rewrite_expr(e->left, /*lift=*/false);
+                c->right = rewrite_expr(e->right, /*lift=*/false);
                 return c;
             }
 
