@@ -1,6 +1,6 @@
 {
   "name": "@warpdb/node",
-  "version": "2.4.0",
+  "version": "2.4.1",
   "description": "Native Node.js N-API bindings for WarpDB, an FTLC-powered compiled analytical SQL engine",
   "license": "SEE LICENSE IN LICENSE",
   "main": "index.js",

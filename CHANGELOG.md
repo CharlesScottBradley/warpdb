@@ -2,6 +2,12 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.4.1] - 2026-12-31
+
+### Auto-Parameterization `GROUP BY CASE` Fix & Version Macro Alignment
+- **Root-Cause `SELECT CASE` Auto-Param Fix (`cpp/src/auto_param.cpp`):** Tracked `in_agg_arg` inside `auto_parameterize_ast()` so `CASE WHEN` literals inside `SELECT` projections are only lifted in predicate contexts (`WHERE`, `HAVING`, `JOIN ON`, `FILTER`) or inside aggregate function arguments (such as `SUM(CASE WHEN ...)`). Projection `CASE` expressions stay literal so `SELECT CASE ... GROUP BY CASE ...` preserves exact `Binder::group_key_index` matching across both `eval` and compiled backends.
+- **Version Alignment & CI Hardening (`cpp/include/warpdb/version.hpp`, `.github/workflows/ci.yml`):** Aligned `WARPDB_VERSION_{MAJOR,MINOR,PATCH}` (`2.4.1`), added `--prefer-binary --only-binary=...` in CI to avoid upstream `deltalake` source builds on `macos-15`, and added `test_track_a_group_by_case_equivalence` to `tests/test_v2_4_autoparam_codecs.py`.
+
 ## [2.4.0] - 2026-12-31
 
 ### Pure-AST Auto-Parameterized WJIT Cache, Dynamic Per-Stage RG Pruning, and Native `ALP_F64`/`ALP_F32` + `STR_FSST` Codecs

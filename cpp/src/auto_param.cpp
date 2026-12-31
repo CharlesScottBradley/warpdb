@@ -387,8 +387,23 @@ bool is_cmp_op(const std::string& op) {
     return op == "=" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=";
 }
 
+bool is_builtin_agg_name(const std::string& raw) {
+    std::string fn;
+    fn.reserve(raw.size());
+    for (unsigned char ch : raw) fn.push_back(static_cast<char>(std::toupper(ch)));
+    return fn == "COUNT" || fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX" ||
+           fn == "STRING_AGG" || fn == "GROUP_CONCAT" ||
+           fn == "ARRAY_AGG" || fn == "LIST" ||
+           fn == "STDDEV" || fn == "STDDEV_SAMP" || fn == "STDDEV_POP" ||
+           fn == "VAR_SAMP" || fn == "VAR_POP" || fn == "VARIANCE" ||
+           fn == "MEDIAN" || fn == "QUANTILE" || fn == "QUANTILE_CONT" || fn == "PERCENTILE_CONT" ||
+           fn == "ARG_MAX" || fn == "ARG_MIN" || fn == "MAX_BY" || fn == "MIN_BY" ||
+           fn == "FIRST" || fn == "LAST" || fn == "ANY_VALUE";
+}
+
 struct Rewriter {
     int32_t next_id = 1;
+    bool in_agg_arg = false;
     std::map<int32_t, ParamValue> merged_params;
     std::vector<int32_t> added_ids;
 
@@ -422,14 +437,17 @@ struct Rewriter {
     }
 
     SelectStmtPtr rewrite_select(const SelectStmt& in) {
+        bool saved_agg_arg = in_agg_arg;
+        in_agg_arg = false;
         auto out = std::make_shared<SelectStmt>(in);
         out->from = rewrite_source(in.from);
         for (auto& j : out->joins) {
             j.right = rewrite_source(j.right);
             if (j.on_expr) j.on_expr = rewrite_expr(j.on_expr, /*lift=*/true);
         }
-        // SELECT items stay literal (preserves analyze_scaled_i128, formulas, output types),
-        // while recursing into CASE WHEN conditions, AGG FILTER, and subqueries.
+        // SELECT items stay literal (preserves analyze_scaled_i128, formulas, output types,
+        // and SELECT/GROUP BY structural equivalence), while recursing into aggregate CASE
+        // arguments, AGG FILTER, and subqueries.
         for (auto& it : out->items) {
             if (it.expr) it.expr = rewrite_expr(it.expr, /*lift=*/false);
         }
@@ -443,6 +461,7 @@ struct Rewriter {
         }
         if (out->qualify_expr) out->qualify_expr = rewrite_expr(out->qualify_expr, /*lift=*/true);
         // Keep GROUP BY, ORDER BY, LIMIT, OFFSET untouched so ordinals and Top-K plans stay static.
+        in_agg_arg = saved_agg_arg;
         return out;
     }
 
@@ -563,10 +582,12 @@ struct Rewriter {
 
             case ExprAst::Kind::Case: {
                 auto c = std::make_shared<ExprAst>(*e);
+                bool lift_when = lift || in_agg_arg;
                 for (auto& w : c->whens) {
-                    // Always lift scalar predicate literals inside CASE WHEN <cond>;
-                    // keep THEN/ELSE values literal so output types & analyze_scaled_i128 stay static.
-                    w.first = rewrite_expr(w.first, /*lift=*/true);
+                    // Lift scalar predicate literals inside CASE WHEN only in predicate contexts
+                    // (WHERE/HAVING/JOIN ON/FILTER) or aggregate arguments (e.g. SUM(CASE WHEN ...));
+                    // keep projection CASE expressions literal so SELECT/GROUP BY key matching holds.
+                    w.first = rewrite_expr(w.first, lift_when);
                     w.second = rewrite_expr(w.second, /*lift=*/false);
                 }
                 if (c->left) c->left = rewrite_expr(c->left, /*lift=*/false);
@@ -587,7 +608,12 @@ struct Rewriter {
 
             case ExprAst::Kind::FuncCall: {
                 auto c = std::make_shared<ExprAst>(*e);
+                bool saved_agg_arg = in_agg_arg;
+                if (!e->window.has_value() && is_builtin_agg_name(e->sval)) {
+                    in_agg_arg = true;
+                }
                 for (auto& a : c->args) a = rewrite_expr(a, /*lift=*/false);
+                in_agg_arg = saved_agg_arg;
                 if (c->filter_expr) c->filter_expr = rewrite_expr(c->filter_expr, /*lift=*/true);
                 return c;
             }

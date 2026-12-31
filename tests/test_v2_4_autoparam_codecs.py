@@ -475,3 +475,79 @@ def test_track_b_str_fsst_random_access_compressed_predicates_and_v4_dml(tmp_pat
     r_vac = con.sql("SELECT COUNT(*) FROM docs").to_arrow().to_pydict()
     assert list(r_vac.values())[0] == [n]
     con.close()
+
+
+def test_track_a_group_by_case_equivalence(tmp_path: Path) -> None:
+    db_dir = tmp_path / "db"
+    cache_dir = tmp_path / "cache"
+    db_dir.mkdir()
+
+    # Test both tiny eval (8 rows) and compiled warpcc-jit (16,384 rows)
+    n_big = 16_384
+    depts_big = ["eng" if (i % 3 == 0) else ("ops" if (i % 3 == 1) else "fin") for i in range(n_big)]
+    amts_big = [float(100 + (i % 5) * 50) for i in range(n_big)]
+    write_arrow_table(
+        pa.table({
+            "id": pa.array(np.arange(n_big, dtype=np.int32)),
+            "dept": pa.array(depts_big, type=pa.string()),
+            "amt": pa.array(amts_big, type=pa.float64()),
+        }),
+        db_dir / "sales_big",
+        "sales_big",
+        row_group_size=4096,
+    )
+
+    con = warpdb.connect(db_dir=db_dir, backend="warpcc-jit", cache_dir=cache_dir)
+    con.sql("CREATE TABLE sales_small (id INT, dept VARCHAR, amt DOUBLE)")
+    con.sql(
+        "INSERT INTO sales_small VALUES "
+        "(1,'eng',100.0),(2,'eng',150.0),(3,'eng',200.0),(4,'eng',200.0),"
+        "(5,'ops',125.0),(6,'ops',250.0),(7,'ops',250.0),(8,'ops',250.0)"
+    )
+
+    queries = [
+        (
+            "SELECT CASE WHEN (dept = 'eng') THEN 1 WHEN (dept = 'ops') THEN 2 ELSE 0 END AS d, "
+            "COUNT(*), SUM(amt) "
+            "FROM sales_small "
+            "GROUP BY CASE WHEN (dept = 'eng') THEN 1 WHEN (dept = 'ops') THEN 2 ELSE 0 END "
+            "ORDER BY 1"
+        ),
+        (
+            "SELECT CASE dept WHEN 'eng' THEN 1 WHEN 'ops' THEN 2 ELSE 0 END AS d, "
+            "COUNT(*), SUM(amt) "
+            "FROM sales_small "
+            "GROUP BY CASE dept WHEN 'eng' THEN 1 WHEN 'ops' THEN 2 ELSE 0 END "
+            "ORDER BY 1"
+        ),
+        (
+            "SELECT CASE WHEN amt >= 200.0 THEN 'high' ELSE 'low' END AS bucket, "
+            "COUNT(*), SUM(amt) "
+            "FROM sales_big "
+            "GROUP BY CASE WHEN amt >= 200.0 THEN 'high' ELSE 'low' END "
+            "ORDER BY 1"
+        ),
+        (
+            "SELECT CASE WHEN (dept = 'eng') THEN 1 WHEN (dept = 'ops') THEN 2 ELSE 0 END AS d, "
+            "COUNT(*), SUM(amt) "
+            "FROM sales_big "
+            "GROUP BY CASE WHEN (dept = 'eng') THEN 1 WHEN (dept = 'ops') THEN 2 ELSE 0 END "
+            "ORDER BY 1"
+        ),
+    ]
+
+    for q in queries:
+        con.sql("SET auto_parameterize = on")
+        got_on = con.sql(q).fetchall()
+        con.sql("SET auto_parameterize = off")
+        got_off = con.sql(q).fetchall()
+        assert got_on == got_off, f"auto_param mismatch on {q}: ON={got_on} vs OFF={got_off}"
+
+    # Verify SUM(CASE WHEN ...) inside aggregate arguments STILL auto-parameterizes
+    con.sql("SET auto_parameterize = on")
+    r1 = con.sql("SELECT SUM(CASE WHEN dept = 'eng' THEN amt ELSE 0.0 END) FROM sales_big")
+    r2 = con.sql("SELECT SUM(CASE WHEN dept = 'ops' THEN amt ELSE 0.0 END) FROM sales_big")
+    assert r2.stats.cache_hit, "Expected SUM(CASE WHEN ...) to share compiled WJIT cache entry"
+    assert math.isclose(r1.fetchall()[0][0], sum(a for d, a in zip(depts_big, amts_big) if d == "eng"), rel_tol=1e-9)
+    assert math.isclose(r2.fetchall()[0][0], sum(a for d, a in zip(depts_big, amts_big) if d == "ops"), rel_tol=1e-9)
+    con.close()
