@@ -26,6 +26,8 @@ std::string Codegen::generate_preamble_only(const CodegenNeeds& cn) {
     uses_gs_ = cn.uses_gs;
     uses_date_ = cn.uses_date;
     uses_str_lz4_ = cn.uses_str_lz4;
+    uses_str_fsst_ = cn.uses_str_fsst;
+    uses_alp_ = cn.uses_alp;
     uses_json_ = cn.uses_json;
     uses_regex_ = cn.uses_regex;
     uses_spill_ = cn.uses_spill;
@@ -109,7 +111,7 @@ void Codegen::init_streaming_lz4_cols() {
             const auto& stbl = (s == 0) ? p_.probe_table : p_.joins[s - 1].build_table;
             if (!stbl || stbl->num_rows < stbl->row_group_size) continue;
             for (const auto& cm : p_.cols_used_per_slot[s]) {
-                if (cm.phys_encoding != PhysEncoding::STR_LZ4 || col_is_nullable(&cm)) continue;
+                if ((cm.phys_encoding != PhysEncoding::STR_LZ4 && cm.phys_encoding != PhysEncoding::STR_FSST) || col_is_nullable(&cm)) continue;
                 if (is_probe_stream_lz4(slot, cm.index) || is_build_stream_lz4(slot, cm.index)) continue;
                 bool used_elsewhere = false;
                 if (p_.has_unnest && expr_refs_col(p_.unnest_expr, slot, cm.index)) used_elsewhere = true;
@@ -303,6 +305,65 @@ struct WarpMoAcqRel {};
 struct timespec ts{};
 ::clock_gettime(CLOCK_MONOTONIC, &ts);
 return static_cast<double>(ts.tv_sec) * 1000.0 + static_cast<double>(ts.tv_nsec) * 1e-6;
+}
+)";
+    }
+
+    if (needs_.needs_scaled_param_bounds) {
+        out_ << R"(
+static inline void warp_scaled_cmp_bounds(double lv, double p10, int64_t lo_t, int64_t hi_t, int op_kind, int64_t& out_lo, int64_t& out_hi) {
+    if (!warp_isfinite(lv)) {
+        if (warp_isnan(lv)) { out_lo = hi_t + 1LL; out_hi = lo_t - 1LL; return; }
+        if (lv > 0.0) {
+            if (op_kind == 1 || op_kind == 2) { out_lo = lo_t; out_hi = hi_t; }
+            else { out_lo = hi_t + 1LL; out_hi = lo_t - 1LL; }
+        } else {
+            if (op_kind == 3 || op_kind == 4) { out_lo = lo_t; out_hi = hi_t; }
+            else { out_lo = hi_t + 1LL; out_hi = lo_t - 1LL; }
+        }
+        return;
+    }
+    double approx = lv * p10;
+    if (approx < static_cast<double>(lo_t) - 4.0) {
+        if (op_kind == 3 || op_kind == 4) { out_lo = lo_t; out_hi = hi_t; }
+        else { out_lo = hi_t + 1LL; out_hi = lo_t - 1LL; }
+        return;
+    }
+    if (approx > static_cast<double>(hi_t) + 4.0) {
+        if (op_kind == 1 || op_kind == 2) { out_lo = lo_t; out_hi = hi_t; }
+        else { out_lo = hi_t + 1LL; out_hi = lo_t - 1LL; }
+        return;
+    }
+    int64_t mid = static_cast<int64_t>(approx >= 0.0 ? (approx + 0.5) : (approx - 0.5));
+    int64_t c0 = mid - 2LL; if (c0 < lo_t) c0 = lo_t;
+    int64_t c1 = mid + 2LL; if (c1 > hi_t) c1 = hi_t;
+    if (op_kind == 0) {
+        out_lo = hi_t + 1LL; out_hi = lo_t - 1LL;
+        for (int64_t r = c0; r <= c1; ++r) {
+            double dv = (p10 == 1.0) ? static_cast<double>(r) : (static_cast<double>(r) / p10);
+            if (dv == lv) { if (r < out_lo) out_lo = r; if (r > out_hi) out_hi = r; }
+        }
+        return;
+    }
+    if (op_kind == 1 || op_kind == 2) {
+        int64_t r = c1;
+        while (r >= lo_t) {
+            double dv = (p10 == 1.0) ? static_cast<double>(r) : (static_cast<double>(r) / p10);
+            if (op_kind == 1 ? (dv < lv) : (dv <= lv)) break;
+            --r;
+        }
+        if (r < lo_t) { out_lo = hi_t + 1LL; out_hi = lo_t - 1LL; }
+        else { out_lo = lo_t; out_hi = r; }
+        return;
+    }
+    int64_t r = c0;
+    while (r <= hi_t) {
+        double dv = (p10 == 1.0) ? static_cast<double>(r) : (static_cast<double>(r) / p10);
+        if (op_kind == 3 ? (dv > lv) : (dv >= lv)) break;
+        ++r;
+    }
+    if (r > hi_t) { out_lo = hi_t + 1LL; out_hi = lo_t - 1LL; }
+    else { out_lo = r; out_hi = hi_t; }
 }
 )";
     }
@@ -891,9 +952,12 @@ long n = ::sysconf(_SC_NPROCESSORS_ONLN);
 return (n > 0 && n <= 256) ? static_cast<unsigned>(n) : 8U;
 }
 
+static thread_local uint32_t g_sub_worker_tid = 0U;
+
 template <class Fn>
 static void warp_parallel(unsigned n, Fn& fn) {
-if (n <= 1) { fn(0U); return; }
+if (n <= 1) { g_sub_worker_tid = 0U; fn(0U); return; }
+if (n > 256U) n = 256U;
 struct Ctx { Fn* f; unsigned tid; };
 std::vector<Ctx> ctx(n);
 std::vector<pthread_t> ts(n);
@@ -901,6 +965,7 @@ std::vector<uint8_t> started(n, 0U);
 for (unsigned t = 0; t < n; ++t) ctx[t] = {&fn, t};
 auto tramp = [](void* arg) -> void* {
     auto* c = static_cast<Ctx*>(arg);
+    g_sub_worker_tid = c->tid;
     (*c->f)(c->tid);
     return nullptr;
 };
@@ -1614,7 +1679,10 @@ char* alloc(size_t n) {
 #define g_str_arena (warp_str_arena())
 )";
             } else {
-                out_ << "static thread_local GSArena g_str_arena;\n";
+                out_ << R"(static GSArena g_str_arenas[256];
+static inline GSArena& warp_str_arena() { return g_str_arenas[g_sub_worker_tid & 255U]; }
+#define g_str_arena (warp_str_arena())
+)";
             }
         }
         out_ << R"(static inline uint32_t gs_pack4(const char* d, size_t n) {
@@ -3026,6 +3094,700 @@ __attribute__((noinline)) void load_parallel(const uint8_t* raw_file, int64_t n_
 )";
         }
     }
+    if (uses_str_fsst_) {
+        out_ << R"(
+struct FsstColView {
+    const uint8_t* raw = nullptr;
+    const uint64_t* rg_offs = nullptr;
+    GSArena* arena = nullptr;
+    uint64_t n_rows = 0;
+    uint64_t rg_size = 65536ULL;
+    uint64_t n_rg = 0;
+    uint32_t n_syms = 0;
+    uint64_t sym_val[256] = {};
+    uint8_t  sym_len[256] = {};
+    int64_t  cur_rg = -1;
+    uint32_t cur_flags = 0;
+    size_t   cur_rcnt = 0;
+    const uint32_t* cur_chks = nullptr;
+    const uint8_t*  cur_lens = nullptr;
+    const uint32_t* cur_offs32 = nullptr;
+    const uint8_t*  cur_payload = nullptr;
+    int64_t  seq_row = -1;
+    uint32_t seq_off = 0;
+    bool     eq_valid = false;
+    uint32_t eq_len = 0;
+    size_t   eq_enc_len = 0;
+    char     eq_orig[256] = {};
+    uint8_t  eq_enc[520] = {};
+};
+static __attribute__((noinline)) void fsst_init_view(FsstColView& fv, const uint8_t* raw) {
+    fv.raw = raw;
+    fv.arena = &g_str_arena;
+    fv.cur_rg = -1;
+    fv.seq_row = -1;
+    fv.eq_valid = false;
+    if (!raw) return;
+    warp_memcpy(&fv.n_rows, raw + 8, 8);
+    warp_memcpy(&fv.rg_size, raw + 16, 8);
+    warp_memcpy(&fv.n_rg, raw + 24, 8);
+    warp_memcpy(&fv.n_syms, raw + 32, 4);
+    if (fv.n_syms > 255U) fv.n_syms = 255U;
+    warp_memcpy(fv.sym_val, raw + 40, sizeof(fv.sym_val));
+    warp_memcpy(fv.sym_len, raw + 40 + sizeof(fv.sym_val), sizeof(fv.sym_len));
+    fv.rg_offs = reinterpret_cast<const uint64_t*>(raw + 2344ULL);
+}
+static __attribute__((noinline)) void fsst_load_rg(FsstColView& fv, int64_t g) {
+    uint64_t bo = 0;
+    warp_memcpy(&bo, reinterpret_cast<const uint8_t*>(fv.rg_offs) + static_cast<size_t>(g) * 8ULL, 8);
+    const uint8_t* blk = fv.raw + bo;
+    uint32_t flags = 0;
+    warp_memcpy(&flags, blk, 4);
+    int64_t lo = g * static_cast<int64_t>(fv.rg_size);
+    int64_t hi = (lo + static_cast<int64_t>(fv.rg_size) < static_cast<int64_t>(fv.n_rows))
+                     ? (lo + static_cast<int64_t>(fv.rg_size))
+                     : static_cast<int64_t>(fv.n_rows);
+    size_t rcnt = (hi > lo) ? static_cast<size_t>(hi - lo) : 0ULL;
+    fv.cur_rg = g;
+    fv.cur_flags = flags;
+    fv.cur_rcnt = rcnt;
+    fv.seq_row = -1;
+    if ((flags & 1U) != 0U) {
+        size_t n_chk = (rcnt + 63ULL) / 64ULL + 1ULL;
+        fv.cur_chks = reinterpret_cast<const uint32_t*>(blk + 8ULL);
+        fv.cur_lens = blk + 8ULL + n_chk * 4ULL;
+        fv.cur_offs32 = nullptr;
+        fv.cur_payload = fv.cur_lens + rcnt;
+    } else {
+        fv.cur_chks = nullptr;
+        fv.cur_lens = nullptr;
+        fv.cur_offs32 = reinterpret_cast<const uint32_t*>(blk + 8ULL);
+        fv.cur_payload = blk + 8ULL + (rcnt + 1ULL) * 4ULL;
+    }
+}
+static inline void fsst_row_slice(FsstColView& fv, int64_t row, const uint8_t*& out_ptr, size_t& out_len) {
+    if (!fv.raw || row < 0 || static_cast<uint64_t>(row) >= fv.n_rows) {
+        out_ptr = nullptr; out_len = 0ULL; return;
+    }
+    int64_t g = row / static_cast<int64_t>(fv.rg_size);
+    if (g != fv.cur_rg) fsst_load_rg(fv, g);
+    size_t loc = static_cast<size_t>(row - g * static_cast<int64_t>(fv.rg_size));
+    if ((fv.cur_flags & 1U) != 0U) {
+        uint32_t off = 0;
+        if (row == fv.seq_row) {
+            off = fv.seq_off;
+        } else {
+            size_t chk = loc >> 6;
+            warp_memcpy(&off, reinterpret_cast<const uint8_t*>(fv.cur_chks) + chk * 4ULL, 4);
+            const uint8_t* __restrict lp = fv.cur_lens;
+            for (size_t k = chk << 6; k < loc; ++k) off += lp[k];
+        }
+        uint32_t cl = fv.cur_lens[loc];
+        fv.seq_row = row + 1;
+        fv.seq_off = off + cl;
+        out_ptr = fv.cur_payload + off;
+        out_len = cl;
+    } else {
+        uint32_t o0 = 0, o1 = 0;
+        warp_memcpy(&o0, reinterpret_cast<const uint8_t*>(fv.cur_offs32) + loc * 4ULL, 4);
+        warp_memcpy(&o1, reinterpret_cast<const uint8_t*>(fv.cur_offs32) + (loc + 1ULL) * 4ULL, 4);
+        out_ptr = fv.cur_payload + o0;
+        out_len = (o1 >= o0) ? static_cast<size_t>(o1 - o0) : 0ULL;
+    }
+}
+static inline size_t fsst_decode_into(const FsstColView& fv, const uint8_t* src, size_t clen, uint8_t* dst) {
+    size_t pos = 0, n = 0;
+    while (pos < clen) {
+        uint8_t c = src[pos++];
+        if (c != 0xFFU) {
+            uint64_t w = fv.sym_val[c];
+            warp_memcpy(dst + n, &w, 8);
+            n += fv.sym_len[c];
+        } else if (pos < clen) {
+            dst[n++] = src[pos++];
+        }
+    }
+    return n;
+}
+static __attribute__((noinline)) GSView fsst_decode_arena_long(const FsstColView& fv, const uint8_t* src, size_t clen) {
+    size_t total = 0, pos = 0;
+    while (pos < clen) {
+        uint8_t c = src[pos++];
+        if (c != 0xFFU) { total += fv.sym_len[c]; }
+        else if (pos < clen) { ++pos; ++total; }
+    }
+    if (total <= 12ULL) {
+        uint8_t sbuf[24];
+        size_t n = fsst_decode_into(fv, src, clen, sbuf);
+        return gs_lit(reinterpret_cast<const char*>(sbuf), static_cast<uint32_t>(n));
+    }
+    char* out = (fv.arena ? fv.arena : &g_str_arena)->alloc(total + 8ULL);
+    size_t n = fsst_decode_into(fv, src, clen, reinterpret_cast<uint8_t*>(out));
+    return gs_lit(out, static_cast<uint32_t>(n));
+}
+static inline GSView fsst_decode_arena(FsstColView& fv, int64_t row) {
+    const uint8_t* cptr = nullptr;
+    size_t clen = 0;
+    fsst_row_slice(fv, row, cptr, clen);
+    if (clen == 0ULL) return GSView{};
+    if (clen <= 64ULL) {
+        uint8_t sbuf[520];
+        size_t n = fsst_decode_into(fv, cptr, clen, sbuf);
+        if (n <= 12ULL) return gs_lit(reinterpret_cast<const char*>(sbuf), static_cast<uint32_t>(n));
+        char* p = (fv.arena ? fv.arena : &g_str_arena)->alloc(n);
+        warp_memcpy(p, sbuf, n);
+        return gs_lit(p, static_cast<uint32_t>(n));
+    }
+    return fsst_decode_arena_long(fv, cptr, clen);
+}
+static inline int32_t fsst_utf8_len(FsstColView& fv, int64_t row) {
+    const uint8_t* cptr = nullptr;
+    size_t clen = 0;
+    fsst_row_slice(fv, row, cptr, clen);
+    if (clen == 0ULL) return 0;
+    if (clen <= 64ULL) {
+        uint8_t sbuf[520];
+        size_t n = fsst_decode_into(fv, cptr, clen, sbuf);
+        int32_t cnt = 0;
+        for (size_t k = 0; k < n; ++k) {
+            if ((sbuf[k] & 0xC0U) != 0x80U) ++cnt;
+        }
+        return cnt;
+    }
+    GSView g = fsst_decode_arena_long(fv, cptr, clen);
+    int32_t cnt = 0;
+    char tb[12];
+    const char* s = gs_bytes(g, tb);
+    for (uint32_t k = 0; k < g.len; ++k) {
+        if ((static_cast<uint8_t>(s[k]) & 0xC0U) != 0x80U) ++cnt;
+    }
+    return cnt;
+}
+static inline GSView fsst_substr(FsstColView& fv, int64_t row, int32_t start1, int32_t cnt) {
+    if (cnt <= 0) return GSView{};
+    const uint8_t* cptr = nullptr;
+    size_t clen = 0;
+    fsst_row_slice(fv, row, cptr, clen);
+    if (clen == 0ULL) return GSView{};
+    int64_t s0 = static_cast<int64_t>(start1) - 1;
+    int64_t e0 = s0 + static_cast<int64_t>(cnt);
+    if (s0 < 0) s0 = 0;
+    if (s0 >= e0) return GSView{};
+    if (e0 <= 32) {
+        uint8_t sbuf[48];
+        size_t pos = 0, n = 0;
+        size_t stop = static_cast<size_t>(e0);
+        while (pos < clen && n < stop) {
+            uint8_t c = cptr[pos++];
+            if (c != 0xFFU) {
+                uint64_t w = fv.sym_val[c];
+                warp_memcpy(sbuf + n, &w, 8);
+                n += fv.sym_len[c];
+            } else if (pos < clen) {
+                sbuf[n++] = cptr[pos++];
+            }
+        }
+        if (static_cast<int64_t>(n) < e0) e0 = static_cast<int64_t>(n);
+        if (s0 >= e0) return GSView{};
+        uint32_t out_l = static_cast<uint32_t>(e0 - s0);
+        if (out_l <= 12U) return gs_lit(reinterpret_cast<const char*>(sbuf + s0), out_l);
+        char* p = (fv.arena ? fv.arena : &g_str_arena)->alloc(out_l);
+        warp_memcpy(p, sbuf + s0, out_l);
+        return gs_lit(p, out_l);
+    }
+    if (clen <= 64ULL) {
+        uint8_t sbuf[520];
+        size_t n = fsst_decode_into(fv, cptr, clen, sbuf);
+        if (e0 > static_cast<int64_t>(n)) e0 = static_cast<int64_t>(n);
+        if (s0 >= e0) return GSView{};
+        uint32_t out_l = static_cast<uint32_t>(e0 - s0);
+        if (out_l <= 12U) return gs_lit(reinterpret_cast<const char*>(sbuf + s0), out_l);
+        char* p = (fv.arena ? fv.arena : &g_str_arena)->alloc(out_l);
+        warp_memcpy(p, sbuf + s0, out_l);
+        return gs_lit(p, out_l);
+    }
+    GSView g = fsst_decode_arena_long(fv, cptr, clen);
+    if (e0 > static_cast<int64_t>(g.len)) e0 = static_cast<int64_t>(g.len);
+    if (s0 >= e0) return GSView{};
+    uint32_t out_l = static_cast<uint32_t>(e0 - s0);
+    char tb[12];
+    const char* s = gs_bytes(g, tb);
+    if (out_l <= 12U) return gs_lit(s + s0, out_l);
+    char* p = (fv.arena ? fv.arena : &g_str_arena)->alloc(out_l);
+    warp_memcpy(p, s + s0, out_l);
+    return gs_lit(p, out_l);
+}
+static __attribute__((noinline)) GSView fsst_decode_single_raw(const uint8_t* raw, int64_t row) {
+    if (!raw || row < 0) return GSView{};
+    uint64_t n_rows = 0, rg_size = 0;
+    warp_memcpy(&n_rows, raw + 8, 8);
+    warp_memcpy(&rg_size, raw + 16, 8);
+    if (static_cast<uint64_t>(row) >= n_rows || rg_size == 0ULL) return GSView{};
+    int64_t g = row / static_cast<int64_t>(rg_size);
+    size_t loc = static_cast<size_t>(row - g * static_cast<int64_t>(rg_size));
+    uint64_t bo = 0;
+    warp_memcpy(&bo, raw + 2344ULL + static_cast<size_t>(g) * 8ULL, 8);
+    const uint8_t* blk = raw + bo;
+    uint32_t flags = 0;
+    warp_memcpy(&flags, blk, 4);
+    int64_t lo = g * static_cast<int64_t>(rg_size);
+    int64_t hi = (lo + static_cast<int64_t>(rg_size) < static_cast<int64_t>(n_rows))
+                     ? (lo + static_cast<int64_t>(rg_size))
+                     : static_cast<int64_t>(n_rows);
+    size_t rcnt = (hi > lo) ? static_cast<size_t>(hi - lo) : 0ULL;
+    const uint8_t* cptr = nullptr;
+    size_t clen = 0;
+    if ((flags & 1U) != 0U) {
+        size_t n_chk = (rcnt + 63ULL) / 64ULL + 1ULL;
+        const uint8_t* chks = blk + 8ULL;
+        const uint8_t* lens = chks + n_chk * 4ULL;
+        const uint8_t* payload = lens + rcnt;
+        size_t chk = loc >> 6;
+        uint32_t off = 0;
+        warp_memcpy(&off, chks + chk * 4ULL, 4);
+        for (size_t k = chk << 6; k < loc; ++k) off += lens[k];
+        clen = lens[loc];
+        cptr = payload + off;
+    } else {
+        const uint8_t* offs32 = blk + 8ULL;
+        const uint8_t* payload = offs32 + (rcnt + 1ULL) * 4ULL;
+        uint32_t o0 = 0, o1 = 0;
+        warp_memcpy(&o0, offs32 + loc * 4ULL, 4);
+        warp_memcpy(&o1, offs32 + (loc + 1ULL) * 4ULL, 4);
+        cptr = payload + o0;
+        clen = (o1 >= o0) ? static_cast<size_t>(o1 - o0) : 0ULL;
+    }
+    if (clen == 0ULL) return GSView{};
+    const uint8_t* sym_val_p = raw + 40ULL;
+    const uint8_t* sym_len_p = raw + 40ULL + 2048ULL;
+    size_t total = 0, pos = 0;
+    while (pos < clen) {
+        uint8_t c = cptr[pos++];
+        if (c != 0xFFU) total += sym_len_p[c];
+        else if (pos < clen) { ++pos; ++total; }
+    }
+    char sbuf[24];
+    char* out = (total <= 12ULL) ? sbuf : g_str_arena.alloc(total + 8ULL);
+    size_t n = 0;
+    pos = 0;
+    while (pos < clen) {
+        uint8_t c = cptr[pos++];
+        if (c != 0xFFU) {
+            uint64_t w = 0;
+            warp_memcpy(&w, sym_val_p + static_cast<size_t>(c) * 8ULL, 8);
+            warp_memcpy(out + n, &w, 8);
+            n += sym_len_p[c];
+        } else if (pos < clen) {
+            out[n++] = static_cast<char>(cptr[pos++]);
+        }
+    }
+    return gs_lit(out, static_cast<uint32_t>(n));
+}
+static __attribute__((noinline)) size_t fsst_encode_pat(const FsstColView& fv, const uint8_t* src, size_t len, uint8_t* dst) {
+    size_t pos = 0, out_n = 0;
+    while (pos < len) {
+        size_t rem = len - pos;
+        uint64_t w = 0;
+        warp_memcpy(&w, src + pos, rem >= 8ULL ? 8ULL : rem);
+        int best = -1;
+        uint8_t best_len = 0;
+        for (uint32_t c = 0; c < fv.n_syms; ++c) {
+            uint8_t sl = fv.sym_len[c];
+            if (sl > best_len && sl <= rem) {
+                uint64_t mask = (sl >= 8U) ? ~0ULL : ((1ULL << (static_cast<unsigned>(sl) * 8U)) - 1ULL);
+                if ((w & mask) == (fv.sym_val[c] & mask)) {
+                    best = static_cast<int>(c);
+                    best_len = sl;
+                    if (best_len == 8U || best_len == rem) break;
+                }
+            }
+        }
+        if (best >= 0) {
+            dst[out_n++] = static_cast<uint8_t>(best);
+            pos += best_len;
+        } else {
+            dst[out_n++] = 0xFFU;
+            dst[out_n++] = src[pos++];
+        }
+    }
+    return out_n;
+}
+static inline bool fsst_eq_bytes(FsstColView& fv, int64_t row, const char* pat, uint32_t plen) {
+    const uint8_t* cptr = nullptr;
+    size_t clen = 0;
+    fsst_row_slice(fv, row, cptr, clen);
+    if (plen == 0U) return clen == 0ULL;
+    if (plen <= 256U) {
+        if (!fv.eq_valid || fv.eq_len != plen || warp_memcmp(fv.eq_orig, pat, plen) != 0) {
+            warp_memcpy(fv.eq_orig, pat, plen);
+            fv.eq_len = plen;
+            fv.eq_enc_len = fsst_encode_pat(fv, reinterpret_cast<const uint8_t*>(pat), plen, fv.eq_enc);
+            fv.eq_valid = true;
+        }
+        return clen == fv.eq_enc_len && warp_memcmp(cptr, fv.eq_enc, clen) == 0;
+    }
+    GSView g = fsst_decode_arena(fv, row);
+    return gs_eq(g, gs_lit(pat, plen));
+}
+static inline bool fsst_eq_gs(FsstColView& fv, int64_t row, const GSView& pat) {
+    char tb[12];
+    const char* p = gs_bytes(pat, tb);
+    return fsst_eq_bytes(fv, row, p, pat.len);
+}
+static inline bool fsst_starts_with(FsstColView& fv, int64_t row, const char* pfx, uint32_t plen) {
+    if (plen == 0U) return true;
+    const uint8_t* cptr = nullptr;
+    size_t clen = 0;
+    fsst_row_slice(fv, row, cptr, clen);
+    size_t pos = 0;
+    uint32_t matched = 0;
+    while (pos < clen && matched < plen) {
+        uint8_t c = cptr[pos++];
+        if (c != 0xFFU) {
+            uint64_t w = fv.sym_val[c];
+            uint8_t sl = fv.sym_len[c];
+            uint8_t sb[8];
+            warp_memcpy(sb, &w, 8);
+            uint32_t rem = plen - matched;
+            uint32_t cmp_n = (sl < rem) ? static_cast<uint32_t>(sl) : rem;
+            for (uint32_t k = 0; k < cmp_n; ++k) {
+                if (sb[k] != static_cast<uint8_t>(pfx[matched + k])) return false;
+            }
+            matched += cmp_n;
+        } else if (pos < clen) {
+            if (cptr[pos++] != static_cast<uint8_t>(pfx[matched])) return false;
+            ++matched;
+        }
+    }
+    return matched == plen;
+}
+)";
+        if (needs_.needs_gs_like || !opts_.emit_jit_entry) {
+            out_ << R"(
+static inline bool fsst_contains_1(FsstColView& fv, int64_t row, const char* s1, uint32_t l1) {
+    if (l1 == 0U) return true;
+    const uint8_t* cptr = nullptr;
+    size_t clen = 0;
+    fsst_row_slice(fv, row, cptr, clen);
+    if (clen == 0ULL) return false;
+    if (clen <= 64ULL) {
+        uint8_t sbuf[520];
+        size_t n = fsst_decode_into(fv, cptr, clen, sbuf);
+        if (n < l1) return false;
+        return warp_memmem(reinterpret_cast<const char*>(sbuf), n, s1, l1) != nullptr;
+    }
+    GSView g = fsst_decode_arena_long(fv, cptr, clen);
+    return gs_contains_1(g, s1, l1);
+}
+static inline bool fsst_contains_2(FsstColView& fv, int64_t row, const char* s1, uint32_t l1, const char* s2, uint32_t l2) {
+    const uint8_t* cptr = nullptr;
+    size_t clen = 0;
+    fsst_row_slice(fv, row, cptr, clen);
+    if (clen == 0ULL) return (l1 == 0U && l2 == 0U);
+    if (clen <= 64ULL) {
+        uint8_t sbuf[520];
+        size_t n = fsst_decode_into(fv, cptr, clen, sbuf);
+        if (n < static_cast<size_t>(l1) + static_cast<size_t>(l2)) return false;
+        const char* sp = reinterpret_cast<const char*>(sbuf);
+        const char* p1 = warp_memmem(sp, n - l2, s1, l1);
+        if (!p1) return false;
+        const char* after = p1 + l1;
+        return warp_memmem(after, static_cast<size_t>((sp + n) - after), s2, l2) != nullptr;
+    }
+    GSView g = fsst_decode_arena_long(fv, cptr, clen);
+    return gs_contains_2(g, s1, l1, s2, l2);
+}
+static inline bool fsst_like_match(FsstColView& fv, int64_t row, const char* pat, uint32_t plen, bool ci) {
+    const uint8_t* cptr = nullptr;
+    size_t clen = 0;
+    fsst_row_slice(fv, row, cptr, clen);
+    if (clen <= 64ULL) {
+        uint8_t sbuf[520];
+        size_t n = fsst_decode_into(fv, cptr, clen, sbuf);
+        GSView g = gs_lit(reinterpret_cast<const char*>(sbuf), static_cast<uint32_t>(n));
+        return gs_like(g, pat, plen, ci);
+    }
+    GSView g = fsst_decode_arena_long(fv, cptr, clen);
+    return gs_like(g, pat, plen, ci);
+}
+)";
+        }
+    }
+    if (uses_alp_) {
+        out_ << R"(
+static constexpr double kWarpAlpPow10F64[23] = {
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+    1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+};
+static constexpr float kWarpAlpPow10F32[11] = {
+    1e0f, 1e1f, 1e2f, 1e3f, 1e4f, 1e5f, 1e6f, 1e7f, 1e8f, 1e9f, 1e10f
+};
+static inline uint64_t warp_alp_unpack_one(const uint8_t* src, size_t lane, uint8_t bw) {
+    if (bw == 0U) return 0ULL;
+    if (bw == 64U) { uint64_t v = 0; warp_memcpy(&v, src + lane * 8ULL, 8ULL); return v; }
+    size_t bit_pos = lane * static_cast<size_t>(bw);
+    size_t wi = bit_pos >> 6;
+    unsigned sh = static_cast<unsigned>(bit_pos & 63U);
+    uint64_t w0 = 0;
+    warp_memcpy(&w0, src + wi * 8ULL, 8ULL);
+    uint64_t v = w0 >> sh;
+    if (sh + bw > 64U) {
+        uint64_t w1 = 0;
+        warp_memcpy(&w1, src + (wi + 1ULL) * 8ULL, 8ULL);
+        v |= (w1 << (64U - sh));
+    }
+    return v & ((1ULL << bw) - 1ULL);
+}
+static inline double warp_alp_one_f64(const uint8_t* raw, int64_t row) {
+    uint64_t n_rows = 0;
+    warp_memcpy(&n_rows, raw + 16, 8);
+    uint64_t v = static_cast<uint64_t>(row) >> 10;
+    size_t lane = static_cast<size_t>(row) & 1023ULL;
+    uint64_t bo = 0;
+    warp_memcpy(&bo, raw + 24ULL + static_cast<size_t>(v) * 8ULL, 8);
+    const uint8_t* blk = raw + bo;
+    if (blk[0] == 0U) {
+        double d = 0.0;
+        warp_memcpy(&d, blk + 1ULL + lane * 8ULL, 8ULL);
+        return d;
+    }
+    uint8_t e = blk[1], f = blk[2], bw = blk[3];
+    uint16_t n_exc = 0;
+    int64_t for_base = 0;
+    warp_memcpy(&n_exc, blk + 4, 2);
+    warp_memcpy(&for_base, blk + 8, 8);
+    if (n_exc > 0U) {
+        uint64_t v_lo = v << 10;
+        size_t cnt = (v_lo + 1024ULL <= n_rows) ? 1024ULL : static_cast<size_t>(n_rows - v_lo);
+        size_t pack_b = ((cnt * static_cast<size_t>(bw) + 63ULL) / 64ULL) * 8ULL;
+        const uint8_t* ep = blk + 16ULL + pack_b;
+        const uint8_t* ev = ep + static_cast<size_t>(n_exc) * 2ULL;
+        size_t lo = 0, hi = n_exc;
+        while (lo < hi) {
+            size_t mid = lo + ((hi - lo) >> 1);
+            uint16_t p = 0;
+            warp_memcpy(&p, ep + mid * 2ULL, 2);
+            if (p < lane) lo = mid + 1ULL;
+            else hi = mid;
+        }
+        if (lo < n_exc) {
+            uint16_t p = 0;
+            warp_memcpy(&p, ep + lo * 2ULL, 2);
+            if (p == lane) {
+                double d = 0.0;
+                warp_memcpy(&d, ev + lo * 8ULL, 8ULL);
+                return d;
+            }
+        }
+    }
+    uint64_t delta = warp_alp_unpack_one(blk + 16ULL, lane, bw);
+    int64_t sv = static_cast<int64_t>(static_cast<uint64_t>(for_base) + delta);
+    double d = static_cast<double>(sv);
+    if (f > 0U) d *= kWarpAlpPow10F64[f];
+    if (e > 0U) d /= kWarpAlpPow10F64[e];
+    return d;
+}
+static inline float warp_alp_one_f32(const uint8_t* raw, int64_t row) {
+    uint64_t n_rows = 0;
+    warp_memcpy(&n_rows, raw + 16, 8);
+    uint64_t v = static_cast<uint64_t>(row) >> 10;
+    size_t lane = static_cast<size_t>(row) & 1023ULL;
+    uint64_t bo = 0;
+    warp_memcpy(&bo, raw + 24ULL + static_cast<size_t>(v) * 8ULL, 8);
+    const uint8_t* blk = raw + bo;
+    if (blk[0] == 0U) {
+        float fv = 0.0f;
+        warp_memcpy(&fv, blk + 1ULL + lane * 4ULL, 4ULL);
+        return fv;
+    }
+    uint8_t e = blk[1], f = blk[2], bw = blk[3];
+    uint16_t n_exc = 0;
+    int64_t for_base = 0;
+    warp_memcpy(&n_exc, blk + 4, 2);
+    warp_memcpy(&for_base, blk + 8, 8);
+    if (n_exc > 0U) {
+        uint64_t v_lo = v << 10;
+        size_t cnt = (v_lo + 1024ULL <= n_rows) ? 1024ULL : static_cast<size_t>(n_rows - v_lo);
+        size_t pack_b = ((cnt * static_cast<size_t>(bw) + 63ULL) / 64ULL) * 8ULL;
+        const uint8_t* ep = blk + 16ULL + pack_b;
+        const uint8_t* ev = ep + static_cast<size_t>(n_exc) * 2ULL;
+        size_t lo = 0, hi = n_exc;
+        while (lo < hi) {
+            size_t mid = lo + ((hi - lo) >> 1);
+            uint16_t p = 0;
+            warp_memcpy(&p, ep + mid * 2ULL, 2);
+            if (p < lane) lo = mid + 1ULL;
+            else hi = mid;
+        }
+        if (lo < n_exc) {
+            uint16_t p = 0;
+            warp_memcpy(&p, ep + lo * 2ULL, 2);
+            if (p == lane) {
+                float fv = 0.0f;
+                warp_memcpy(&fv, ev + lo * 4ULL, 4ULL);
+                return fv;
+            }
+        }
+    }
+    uint64_t delta = warp_alp_unpack_one(blk + 16ULL, lane, bw);
+    int64_t sv = static_cast<int64_t>(static_cast<uint64_t>(for_base) + delta);
+    float fv = static_cast<float>(sv);
+    if (f > 0U) fv *= kWarpAlpPow10F32[f];
+    if (e > 0U) fv /= kWarpAlpPow10F32[e];
+    return fv;
+}
+struct WarpAlpCacheF64 {
+    uint64_t cur_v = ~0ULL;
+    double vals[1024];
+    __attribute__((noinline)) void load_vec(const uint8_t* raw, uint64_t v) {
+        uint64_t n_rows = 0;
+        warp_memcpy(&n_rows, raw + 16, 8);
+        uint64_t v_lo = v << 10;
+        size_t cnt = (v_lo + 1024ULL <= n_rows) ? 1024ULL : static_cast<size_t>(n_rows - v_lo);
+        uint64_t bo = 0;
+        warp_memcpy(&bo, raw + 24ULL + static_cast<size_t>(v) * 8ULL, 8);
+        const uint8_t* blk = raw + bo;
+        if (blk[0] == 0U) {
+            warp_memcpy(vals, blk + 1ULL, cnt * 8ULL);
+        } else {
+            uint8_t e = blk[1], f = blk[2], bw = blk[3];
+            uint16_t n_exc = 0;
+            int64_t for_base = 0;
+            warp_memcpy(&n_exc, blk + 4, 2);
+            warp_memcpy(&for_base, blk + 8, 8);
+            const uint8_t* src = blk + 16ULL;
+            double p10_f = kWarpAlpPow10F64[f];
+            double p10_e = kWarpAlpPow10F64[e];
+            if (bw == 0U) {
+                double d = static_cast<double>(for_base);
+                if (f > 0U) d *= p10_f;
+                if (e > 0U) d /= p10_e;
+                for (size_t j = 0; j < cnt; ++j) vals[j] = d;
+            } else if (bw == 64U) {
+                for (size_t j = 0; j < cnt; ++j) {
+                    uint64_t dl = 0;
+                    warp_memcpy(&dl, src + j * 8ULL, 8ULL);
+                    double d = static_cast<double>(static_cast<int64_t>(static_cast<uint64_t>(for_base) + dl));
+                    if (f > 0U) d *= p10_f;
+                    if (e > 0U) d /= p10_e;
+                    vals[j] = d;
+                }
+            } else {
+                const uint64_t mask = (1ULL << bw) - 1ULL;
+                size_t bit_pos = 0;
+                for (size_t j = 0; j < cnt; ++j) {
+                    size_t wi = bit_pos >> 6;
+                    unsigned sh = static_cast<unsigned>(bit_pos & 63U);
+                    uint64_t w0 = 0;
+                    warp_memcpy(&w0, src + wi * 8ULL, 8ULL);
+                    uint64_t dl = w0 >> sh;
+                    if (sh + bw > 64U) {
+                        uint64_t w1 = 0;
+                        warp_memcpy(&w1, src + (wi + 1ULL) * 8ULL, 8ULL);
+                        dl |= (w1 << (64U - sh));
+                    }
+                    dl &= mask;
+                    bit_pos += bw;
+                    double d = static_cast<double>(static_cast<int64_t>(static_cast<uint64_t>(for_base) + dl));
+                    if (f > 0U) d *= p10_f;
+                    if (e > 0U) d /= p10_e;
+                    vals[j] = d;
+                }
+            }
+            if (n_exc > 0U) {
+                size_t pack_b = ((cnt * static_cast<size_t>(bw) + 63ULL) / 64ULL) * 8ULL;
+                const uint8_t* ep = src + pack_b;
+                const uint8_t* ev = ep + static_cast<size_t>(n_exc) * 2ULL;
+                for (uint16_t k = 0; k < n_exc; ++k) {
+                    uint16_t p = 0;
+                    double dv = 0.0;
+                    warp_memcpy(&p, ep + static_cast<size_t>(k) * 2ULL, 2);
+                    warp_memcpy(&dv, ev + static_cast<size_t>(k) * 8ULL, 8);
+                    vals[p] = dv;
+                }
+            }
+        }
+        cur_v = v;
+    }
+    inline double get(const uint8_t* raw, int64_t row) {
+        uint64_t v = static_cast<uint64_t>(row) >> 10;
+        if (v != cur_v) load_vec(raw, v);
+        return vals[static_cast<size_t>(row) & 1023ULL];
+    }
+};
+struct WarpAlpCacheF32 {
+    uint64_t cur_v = ~0ULL;
+    float vals[1024];
+    __attribute__((noinline)) void load_vec(const uint8_t* raw, uint64_t v) {
+        uint64_t n_rows = 0;
+        warp_memcpy(&n_rows, raw + 16, 8);
+        uint64_t v_lo = v << 10;
+        size_t cnt = (v_lo + 1024ULL <= n_rows) ? 1024ULL : static_cast<size_t>(n_rows - v_lo);
+        uint64_t bo = 0;
+        warp_memcpy(&bo, raw + 24ULL + static_cast<size_t>(v) * 8ULL, 8);
+        const uint8_t* blk = raw + bo;
+        if (blk[0] == 0U) {
+            warp_memcpy(vals, blk + 1ULL, cnt * 4ULL);
+        } else {
+            uint8_t e = blk[1], f = blk[2], bw = blk[3];
+            uint16_t n_exc = 0;
+            int64_t for_base = 0;
+            warp_memcpy(&n_exc, blk + 4, 2);
+            warp_memcpy(&for_base, blk + 8, 8);
+            const uint8_t* src = blk + 16ULL;
+            float p10_f = kWarpAlpPow10F32[f];
+            float p10_e = kWarpAlpPow10F32[e];
+            if (bw == 0U) {
+                float d = static_cast<float>(for_base);
+                if (f > 0U) d *= p10_f;
+                if (e > 0U) d /= p10_e;
+                for (size_t j = 0; j < cnt; ++j) vals[j] = d;
+            } else {
+                const uint64_t mask = (bw == 64U) ? ~0ULL : ((1ULL << bw) - 1ULL);
+                size_t bit_pos = 0;
+                for (size_t j = 0; j < cnt; ++j) {
+                    size_t wi = bit_pos >> 6;
+                    unsigned sh = static_cast<unsigned>(bit_pos & 63U);
+                    uint64_t w0 = 0;
+                    warp_memcpy(&w0, src + wi * 8ULL, 8ULL);
+                    uint64_t dl = w0 >> sh;
+                    if (sh + bw > 64U) {
+                        uint64_t w1 = 0;
+                        warp_memcpy(&w1, src + (wi + 1ULL) * 8ULL, 8ULL);
+                        dl |= (w1 << (64U - sh));
+                    }
+                    dl &= mask;
+                    bit_pos += bw;
+                    float d = static_cast<float>(static_cast<int64_t>(static_cast<uint64_t>(for_base) + dl));
+                    if (f > 0U) d *= p10_f;
+                    if (e > 0U) d /= p10_e;
+                    vals[j] = d;
+                }
+            }
+            if (n_exc > 0U) {
+                size_t pack_b = ((cnt * static_cast<size_t>(bw) + 63ULL) / 64ULL) * 8ULL;
+                const uint8_t* ep = src + pack_b;
+                const uint8_t* ev = ep + static_cast<size_t>(n_exc) * 2ULL;
+                for (uint16_t k = 0; k < n_exc; ++k) {
+                    uint16_t p = 0;
+                    float fv = 0.0f;
+                    warp_memcpy(&p, ep + static_cast<size_t>(k) * 2ULL, 2);
+                    warp_memcpy(&fv, ev + static_cast<size_t>(k) * 4ULL, 4);
+                    vals[p] = fv;
+                }
+            }
+        }
+        cur_v = v;
+    }
+    inline float get(const uint8_t* raw, int64_t row) {
+        uint64_t v = static_cast<uint64_t>(row) >> 10;
+        if (v != cur_v) load_vec(raw, v);
+        return vals[static_cast<size_t>(row) & 1023ULL];
+    }
+};
+)";
+    }
     if (uses_nested_) {
         out_ << R"(
 #include <string>
@@ -3898,7 +4660,7 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                  << "    struct LzOutItem { size_t loc; size_t out_idx; };\n"
                  << "    struct LzOrdItem { int32_t row_id; size_t out_idx; };\n"
                  << "    struct LzCell { uint32_t tidx = 0; uint32_t off = 0; uint32_t len = 0; };\n"
-                 << "    struct LzOutTask { int col_slot; int32_t rg_id; size_t max_loc; const uint8_t* raw; int64_t rg_sz; int64_t tot_rows; WarpVec<LzOutItem> items; WarpVec<char> tbuf; };\n"
+                 << "    struct LzOutTask { int col_slot; int32_t rg_id; size_t max_loc; const uint8_t* raw; int64_t rg_sz; int64_t tot_rows; bool is_fsst; WarpVec<LzOutItem> items; WarpVec<char> tbuf; };\n"
                  << "    WarpVec<LzOutTask> lz_tasks;\n"
                  << "    WarpVec<WarpVec<LzCell>> lz_cells(" << visible_out_indices_.size() << "ULL);\n";
             for (size_t vi = 0; vi < visible_out_indices_.size(); ++vi) {
@@ -3906,6 +4668,8 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                 auto lzit = lazy_out_col_.find(oi);
                 if (lzit == lazy_out_col_.end()) continue;
                 int32_t ls = lzit->second.first, lci = lzit->second.second;
+                const ColumnMeta* lcm = col_meta_for(ls, lci);
+                bool is_fsst = lcm && lcm->phys_encoding == PhysEncoding::STR_FSST;
                 int64_t lrgs = (ls == 0 ? p_.probe_table : p_.joins[static_cast<size_t>(ls - 1)].build_table)->row_group_size;
                 std::string lf = "s" + std::to_string(ls) + "_c" + std::to_string(lci);
                 out_ << "    {\n"
@@ -3915,7 +4679,7 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                      << "        warp_sort(ord.begin(), ord.end(), [](const LzOrdItem& a, const LzOrdItem& b){ return a.row_id < b.row_id; });\n"
                      << "        for (size_t k = 0; k < ord.size(); ) {\n"
                      << "            int32_t g = static_cast<int32_t>(ord[k].row_id / " << lrgs << "LL);\n"
-                     << "            LzOutTask tsk{" << vi << ", g, 0, lzc." << lf << "_raw, " << lrgs << "LL, lzc.rows_" << ls << ", {}, {}};\n"
+                     << "            LzOutTask tsk{" << vi << ", g, 0, lzc." << lf << "_raw, " << lrgs << "LL, lzc.rows_" << ls << ", " << (is_fsst ? "true" : "false") << ", {}, {}};\n"
                      << "            while (k < ord.size() && static_cast<int32_t>(ord[k].row_id / " << lrgs << "LL) == g) {\n"
                      << "                size_t loc = static_cast<size_t>(ord[k].row_id - static_cast<int64_t>(g) * " << lrgs << "LL);\n"
                      << "                if (loc > tsk.max_loc) tsk.max_loc = loc;\n"
@@ -3930,25 +4694,47 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                  << "        WarpAtomic<size_t> next_lt{0};\n"
                  << "        unsigned lnt = (lz_tasks.size() < nthreads) ? static_cast<unsigned>(lz_tasks.size()) : nthreads;\n"
                  << "        if (lnt == 0) lnt = 1;\n"
-                 << "        auto lz_fn = [&](unsigned) {\n"
-                 << "            StrLz4Rg dec;\n"
-                 << "            for (;;) {\n"
+                 << "        auto lz_fn = [&](unsigned) {\n";
+            if (uses_str_lz4_) out_ << "            StrLz4Rg dec;\n";
+            if (uses_str_fsst_) out_ << "            FsstColView fv{};\n";
+            out_ << "            for (;;) {\n"
                  << "                size_t ti = next_lt.fetch_add(1, WARP_MO_RELAXED);\n"
                  << "                if (ti >= lz_tasks.size()) break;\n"
                  << "                auto& tsk = lz_tasks[ti];\n"
-                 << "                int64_t lo = static_cast<int64_t>(tsk.rg_id) * tsk.rg_sz;\n"
-                 << "                int64_t hi = warp_min(tsk.tot_rows, lo + tsk.rg_sz);\n"
-                 << "                dec.decode_rg_until(tsk.raw, tsk.rg_id, static_cast<size_t>(hi - lo), tsk.max_loc);\n"
-                 << "                size_t tot_c = 0;\n"
-                 << "                for (const auto& pr : tsk.items) tot_c += (dec.offs[pr.loc + 1] - dec.offs[pr.loc]);\n"
-                 << "                tsk.tbuf.reserve(tot_c);\n"
-                 << "                for (const auto& pr : tsk.items) {\n"
-                 << "                    uint32_t o0 = dec.offs[pr.loc], o1 = dec.offs[pr.loc + 1], ln = o1 - o0;\n"
-                 << "                    uint32_t boff = static_cast<uint32_t>(tsk.tbuf.size());\n"
-                 << "                    if (ln > 0) tsk.tbuf.insert(tsk.tbuf.end(), dec.chars + o0, dec.chars + o1);\n"
-                 << "                    lz_cells[static_cast<size_t>(tsk.col_slot)][pr.out_idx] = {static_cast<uint32_t>(ti), boff, ln};\n"
-                 << "                }\n"
-                 << "            }\n"
+                 << "                int64_t lo = static_cast<int64_t>(tsk.rg_id) * tsk.rg_sz;\n";
+            if (uses_str_fsst_) {
+                out_ << "                if (tsk.is_fsst) {\n"
+                     << "                    fsst_init_view(fv, tsk.raw);\n"
+                     << "                    for (const auto& pr : tsk.items) {\n"
+                     << "                        const uint8_t* cp = nullptr; size_t cl = 0;\n"
+                     << "                        fsst_row_slice(fv, lo + static_cast<int64_t>(pr.loc), cp, cl);\n"
+                     << "                        uint32_t boff = static_cast<uint32_t>(tsk.tbuf.size());\n"
+                     << "                        uint32_t ln = 0;\n"
+                     << "                        if (cl > 0ULL) {\n"
+                     << "                            size_t cap = cl * 8ULL + 8ULL;\n"
+                     << "                            tsk.tbuf.resize(boff + cap);\n"
+                     << "                            ln = static_cast<uint32_t>(fsst_decode_into(fv, cp, cl, reinterpret_cast<uint8_t*>(tsk.tbuf.data() + boff)));\n"
+                     << "                            tsk.tbuf.resize(boff + ln);\n"
+                     << "                        }\n"
+                     << "                        lz_cells[static_cast<size_t>(tsk.col_slot)][pr.out_idx] = {static_cast<uint32_t>(ti), boff, ln};\n"
+                     << "                    }\n"
+                     << "                    continue;\n"
+                     << "                }\n";
+            }
+            if (uses_str_lz4_) {
+                out_ << "                int64_t hi = warp_min(tsk.tot_rows, lo + tsk.rg_sz);\n"
+                     << "                dec.decode_rg_until(tsk.raw, tsk.rg_id, static_cast<size_t>(hi - lo), tsk.max_loc);\n"
+                     << "                size_t tot_c = 0;\n"
+                     << "                for (const auto& pr : tsk.items) tot_c += (dec.offs[pr.loc + 1] - dec.offs[pr.loc]);\n"
+                     << "                tsk.tbuf.reserve(tot_c);\n"
+                     << "                for (const auto& pr : tsk.items) {\n"
+                     << "                    uint32_t o0 = dec.offs[pr.loc], o1 = dec.offs[pr.loc + 1], ln = o1 - o0;\n"
+                     << "                    uint32_t boff = static_cast<uint32_t>(tsk.tbuf.size());\n"
+                     << "                    if (ln > 0) tsk.tbuf.insert(tsk.tbuf.end(), dec.chars + o0, dec.chars + o1);\n"
+                     << "                    lz_cells[static_cast<size_t>(tsk.col_slot)][pr.out_idx] = {static_cast<uint32_t>(ti), boff, ln};\n"
+                     << "                }\n";
+            }
+            out_ << "            }\n"
                  << "        };\n"
                  << "        warp_parallel(lnt, lz_fn);\n"
                  << "    }\n"
@@ -4017,12 +4803,12 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
     out_ << ") {\n    (void)nthreads;\n    g_out_shm_used = 0;\n";
     out_ << "    if (out_dir) {\n        const size_t n_out = rows.size();\n";
     if (!lazy_out_col_.empty()) {
-        // Parallel partial-prefix STR_LZ4 decode across all lazy output columns & distinct RGs!
+        // Parallel partial-prefix STR_LZ4 / O(1) STR_FSST decode across all lazy output columns!
         out_ << "        double _lz_t0 = warp_now_ms();\n"
              << "        struct LzOutItem { size_t loc; size_t out_idx; };\n"
              << "        struct LzOrdItem { int32_t row_id; size_t out_idx; };\n"
              << "        struct LzCell { uint32_t tidx = 0; uint32_t off = 0; uint32_t len = 0; };\n"
-             << "        struct LzOutTask { int col_slot; int32_t rg_id; size_t max_loc; const uint8_t* raw; int64_t rg_sz; int64_t tot_rows; std::vector<LzOutItem> items; std::vector<char> tbuf; };\n"
+             << "        struct LzOutTask { int col_slot; int32_t rg_id; size_t max_loc; const uint8_t* raw; int64_t rg_sz; int64_t tot_rows; bool is_fsst; std::vector<LzOutItem> items; std::vector<char> tbuf; };\n"
              << "        std::vector<LzOutTask> lz_tasks;\n"
              << "        std::vector<std::vector<LzCell>> lz_cells(" << visible_out_indices_.size() << "ULL);\n";
         for (size_t vi = 0; vi < visible_out_indices_.size(); ++vi) {
@@ -4030,6 +4816,8 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
             auto lzit = lazy_out_col_.find(oi);
             if (lzit == lazy_out_col_.end()) continue;
             int32_t ls = lzit->second.first, lci = lzit->second.second;
+            const ColumnMeta* lcm = col_meta_for(ls, lci);
+            bool is_fsst = lcm && lcm->phys_encoding == PhysEncoding::STR_FSST;
             int64_t lrgs = (ls == 0 ? p_.probe_table : p_.joins[static_cast<size_t>(ls - 1)].build_table)->row_group_size;
             std::string lf = "s" + std::to_string(ls) + "_c" + std::to_string(lci);
             out_ << "        {\n"
@@ -4039,7 +4827,7 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                  << "            std::sort(ord.begin(), ord.end(), [](const LzOrdItem& a, const LzOrdItem& b){ return a.row_id < b.row_id; });\n"
                  << "            for (size_t k = 0; k < ord.size(); ) {\n"
                  << "                int32_t g = static_cast<int32_t>(ord[k].row_id / " << lrgs << "LL);\n"
-                 << "                LzOutTask tsk{" << vi << ", g, 0, lzc." << lf << "_raw, " << lrgs << "LL, lzc.rows_" << ls << ", {}, {}};\n"
+                 << "                LzOutTask tsk{" << vi << ", g, 0, lzc." << lf << "_raw, " << lrgs << "LL, lzc.rows_" << ls << ", " << (is_fsst ? "true" : "false") << ", {}, {}};\n"
                  << "                while (k < ord.size() && static_cast<int32_t>(ord[k].row_id / " << lrgs << "LL) == g) {\n"
                  << "                    size_t loc = static_cast<size_t>(ord[k].row_id - static_cast<int64_t>(g) * " << lrgs << "LL);\n"
                  << "                    if (loc > tsk.max_loc) tsk.max_loc = loc;\n"
@@ -4054,25 +4842,47 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
              << "            std::atomic<size_t> next_lt{0};\n"
              << "            unsigned lnt = (lz_tasks.size() < nthreads) ? static_cast<unsigned>(lz_tasks.size()) : nthreads;\n"
              << "            if (lnt == 0) lnt = 1;\n"
-             << "            auto lz_fn = [&](unsigned) {\n"
-             << "                StrLz4Rg dec;\n"
-             << "                for (;;) {\n"
+             << "            auto lz_fn = [&](unsigned) {\n";
+        if (uses_str_lz4_) out_ << "                StrLz4Rg dec;\n";
+        if (uses_str_fsst_) out_ << "                FsstColView fv{};\n";
+        out_ << "                for (;;) {\n"
              << "                    size_t ti = next_lt.fetch_add(1, std::memory_order_relaxed);\n"
              << "                    if (ti >= lz_tasks.size()) break;\n"
              << "                    auto& tsk = lz_tasks[ti];\n"
-             << "                    int64_t lo = static_cast<int64_t>(tsk.rg_id) * tsk.rg_sz;\n"
-             << "                    int64_t hi = std::min(tsk.tot_rows, lo + tsk.rg_sz);\n"
-             << "                    dec.decode_rg_until(tsk.raw, tsk.rg_id, static_cast<size_t>(hi - lo), tsk.max_loc);\n"
-             << "                    size_t tot_c = 0;\n"
-             << "                    for (const auto& pr : tsk.items) tot_c += (dec.offs[pr.loc + 1] - dec.offs[pr.loc]);\n"
-             << "                    tsk.tbuf.reserve(tot_c);\n"
-             << "                    for (const auto& pr : tsk.items) {\n"
-             << "                        uint32_t o0 = dec.offs[pr.loc], o1 = dec.offs[pr.loc + 1], ln = o1 - o0;\n"
-             << "                        uint32_t boff = static_cast<uint32_t>(tsk.tbuf.size());\n"
-             << "                        if (ln > 0) tsk.tbuf.insert(tsk.tbuf.end(), dec.chars + o0, dec.chars + o1);\n"
-             << "                        lz_cells[static_cast<size_t>(tsk.col_slot)][pr.out_idx] = {static_cast<uint32_t>(ti), boff, ln};\n"
-             << "                    }\n"
-             << "                }\n"
+             << "                    int64_t lo = static_cast<int64_t>(tsk.rg_id) * tsk.rg_sz;\n";
+        if (uses_str_fsst_) {
+            out_ << "                    if (tsk.is_fsst) {\n"
+                 << "                        fsst_init_view(fv, tsk.raw);\n"
+                 << "                        for (const auto& pr : tsk.items) {\n"
+                 << "                            const uint8_t* cp = nullptr; size_t cl = 0;\n"
+                 << "                            fsst_row_slice(fv, lo + static_cast<int64_t>(pr.loc), cp, cl);\n"
+                 << "                            uint32_t boff = static_cast<uint32_t>(tsk.tbuf.size());\n"
+                 << "                            uint32_t ln = 0;\n"
+                 << "                            if (cl > 0ULL) {\n"
+                 << "                                size_t cap = cl * 8ULL + 8ULL;\n"
+                 << "                                tsk.tbuf.resize(boff + cap);\n"
+                 << "                                ln = static_cast<uint32_t>(fsst_decode_into(fv, cp, cl, reinterpret_cast<uint8_t*>(tsk.tbuf.data() + boff)));\n"
+                 << "                                tsk.tbuf.resize(boff + ln);\n"
+                 << "                            }\n"
+                 << "                            lz_cells[static_cast<size_t>(tsk.col_slot)][pr.out_idx] = {static_cast<uint32_t>(ti), boff, ln};\n"
+                 << "                        }\n"
+                 << "                        continue;\n"
+                 << "                    }\n";
+        }
+        if (uses_str_lz4_) {
+            out_ << "                    int64_t hi = std::min(tsk.tot_rows, lo + tsk.rg_sz);\n"
+                 << "                    dec.decode_rg_until(tsk.raw, tsk.rg_id, static_cast<size_t>(hi - lo), tsk.max_loc);\n"
+                 << "                    size_t tot_c = 0;\n"
+                 << "                    for (const auto& pr : tsk.items) tot_c += (dec.offs[pr.loc + 1] - dec.offs[pr.loc]);\n"
+                 << "                    tsk.tbuf.reserve(tot_c);\n"
+                 << "                    for (const auto& pr : tsk.items) {\n"
+                 << "                        uint32_t o0 = dec.offs[pr.loc], o1 = dec.offs[pr.loc + 1], ln = o1 - o0;\n"
+                 << "                        uint32_t boff = static_cast<uint32_t>(tsk.tbuf.size());\n"
+                 << "                        if (ln > 0) tsk.tbuf.insert(tsk.tbuf.end(), dec.chars + o0, dec.chars + o1);\n"
+                 << "                        lz_cells[static_cast<size_t>(tsk.col_slot)][pr.out_idx] = {static_cast<uint32_t>(ti), boff, ln};\n"
+                 << "                    }\n";
+        }
+        out_ << "                }\n"
              << "            };\n"
              << "            warp_parallel(lnt, lz_fn);\n"
              << "        }\n"
@@ -4257,7 +5067,13 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
     }
     for (size_t vi = 0; vi < visible_out_indices_.size(); ++vi) {
         size_t oi = visible_out_indices_[vi];
-        if (lazy_out_col_.contains(oi)) out_ << "        StrLz4Rg lz_dec_" << oi << ";\n";
+        auto lzit = lazy_out_col_.find(oi);
+        if (lzit != lazy_out_col_.end()) {
+            const ColumnMeta* lcm = col_meta_for(lzit->second.first, lzit->second.second);
+            if (!lcm || lcm->phys_encoding != PhysEncoding::STR_FSST) {
+                out_ << "        StrLz4Rg lz_dec_" << oi << ";\n";
+            }
+        }
     }
     out_ << "        bool fmt_ndjson = (g_out_fmt && std::strcmp(g_out_fmt, \"ndjson\") == 0);\n";
     if (bake_paths_) {
@@ -4280,9 +5096,15 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
         auto lzit = lazy_out_col_.find(oi);
         if (lzit != lazy_out_col_.end()) {
             int32_t ls = lzit->second.first, lci = lzit->second.second;
+            const ColumnMeta* lcm = col_meta_for(ls, lci);
+            bool is_fsst = lcm && lcm->phys_encoding == PhysEncoding::STR_FSST;
             int64_t lrgs = (ls == 0 ? p_.probe_table : p_.joins[static_cast<size_t>(ls - 1)].build_table)->row_group_size;
             std::string lf = "s" + std::to_string(ls) + "_c" + std::to_string(lci);
-            out_ << ind << "{ GSView g = lz_dec_" << oi << ".decode_single(lzc." << lf << "_raw, rows[i].c" << oi << ", " << lrgs << "LL, lzc.rows_" << ls << "); char tb[12]; const char* p = gs_bytes(g, tb); warp_print_json_str(p, g.len); }\n";
+            if (is_fsst) {
+                out_ << ind << "{ GSView g = fsst_decode_single_raw(lzc." << lf << "_raw, rows[i].c" << oi << "); char tb[12]; const char* p = gs_bytes(g, tb); warp_print_json_str(p, g.len); }\n";
+            } else {
+                out_ << ind << "{ GSView g = lz_dec_" << oi << ".decode_single(lzc." << lf << "_raw, rows[i].c" << oi << ", " << lrgs << "LL, lzc.rows_" << ls << "); char tb[12]; const char* p = gs_bytes(g, tb); warp_print_json_str(p, g.len); }\n";
+            }
         } else if (dt == WarpType::GERMAN_STRING) {
             out_ << ind << "{ char tb[12]; const char* p = gs_bytes(rows[i].c" << oi << ", tb); warp_print_json_str(p, rows[i].c" << oi << ".len); }\n";
         } else if (dt == WarpType::DICT_STRING && !oc.dict_values.empty()) {
@@ -4331,9 +5153,15 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
             auto lzit = lazy_out_col_.find(oi);
             if (lzit != lazy_out_col_.end()) {
                 int32_t ls = lzit->second.first, lci = lzit->second.second;
+                const ColumnMeta* lcm = col_meta_for(ls, lci);
+                bool is_fsst = lcm && lcm->phys_encoding == PhysEncoding::STR_FSST;
                 int64_t lrgs = (ls == 0 ? p_.probe_table : p_.joins[static_cast<size_t>(ls - 1)].build_table)->row_group_size;
                 std::string lf = "s" + std::to_string(ls) + "_c" + std::to_string(lci);
-                out_ << ind << "{ GSView g = lz_dec_" << oi << ".decode_single(lzc." << lf << "_raw, rows[i].c" << oi << ", " << lrgs << "LL, lzc.rows_" << ls << "); char tb[12]; const char* p = gs_bytes(g, tb); cells[i][" << vi << "].assign(p, g.len); }\n";
+                if (is_fsst) {
+                    out_ << ind << "{ GSView g = fsst_decode_single_raw(lzc." << lf << "_raw, rows[i].c" << oi << "); char tb[12]; const char* p = gs_bytes(g, tb); cells[i][" << vi << "].assign(p, g.len); }\n";
+                } else {
+                    out_ << ind << "{ GSView g = lz_dec_" << oi << ".decode_single(lzc." << lf << "_raw, rows[i].c" << oi << ", " << lrgs << "LL, lzc.rows_" << ls << "); char tb[12]; const char* p = gs_bytes(g, tb); cells[i][" << vi << "].assign(p, g.len); }\n";
+                }
             } else if (dt == WarpType::GERMAN_STRING) {
                 out_ << ind << "{ char tb[12]; const char* p = gs_bytes(rows[i].c" << oi << ", tb); cells[i][" << vi << "].assign(p, rows[i].c" << oi << ".len); }\n";
             } else if (dt == WarpType::DICT_STRING && !oc.dict_values.empty()) {
@@ -4385,9 +5213,15 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
         auto lzit = lazy_out_col_.find(oi);
         if (lzit != lazy_out_col_.end()) {
             int32_t ls = lzit->second.first, lci = lzit->second.second;
+            const ColumnMeta* lcm = col_meta_for(ls, lci);
+            bool is_fsst = lcm && lcm->phys_encoding == PhysEncoding::STR_FSST;
             int64_t lrgs = (ls == 0 ? p_.probe_table : p_.joins[static_cast<size_t>(ls - 1)].build_table)->row_group_size;
             std::string lf = "s" + std::to_string(ls) + "_c" + std::to_string(lci);
-            out_ << ind << "{ GSView g = lz_dec_" << oi << ".decode_single(lzc." << lf << "_raw, rows[i].c" << oi << ", " << lrgs << "LL, lzc.rows_" << ls << "); char tb[12]; const char* p = gs_bytes(g, tb); warp_print_csv_str(p, g.len); }\n";
+            if (is_fsst) {
+                out_ << ind << "{ GSView g = fsst_decode_single_raw(lzc." << lf << "_raw, rows[i].c" << oi << "); char tb[12]; const char* p = gs_bytes(g, tb); warp_print_csv_str(p, g.len); }\n";
+            } else {
+                out_ << ind << "{ GSView g = lz_dec_" << oi << ".decode_single(lzc." << lf << "_raw, rows[i].c" << oi << ", " << lrgs << "LL, lzc.rows_" << ls << "); char tb[12]; const char* p = gs_bytes(g, tb); warp_print_csv_str(p, g.len); }\n";
+            }
         } else if (dt == WarpType::GERMAN_STRING) {
             out_ << ind << "{ char tb[12]; const char* p = gs_bytes(rows[i].c" << oi << ", tb); warp_print_csv_str(p, rows[i].c" << oi << ".len); }\n";
         } else if (dt == WarpType::DICT_STRING && !oc.dict_values.empty()) {
@@ -4444,7 +5278,9 @@ void Codegen::emit_main() {
     bool can_stdin = (bake_paths_ && p_.joins.empty() && p_.probe_table->tombstone_file.empty() && !uses_nested_);
     if (can_stdin) {
         for (const auto& cm : p_.cols_used_per_slot[0]) {
-            if (cm.phys_encoding == PhysEncoding::STR_LZ4 || cm.phys_encoding == PhysEncoding::CONSTANT || !cm.parent_valid_files.empty()) {
+            if (cm.phys_encoding == PhysEncoding::STR_LZ4 || cm.phys_encoding == PhysEncoding::STR_FSST ||
+                cm.phys_encoding == PhysEncoding::ALP_F64 || cm.phys_encoding == PhysEncoding::ALP_F32 ||
+                cm.phys_encoding == PhysEncoding::CONSTANT || !cm.parent_valid_files.empty()) {
                 can_stdin = false;
                 break;
             }
@@ -4741,6 +5577,8 @@ void Codegen::emit_main() {
                             out_ << "    const char* __restrict " << pfx << "_b = nullptr;\n";
                             full_lz4_cols.emplace_back(s, cm.index, stbl->row_group_size);
                         }
+                    } else if (cm.phys_encoding == PhysEncoding::STR_FSST) {
+                        out_ << "    const uint8_t* __restrict " << pfx << "_raw = static_cast<const uint8_t*>(" << pfx << "_mb.ptr);\n";
                     } else {
                         out_ << "    const DiskGS* __restrict " << pfx << " = static_cast<const DiskGS*>(" << pfx << "_mb.ptr);\n";
                         out_ << "    MmapBuf " << pfx << "_bb; std::snprintf(fpath, sizeof(fpath), \"%s/%s\", t_dirs[" << s << "], \"" << cpp_escape(cm.blob_file) << "\"); " << pfx << "_bb.open_ro(fpath);\n";
@@ -4811,7 +5649,7 @@ void Codegen::emit_main() {
         int32_t fci = std::get<1>(fl);
         int64_t frgs = std::get<2>(fl);
         std::string pfx = "_g_s" + std::to_string(fs) + "_c" + std::to_string(fci);
-        out_ << "    " << pfx << "_lzdec.load_parallel(" << pfx << "_raw, t_rows[" << fs << "], " << frgs << "LL, nthreads);\n";
+        out_ << "    " << pfx << "_lzdec.load_parallel(" << pfx << "_raw, t_rows[" << fs << "], " << frgs << "LL, req_threads);\n";
         out_ << "    " << pfx << " = " << pfx << "_lzdec.dgs.data();\n";
         out_ << "    " << pfx << "_b = " << pfx << "_lzdec.blob.data();\n";
     }
@@ -4939,6 +5777,9 @@ void Codegen::emit_nested_col_mmap(const ColumnMeta& cm, size_t slot, const std:
             out_ << "    " << pfx << "_lzdec.load_parallel(static_cast<const uint8_t*>(" << pfx << "_mb.ptr), t_rows[" << slot << "], " << rgs << "LL, " << threads_expr << ");\n";
             out_ << "    const DiskGS* __restrict " << pfx << " = " << pfx << "_lzdec.dgs.data();\n";
             out_ << "    const char* __restrict " << pfx << "_b = " << pfx << "_lzdec.blob.data();\n";
+        } else if (cm.phys_encoding == PhysEncoding::STR_FSST) {
+            out_ << "    MmapBuf " << pfx << "_mb; std::snprintf(fpath, sizeof(fpath), \"%s/%s\", " << dir << ", \"" << cpp_escape(cm.data_file) << "\"); " << pfx << "_mb.open_ro(fpath);\n";
+            out_ << "    const uint8_t* __restrict " << pfx << "_raw = static_cast<const uint8_t*>(" << pfx << "_mb.ptr);\n";
         } else {
             out_ << "    MmapBuf " << pfx << "_mb; std::snprintf(fpath, sizeof(fpath), \"%s/%s\", " << dir << ", \"" << cpp_escape(cm.data_file) << "\"); " << pfx << "_mb.open_ro(fpath);\n";
             out_ << "    const DiskGS* __restrict " << pfx << " = static_cast<const DiskGS*>(" << pfx << "_mb.ptr);\n";
@@ -4971,6 +5812,8 @@ void Codegen::emit_nested_col_host(const ColumnMeta& cm, size_t slot, const std:
             out_ << "    " << pfx << "_lzdec.load_parallel(static_cast<const uint8_t*>(" << col_expr << ".data), t_rows[" << slot << "], " << rgs << "LL, " << threads_expr << ");\n";
             out_ << "    const DiskGS* __restrict " << pfx << " = " << pfx << "_lzdec.dgs.data();\n";
             out_ << "    const char* __restrict " << pfx << "_b = " << pfx << "_lzdec.blob.data();\n";
+        } else if (cm.phys_encoding == PhysEncoding::STR_FSST) {
+            out_ << "    const uint8_t* __restrict " << pfx << "_raw = static_cast<const uint8_t*>(" << col_expr << ".data);\n";
         } else {
             out_ << "    const DiskGS* __restrict " << pfx << " = static_cast<const DiskGS*>(" << col_expr << ".data);\n";
             out_ << "    const char* __restrict " << pfx << "_b = " << col_expr << ".blob;\n";
@@ -5078,6 +5921,8 @@ void Codegen::emit_jit_entry_fn() {
                         out_ << "    const char* __restrict " << pfx << "_b = nullptr;\n";
                         full_lz4_cols.emplace_back(s, cm.index, stbl->row_group_size);
                     }
+                } else if (cm.phys_encoding == PhysEncoding::STR_FSST) {
+                    out_ << "    const uint8_t* __restrict " << pfx << "_raw = static_cast<const uint8_t*>(" << col_ref << ".data);\n";
                 } else {
                     out_ << "    const DiskGS* __restrict " << pfx << " = static_cast<const DiskGS*>(" << col_ref << ".data);\n";
                     out_ << "    const char* __restrict " << pfx << "_b = " << col_ref << ".blob;\n";
@@ -5122,7 +5967,7 @@ void Codegen::emit_jit_entry_fn() {
         int32_t fci = std::get<1>(fl);
         int64_t frgs = std::get<2>(fl);
         std::string pfx = "_g_s" + std::to_string(fs) + "_c" + std::to_string(fci);
-        out_ << "    " << pfx << "_lzdec.load_parallel(" << pfx << "_raw, t_rows[" << fs << "], " << frgs << "LL, nthreads);\n";
+        out_ << "    " << pfx << "_lzdec.load_parallel(" << pfx << "_raw, t_rows[" << fs << "], " << frgs << "LL, req_threads);\n";
         out_ << "    " << pfx << " = " << pfx << "_lzdec.dgs.data();\n";
         out_ << "    " << pfx << "_b = " << pfx << "_lzdec.blob.data();\n";
     }
@@ -5163,7 +6008,11 @@ void Codegen::emit_nested_col_loader(const ColumnMeta& cm, const std::string& pf
             out_ << ind << "if (" << lpfx << "_v[" << rvar << "] == 0) return wn_null();\n";
         }
         if (leaf.dtype == WarpType::GERMAN_STRING) {
-            out_ << ind << "return wn_str(gs_from_disk(" << lpfx << "[" << rvar << "], " << lpfx << "_b));\n";
+            if (leaf.phys_encoding == PhysEncoding::STR_FSST) {
+                out_ << ind << "return wn_str(fsst_decode_single_raw(" << lpfx << "_raw, " << rvar << "));\n";
+            } else {
+                out_ << ind << "return wn_str(gs_from_disk(" << lpfx << "[" << rvar << "], " << lpfx << "_b));\n";
+            }
         } else if (leaf.dtype == WarpType::BOOL) {
             if (leaf.phys_encoding == PhysEncoding::CONSTANT) {
                 out_ << ind << "return wn_bool(" << (leaf.phys_base ? 1 : 0) << ");\n";
@@ -5173,6 +6022,10 @@ void Codegen::emit_nested_col_loader(const ColumnMeta& cm, const std::string& pf
         } else if (leaf.dtype == WarpType::FLOAT32 || leaf.dtype == WarpType::FLOAT64) {
             if (leaf.phys_encoding == PhysEncoding::CONSTANT) {
                 out_ << ind << "return wn_f64(" << cpp_double_lit(leaf.phys_base_d) << ");\n";
+            } else if (leaf.phys_encoding == PhysEncoding::ALP_F64) {
+                out_ << ind << "return wn_f64(warp_alp_one_f64(" << lpfx << ", " << rvar << "));\n";
+            } else if (leaf.phys_encoding == PhysEncoding::ALP_F32) {
+                out_ << ind << "return wn_f64(static_cast<double>(warp_alp_one_f32(" << lpfx << ", " << rvar << ")));\n";
             } else if (leaf.phys_encoding == PhysEncoding::SCALED_U8 ||
                        leaf.phys_encoding == PhysEncoding::SCALED_I16 ||
                        leaf.phys_encoding == PhysEncoding::SCALED_I32) {
@@ -5311,6 +6164,11 @@ void Codegen::emit_hoist_worker_ptrs(const std::string& ind, bool include_active
                         out_ << ind << "[[maybe_unused]] const DiskGS* __restrict " << pfx << " = " << gpfx << ";\n";
                         out_ << ind << "[[maybe_unused]] const char* __restrict " << pfx << "_b = " << gpfx << "_b;\n";
                     }
+                } else if (cm.phys_encoding == PhysEncoding::STR_FSST) {
+                    out_ << ind << "[[maybe_unused]] const uint8_t* __restrict " << pfx << "_raw = " << gpfx << "_raw;\n";
+                    if (!is_lazy_out_lz4(static_cast<int32_t>(s), cm.index)) {
+                        out_ << ind << "[[maybe_unused]] FsstColView " << pfx << "_fv{}; fsst_init_view(" << pfx << "_fv, " << pfx << "_raw);\n";
+                    }
                 } else {
                     out_ << ind << "[[maybe_unused]] const DiskGS* __restrict " << pfx << " = " << gpfx << ";\n";
                     out_ << ind << "[[maybe_unused]] const char* __restrict " << pfx << "_b = " << gpfx << "_b;\n";
@@ -5318,6 +6176,11 @@ void Codegen::emit_hoist_worker_ptrs(const std::string& ind, bool include_active
             } else {
                 std::string phys_ct = phys_cpp_type(cm);
                 out_ << ind << "[[maybe_unused]] const " << phys_ct << "* __restrict " << pfx << " = " << gpfx << ";\n";
+                if (cm.phys_encoding == PhysEncoding::ALP_F64) {
+                    out_ << ind << "[[maybe_unused]] WarpAlpCacheF64 " << pfx << "_alp{};\n";
+                } else if (cm.phys_encoding == PhysEncoding::ALP_F32) {
+                    out_ << ind << "[[maybe_unused]] WarpAlpCacheF32 " << pfx << "_alp{};\n";
+                }
             }
             if (cm.has_nulls && !cm.valid_file.empty()) {
                 out_ << ind << "[[maybe_unused]] const uint8_t* __restrict " << pfx << "_v = " << gpfx << "_v;\n";
@@ -5357,7 +6220,10 @@ size_t phys_elem_bytes(const ColumnMeta& cm) {
         case PhysEncoding::SCALED_I16: return 2;
         case PhysEncoding::FOR_U32:
         case PhysEncoding::SCALED_I32: return 4;
-        case PhysEncoding::STR_LZ4: return 0;
+        case PhysEncoding::STR_LZ4:
+        case PhysEncoding::STR_FSST:
+        case PhysEncoding::ALP_F64:
+        case PhysEncoding::ALP_F32: return 0;
         case PhysEncoding::RAW: return warp_type_itemsize(cm.dtype);
     }
     return 0;
@@ -5457,7 +6323,9 @@ bool Codegen::can_bake_tiny_table(const TableMeta* tbl, const std::vector<Column
     for (const auto& cm : used_cols) {
         if (cm.phys_encoding == PhysEncoding::CONSTANT) continue;
         if (is_nested(cm.dtype) || cm.has_nulls || !cm.valid_file.empty() || !cm.parent_valid_files.empty()) return false;
-        if (cm.phys_encoding == PhysEncoding::STR_LZ4 || cm.dtype == WarpType::DECIMAL128 || cm.dtype == WarpType::UUID) return false;
+        if (cm.phys_encoding == PhysEncoding::STR_LZ4 || cm.phys_encoding == PhysEncoding::STR_FSST ||
+            cm.phys_encoding == PhysEncoding::ALP_F64 || cm.phys_encoding == PhysEncoding::ALP_F32 ||
+            cm.dtype == WarpType::DECIMAL128 || cm.dtype == WarpType::UUID) return false;
         std::vector<uint8_t> d, b;
         if (!read_tiny_col_raw(*tbl, cm, d, b)) return false;
         total_bytes += d.size() + b.size();

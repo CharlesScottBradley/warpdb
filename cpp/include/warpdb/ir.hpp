@@ -219,6 +219,8 @@ struct ParamValue {
     double dval = 0.0;
     std::string sval;
     WarpType dtype = WarpType::INT64;
+    int32_t decimal_precision = 0;
+    int32_t decimal_scale = 0;
     bool is_null = false;
 };
 

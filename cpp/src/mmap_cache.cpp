@@ -204,7 +204,10 @@ void MmapCache::bind_col_recursive(
         dst.data = sp.ptr;
         dst.data_bytes = sp.bytes;
     }
-    if (cm.dtype == WarpType::GERMAN_STRING && cm.phys_encoding != PhysEncoding::STR_LZ4 && !cm.blob_file.empty()) {
+    if (cm.dtype == WarpType::GERMAN_STRING &&
+        cm.phys_encoding != PhysEncoding::STR_LZ4 &&
+        cm.phys_encoding != PhysEncoding::STR_FSST &&
+        !cm.blob_file.empty()) {
         MappedSpan sp = map_ro(join_path(cm.blob_file), out, shm_gen_id);
         dst.blob = static_cast<const char*>(sp.ptr);
         dst.blob_bytes = sp.bytes;

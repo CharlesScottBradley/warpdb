@@ -13,7 +13,15 @@ import pyarrow as pa
 import pyarrow.csv as pa_csv
 import pyarrow.parquet as pa_parquet
 
-from .native import read_str_lz4_col_native, write_german_col_native, write_str_lz4_col_native
+from .native import (
+    read_alp_col_native,
+    read_str_fsst_col_native,
+    read_str_lz4_col_native,
+    write_alp_col_native,
+    write_german_col_native,
+    write_str_fsst_col_native,
+    write_str_lz4_col_native,
+)
 from .types import ColumnMeta, WarpType, arrow_type_to_warp, warp_to_arrow
 
 ROW_GROUP_SIZE = 65_536
@@ -71,6 +79,9 @@ class TableHandle:
 
             enc = c.phys_encoding
             if c.dtype is WarpType.GERMAN_STRING:
+                if enc == "STR_FSST":
+                    arrays.append(read_str_fsst_col_native(self.data_path(c), self.num_rows, self.row_group_size, valid))
+                    continue
                 if enc == "STR_LZ4":
                     arrays.append(read_str_lz4_col_native(self.data_path(c), self.num_rows, self.row_group_size, valid))
                     continue
@@ -115,6 +126,10 @@ class TableHandle:
                 raw = np.fromfile(self.data_path(c), dtype=np.int16, count=self.num_rows).astype(np.float64) / (10.0 ** c.phys_scale)
             elif enc == "SCALED_I32":
                 raw = np.fromfile(self.data_path(c), dtype=np.int32, count=self.num_rows).astype(np.float64) / (10.0 ** c.phys_scale)
+            elif enc == "ALP_F64":
+                raw = read_alp_col_native(self.data_path(c), self.num_rows, is_f64=True)
+            elif enc == "ALP_F32":
+                raw = read_alp_col_native(self.data_path(c), self.num_rows, is_f64=False)
             else:
                 raw = np.fromfile(self.data_path(c), dtype=c.dtype.np_dtype, count=self.num_rows)
 
@@ -272,11 +287,16 @@ def _write_compressed_numeric(
     if not bounds:
         _write_aligned_array(path, data_np)
         return "RAW", 0, 0.0, 0
-    # Verify no non-null NaN RG invalidated bounds
+    # If any non-null NaN/Inf RG invalidated bounds on a float column, SCALED_*/CONSTANT
+    # cannot be used, but lossless bit-exact ALP_F64/ALP_F32 still compresses cleanly!
     if wt.is_float:
         if any(z[0] is None and z[2] < ROW_GROUP_SIZE for z in zones[:-1]) or (
             zones and zones[-1][0] is None and zones[-1][2] < (n - (len(zones) - 1) * ROW_GROUP_SIZE)
         ):
+            if n >= 1024:
+                is_f64 = (wt is WarpType.FLOAT64)
+                if write_alp_col_native(data_np, valid_np, path, is_f64=is_f64, min_ratio=1.25, baseline_bytes=n * (8 if is_f64 else 4)):
+                    return ("ALP_F64" if is_f64 else "ALP_F32"), 0, 0.0, 0
             _write_aligned_array(path, data_np)
             return "RAW", 0, 0.0, 0
 
@@ -334,23 +354,29 @@ def _write_compressed_numeric(
         return "RAW", 0, 0.0, 0
 
     if wt is WarpType.FLOAT32:
-        gmin_d = float(min(b[0] for b in bounds))
-        gmax_d = float(max(b[1] for b in bounds))
+        gmin_d = float(min(b[0] for b in bounds)) if bounds else math.nan
+        gmax_d = float(max(b[1] for b in bounds)) if bounds else math.nan
         if not has_nulls and math.isfinite(gmin_d) and gmin_d == gmax_d:
-            _write_aligned_array(path, np.empty(0, dtype=np.uint8))
-            return "CONSTANT", 0, gmin_d, 0
+            if gmin_d != 0.0 or bool(np.all(data_np.view(np.uint32) == data_np[0:1].view(np.uint32))):
+                _write_aligned_array(path, np.empty(0, dtype=np.uint8))
+                return "CONSTANT", 0, gmin_d, 0
+        if n >= 1024 and write_alp_col_native(data_np, valid_np, path, is_f64=False, min_ratio=1.25, baseline_bytes=n * 4):
+            return "ALP_F32", 0, 0.0, 0
         _write_aligned_array(path, data_np)
         return "RAW", 0, 0.0, 0
 
     if wt is WarpType.FLOAT64:
-        gmin_d = float(min(b[0] for b in bounds))
-        gmax_d = float(max(b[1] for b in bounds))
+        gmin_d = float(min(b[0] for b in bounds)) if bounds else math.nan
+        gmax_d = float(max(b[1] for b in bounds)) if bounds else math.nan
         if not math.isfinite(gmin_d) or not math.isfinite(gmax_d):
+            if n >= 1024 and write_alp_col_native(data_np, valid_np, path, is_f64=True, min_ratio=1.25, baseline_bytes=n * 8):
+                return "ALP_F64", 0, 0.0, 0
             _write_aligned_array(path, data_np)
             return "RAW", 0, 0.0, 0
         if not has_nulls and gmin_d == gmax_d:
-            _write_aligned_array(path, np.empty(0, dtype=np.uint8))
-            return "CONSTANT", 0, gmin_d, 0
+            if gmin_d != 0.0 or bool(np.all(data_np.view(np.uint64) == data_np[0:1].view(np.uint64))):
+                _write_aligned_array(path, np.empty(0, dtype=np.uint8))
+                return "CONSTANT", 0, gmin_d, 0
         # Test exact fixed-point scaling for scale in 0..4 (chunked to keep peak RAM tiny on 60M rows)
         stride = max(1, n // 4096)
         samp = data_np[::stride]
@@ -421,6 +447,8 @@ def _write_compressed_numeric(
                 if rem:
                     f.write(b"\x00" * (64 - rem))
             return enc_name, 0, 0.0, scale
+        if n >= 1024 and write_alp_col_native(data_np, valid_np, path, is_f64=True, min_ratio=1.25, baseline_bytes=n * 8):
+            return "ALP_F64", 0, 0.0, 0
 
     _write_aligned_array(path, data_np)
     return "RAW", 0, 0.0, 0
@@ -491,10 +519,23 @@ def write_arrow_table(
             if use_german:
                 wt = WarpType.GERMAN_STRING
                 avg_len = _arrow_str_avg_len(arr)
-                if force_lz4 or (compress and string_mode != "german" and num_rows >= ROW_GROUP_SIZE and avg_len >= 14.5):
+                wrote_str = False
+                if force_lz4:
                     phys_encoding = "STR_LZ4"
                     zones = write_str_lz4_col_native(arr, valid_np, dest_dir / data_file, row_group_size)
-                else:
+                    wrote_str = True
+                elif compress and string_mode != "german" and num_rows >= 4096 and avg_len >= 8.0:
+                    raw_est = int(num_rows * (16.0 + max(0.0, avg_len - 4.0)))
+                    fsst_z = write_str_fsst_col_native(arr, valid_np, dest_dir / data_file, row_group_size, max_allowed_bytes=int(raw_est / 1.30))
+                    if fsst_z is not None:
+                        phys_encoding = "STR_FSST"
+                        zones = fsst_z
+                        wrote_str = True
+                    elif num_rows >= ROW_GROUP_SIZE and avg_len >= 14.5:
+                        phys_encoding = "STR_LZ4"
+                        zones = write_str_lz4_col_native(arr, valid_np, dest_dir / data_file, row_group_size)
+                        wrote_str = True
+                if not wrote_str:
                     blob_file = f"col_{idx}.blob.bin"
                     zones = write_german_col_native(arr, valid_np, dest_dir / data_file, dest_dir / blob_file, row_group_size)
             else:
@@ -502,10 +543,19 @@ def write_arrow_table(
                 if string_mode == "auto" and len(dict_arr.dictionary) > DICT_CARDINALITY_LIMIT:
                     wt = WarpType.GERMAN_STRING
                     avg_len = _arrow_str_avg_len(arr)
-                    if compress and num_rows >= ROW_GROUP_SIZE and avg_len >= 14.5:
-                        phys_encoding = "STR_LZ4"
-                        zones = write_str_lz4_col_native(arr, valid_np, dest_dir / data_file, row_group_size)
-                    else:
+                    wrote_str = False
+                    if compress and num_rows >= 4096 and avg_len >= 8.0:
+                        raw_est = int(num_rows * (16.0 + max(0.0, avg_len - 4.0)))
+                        fsst_z = write_str_fsst_col_native(arr, valid_np, dest_dir / data_file, row_group_size, max_allowed_bytes=int(raw_est / 1.30))
+                        if fsst_z is not None:
+                            phys_encoding = "STR_FSST"
+                            zones = fsst_z
+                            wrote_str = True
+                        elif num_rows >= ROW_GROUP_SIZE and avg_len >= 14.5:
+                            phys_encoding = "STR_LZ4"
+                            zones = write_str_lz4_col_native(arr, valid_np, dest_dir / data_file, row_group_size)
+                            wrote_str = True
+                    if not wrote_str:
                         blob_file = f"col_{idx}.blob.bin"
                         zones = write_german_col_native(arr, valid_np, dest_dir / data_file, dest_dir / blob_file, row_group_size)
                 else:

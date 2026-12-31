@@ -1,3 +1,5 @@
+#include "warpdb/alp_codec.hpp"
+#include "warpdb/fsst_codec.hpp"
 #include "warpdb/storage.hpp"
 
 #include <algorithm>
@@ -768,6 +770,16 @@ static bool try_write_scaled_f64(
             return true;
         }
     }
+    // General FLOAT64 fallback: try bit-exact ALP_F64 before leaving uncompressed RAW.
+    if (n >= 1024) {
+        std::vector<uint8_t> alp_buf;
+        if (alp_encode_f64(data, valid, n, alp_buf, 1.25, static_cast<uint64_t>(n) * 8ULL)) {
+            cm.phys_encoding = PhysEncoding::ALP_F64;
+            cm.phys_scale = 0;
+            write_file_bytes_aligned(path, alp_buf.data(), alp_buf.size());
+            return true;
+        }
+    }
     return false;
 }
 
@@ -886,7 +898,7 @@ static void write_column_recursive(
             total_len += gs_ptr[i].len;
         }
         double avg_len = (n_rows > 0) ? (static_cast<double>(total_len) / static_cast<double>(n_rows)) : 0.0;
-        if (compress && n_rows >= 65536 && avg_len >= 14.5) {
+        if (compress && n_rows >= 4096 && avg_len >= 8.0) {
             std::vector<int64_t> offs(static_cast<size_t>(n_rows) + 1);
             std::vector<char> chars;
             chars.reserve(static_cast<size_t>(total_len));
@@ -897,10 +909,20 @@ static void write_column_recursive(
                 chars.insert(chars.end(), sv.data(), sv.data() + sv.size());
             }
             offs[static_cast<size_t>(n_rows)] = static_cast<int64_t>(chars.size());
-            cm.phys_encoding = PhysEncoding::STR_LZ4;
-            cm.zone_maps = write_str_lz4_from_offsets64(n_rows, offs.data(), chars.data(), vptr, full_data_path, row_group_size);
-            wrote_compressed = true;
-        } else {
+            uint64_t raw_gs_bytes = static_cast<uint64_t>(rc.data.size()) + static_cast<uint64_t>(rc.blob.size());
+            uint64_t max_fsst = static_cast<uint64_t>(static_cast<double>(raw_gs_bytes) / 1.30);
+            std::vector<ZoneMap> fsst_zones;
+            if (write_str_fsst_from_offsets64(n_rows, offs.data(), chars.data(), vptr, full_data_path, row_group_size, fsst_zones, max_fsst)) {
+                cm.phys_encoding = PhysEncoding::STR_FSST;
+                cm.zone_maps = std::move(fsst_zones);
+                wrote_compressed = true;
+            } else if (n_rows >= 65536 && avg_len >= 14.5) {
+                cm.phys_encoding = PhysEncoding::STR_LZ4;
+                cm.zone_maps = write_str_lz4_from_offsets64(n_rows, offs.data(), chars.data(), vptr, full_data_path, row_group_size);
+                wrote_compressed = true;
+            }
+        }
+        if (!wrote_compressed) {
             write_file_bytes_aligned(full_data_path, rc.data.data(), rc.data.size());
             cm.blob_file = file_prefix + ".blob.bin";
             write_file_bytes_aligned(dest_dir + "/" + cm.blob_file, rc.blob.data(), rc.blob.size());
@@ -1035,10 +1057,45 @@ static void write_column_recursive(
                     wrote_compressed = true;
                 } else if (rc.dtype == WarpType::FLOAT64) {
                     wrote_compressed = try_write_scaled_f64(reinterpret_cast<const double*>(rc.data.data()), vptr, n_rows, gmin_d, gmax_d, cm.has_nulls, full_data_path, cm);
-                } else if (rc.dtype == WarpType::FLOAT32 && !cm.has_nulls && std::isfinite(gmin_d) && gmin_d == gmax_d) {
-                    cm.phys_encoding = PhysEncoding::CONSTANT;
-                    cm.phys_base_d = gmin_d;
-                    write_file_bytes_aligned(full_data_path, nullptr, 0);
+                } else if (rc.dtype == WarpType::FLOAT32) {
+                    const auto* f32p = reinterpret_cast<const float*>(rc.data.data());
+                    if (!cm.has_nulls && std::isfinite(gmin_d) && gmin_d == gmax_d) {
+                        bool bit_id = true;
+                        if (gmin_d == 0.0) {
+                            for (int64_t i = 0; i < n_rows; ++i) {
+                                if (std::memcmp(&f32p[i], &f32p[0], 4) != 0) { bit_id = false; break; }
+                            }
+                        }
+                        if (bit_id) {
+                            cm.phys_encoding = PhysEncoding::CONSTANT;
+                            cm.phys_base_d = gmin_d;
+                            write_file_bytes_aligned(full_data_path, nullptr, 0);
+                            wrote_compressed = true;
+                        }
+                    }
+                    if (!wrote_compressed && n_rows >= 1024) {
+                        std::vector<uint8_t> alp_buf;
+                        if (alp_encode_f32(f32p, vptr, n_rows, alp_buf, 1.25, static_cast<uint64_t>(n_rows) * 4ULL)) {
+                            cm.phys_encoding = PhysEncoding::ALP_F32;
+                            write_file_bytes_aligned(full_data_path, alp_buf.data(), alp_buf.size());
+                            wrote_compressed = true;
+                        }
+                    }
+                }
+            }
+            // Also try ALP for float columns with NaN/Inf (where all_b is false because zone maps lack finite bounds)
+            if (!wrote_compressed && n_rows >= 1024 && rc.dtype == WarpType::FLOAT64) {
+                std::vector<uint8_t> alp_buf;
+                if (alp_encode_f64(reinterpret_cast<const double*>(rc.data.data()), vptr, n_rows, alp_buf, 1.25, static_cast<uint64_t>(n_rows) * 8ULL)) {
+                    cm.phys_encoding = PhysEncoding::ALP_F64;
+                    write_file_bytes_aligned(full_data_path, alp_buf.data(), alp_buf.size());
+                    wrote_compressed = true;
+                }
+            } else if (!wrote_compressed && n_rows >= 1024 && rc.dtype == WarpType::FLOAT32) {
+                std::vector<uint8_t> alp_buf;
+                if (alp_encode_f32(reinterpret_cast<const float*>(rc.data.data()), vptr, n_rows, alp_buf, 1.25, static_cast<uint64_t>(n_rows) * 4ULL)) {
+                    cm.phys_encoding = PhysEncoding::ALP_F32;
+                    write_file_bytes_aligned(full_data_path, alp_buf.data(), alp_buf.size());
                     wrote_compressed = true;
                 }
             }
@@ -1899,6 +1956,32 @@ bool slice_disk_column(
             out_d[i] = static_cast<double>(sv) / denom;
         }
         return true;
+    }
+
+    if (cm.phys_encoding == PhysEncoding::ALP_F64) {
+        ::close(dfd);
+        std::vector<double> vals;
+        if (!alp_read_file_f64(dpath, start_row, count, vals)) return false;
+        rc.data.resize(static_cast<size_t>(count) * sizeof(double));
+        std::memcpy(rc.data.data(), vals.data(), rc.data.size());
+        return true;
+    }
+
+    if (cm.phys_encoding == PhysEncoding::ALP_F32) {
+        ::close(dfd);
+        std::vector<float> vals;
+        if (!alp_read_file_f32(dpath, start_row, count, vals)) return false;
+        rc.data.resize(static_cast<size_t>(count) * sizeof(float));
+        std::memcpy(rc.data.data(), vals.data(), rc.data.size());
+        return true;
+    }
+
+    if (cm.phys_encoding == PhysEncoding::STR_FSST) {
+        ::close(dfd);
+        const uint8_t* vslice = (rc.nullable && !rc.valid.empty()) ? rc.valid.data() : nullptr;
+        return fsst_slice_file_to_gs(
+            dpath, tm.num_rows, tm.row_group_size > 0 ? tm.row_group_size : kDefaultRowGroupSize,
+            start_row, count, vslice, rc.data, rc.blob);
     }
 
     if (cm.phys_encoding == PhysEncoding::STR_LZ4) {

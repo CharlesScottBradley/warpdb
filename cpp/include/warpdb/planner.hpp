@@ -25,5 +25,6 @@ private:
 };
 
 std::string format_explain_plan(const QueryPlan& plan);
+ExprAstPtr factor_or_common_conjuncts_ast(const ExprAstPtr& where_ast);
 
 }  // namespace warpdb

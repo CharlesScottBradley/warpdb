@@ -1,0 +1,251 @@
+{
+  "version": "2.4.0",
+  "platform": "Darwin",
+  "machine": "arm64",
+  "cpu_count": 18,
+  "duckdb_version": "2.0.1",
+  "tpch_storage": {
+    "sf1": {
+      "duckdb_mib": 267.26,
+      "warpdb_v3_mib": 362.29,
+      "warpdb_v24_mib": 318.79,
+      "saved_vs_v3_mib": 43.5,
+      "v3_vs_duckdb_ratio": 1.356,
+      "v24_vs_duckdb_ratio": 1.193,
+      "columns": {
+        "supplier.s_name": {
+          "v3_encoding": "RAW",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 0.32,
+          "v24_mib": 0.08,
+          "ratio_v3_over_v24": 4.16
+        },
+        "supplier.s_address": {
+          "v3_encoding": "RAW",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 0.38,
+          "v24_mib": 0.24,
+          "ratio_v3_over_v24": 1.591
+        },
+        "supplier.s_phone": {
+          "v3_encoding": "RAW",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 0.3,
+          "v24_mib": 0.08,
+          "ratio_v3_over_v24": 3.822
+        },
+        "supplier.s_comment": {
+          "v3_encoding": "RAW",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 0.75,
+          "v24_mib": 0.19,
+          "ratio_v3_over_v24": 3.934
+        },
+        "part.p_name": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 3.05,
+          "v24_mib": 1.87,
+          "ratio_v3_over_v24": 1.633
+        },
+        "part.p_comment": {
+          "v3_encoding": "RAW",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 4.91,
+          "v24_mib": 1.19,
+          "ratio_v3_over_v24": 4.121
+        },
+        "partsupp.ps_comment": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 36.86,
+          "v24_mib": 28.07,
+          "ratio_v3_over_v24": 1.313
+        },
+        "customer.c_address": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 3.73,
+          "v24_mib": 3.58,
+          "ratio_v3_over_v24": 1.04
+        },
+        "customer.c_phone": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 1.55,
+          "v24_mib": 1.15,
+          "ratio_v3_over_v24": 1.345
+        },
+        "customer.c_comment": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 4.24,
+          "v24_mib": 3.21,
+          "ratio_v3_over_v24": 1.322
+        },
+        "orders.o_comment": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 30.16,
+          "v24_mib": 22.66,
+          "ratio_v3_over_v24": 1.331
+        },
+        "lineitem.l_comment": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 76.26,
+          "v24_mib": 56.7,
+          "ratio_v3_over_v24": 1.345
+        }
+      },
+      "warpdb_v2_mib": 1104.54,
+      "v2_to_v24_ratio": 3.465
+    },
+    "sf10": {
+      "duckdb_mib": 2695.76,
+      "warpdb_v3_mib": 3759.34,
+      "warpdb_v24_mib": 3359.28,
+      "saved_vs_v3_mib": 400.06,
+      "v3_vs_duckdb_ratio": 1.395,
+      "v24_vs_duckdb_ratio": 1.246,
+      "columns": {
+        "supplier.s_name": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 0.39,
+          "v24_mib": 0.66,
+          "ratio_v3_over_v24": 0.591
+        },
+        "supplier.s_address": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 2.48,
+          "v24_mib": 2.38,
+          "ratio_v3_over_v24": 1.04
+        },
+        "supplier.s_phone": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 1.03,
+          "v24_mib": 0.76,
+          "ratio_v3_over_v24": 1.363
+        },
+        "supplier.s_comment": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 2.48,
+          "v24_mib": 1.92,
+          "ratio_v3_over_v24": 1.29
+        },
+        "part.p_name": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 30.6,
+          "v24_mib": 18.6,
+          "ratio_v3_over_v24": 1.645
+        },
+        "part.p_comment": {
+          "v3_encoding": "RAW",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 49.07,
+          "v24_mib": 11.68,
+          "ratio_v3_over_v24": 4.2
+        },
+        "partsupp.ps_comment": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 366.4,
+          "v24_mib": 282.75,
+          "ratio_v3_over_v24": 1.296
+        },
+        "customer.c_name": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 5.78,
+          "v24_mib": 11.94,
+          "ratio_v3_over_v24": 0.484
+        },
+        "customer.c_address": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 37.19,
+          "v24_mib": 35.74,
+          "ratio_v3_over_v24": 1.041
+        },
+        "customer.c_phone": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 15.47,
+          "v24_mib": 11.38,
+          "ratio_v3_over_v24": 1.359
+        },
+        "customer.c_comment": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 42.56,
+          "v24_mib": 31.46,
+          "ratio_v3_over_v24": 1.353
+        },
+        "orders.o_clerk": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 53.41,
+          "v24_mib": 76.67,
+          "ratio_v3_over_v24": 0.697
+        },
+        "orders.o_comment": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 301.88,
+          "v24_mib": 222.66,
+          "ratio_v3_over_v24": 1.356
+        },
+        "lineitem.l_comment": {
+          "v3_encoding": "STR_LZ4",
+          "v24_encoding": "STR_FSST",
+          "v3_mib": 757.74,
+          "v24_mib": 558.48,
+          "ratio_v3_over_v24": 1.357
+        }
+      },
+      "warpdb_v2_mib": 11428.74,
+      "v2_to_v24_ratio": 3.402
+    }
+  },
+  "synthetic_1m": {
+    "rows": 1000000,
+    "encodings": {
+      "id": "RAW",
+      "f64_sci": "ALP_F64",
+      "f32_sci": "ALP_F32",
+      "url": "STR_FSST"
+    },
+    "write_raw_ms": 20.96,
+    "write_compressed_ms": 40.21,
+    "alp_f64": {
+      "raw_mib": 7.63,
+      "compressed_mib": 2.65,
+      "compression_ratio": 2.88,
+      "sum_raw_ms": 0.304,
+      "sum_alp_ms": 0.345
+    },
+    "alp_f32": {
+      "raw_mib": 3.81,
+      "compressed_mib": 2.05,
+      "compression_ratio": 1.86,
+      "sum_raw_ms": 0.257,
+      "sum_alp_ms": 0.369
+    },
+    "str_fsst": {
+      "raw_gs_plus_blob_mib": 83.92,
+      "compressed_mib": 45.99,
+      "compression_ratio": 1.82,
+      "eq_raw_ms": 1.035,
+      "eq_fsst_ms": 0.812,
+      "prefix_like_raw_ms": 0.724,
+      "prefix_like_fsst_ms": 1.561,
+      "topk_raw_ms": 0.954,
+      "topk_fsst_ms": 1.139
+    }
+  }
+}

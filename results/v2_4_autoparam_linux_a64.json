@@ -1,0 +1,61 @@
+{
+  "version": "2.4.0",
+  "platform": "Linux",
+  "machine": "aarch64",
+  "cpu_count": 20,
+  "duckdb_version": "2.0.1",
+  "results": {
+    "sf1": {
+      "scale_factor": 1,
+      "num_queries": 100,
+      "auto_param_on": {
+        "total_ms": 69.28,
+        "median_query_ms": 0.475,
+        "first_query_ms": 20.19,
+        "median_hit_ms": 0.473,
+        "compiles": 1,
+        "cache_hits": 99,
+        "compile_ms_total": 16.19
+      },
+      "auto_param_off": {
+        "total_ms": 1218.2,
+        "median_query_ms": 11.975,
+        "compiles": 100,
+        "cache_hits": 0,
+        "compile_ms_total": 1083.7
+      },
+      "duckdb": {
+        "total_ms": 161.89,
+        "median_query_ms": 1.59
+      },
+      "speedup_on_vs_off": 17.58,
+      "speedup_on_vs_duckdb": 2.34
+    },
+    "sf10": {
+      "scale_factor": 10,
+      "num_queries": 100,
+      "auto_param_on": {
+        "total_ms": 133.26,
+        "median_query_ms": 1.19,
+        "first_query_ms": 14.73,
+        "median_hit_ms": 1.19,
+        "compiles": 1,
+        "cache_hits": 99,
+        "compile_ms_total": 12.4
+      },
+      "auto_param_off": {
+        "total_ms": 1254.39,
+        "median_query_ms": 12.484,
+        "compiles": 100,
+        "cache_hits": 0,
+        "compile_ms_total": 1066.83
+      },
+      "duckdb": {
+        "total_ms": 383.06,
+        "median_query_ms": 3.832
+      },
+      "speedup_on_vs_off": 9.41,
+      "speedup_on_vs_duckdb": 2.87
+    }
+  }
+}

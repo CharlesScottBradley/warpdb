@@ -317,6 +317,7 @@ struct JitOutputCollector {
     int32_t spill_files = 0;
     bool meta_set = false;
     InProcJitBackend::ScratchPool* scratch = nullptr;
+    const std::vector<ZoneMapStats>* stage_zone_maps = nullptr;
 };
 
 struct QueryMemTracker {
@@ -363,6 +364,22 @@ extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] void warpdb_jit_set_error_cb(void*
     if (c->error_msg.empty()) {
         c->error_msg = msg ? msg : "warp_exec failed";
     }
+}
+
+extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] const int32_t* warpdb_jit_stage_active_rgs_cb(
+    void* h, int32_t stage_id, size_t* out_len, uint32_t* out_has) {
+    if (out_len) *out_len = 0U;
+    if (out_has) *out_has = 0U;
+    auto* c = static_cast<JitOutputCollector*>(h);
+    if (!c || !c->stage_zone_maps || stage_id < 0 ||
+        static_cast<size_t>(stage_id) >= c->stage_zone_maps->size()) {
+        return nullptr;
+    }
+    const auto& zm = (*c->stage_zone_maps)[static_cast<size_t>(stage_id)];
+    if (zm.pruned_row_groups <= 0) return nullptr;
+    if (out_has) *out_has = 1U;
+    if (out_len) *out_len = zm.active_rg_indices.size();
+    return zm.active_rg_indices.empty() ? nullptr : zm.active_rg_indices.data();
 }
 
 extern "C" WARPDB_JIT_CB_VIS [[maybe_unused]] void warpdb_jit_emit_col_cb(
@@ -774,6 +791,7 @@ const ResolvedHostSyms& resolved_warpdb_jit_host_syms() {
             {"warpdb_host_emit_nested_col", "warpdb_jit_emit_nested_col_cb", reinterpret_cast<void*>(&warpdb_jit_emit_nested_col_cb)},
             {"warpdb_host_set_meta", "warpdb_jit_set_meta_cb", reinterpret_cast<void*>(&warpdb_jit_set_meta_cb)},
             {"warpdb_host_set_error", "warpdb_jit_set_error_cb", reinterpret_cast<void*>(&warpdb_jit_set_error_cb)},
+            {"warpdb_host_stage_active_rgs", "warpdb_jit_stage_active_rgs_cb", reinterpret_cast<void*>(&warpdb_jit_stage_active_rgs_cb)},
             {"warpdb_host_parallel", "warpdb_jit_parallel_cb", reinterpret_cast<void*>(&warpdb_jit_parallel_cb)},
             {"warpdb_host_worker_tid", "warpdb_jit_worker_tid_cb", reinterpret_cast<void*>(&warpdb_jit_worker_tid_cb)},
             {"warpdb_host_now_ms", "warpdb_jit_now_ms_cb", reinterpret_cast<void*>(&warpdb_jit_now_ms_cb)},
@@ -814,6 +832,7 @@ const ResolvedHostSyms& resolved_warpdb_jit_host_syms() {
             {"warpdb_host_emit_nested_col", reinterpret_cast<void*>(&warpdb_jit_emit_nested_col_cb)},
             {"warpdb_host_set_meta", reinterpret_cast<void*>(&warpdb_jit_set_meta_cb)},
             {"warpdb_host_set_error", reinterpret_cast<void*>(&warpdb_jit_set_error_cb)},
+            {"warpdb_host_stage_active_rgs", reinterpret_cast<void*>(&warpdb_jit_stage_active_rgs_cb)},
             {"warpdb_host_parallel", reinterpret_cast<void*>(&warpdb_jit_parallel_cb)},
             {"warpdb_host_worker_tid", reinterpret_cast<void*>(&warpdb_jit_worker_tid_cb)},
             {"warpdb_host_now_ms", reinterpret_cast<void*>(&warpdb_jit_now_ms_cb)},
@@ -1165,7 +1184,8 @@ JitRunOutcome InProcJitBackend::execute(
     uint64_t memory_limit_bytes,
     const std::string& spill_dir,
     volatile uint32_t* cancel_flag,
-    MmapCache& mmap_cache) {
+    MmapCache& mmap_cache,
+    const std::vector<ZoneMapStats>* stage_zone_maps) {
     WarpExecEntryFn entry_fn = nullptr;
     WarpParEntryFn par_entry_fn = nullptr;
     std::shared_ptr<PinnedMod> pinned_mod;
@@ -1422,6 +1442,7 @@ JitRunOutcome InProcJitBackend::execute(
         }
     } scratch_guard{active_scratch, owns_shared_scratch};
     collector.scratch = active_scratch;
+    collector.stage_zone_maps = stage_zone_maps;
     collector.plan = &output_plan;
     for (size_t oi = 0; oi < output_plan.outputs.size(); ++oi) {
         const auto& oc = output_plan.outputs[oi];

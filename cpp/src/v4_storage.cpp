@@ -1,3 +1,5 @@
+#include "warpdb/alp_codec.hpp"
+#include "warpdb/fsst_codec.hpp"
 #include "warpdb/v4_storage.hpp"
 
 #include <algorithm>
@@ -1547,10 +1549,14 @@ ResultTable read_segment_as_result_impl(
             continue;
         }
 
-        if (cm.phys_encoding == PhysEncoding::STR_LZ4) {
+        if (cm.phys_encoding == PhysEncoding::STR_LZ4 || cm.phys_encoding == PhysEncoding::STR_FSST) {
             std::vector<int64_t> offs;
             std::vector<char> chars;
-            read_str_lz4_to_offsets64(seg_tm.path + "/" + cm.data_file, n, seg_tm.row_group_size, offs, chars);
+            if (cm.phys_encoding == PhysEncoding::STR_FSST) {
+                read_str_fsst_to_offsets64(seg_tm.path + "/" + cm.data_file, n, seg_tm.row_group_size, offs, chars);
+            } else {
+                read_str_lz4_to_offsets64(seg_tm.path + "/" + cm.data_file, n, seg_tm.row_group_size, offs, chars);
+            }
             for (int64_t oi = 0; oi < out_n; ++oi) {
                 if (rc.nullable && rc.valid[static_cast<size_t>(oi)] == 0) continue;
                 int64_t si = has_tomb ? live_idx[static_cast<size_t>(oi)] : oi;
@@ -1558,6 +1564,44 @@ ResultTable read_segment_as_result_impl(
                 int64_t o1 = offs[static_cast<size_t>(si) + 1];
                 GermanString g = gs_encode(std::string_view(chars.data() + o0, static_cast<size_t>(o1 - o0)), rc.blob);
                 std::memcpy(rc.data.data() + static_cast<size_t>(oi) * sizeof(GermanString), &g, sizeof(GermanString));
+            }
+            out.columns.push_back(std::move(rc));
+            continue;
+        }
+
+        if (cm.phys_encoding == PhysEncoding::ALP_F64) {
+            std::vector<double> vals;
+            if (!alp_read_file_f64(seg_tm.path + "/" + cm.data_file, 0, n, vals)) {
+                throw std::runtime_error("Failed to read segment ALP_F64 column: " + cm.data_file);
+            }
+            for (int64_t oi = 0; oi < out_n; ++oi) {
+                if (rc.nullable && rc.valid[static_cast<size_t>(oi)] == 0) continue;
+                int64_t si = has_tomb ? live_idx[static_cast<size_t>(oi)] : oi;
+                if (rc.dtype == WarpType::FLOAT32) {
+                    float f = static_cast<float>(vals[static_cast<size_t>(si)]);
+                    std::memcpy(rc.data.data() + static_cast<size_t>(oi) * 4, &f, 4);
+                } else {
+                    std::memcpy(rc.data.data() + static_cast<size_t>(oi) * 8, &vals[static_cast<size_t>(si)], 8);
+                }
+            }
+            out.columns.push_back(std::move(rc));
+            continue;
+        }
+
+        if (cm.phys_encoding == PhysEncoding::ALP_F32) {
+            std::vector<float> vals;
+            if (!alp_read_file_f32(seg_tm.path + "/" + cm.data_file, 0, n, vals)) {
+                throw std::runtime_error("Failed to read segment ALP_F32 column: " + cm.data_file);
+            }
+            for (int64_t oi = 0; oi < out_n; ++oi) {
+                if (rc.nullable && rc.valid[static_cast<size_t>(oi)] == 0) continue;
+                int64_t si = has_tomb ? live_idx[static_cast<size_t>(oi)] : oi;
+                if (rc.dtype == WarpType::FLOAT64) {
+                    double d = static_cast<double>(vals[static_cast<size_t>(si)]);
+                    std::memcpy(rc.data.data() + static_cast<size_t>(oi) * 8, &d, 8);
+                } else {
+                    std::memcpy(rc.data.data() + static_cast<size_t>(oi) * 4, &vals[static_cast<size_t>(si)], 4);
+                }
             }
             out.columns.push_back(std::move(rc));
             continue;
@@ -2922,10 +2966,15 @@ struct MappedSegKeyCol {
             if (col.dtype == WarpType::GERMAN_STRING || col.dtype == WarpType::UUID) return false;
             return true;
         }
-        if (col.phys_encoding == PhysEncoding::STR_LZ4) {
+        if (col.phys_encoding == PhysEncoding::STR_LZ4 || col.phys_encoding == PhysEncoding::STR_FSST) {
             if (!is_fast_key_str_type(col.dtype)) return false;
-            read_str_lz4_to_offsets64(
-                seg_tm.path + "/" + col.data_file, seg_tm.num_rows, seg_tm.row_group_size, lz4_offs, lz4_bytes);
+            if (col.phys_encoding == PhysEncoding::STR_FSST) {
+                read_str_fsst_to_offsets64(
+                    seg_tm.path + "/" + col.data_file, seg_tm.num_rows, seg_tm.row_group_size, lz4_offs, lz4_bytes);
+            } else {
+                read_str_lz4_to_offsets64(
+                    seg_tm.path + "/" + col.data_file, seg_tm.num_rows, seg_tm.row_group_size, lz4_offs, lz4_bytes);
+            }
             return lz4_offs.size() >= nrows + 1;
         }
         size_t elem_bytes = 0;
@@ -3008,7 +3057,8 @@ struct MappedSegKeyCol {
                 }
                 return {};
             }
-            case PhysEncoding::STR_LZ4: {
+            case PhysEncoding::STR_LZ4:
+            case PhysEncoding::STR_FSST: {
                 int64_t o0 = lz4_offs[static_cast<size_t>(r)];
                 int64_t o1 = lz4_offs[static_cast<size_t>(r) + 1];
                 return std::string_view(lz4_bytes.data() + o0, static_cast<size_t>(o1 - o0));

@@ -2,6 +2,25 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.4.0] - 2026-12-31
+
+### Pure-AST Auto-Parameterized WJIT Cache, Dynamic Per-Stage RG Pruning, and Native `ALP_F64`/`ALP_F32` + `STR_FSST` Codecs
+- **Track A: Pure-AST Auto-Parameterized WJIT Cache (`cpp/include/warpdb/{auto_param,host_ctx,exec_backend,runtime,warpdb_c}.h*`, `cpp/src/{auto_param,planner,jit_backend,capi,codegen_core,codegen_expr,codegen_join,codegen_agg,codegen_stage,runtime_exec,runtime_ddl}.cpp`):**
+  - Added `auto_parameterize_ast()` operating directly on parsed `SelectStmt` AST nodes (never regex-scraping raw SQL) to extract scalar filter literals into positional `$1..$N` parameters while preserving structural literals (`LIMIT`/`OFFSET`, `LIKE`/`ILIKE`/`REGEXP` patterns, `GROUP BY`/`ORDER BY` ordinals, `ROUND` scale, `EXTRACT`/`DATE_TRUNC` units, type modifiers, and `NULL`). Controlled via `SET auto_parameterize = on | off` (default `on`), `PRAGMA auto_parameterize`, and strictly additive `warpdb_set_auto_parameterize()`.
+  - Added strictly additive `warpdb_host_stage_active_rgs` on `WarpHostCtx` ABI v2 so cached single-stage and multi-stage CTE/subquery `WJIT` binaries consume fresh per-run zone-map-pruned active row-group spans without recompiling.
+  - Added once-per-query runtime-bound SWAR-8/16/32, `DICT_U8`/`U16`, and `IN`-list prologues so parameterized queries retain full SIMD and dictionary speed.
+  - On 100-query varying-literal workloads from an empty cache, auto-parameterization compiles once (`1` compile, `99` cache hits) and runs in `57.89 ms` at SF1 (`13.45x` faster than `auto_param=off`, `1.83x` faster than DuckDB) and `168.87 ms` at SF10 (`5.32x` vs off, `2.00x` vs DuckDB) on Apple Silicon macOS, and `69.28 ms` at SF1 (`17.58x` vs off, `2.34x` vs DuckDB) and `133.26 ms` at SF10 (`9.41x` vs off, `2.87x` vs DuckDB) on ARM64 Linux.
+- **Track B: Native Zero-Dependency `ALP_F64`/`ALP_F32` and `STR_FSST` Codecs (`cpp/include/warpdb/{alp_codec,fsst_codec,storage,types}.hpp`, `cpp/src/{alp_codec,fsst_codec,storage,v4_storage,mmap_cache,codegen_*}.cpp`, `src/warpdb/storage.py`):**
+  - Added additive `PhysEncoding::ALP_F64` (`11`) and `PhysEncoding::ALP_F32` (`12`, `WALP0001` format) lossless bit-exact IEEE-754 float codecs (1024-row mini-vectors with exact exception patching for `-0.0`, `NaN`, subnormals, and `+/-Inf`), ordered after `CONSTANT` and `SCALED_U8`/`I16`/`I32` so fixed-precision currency columns keep direct integer `SWAR-32` and `MorselDense` `int64_t` speed. Achieves `2.88x` lossless compression on 1M synthetic `FLOAT64` values and `1.86x` on `FLOAT32`.
+  - Added additive `PhysEncoding::STR_FSST` (`13`, `WFST0001` format) zero-dependency Fast Static Symbol Table string compression with O(1) random-access single-row decode, compact 64-row checkpointed `uint8_t` lengths, compressed-domain `=`/`!=` (`fsst_encode_const` + `memcmp`), L1-stack `LIKE`/`ILIKE` decoding, zero-arena early-exit `fsst_substr` and `fsst_utf8_len`, worker-cached `FsstColView::arena`, and lazy Top-K `LIMIT` materialization.
+  - Cuts TPC-H SF10 on-disk footprint by `400.06 MiB` (`3,759.34 -> 3,359.28 MiB`, `1.246x` DuckDB, `3.402x` vs uncompressed v2) and SF1 by `43.50 MiB` (`362.29 -> 318.79 MiB`, `1.193x` DuckDB, `3.465x` vs v2).
+  - Accelerates full 22-query TPC-H warm end-to-end execution to `68.15 ms` SF1 / `371.79 ms` SF10 (`22/22` sweep vs DuckDB, `2.541x` geomean) on Apple Silicon macOS and `92.46 ms` SF1 (`22/22` sweep, `3.528x`) / `434.91 ms` SF10 (`22/22` sweep, `3.427x`) on ARM64 Linux.
+- **Runtime Reliability & Sanitizer Fixes (`cpp/src/{codegen_core,codegen_join,alp_codec,fsst_codec}.cpp`):**
+  - Replaced subprocess `thread_local GSArena` with a static worker-indexed `g_str_arenas[256]` array so string memory stays alive after worker `pthread_join` during result serialization.
+  - Fixed join-build `req_threads` sizing and eliminated unaligned `uint64_t` bitpacking stores in `alp_codec.cpp` via stack-aligned buffer `std::memcpy`.
+- **Verification (`tests/test_v2_4_autoparam_codecs.py`, `bench/run_v2_4_bench.py`, `results/v2_4_*.json`, `docs/milestones/V2_4_VERDICT.md`):**
+  - Verified `0` warnings under `-std=c++23 -O3 -Wall -Wextra -Werror` across `ftlc 0.5.10`, `warpcc v0.4.0`, `clang++`, and `g++`, `0` external link dependencies (`otool -L` / `ldd`), `809/809` macOS pytest, `808/809` ARM64 Linux pytest, Rust and Node binding tests, and `0` findings under macOS `UBSan` and ARM64 Linux `ASan + UBSan`.
+
 ## [2.3.2] - 2026-12-31
 
 ### `FTLC 0.5.10` and `warpcc v0.4.0` Runtime Alignment (`deps.env`)

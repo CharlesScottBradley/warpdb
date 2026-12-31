@@ -194,6 +194,62 @@ int32_t warpdb_read_str_lz4_col(
     char** out_bytes,
     int64_t* out_nbytes);
 
+// Additive v2.4 native FSST string & ALP float column encoders/decoders
+// Write functions return 0 if encoded and written, 1 if ratio threshold declined, -1 on error.
+int32_t warpdb_write_str_fsst_col(
+    int64_t n_rows,
+    const int32_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    int64_t row_group_size,
+    uint64_t max_allowed_bytes,
+    char** out_zones_json);
+
+int32_t warpdb_write_str_fsst_col64(
+    int64_t n_rows,
+    const int64_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    int64_t row_group_size,
+    uint64_t max_allowed_bytes,
+    char** out_zones_json);
+
+int32_t warpdb_read_str_fsst_col(
+    const char* data_path,
+    int64_t n_rows,
+    int64_t row_group_size,
+    int64_t** out_offsets,
+    char** out_bytes,
+    int64_t* out_nbytes);
+
+int32_t warpdb_write_alp_f64_col(
+    int64_t n_rows,
+    const double* data,
+    const uint8_t* valid,
+    const char* data_path,
+    double min_ratio,
+    uint64_t baseline_bytes);
+
+int32_t warpdb_write_alp_f32_col(
+    int64_t n_rows,
+    const float* data,
+    const uint8_t* valid,
+    const char* data_path,
+    double min_ratio,
+    uint64_t baseline_bytes);
+
+int32_t warpdb_read_alp_f64_col(
+    const char* data_path,
+    int64_t n_rows,
+    double** out_vals);
+
+int32_t warpdb_read_alp_f32_col(
+    const char* data_path,
+    int64_t n_rows,
+    float** out_vals);
+
 void warpdb_free_buf(void* p);
 
 const char* warpdb_last_error(void);

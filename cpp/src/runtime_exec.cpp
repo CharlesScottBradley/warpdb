@@ -1,3 +1,4 @@
+#include "warpdb/auto_param.hpp"
 #include "warpdb/runtime_internal.hpp"
 #include "warpdb/exec_backend.hpp"
 #include "warpdb/mmap_cache.hpp"
@@ -438,7 +439,7 @@ std::string format_param_str_for_plans(
     if (expected_t == WarpType::TIME && !pv.sval.empty()) {
         return std::to_string(parse_time_literal(pv.sval));
     }
-    if (expected_t == WarpType::DICT_STRING && !pv.sval.empty()) {
+    if (expected_t == WarpType::DICT_STRING && (pv.dtype == WarpType::GERMAN_STRING || !pv.sval.empty())) {
         int32_t code = -1;
         if (const auto* dv = find_param_dict_in_plans(param_idx, plans)) {
             for (size_t di = 0; di < dv->size(); ++di) {
@@ -2883,6 +2884,9 @@ ExecResult Session::execute_multistage_plan(
             }
             formatted_params.emplace_back(kv.first, format_param_str_for_plans(pit->second, kv.first, kv.second, param_plans));
         }
+        std::vector<ZoneMapStats> stage_zms;
+        stage_zms.reserve(msp.stages.size());
+        for (const auto& st : msp.stages) stage_zms.push_back(st.plan.zone_maps);
         std::string wbin = resolve_compiler("warpcc");
         std::string ckey = hash_hex_128("wjit2|" + host_isa_cache_tag() + "|" + compiler_fingerprint(wbin) + "|" + cpp_src);
         int32_t th = (opts.threads > 0) ? opts.threads : threads_;
@@ -2890,7 +2894,7 @@ ExecResult Session::execute_multistage_plan(
             cpp_src, ckey, opts.use_cache, final_plan, cli_tables, used_cols,
             msp.params, formatted_params, msp.root_zone_maps,
             /*allow_rg_override=*/!final_st.slot_inputs[0].is_stage,
-            th, memory_limit_bytes_, sp_dir, cancel_flag_ptr_, *mmap_cache_);
+            th, memory_limit_bytes_, sp_dir, cancel_flag_ptr_, *mmap_cache_, &stage_zms);
         er.table = std::move(jout.table);
         er.stats.backend = jout.backend;
         er.stats.compile_ms = jout.compile_ms;
@@ -4079,10 +4083,21 @@ ExecResult Session::execute_query_stmt(
         }
     }
 
+    // Pure AST Auto-Parameterization: lift safe scalar predicate literals into synthetic parameters
+    // so repeat template queries hit the L1 RAM WJIT cache (0.00 ms compile) with full zone-map pruning.
+    ExecOptions eff_opts = opts;
+    if (auto_parameterize_ && opts.use_cache && !opts.emit_facts) {
+        AutoParamResult ap = auto_parameterize_ast(qstmt, opts.params);
+        if (!ap.added_param_ids.empty()) {
+            qstmt = std::move(ap.stmt);
+            eff_opts.params = std::move(ap.merged_params);
+        }
+    }
+
     // Fast-path: Single-Binary Multi-Stage In-RAM Fusion (zero temp disk, 1 compile, persistent --serve worker)
     // Skip multi-stage fusion for single-table direct file sources when jit_threshold_ > 0 so small files hit tiny eval cleanly.
     bool allow_multistage = true;
-    if (jit_threshold_ > 0 && !opts.emit_facts && opts.use_cache && opts.use_worker != 1 && opts.backend.empty() &&
+    if (jit_threshold_ > 0 && !eff_opts.emit_facts && eff_opts.use_cache && eff_opts.use_worker != 1 && eff_opts.backend.empty() &&
         qstmt.ctes.empty() && qstmt.branches.size() == 1 && qstmt.branches[0]->joins.empty() &&
         !qstmt.branches[0]->from.file_path.empty()) {
         allow_multistage = false;
@@ -4093,14 +4108,14 @@ ExecResult Session::execute_query_stmt(
         auto t_p0 = std::chrono::steady_clock::now();
         bool fused = false;
         try {
-            fused = try_build_multistage_plan(qstmt, opts, scope_tables, msp, msp_temps);
+            fused = try_build_multistage_plan(qstmt, eff_opts, scope_tables, msp, msp_temps);
         } catch (...) {
             for (const auto& d : msp_temps) remove_dir_quiet(d);
             throw;
         }
         if (fused) {
             double ppc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p0).count();
-            return execute_multistage_plan(msp, opts, ppc_ms, msp_temps);
+            return execute_multistage_plan(msp, eff_opts, ppc_ms, msp_temps);
         }
         for (const auto& d : msp_temps) remove_dir_quiet(d);
     }
@@ -4114,7 +4129,7 @@ ExecResult Session::execute_query_stmt(
 
     try {
         for (const auto& cte : qstmt.ctes) {
-            ExecOptions sub_opts = opts;
+            ExecOptions sub_opts = eff_opts;
             sub_opts.use_worker = 0;
             auto cr = execute_query_stmt(*cte.query, sub_opts, local_tables);
             cte_compile_ms += cr.stats.compile_ms;
@@ -4132,7 +4147,7 @@ ExecResult Session::execute_query_stmt(
         }
 
         if (qstmt.branches.size() == 1) {
-            auto er = execute_select_stmt(*qstmt.branches[0], opts, local_tables);
+            auto er = execute_select_stmt(*qstmt.branches[0], eff_opts, local_tables);
             er.stats.compile_ms += cte_compile_ms;
             er.stats.exec_ms += cte_exec_ms;
             er.stats.wall_exec_ms += cte_wall_ms;
@@ -4146,7 +4161,7 @@ ExecResult Session::execute_query_stmt(
         double sum_compile = cte_compile_ms;
         double sum_exec = cte_exec_ms;
         double sum_wall = cte_wall_ms;
-        ExecOptions bopts = opts;
+        ExecOptions bopts = eff_opts;
         bopts.use_worker = 0;
         auto r0 = execute_select_stmt(*qstmt.branches[0], bopts, local_tables);
         sum_compile += r0.stats.compile_ms;

@@ -210,8 +210,9 @@ def test_v3_str_lz4_encoding_streaming_and_build(tmp_path: Path) -> None:
     rng = np.random.default_rng(104)
     n = 80_000
     prefixes = ["alpha_special_comment_", "beta_regular_comment_", "gamma_customer_complaint_", "delta_note_"]
-    # High-cardinality (> 4096 distinct) + avg_len >= 14.5 -> auto STR_LZ4!
-    comments = [f"{prefixes[i % 4]}order_{i % 15000:05d}_details_verified" for i in range(n)]
+    # Long repetitive strings where LZ4 beats FSST by >1.35x -> auto STR_LZ4!
+    pad_lz4 = "_lz4_repetitive_block_segment_0123456789" * 3
+    comments = [f"{prefixes[i % 4]}order_{i % 15000:05d}_details_verified{pad_lz4}" for i in range(n)]
     keys = rng.integers(0, 500, n, dtype=np.int64)
     vals = np.round(rng.uniform(1.0, 100.0, n), 2)
     dim_tbl = pa.table({
@@ -252,7 +253,8 @@ def test_v3_str_lz4_encoding_streaming_and_build(tmp_path: Path) -> None:
 
 def test_v3_str_lz4_with_nulls(tmp_path: Path) -> None:
     n = 70_000
-    vals = [None if (i % 7 == 0) else f"long_nullable_comment_record_{i % 10000:05d}_payload" for i in range(n)]
+    pad_lz4 = "_lz4_repetitive_block_segment_0123456789" * 3
+    vals = [None if (i % 7 == 0) else f"long_nullable_comment_record_{i % 10000:05d}_payload{pad_lz4}" for i in range(n)]
     tbl = pa.table({
         "id": pa.array(np.arange(n, dtype=np.int64)),
         "note": pa.array(vals, type=pa.string()),

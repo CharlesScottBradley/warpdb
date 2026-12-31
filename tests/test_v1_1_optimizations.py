@@ -330,8 +330,9 @@ def test_extract_year_dense_array_groupby_and_rg_like_mask(tmp_path: Path) -> No
         rng = np.random.default_rng(99)
         cust = pa.table({"cid": pa.array(np.arange(1, n_c + 1, dtype=np.int32))})
         o_cid = rng.integers(1, n_c + 1, size=n_o, dtype=np.int32)
+        lz_pad = "_lz4_repetitive_payload_segment_0123456789" * 3
         comments = [
-            f"row_{i}_special_middle_requests_tail_padding_text" if (i % 7 == 0) else f"ordinary_order_comment_payload_with_extra_words_{i:06d}"
+            f"row_{i}_special_middle_requests_tail_padding_text{lz_pad}" if (i % 7 == 0) else f"ordinary_order_comment_payload_with_extra_words_{i:06d}{lz_pad}"
             for i in range(n_o)
         ]
         ords = pa.table({"oid": pa.array(np.arange(1, n_o + 1, dtype=np.int32)), "ocid": pa.array(o_cid), "ocomment": pa.array(comments)})

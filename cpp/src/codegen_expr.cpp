@@ -440,7 +440,7 @@ std::string Codegen::emit_scaled_i128_expr(
     return res;
 }
 
-std::string Codegen::emit_col_load_expr(int32_t slot, int32_t col_index, const std::string& idx) const {
+std::string Codegen::emit_col_load_expr(int32_t slot, int32_t col_index, const std::string& idx, bool sequential) const {
     std::string cname = "s" + std::to_string(slot) + "_c" + std::to_string(col_index);
     const ColumnMeta* cm = col_meta_for(slot, col_index);
     if (!cm) return cname + "[" + idx + "]";
@@ -450,6 +450,9 @@ std::string Codegen::emit_col_load_expr(int32_t slot, int32_t col_index, const s
         return std::string(cpp_type_name(cm->dtype)) + "(" + cpp_i64_lit(cm->phys_base) + ")";
     }
     if (cm->dtype == WarpType::GERMAN_STRING) {
+        if (cm->phys_encoding == PhysEncoding::STR_FSST) {
+            return "fsst_decode_arena(" + cname + "_fv, " + idx + ")";
+        }
         if (is_probe_stream_lz4(slot, col_index)) {
             return cname + "_rg.view(static_cast<size_t>((" + idx + ") - lo))";
         }
@@ -477,6 +480,12 @@ std::string Codegen::emit_col_load_expr(int32_t slot, int32_t col_index, const s
             double p10 = (cm->phys_scale >= 0 && cm->phys_scale <= 4) ? kPow10[cm->phys_scale] : std::pow(10.0, cm->phys_scale);
             return "(static_cast<double>(" + cname + "[" + idx + "]) / " + cpp_double_lit(p10) + ")";
         }
+        case PhysEncoding::ALP_F64:
+            if (sequential) return cname + "_alp.get(" + cname + ", " + idx + ")";
+            return "warp_alp_one_f64(" + cname + ", " + idx + ")";
+        case PhysEncoding::ALP_F32:
+            if (sequential) return cname + "_alp.get(" + cname + ", " + idx + ")";
+            return "warp_alp_one_f32(" + cname + ", " + idx + ")";
         default:
             return cname + "[" + idx + "]";
     }
@@ -494,10 +503,11 @@ bool Codegen::try_emit_compressed_cmp(
     const ExprIRPtr* col_p = nullptr;
     const ExprIRPtr* lit_p = nullptr;
     std::string op = orig_op;
-    if (lhs->kind == ExprIR::Kind::ColRef && rhs->kind == ExprIR::Kind::Lit && !rhs->is_null) {
-        col_p = &lhs; lit_p = &rhs;
-    } else if (rhs->kind == ExprIR::Kind::ColRef && lhs->kind == ExprIR::Kind::Lit && !lhs->is_null) {
-        col_p = &rhs; lit_p = &lhs;
+    bool rhs_is_param = false;
+    if (lhs->kind == ExprIR::Kind::ColRef && ((rhs->kind == ExprIR::Kind::Lit && !rhs->is_null) || rhs->kind == ExprIR::Kind::Param)) {
+        col_p = &lhs; lit_p = &rhs; rhs_is_param = (rhs->kind == ExprIR::Kind::Param);
+    } else if (rhs->kind == ExprIR::Kind::ColRef && ((lhs->kind == ExprIR::Kind::Lit && !lhs->is_null) || lhs->kind == ExprIR::Kind::Param)) {
+        col_p = &rhs; lit_p = &lhs; rhs_is_param = (lhs->kind == ExprIR::Kind::Param);
         if (op == "<") op = ">";
         else if (op == "<=") op = ">=";
         else if (op == ">") op = "<";
@@ -507,7 +517,6 @@ bool Codegen::try_emit_compressed_cmp(
     }
     const ExprIRPtr& ce = *col_p;
     const ExprIRPtr& le = *lit_p;
-    if (ce->dtype == WarpType::GERMAN_STRING || le->dtype == WarpType::GERMAN_STRING) return false;
     bool outer_n = (ce->table_slot != build_override_slot) && slot_is_outer_nullable(ce->table_slot);
     if (outer_n) return false;
     const ColumnMeta* cm = col_meta_for(ce->table_slot, ce->col_index);
@@ -515,6 +524,41 @@ bool Codegen::try_emit_compressed_cmp(
     std::string cname = "s" + std::to_string(ce->table_slot) + "_c" + std::to_string(ce->col_index);
     std::string idx = (ce->table_slot == build_override_slot) ? build_override_idx : ((ce->table_slot == 0) ? row_var_0 : ("r_" + std::to_string(ce->table_slot)));
     out_ok = ce->col_has_nulls ? ("(" + cname + "_v[" + idx + "] != 0)") : "true";
+
+    if (ce->dtype == WarpType::GERMAN_STRING && le->dtype == WarpType::GERMAN_STRING &&
+        cm->phys_encoding == PhysEncoding::STR_FSST && (op == "=" || op == "!=")) {
+        std::string call = rhs_is_param
+            ? ("fsst_eq_gs(" + cname + "_fv, " + idx + ", param_" + std::to_string(le->param_index) + ")")
+            : ("fsst_eq_bytes(" + cname + "_fv, " + idx + ", \"" + cpp_escape(le->sval) + "\", " + std::to_string(le->sval.size()) + "U)");
+        out_val = (op == "=") ? call : ("(!" + call + ")");
+        return true;
+    }
+    if (ce->dtype == WarpType::GERMAN_STRING || le->dtype == WarpType::GERMAN_STRING) return false;
+
+    if (rhs_is_param) {
+        std::string pv = "param_" + std::to_string(le->param_index);
+        std::string raw = cname + "[" + idx + "]";
+        if (cm->phys_encoding == PhysEncoding::DICT_U8 || cm->phys_encoding == PhysEncoding::DICT_U16) {
+            if ((op != "=" && op != "!=") || is_float(le->dtype)) return false;
+            out_val = "(static_cast<int32_t>(" + raw + ") " + (op == "=" ? "==" : "!=") + " static_cast<int32_t>(" + pv + "))";
+            return true;
+        }
+        if (cm->phys_encoding == PhysEncoding::FOR_U8 || cm->phys_encoding == PhysEncoding::FOR_U16 || cm->phys_encoding == PhysEncoding::FOR_U32) {
+            if (is_float(le->dtype) || le->dtype == WarpType::DECIMAL128 || le->dtype == WarpType::UUID) return false;
+            if (is_decimal(ce->dtype) && (!is_decimal(le->dtype) || le->decimal_scale != ce->decimal_scale)) return false;
+            if (!is_decimal(ce->dtype) && is_decimal(le->dtype)) return false;
+            std::string cmp_op = (op == "=") ? "==" : op;
+            if (cm->phys_base == 0) {
+                out_val = "(static_cast<int64_t>(" + raw + ") " + cmp_op + " static_cast<int64_t>(" + pv + "))";
+            } else if (cm->phys_base > -(1LL << 60) && cm->phys_base < (1LL << 60)) {
+                out_val = "(static_cast<int64_t>(" + raw + ") " + cmp_op + " (static_cast<int64_t>(" + pv + ") - " + cpp_i64_lit(cm->phys_base) + "))";
+            } else {
+                out_val = "(static_cast<__int128>(" + raw + ") " + cmp_op + " (static_cast<__int128>(" + pv + ") - static_cast<__int128>(" + cpp_i64_lit(cm->phys_base) + ")))";
+            }
+            return true;
+        }
+        return false;
+    }
 
     auto fold_int_range = [&](int64_t lo_t, int64_t hi_t, __int128 target, const std::string& ctype) -> std::string {
         std::string raw = cname + "[" + idx + "]";
@@ -848,7 +892,8 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
             };
             auto load_val = [&]() -> std::string {
                 if (is_nested(e->dtype)) return "_load_" + cname + "(" + idx + ")";
-                return emit_col_load_expr(e->table_slot, e->col_index, idx);
+                bool is_seq = (e->table_slot == 0 || e->table_slot == build_override_slot);
+                return emit_col_load_expr(e->table_slot, e->col_index, idx, is_seq);
             };
             std::string vc = valid_cond();
             if (outer_n) {
@@ -1365,6 +1410,18 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 return {"warp_regex_replace(" + as_gs(e->args[0], sv) + ", " + as_gs(e->args[1], pv) + ", " + as_gs(e->args[2], rv) + ", " + (gflag ? "true" : "false") + ")", ok};
             }
             if (e->op == "LENGTH") {
+                if (e->args[0]->kind == ExprIR::Kind::ColRef) {
+                    const ColumnMeta* lcm = col_meta_for(e->args[0]->table_slot, e->args[0]->col_index);
+                    bool outer_n = (e->args[0]->table_slot != build_override_slot) && slot_is_outer_nullable(e->args[0]->table_slot);
+                    if (lcm && lcm->dtype == WarpType::GERMAN_STRING && lcm->phys_encoding == PhysEncoding::STR_FSST &&
+                        lcm->parent_valid_files.empty() && !outer_n) {
+                        std::string cname = "s" + std::to_string(e->args[0]->table_slot) + "_c" + std::to_string(e->args[0]->col_index);
+                        std::string ridx = expr_row_idx(e->args[0]->table_slot, row_var_0, build_override_slot, build_override_idx);
+                        std::string ok = e->args[0]->col_has_nulls ? ("(" + cname + "_v[" + ridx + "] != 0)") : "true";
+                        std::string call = "fsst_utf8_len(" + cname + "_fv, " + ridx + ")";
+                        return {(ok == "true") ? call : ("((" + ok + ") ? " + call + " : int32_t(0))"), ok};
+                    }
+                }
                 auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
                 return {"gs_utf8_len(" + as_gs(e->args[0], av) + ")", aok};
             }
@@ -1386,6 +1443,26 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 return {fn + "(" + as_gs(e->args[0], av) + ")", aok};
             }
             if (e->op == "SUBSTRING") {
+                if (e->args[0]->kind == ExprIR::Kind::ColRef) {
+                    const ColumnMeta* lcm = col_meta_for(e->args[0]->table_slot, e->args[0]->col_index);
+                    bool outer_n = (e->args[0]->table_slot != build_override_slot) && slot_is_outer_nullable(e->args[0]->table_slot);
+                    if (lcm && lcm->dtype == WarpType::GERMAN_STRING && lcm->phys_encoding == PhysEncoding::STR_FSST &&
+                        lcm->parent_valid_files.empty() && !outer_n) {
+                        std::string cname = "s" + std::to_string(e->args[0]->table_slot) + "_c" + std::to_string(e->args[0]->col_index);
+                        std::string ridx = expr_row_idx(e->args[0]->table_slot, row_var_0, build_override_slot, build_override_idx);
+                        std::string sok = e->args[0]->col_has_nulls ? ("(" + cname + "_v[" + ridx + "] != 0)") : "true";
+                        auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                        std::string lv = "INT32_MAX";
+                        std::string lok = "true";
+                        if (e->args.size() >= 3) {
+                            auto p3 = emit_expr(e->args[2], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                            lv = p3.first; lok = p3.second;
+                        }
+                        std::string ok = (sok == "true" && pok == "true" && lok == "true") ? "true" : ("((" + sok + ") && (" + pok + ") && (" + lok + "))");
+                        std::string call = "fsst_substr(" + cname + "_fv, " + ridx + ", int32_t(" + pv + "), int32_t(" + lv + "))";
+                        return {(ok == "true") ? call : ("((" + ok + ") ? " + call + " : GSView{})"), ok};
+                    }
+                }
                 auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
                 auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
                 std::string lv = "INT32_MAX";
@@ -1695,19 +1772,24 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
             bool has_null_in = false;
             for (const auto& lit : e->args) {
                 if (lit->is_null) { has_null_in = true; continue; }
+                std::string rhs_s = (lit->kind == ExprIR::Kind::Param)
+                    ? ("param_" + std::to_string(lit->param_index))
+                    : cpp_lit(*lit);
                 if (e->left->dtype == WarpType::GERMAN_STRING) {
-                    checks.push_back("gs_eq(" + vv + ", " + cpp_lit(*lit) + ")");
+                    checks.push_back("gs_eq(" + vv + ", " + rhs_s + ")");
+                } else if (e->left->dtype == WarpType::UUID) {
+                    checks.push_back("warp_uuid_eq(" + vv + ", " + rhs_s + ")");
                 } else if (is_float(e->left->dtype) || is_float(lit->dtype)) {
-                    checks.push_back("(" + to_double_expr(e->left, vv) + " == " + to_double_expr(lit, cpp_lit(*lit)) + ")");
+                    checks.push_back("(" + to_double_expr(e->left, vv) + " == " + to_double_expr(lit, rhs_s) + ")");
                 } else if (is_decimal(e->left->dtype) || is_decimal(lit->dtype)) {
                     int32_t ls = is_decimal(e->left->dtype) ? e->left->decimal_scale : 0;
                     int32_t rs = is_decimal(lit->dtype) ? lit->decimal_scale : 0;
                     int32_t cs = std::max(ls, rs);
                     std::string sl = rescale_to_dec(e->left, vv, WarpType::DECIMAL128, cs);
-                    std::string sr = rescale_to_dec(lit, cpp_lit(*lit), WarpType::DECIMAL128, cs);
+                    std::string sr = rescale_to_dec(lit, rhs_s, WarpType::DECIMAL128, cs);
                     checks.push_back("(" + sl + " == " + sr + ")");
                 } else {
-                    checks.push_back("(" + vv + " == " + cpp_lit(*lit) + ")");
+                    checks.push_back("(" + vv + " == " + rhs_s + ")");
                 }
             }
             std::string cond = checks.empty() ? "false" : "";
@@ -1740,7 +1822,7 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
             bool is_simple_prefix = (!e->case_insensitive && pat.size() >= 2 && pat.back() == '%' &&
                                      pat.find('%') == pat.size() - 1 && !pat.contains('_'));
             const ColumnMeta* lcm = (e->left->kind == ExprIR::Kind::ColRef) ? col_meta_for(e->left->table_slot, e->left->col_index) : nullptr;
-            bool l_is_raw_disk_gs = lcm && lcm->dtype == WarpType::GERMAN_STRING && lcm->parent_valid_files.empty() && !is_streaming_or_lazy_lz4(e->left->table_slot, e->left->col_index);
+            bool l_is_raw_disk_gs = lcm && lcm->dtype == WarpType::GERMAN_STRING && lcm->phys_encoding == PhysEncoding::RAW && lcm->parent_valid_files.empty();
             if (l_is_raw_disk_gs && is_simple_prefix) {
                 std::string pfx = pat.substr(0, pat.size() - 1);
                 uint32_t pword = gs_pack_prefix(pfx.data(), pfx.size());
@@ -1758,6 +1840,46 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 }
                 std::string call = "gs_disk_starts_with(" + cname + "[" + ridx + "], " + cname + "_b, \"" + cpp_escape(pfx) + "\", " +
                                    std::to_string(pfx.size()) + "U, " + std::to_string(pword) + "U, " + std::to_string(pmask) + "U)";
+                if (ok != "true") {
+                    call = "((" + ok + ") && " + call + ")";
+                }
+                return {e->negated ? ("uint8_t(!" + call + ")") : ("uint8_t(" + call + ")"), ok};
+            }
+            bool l_is_fsst_gs = lcm && lcm->dtype == WarpType::GERMAN_STRING && lcm->phys_encoding == PhysEncoding::STR_FSST && lcm->parent_valid_files.empty();
+            if (l_is_fsst_gs) {
+                std::string ridx = expr_row_idx(e->left->table_slot, row_var_0, build_override_slot, build_override_idx);
+                std::string cname = "s" + std::to_string(e->left->table_slot) + "_c" + std::to_string(e->left->col_index);
+                bool outer_n = (e->left->table_slot != build_override_slot) && slot_is_outer_nullable(e->left->table_slot);
+                std::string ok = e->left->col_has_nulls ? ("(" + cname + "_v[" + ridx + "] != 0)") : "true";
+                if (outer_n) {
+                    std::string guard = "(" + ridx + " >= 0)";
+                    ok = (ok == "true") ? guard : (guard + " && " + ok);
+                }
+                std::string call;
+                if (is_simple_prefix) {
+                    std::string pfx = pat.substr(0, pat.size() - 1);
+                    call = "fsst_starts_with(" + cname + "_fv, " + ridx + ", \"" + cpp_escape(pfx) + "\", " + std::to_string(pfx.size()) + "U)";
+                } else if (!e->case_insensitive && !pat.contains('_') && pat.size() >= 3 && pat.front() == '%' && pat.back() == '%') {
+                    std::vector<std::string> fsegs;
+                    size_t fsp = 0;
+                    while (fsp < pat.size()) {
+                        while (fsp < pat.size() && pat[fsp] == '%') ++fsp;
+                        size_t fst = fsp;
+                        while (fsp < pat.size() && pat[fsp] != '%') ++fsp;
+                        if (fsp > fst) fsegs.push_back(pat.substr(fst, fsp - fst));
+                    }
+                    if (fsegs.size() == 1) {
+                        call = "fsst_contains_1(" + cname + "_fv, " + ridx + ", \"" + cpp_escape(fsegs[0]) + "\", " + std::to_string(fsegs[0].size()) + "U)";
+                    } else if (fsegs.size() == 2) {
+                        call = "fsst_contains_2(" + cname + "_fv, " + ridx + ", \"" + cpp_escape(fsegs[0]) + "\", " + std::to_string(fsegs[0].size()) +
+                               "U, \"" + cpp_escape(fsegs[1]) + "\", " + std::to_string(fsegs[1].size()) + "U)";
+                    } else {
+                        call = "fsst_like_match(" + cname + "_fv, " + ridx + ", \"" + cpp_escape(pat) + "\", " + std::to_string(pat.size()) + "U, false)";
+                    }
+                } else {
+                    call = "fsst_like_match(" + cname + "_fv, " + ridx + ", \"" + cpp_escape(pat) + "\", " + std::to_string(pat.size()) + "U, " +
+                           (e->case_insensitive ? "true" : "false") + ")";
+                }
                 if (ok != "true") {
                     call = "((" + ok + ") && " + call + ")";
                 }

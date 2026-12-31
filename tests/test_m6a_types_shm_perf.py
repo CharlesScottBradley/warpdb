@@ -513,21 +513,22 @@ def test_perf_3d_3e_str_lz4_parallel_decode_and_adversarial_like(tmp_path: Path)
     n = 140_000
     short_strs = []
     long_strs = []
+    lz_pad = "_lz4_repeat_chunk_0123456789abcdef" * 3
     for i in range(n):
         if i % 1000 == 0:
             short_strs.append(f"prefix_{i}_spec")
         elif i % 1000 == 1:
             short_strs.append(f"ial_next_row_{i}_requests")
         elif i % 500 == 17:
-            short_strs.append(f"order_{i}_special_middle_requests_end")
+            short_strs.append(f"order_{i}_special_middle_requests_end{lz_pad}")
         elif i % 250 == 9:
-            short_strs.append(f"ab_ac_aa_special_{i}_note")
+            short_strs.append(f"ab_ac_aa_special_{i}_note{lz_pad}")
         else:
-            short_strs.append(f"plain_comment_number_{i}_regular_text_value")
+            short_strs.append(f"plain_comment_number_{i}_regular_text_value{lz_pad}")
         if i == 500:
             long_strs.append("LONG_" + ("x" * 300) + f"_tail_{i}")
         else:
-            long_strs.append(f"addr_{i:06d}_street_avenue_city_{i % 997}")
+            long_strs.append(f"addr_{i:06d}_street_avenue_city_{i % 997}{lz_pad}")
 
     tbl = pa.table({
         "k": pa.array(np.arange(n, dtype=np.int64)),

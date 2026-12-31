@@ -63,8 +63,11 @@ bool Codegen::can_use_fast_4way_global_agg() const {
                     } else if (e->kind == ExprIR::Kind::Binary && e->left && e->right) {
                         const ExprIRPtr* cp = nullptr;
                         std::string op = e->op;
-                        if (is_swar_col(e->left) && e->right->kind == ExprIR::Kind::Lit && !e->right->is_null) cp = &e->left;
-                        else if (is_swar_col(e->right) && e->left->kind == ExprIR::Kind::Lit && !e->left->is_null) {
+                        auto is_bound_val = [](const ExprIRPtr& v) {
+                            return (v->kind == ExprIR::Kind::Lit && !v->is_null) || v->kind == ExprIR::Kind::Param;
+                        };
+                        if (is_swar_col(e->left) && is_bound_val(e->right)) cp = &e->left;
+                        else if (is_swar_col(e->right) && is_bound_val(e->left)) {
                             cp = &e->right;
                             if (op == "<") op = ">"; else if (op == "<=") op = ">=";
                             else if (op == ">") op = "<"; else if (op == ">=") op = "<=";
@@ -1659,8 +1662,9 @@ void Codegen::emit_dense_array_group_agg() {
         out_ << "    unsigned mt = static_cast<unsigned>(warp_max<size_t>(1ULL, warp_min<size_t>(nthreads, (kDenseSpan + 4095ULL) / 4096ULL)));\n"
              << "    WarpVec<WarpVec<OutputRow>> m_rows(mt);\n"
              << "    auto m_worker = [&](unsigned tid) {\n"
-             << "        if (sh_oom || warp_has_io_error()) return;\n"
-             << "        size_t wlo = (kSeenWords * tid) / mt;\n"
+             << "        if (sh_oom || warp_has_io_error()) return;\n";
+        emit_hoist_worker_ptrs("        ", false);
+        out_ << "        size_t wlo = (kSeenWords * tid) / mt;\n"
              << "        size_t whi = (kSeenWords * (tid + 1)) / mt;\n"
              << "        auto& rows = m_rows[tid];\n";
         if (dense_topk > 0) out_ << "        rows.reserve(" << dense_topk << "ULL); OutputRowLess _tk_cmp{};\n";
@@ -1933,8 +1937,9 @@ void Codegen::emit_dense_array_group_agg() {
              << "    WarpVec<WarpVec<OutputRow>> m_rows(mt);\n"
              << "    auto m_worker = [&](unsigned tid) {\n"
              << "        const int32_t* _err_p = warp_runtime_error_ptr();\n"
-             << "        if (_err_p && __atomic_load_n(_err_p, __ATOMIC_ACQUIRE) != 0) return;\n"
-             << "        size_t slo = (kDenseSpan * tid) / mt;\n"
+             << "        if (_err_p && __atomic_load_n(_err_p, __ATOMIC_ACQUIRE) != 0) return;\n";
+        emit_hoist_worker_ptrs("        ", false);
+        out_ << "        size_t slo = (kDenseSpan * tid) / mt;\n"
              << "        size_t shi = (kDenseSpan * (tid + 1)) / mt;\n"
              << "        auto& rows = m_rows[tid];\n";
         if (dense_topk > 0) out_ << "        rows.reserve(" << dense_topk << "ULL); OutputRowLess _tk_cmp{};\n";
@@ -2406,6 +2411,7 @@ void Codegen::emit_radix_group_agg() {
     } else {
         out_ << "    auto p_worker = [&](unsigned) {\n";
     }
+    emit_hoist_worker_ptrs("        ", false);
     out_ << "        FlatGroupMap gm(64);\n"
          << "        for (;;) {\n"
          << "            if (WARP_CANCELLED()" << (spill ? " || warp_has_io_error()" : "") << ") break;\n"
@@ -2675,8 +2681,9 @@ void Codegen::emit_window_pipeline() {
              << "    warp_parallel(wbt, dw_scat_fn);\n"
              << "    WarpVec<WarpVec<OutputRow>> wp_out(kWParts);\n"
              << "    WarpAtomic<size_t> next_wp{0};\n"
-             << "    auto w_worker = [&](unsigned) {\n"
-             << "        WarpVec<WinRow> buf_vec;\n"
+             << "    auto w_worker = [&](unsigned) {\n";
+        emit_hoist_worker_ptrs("        ", false);
+        out_ << "        WarpVec<WinRow> buf_vec;\n"
              << "        for (;;) {\n"
              << "            size_t pid = next_wp.fetch_add(1, WARP_MO_RELAXED);\n"
              << "            if (pid >= kWParts) break;\n"
@@ -2699,8 +2706,9 @@ void Codegen::emit_window_pipeline() {
              << "    size_t wres_p = (t_rows[0] >= 65536) ? 256ULL : 0ULL;\n"
              << "    for (unsigned t = 0; t < nthreads; ++t) { tw_parts[t].resize(kWParts); if (wres_p) for (size_t p = 0; p < kWParts; ++p) tw_parts[t][p].reserve(wres_p); }\n"
              << "    WarpAtomic<size_t> next_rg{0};\n"
-             << "    auto worker = [&](unsigned tid) {\n"
-             << "        auto& my_p = tw_parts[tid];\n"
+             << "    auto worker = [&](unsigned tid) {\n";
+        emit_hoist_worker_ptrs("        ", false);
+        out_ << "        auto& my_p = tw_parts[tid];\n"
              << "        for (;;) {\n"
              << "            size_t pos = next_rg.fetch_add(1, WARP_MO_RELAXED);\n"
              << "            if (pos >= active_rgs.size()) break;\n"
@@ -2741,8 +2749,9 @@ void Codegen::emit_window_pipeline() {
 
         out_ << "    WarpVec<WarpVec<OutputRow>> wp_out(kWParts);\n"
              << "    WarpAtomic<size_t> next_wp{0};\n"
-             << "    auto w_worker = [&](unsigned) {\n"
-             << "        for (;;) {\n"
+             << "    auto w_worker = [&](unsigned) {\n";
+        emit_hoist_worker_ptrs("        ", false);
+        out_ << "        for (;;) {\n"
              << "            size_t pid = next_wp.fetch_add(1, WARP_MO_RELAXED);\n"
              << "            if (pid >= kWParts) break;\n"
              << "            size_t tot = 0; for (unsigned t = 0; t < nthreads; ++t) tot += tw_parts[t][pid].size();\n"

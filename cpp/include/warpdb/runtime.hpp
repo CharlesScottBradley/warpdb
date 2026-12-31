@@ -149,6 +149,8 @@ public:
     const std::unordered_map<std::string, std::shared_ptr<UdfSpec>>& udfs() const { return udfs_; }
     int64_t jit_threshold() const { return jit_threshold_; }
     void set_jit_threshold(int64_t rows) { jit_threshold_ = rows < 0 ? 0 : rows; }
+    bool auto_parameterize() const { return auto_parameterize_; }
+    void set_auto_parameterize(bool enable) { auto_parameterize_ = enable; }
     void import_file_as_table(const std::string& file_path, const std::string& table_name, const std::string& format = "");
     void close_workers();
     void cancel();
@@ -258,6 +260,7 @@ private:
     bool http_verify_ssl_ = true;
     bool http_cache_ = true;
     bool persistent_workers_ = true;
+    bool auto_parameterize_ = true;
     bool owns_tmp_db_ = false;
     bool allow_local_io_ = true;
     bool explicit_backend_ = false;

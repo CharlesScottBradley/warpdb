@@ -156,6 +156,10 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
             int64_t jt = static_cast<int64_t>(std::strtoll(v.c_str(), nullptr, 10));
             if (jt < 0) throw std::runtime_error("jit_threshold must be >= 0");
             jit_threshold_ = jt;
+        } else if (k == "auto_parameterize") {
+            if (vl == "true" || vl == "1" || vl == "on") auto_parameterize_ = true;
+            else if (vl == "false" || vl == "0" || vl == "off") auto_parameterize_ = false;
+            else throw std::runtime_error("auto_parameterize must be on/off or true/false");
         } else if (k == "http_verify_ssl") {
             http_verify_ssl_ = (vl == "true" || vl == "1" || vl == "on");
         } else if (k == "http_ca_bundle") {
@@ -283,6 +287,19 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
             ResultColumn rc; rc.name = "jit_threshold"; rc.dtype = WarpType::INT64;
             int64_t jt = jit_threshold_;
             rc.data.assign(reinterpret_cast<const uint8_t*>(&jt), reinterpret_cast<const uint8_t*>(&jt) + 8);
+            rt.columns.push_back(std::move(rc));
+            out.table = std::move(rt);
+        } else if (pn == "auto_parameterize") {
+            if (!arg.empty()) {
+                std::string al = to_lower(arg);
+                if (al == "true" || al == "1" || al == "on") auto_parameterize_ = true;
+                else if (al == "false" || al == "0" || al == "off") auto_parameterize_ = false;
+                else throw std::runtime_error("auto_parameterize must be on/off or true/false");
+            }
+            ResultTable rt; rt.num_rows = 1;
+            ResultColumn rc; rc.name = "auto_parameterize"; rc.dtype = WarpType::BOOL;
+            uint8_t av = auto_parameterize_ ? 1U : 0U;
+            rc.data.push_back(av);
             rt.columns.push_back(std::move(rc));
             out.table = std::move(rt);
         } else if (pn == "temp_directory") {

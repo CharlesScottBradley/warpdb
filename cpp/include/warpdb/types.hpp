@@ -658,4 +658,97 @@ inline __int128 parse_decimal_i128(std::string_view s, int32_t target_scale) {
     return neg ? -static_cast<__int128>(acc) : static_cast<__int128>(acc);
 }
 
+inline bool parse_decimal_literal_digits(std::string_view s, int32_t& out_int_dig, int32_t& out_scale) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    if (!s.empty() && (s.front() == '+' || s.front() == '-')) s.remove_prefix(1);
+    if (s.empty()) return false;
+    bool seen_dot = false;
+    bool saw_digit = false;
+    bool saw_nonzero_int = false;
+    int32_t int_dig = 0;
+    int32_t frac_dig = 0;
+    int32_t sig_frac_dig = 0;
+    for (char ch : s) {
+        if (ch == '.') {
+            if (seen_dot) return false;
+            seen_dot = true;
+            continue;
+        }
+        if (!std::isdigit(static_cast<unsigned char>(ch))) return false;
+        saw_digit = true;
+        if (!seen_dot) {
+            if (ch != '0' || saw_nonzero_int) {
+                saw_nonzero_int = true;
+                ++int_dig;
+            }
+        } else {
+            ++frac_dig;
+            if (ch != '0') sig_frac_dig = frac_dig;
+        }
+    }
+    if (!saw_digit) return false;
+    out_int_dig = std::max<int32_t>(1, int_dig);
+    out_scale = sig_frac_dig;
+    return true;
+}
+
+inline bool checked_parse_decimal_i128(
+    std::string_view s,
+    int32_t prec,
+    int32_t target_scale,
+    __int128& out,
+    bool* exact_out = nullptr) {
+    if (prec <= 0 || prec > 38 || target_scale < 0 || target_scale > prec) return false;
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    bool neg = false;
+    if (!s.empty() && (s.front() == '-' || s.front() == '+')) {
+        neg = (s.front() == '-');
+        s.remove_prefix(1);
+    }
+    unsigned __int128 max_abs = static_cast<unsigned __int128>(pow10_i128(prec) - 1);
+    unsigned __int128 acc = 0;
+    bool seen_dot = false;
+    int32_t frac_digits = 0;
+    bool round_up = false;
+    bool saw_digit = false;
+    bool exact = true;
+    for (char ch : s) {
+        if (ch == '.') {
+            if (seen_dot) return false;
+            seen_dot = true;
+            continue;
+        }
+        if (!std::isdigit(static_cast<unsigned char>(ch))) return false;
+        saw_digit = true;
+        unsigned __int128 d = static_cast<unsigned __int128>(ch - '0');
+        if (!seen_dot) {
+            if (acc > (max_abs - d) / 10) return false;
+            acc = acc * 10 + d;
+        } else if (frac_digits < target_scale) {
+            if (acc > (max_abs - d) / 10) return false;
+            acc = acc * 10 + d;
+            ++frac_digits;
+        } else {
+            if (d != 0) exact = false;
+            if (frac_digits == target_scale && d >= 5) round_up = true;
+            ++frac_digits;
+        }
+    }
+    if (!saw_digit) return false;
+    while (frac_digits < target_scale) {
+        if (acc > max_abs / 10) return false;
+        acc *= 10;
+        ++frac_digits;
+    }
+    if (round_up) {
+        if (acc >= max_abs) return false;
+        acc += 1;
+    }
+    if (exact_out) *exact_out = exact;
+    out = neg ? -static_cast<__int128>(acc) : static_cast<__int128>(acc);
+    return true;
+}
+
 }  // namespace warpdb

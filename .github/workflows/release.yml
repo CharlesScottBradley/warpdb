@@ -159,7 +159,7 @@ jobs:
           - **Standalone CLI & C/ADBC Archives (\`*.tar.gz\`):** Native \`warpdb\` CLI/REPL/pgwire binary, shared libraries (\`libwarpdb\`, \`libwarpdb_adbc\`), and C/ADBC headers (\`include/warpdb/{warpdb_c.h,adbc.h,version.hpp}\`).
           - **Checksums:** \`SHA256SUMS.txt\`.
 
-          See \`CHANGELOG.md\` and \`docs/milestones/V2_3_VERDICT.md\` for full release notes, cold and warm symmetric end-to-end benchmarks, and audit verification details.
+          See \`CHANGELOG.md\` and \`docs/milestones/V2_4_VERDICT.md\` for full release notes, cold and warm symmetric end-to-end benchmarks, and audit verification details.
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

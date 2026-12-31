@@ -129,6 +129,7 @@ void warpdb_host_emit_col(void*, int32_t, const void*, size_t, const uint8_t*, s
 void warpdb_host_emit_nested_col(void*, int32_t, const void*, size_t);
 void warpdb_host_set_meta(void*, int64_t, double, int64_t, int32_t);
 void warpdb_host_set_error(void*, const char*);
+const int32_t* warpdb_host_stage_active_rgs(void*, int32_t, size_t*, uint32_t*);
 void warpdb_host_parallel(uint32_t, void*);
 uint32_t warpdb_host_worker_tid(void);
 double warpdb_host_now_ms(void);
@@ -200,6 +201,7 @@ void warpdb_host_emit_col(void*, int32_t, const void*, size_t, const uint8_t*, s
 void warpdb_host_emit_nested_col(void*, int32_t, const void*, size_t);
 void warpdb_host_set_meta(void*, int64_t, double, int64_t, int32_t);
 void warpdb_host_set_error(void*, const char*);
+const int32_t* warpdb_host_stage_active_rgs(void*, int32_t, size_t*, uint32_t*);
 void warpdb_host_parallel(uint32_t, void*);
 uint32_t warpdb_host_worker_tid(void);
 double warpdb_host_now_ms(void);

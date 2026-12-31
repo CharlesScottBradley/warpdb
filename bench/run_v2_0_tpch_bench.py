@@ -77,7 +77,7 @@ def _dir_size_bytes(p: Path) -> int:
     return sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
 
 
-def ensure_tpch_dataset(sf: int, base_dir: Path) -> Tuple[Path, Path, Dict[str, Any]]:
+def ensure_tpch_dataset(sf: int, base_dir: Path, db_subdir: str = "warpdb_v3") -> Tuple[Path, Path, Dict[str, Any]]:
     sf_dir = base_dir / f"tpch_sf{sf}"
     duck_path = sf_dir / f"tpch_sf{sf}.duckdb"
     warp_v2_dir = sf_dir / "warpdb"
@@ -104,18 +104,40 @@ def ensure_tpch_dataset(sf: int, base_dir: Path) -> Tuple[Path, Path, Dict[str, 
         dcon.close()
         ready_flag.write_text("ok\n")
 
+    active_dir = warp_v3_dir
+    if db_subdir != "warpdb_v3":
+        active_dir = sf_dir / db_subdir
+        sub_flag = active_dir / "_READY_V24"
+        if not sub_flag.exists():
+            if active_dir.exists():
+                shutil.rmtree(active_dir)
+            active_dir.mkdir(parents=True, exist_ok=True)
+            for t in TPCH_TABLES:
+                tbl = open_table(warp_v3_dir / t, name=t).to_arrow()
+                write_arrow_table(tbl, active_dir / t, name=t, compress=True)
+                del tbl
+                gc.collect()
+            sub_flag.write_text("ok\n")
+
     duck_bytes = _dir_size_bytes(duck_path)
     v3_bytes = _dir_size_bytes(warp_v3_dir)
     v2_bytes = _dir_size_bytes(warp_v2_dir)
+    act_bytes = _dir_size_bytes(active_dir)
     storage_stats: Dict[str, Any] = {
         "duckdb_mb": round(duck_bytes / (1024.0 * 1024.0), 2),
         "warpdb_v3_mb": round(v3_bytes / (1024.0 * 1024.0), 2),
         "warpdb_v3_vs_duckdb_ratio": round(v3_bytes / max(1, duck_bytes), 3),
     }
+    if db_subdir != "warpdb_v3":
+        storage_stats["warpdb_v24_mb"] = round(act_bytes / (1024.0 * 1024.0), 2)
+        storage_stats["warpdb_v24_vs_duckdb_ratio"] = round(act_bytes / max(1, duck_bytes), 3)
+        storage_stats["v3_to_v24_saved_mb"] = round((v3_bytes - act_bytes) / (1024.0 * 1024.0), 2)
     if v2_bytes > 0:
         storage_stats["warpdb_v2_mb"] = round(v2_bytes / (1024.0 * 1024.0), 2)
         storage_stats["v2_to_v3_compression_ratio"] = round(v2_bytes / max(1, v3_bytes), 3)
-    return duck_path, warp_v3_dir, storage_stats
+        if db_subdir != "warpdb_v3":
+            storage_stats["v2_to_v24_compression_ratio"] = round(v2_bytes / max(1, act_bytes), 3)
+    return duck_path, active_dir, storage_stats
 
 
 def _bench_warp_query(
@@ -206,8 +228,9 @@ def run_scale_factor(
     run_fallback: bool,
     run_polars: bool,
     repeats: int = 5,
+    db_subdir: str = "warpdb_v3",
 ) -> Dict[str, Any]:
-    duck_path, warp_dir, storage_stats = ensure_tpch_dataset(sf, data_dir)
+    duck_path, warp_dir, storage_stats = ensure_tpch_dataset(sf, data_dir, db_subdir=db_subdir)
     print(f"\n=== v2.0 TPC-H SF{sf}: Storage {json.dumps(storage_stats)} ===", flush=True)
 
     # Phase 1: Time DuckDB in-memory cleanly, capture ground-truth results, then free DuckDB RAM.
@@ -472,6 +495,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Run WarpDB v2.0 Cold + Warm TPC-H Shootout.")
     ap.add_argument("--out", type=str, required=True)
     ap.add_argument("--data-dir", type=str, default="data")
+    ap.add_argument("--db-subdir", type=str, default="warpdb_v3")
     ap.add_argument("--scales", nargs="+", default=["1,10"])
     ap.add_argument("--repeats", type=int, default=5)
     ap.add_argument("--include-polars", action="store_true")
@@ -498,6 +522,7 @@ def main() -> None:
             run_fallback=args.include_fallback,
             run_polars=args.include_polars,
             repeats=args.repeats,
+            db_subdir=args.db_subdir,
         )
         print(f"SF{sf} SUMMARY:", json.dumps(results[f"sf{sf}"]["summary"]), flush=True)
 

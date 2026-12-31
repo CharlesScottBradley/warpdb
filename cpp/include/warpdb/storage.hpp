@@ -37,6 +37,9 @@ enum class PhysEncoding : uint8_t {
     SCALED_I16,
     SCALED_I32,
     STR_LZ4,
+    ALP_F64,
+    ALP_F32,
+    STR_FSST,
 };
 
 inline const char* phys_encoding_name(PhysEncoding e) {
@@ -52,6 +55,9 @@ inline const char* phys_encoding_name(PhysEncoding e) {
         case PhysEncoding::SCALED_I16: return "SCALED_I16";
         case PhysEncoding::SCALED_I32: return "SCALED_I32";
         case PhysEncoding::STR_LZ4: return "STR_LZ4";
+        case PhysEncoding::ALP_F64: return "ALP_F64";
+        case PhysEncoding::ALP_F32: return "ALP_F32";
+        case PhysEncoding::STR_FSST: return "STR_FSST";
     }
     return "RAW";
 }
@@ -67,6 +73,9 @@ inline PhysEncoding parse_phys_encoding(std::string_view s) {
     if (s == "SCALED_I16") return PhysEncoding::SCALED_I16;
     if (s == "SCALED_I32") return PhysEncoding::SCALED_I32;
     if (s == "STR_LZ4") return PhysEncoding::STR_LZ4;
+    if (s == "ALP_F64") return PhysEncoding::ALP_F64;
+    if (s == "ALP_F32") return PhysEncoding::ALP_F32;
+    if (s == "STR_FSST") return PhysEncoding::STR_FSST;
     return PhysEncoding::RAW;
 }
 

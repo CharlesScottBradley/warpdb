@@ -318,6 +318,32 @@ inline bool plan_uses_str_lz4(const QueryPlan& p) {
     return false;
 }
 
+inline bool col_meta_uses_str_fsst_recursive(const ColumnMeta& cm) {
+    if (cm.phys_encoding == PhysEncoding::STR_FSST) return true;
+    for (const auto& ch : cm.children) if (col_meta_uses_str_fsst_recursive(ch)) return true;
+    return false;
+}
+
+inline bool plan_uses_str_fsst(const QueryPlan& p) {
+    for (const auto& sc : p.cols_used_per_slot) {
+        for (const auto& cm : sc) if (col_meta_uses_str_fsst_recursive(cm)) return true;
+    }
+    return false;
+}
+
+inline bool col_meta_uses_alp_recursive(const ColumnMeta& cm) {
+    if (cm.phys_encoding == PhysEncoding::ALP_F64 || cm.phys_encoding == PhysEncoding::ALP_F32) return true;
+    for (const auto& ch : cm.children) if (col_meta_uses_alp_recursive(ch)) return true;
+    return false;
+}
+
+inline bool plan_uses_alp(const QueryPlan& p) {
+    for (const auto& sc : p.cols_used_per_slot) {
+        for (const auto& cm : sc) if (col_meta_uses_alp_recursive(cm)) return true;
+    }
+    return false;
+}
+
 inline bool plan_uses_op_prefix(const QueryPlan& p, std::string_view pfx) {
     return any_plan_expr(p, [&](const ExprIRPtr& e) {
         return e->kind == ExprIR::Kind::StringFunc && e->op.starts_with(pfx);
@@ -429,6 +455,8 @@ struct CodegenNeeds {
     bool uses_date = false;
     bool uses_str_lz4 = false;
     bool needs_str_lz4_full = false;
+    bool uses_str_fsst = false;
+    bool uses_alp = false;
     bool uses_json = false;
     bool uses_regex = false;
     bool uses_re_plugin = false;
@@ -457,12 +485,15 @@ struct CodegenNeeds {
     bool needs_vec = true;
     bool needs_atomic = true;
     bool needs_move_swap = true;
+    bool needs_scaled_param_bounds = false;
 
     void merge_from(const CodegenNeeds& o) {
         uses_gs |= o.uses_gs;
         uses_date |= o.uses_date;
         uses_str_lz4 |= o.uses_str_lz4;
         needs_str_lz4_full |= o.needs_str_lz4_full;
+        uses_str_fsst |= o.uses_str_fsst;
+        uses_alp |= o.uses_alp;
         uses_json |= o.uses_json;
         uses_regex |= o.uses_regex;
         uses_re_plugin |= o.uses_re_plugin;
@@ -491,6 +522,7 @@ struct CodegenNeeds {
         needs_vec |= o.needs_vec;
         needs_atomic |= o.needs_atomic;
         needs_move_swap |= o.needs_move_swap;
+        needs_scaled_param_bounds |= o.needs_scaled_param_bounds;
     }
 
     bool needs_std_containers() const {
@@ -504,6 +536,12 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
     n.uses_date = plan_uses_date_funcs(p);
     n.uses_str_lz4 = plan_uses_str_lz4(p);
     n.needs_str_lz4_full = has_full_lz4;
+    n.uses_str_fsst = plan_uses_str_fsst(p);
+    n.uses_alp = plan_uses_alp(p);
+    if (n.uses_str_fsst) {
+        n.uses_gs = true;
+        n.needs_gs_arena = true;
+    }
     n.uses_json = plan_uses_json_funcs(p);
     n.uses_regex = plan_needs_std_regex(p, opts.use_re_plugin);
     n.uses_re_plugin = plan_uses_re_plugin(p, opts.use_re_plugin);
@@ -512,6 +550,17 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
     n.needs_udfs = !p.udfs_used.empty();
     for (const auto& sc : p.cols_used_per_slot) {
         for (const auto& cm : sc) if (cm.dtype == WarpType::UUID) n.uses_uuid = true;
+    }
+    if (!p.params.empty()) {
+        for (const auto& sc : p.cols_used_per_slot) {
+            for (const auto& cm : sc) {
+                if (cm.phys_encoding == PhysEncoding::SCALED_U8 ||
+                    cm.phys_encoding == PhysEncoding::SCALED_I16 ||
+                    cm.phys_encoding == PhysEncoding::SCALED_I32) {
+                    n.needs_scaled_param_bounds = true;
+                }
+            }
+        }
     }
     for (const auto& kv : p.params) {
         if (kv.second == WarpType::GERMAN_STRING) n.uses_gs = true;
@@ -749,6 +798,8 @@ public:
           uses_gs_(plan_uses_german_strings(plan)),
           uses_date_(plan_uses_date_funcs(plan)),
           uses_str_lz4_(plan_uses_str_lz4(plan)),
+          uses_str_fsst_(plan_uses_str_fsst(plan)),
+          uses_alp_(plan_uses_alp(plan)),
           uses_json_(plan_uses_json_funcs(plan)),
           uses_regex_(plan_needs_std_regex(plan, cg_opts.use_re_plugin)),
           uses_re_plugin_(plan_uses_re_plugin(plan, cg_opts.use_re_plugin)),
@@ -803,7 +854,8 @@ public:
         });
     }
     static std::string phys_cpp_type(const ColumnMeta& cm) {
-        if (cm.phys_encoding == PhysEncoding::DICT_U8 || cm.phys_encoding == PhysEncoding::FOR_U8 || cm.phys_encoding == PhysEncoding::SCALED_U8) return "uint8_t";
+        if (cm.phys_encoding == PhysEncoding::DICT_U8 || cm.phys_encoding == PhysEncoding::FOR_U8 || cm.phys_encoding == PhysEncoding::SCALED_U8 ||
+            cm.phys_encoding == PhysEncoding::ALP_F64 || cm.phys_encoding == PhysEncoding::ALP_F32) return "uint8_t";
         if (cm.phys_encoding == PhysEncoding::DICT_U16 || cm.phys_encoding == PhysEncoding::FOR_U16) return "uint16_t";
         if (cm.phys_encoding == PhysEncoding::FOR_U32) return "uint32_t";
         if (cm.phys_encoding == PhysEncoding::SCALED_I16) return "int16_t";
@@ -920,7 +972,7 @@ public:
     bool has_late_build_inverted() const {
         return !p_.joins.empty() && p_.joins.back().late_build_inverted;
     }
-    std::string emit_col_load_expr(int32_t slot, int32_t col_index, const std::string& idx) const;
+    std::string emit_col_load_expr(int32_t slot, int32_t col_index, const std::string& idx, bool sequential = true) const;
     bool try_emit_compressed_cmp(
         const ExprIRPtr& lhs,
         const ExprIRPtr& rhs,
@@ -1158,6 +1210,8 @@ private:
     bool uses_gs_;
     bool uses_date_;
     bool uses_str_lz4_;
+    bool uses_str_fsst_;
+    bool uses_alp_;
     bool uses_json_;
     bool uses_regex_;
     bool uses_re_plugin_;

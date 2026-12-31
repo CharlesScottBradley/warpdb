@@ -1,3 +1,5 @@
+#include "warpdb/alp_codec.hpp"
+#include "warpdb/fsst_codec.hpp"
 #include "warpdb/warpdb_c.h"
 
 #include <algorithm>
@@ -1802,6 +1804,192 @@ int32_t warpdb_read_str_lz4_col(
         *out_offsets = ob;
         *out_bytes = cb;
         *out_nbytes = static_cast<int64_t>(chars.size());
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_write_str_fsst_col(
+    int64_t n_rows,
+    const int32_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    int64_t row_group_size,
+    uint64_t max_allowed_bytes,
+    char** out_zones_json) {
+    if (out_zones_json) *out_zones_json = nullptr;
+    try {
+        clear_error();
+        if (n_rows < 0 || row_group_size <= 0 || !data_path || !*data_path || (n_rows > 0 && !offsets)) {
+            throw std::runtime_error("Invalid arguments to warpdb_write_str_fsst_col");
+        }
+        std::vector<warpdb::ZoneMap> zones;
+        if (!warpdb::write_str_fsst_from_offsets32(n_rows, offsets, bytes, valid, data_path, row_group_size, zones, max_allowed_bytes)) {
+            return 1;
+        }
+        if (out_zones_json) *out_zones_json = dup_cstr(serialize_gs_zones_json(zones));
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_write_str_fsst_col64(
+    int64_t n_rows,
+    const int64_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    int64_t row_group_size,
+    uint64_t max_allowed_bytes,
+    char** out_zones_json) {
+    if (out_zones_json) *out_zones_json = nullptr;
+    try {
+        clear_error();
+        if (n_rows < 0 || row_group_size <= 0 || !data_path || !*data_path || (n_rows > 0 && !offsets)) {
+            throw std::runtime_error("Invalid arguments to warpdb_write_str_fsst_col64");
+        }
+        std::vector<warpdb::ZoneMap> zones;
+        if (!warpdb::write_str_fsst_from_offsets64(n_rows, offsets, bytes, valid, data_path, row_group_size, zones, max_allowed_bytes)) {
+            return 1;
+        }
+        if (out_zones_json) *out_zones_json = dup_cstr(serialize_gs_zones_json(zones));
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_read_str_fsst_col(
+    const char* data_path,
+    int64_t n_rows,
+    int64_t row_group_size,
+    int64_t** out_offsets,
+    char** out_bytes,
+    int64_t* out_nbytes) {
+    if (out_offsets) *out_offsets = nullptr;
+    if (out_bytes) *out_bytes = nullptr;
+    if (out_nbytes) *out_nbytes = 0;
+    try {
+        clear_error();
+        if (!data_path || !*data_path || n_rows < 0 || row_group_size <= 0 ||
+            !out_offsets || !out_bytes || !out_nbytes) {
+            throw std::runtime_error("Invalid arguments to warpdb_read_str_fsst_col");
+        }
+        std::vector<int64_t> offs;
+        std::vector<char> chars;
+        warpdb::read_str_fsst_to_offsets64(data_path, n_rows, row_group_size, offs, chars);
+        int64_t* ob = static_cast<int64_t*>(std::malloc(std::max<size_t>(1, offs.size() * sizeof(int64_t))));
+        char* cb = static_cast<char*>(std::malloc(std::max<size_t>(1, chars.size())));
+        if (!ob || !cb) {
+            std::free(ob);
+            std::free(cb);
+            throw std::bad_alloc();
+        }
+        if (!offs.empty()) std::memcpy(ob, offs.data(), offs.size() * sizeof(int64_t));
+        if (!chars.empty()) std::memcpy(cb, chars.data(), chars.size());
+        *out_offsets = ob;
+        *out_bytes = cb;
+        *out_nbytes = static_cast<int64_t>(chars.size());
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_write_alp_f64_col(
+    int64_t n_rows,
+    const double* data,
+    const uint8_t* valid,
+    const char* data_path,
+    double min_ratio,
+    uint64_t baseline_bytes) {
+    try {
+        clear_error();
+        if (n_rows < 0 || !data_path || !*data_path || (n_rows > 0 && !data)) {
+            throw std::runtime_error("Invalid arguments to warpdb_write_alp_f64_col");
+        }
+        std::vector<uint8_t> buf;
+        if (!warpdb::alp_encode_f64(data, valid, n_rows, buf, min_ratio, baseline_bytes)) return 1;
+        warpdb::write_file_bytes_aligned(data_path, buf.data(), buf.size());
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_write_alp_f32_col(
+    int64_t n_rows,
+    const float* data,
+    const uint8_t* valid,
+    const char* data_path,
+    double min_ratio,
+    uint64_t baseline_bytes) {
+    try {
+        clear_error();
+        if (n_rows < 0 || !data_path || !*data_path || (n_rows > 0 && !data)) {
+            throw std::runtime_error("Invalid arguments to warpdb_write_alp_f32_col");
+        }
+        std::vector<uint8_t> buf;
+        if (!warpdb::alp_encode_f32(data, valid, n_rows, buf, min_ratio, baseline_bytes)) return 1;
+        warpdb::write_file_bytes_aligned(data_path, buf.data(), buf.size());
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_read_alp_f64_col(
+    const char* data_path,
+    int64_t n_rows,
+    double** out_vals) {
+    if (out_vals) *out_vals = nullptr;
+    try {
+        clear_error();
+        if (!data_path || !*data_path || n_rows < 0 || !out_vals) {
+            throw std::runtime_error("Invalid arguments to warpdb_read_alp_f64_col");
+        }
+        std::vector<double> vals;
+        if (!warpdb::alp_read_file_f64(data_path, 0, n_rows, vals)) {
+            throw std::runtime_error("Failed to decode ALP_F64 column");
+        }
+        double* dst = static_cast<double*>(std::malloc(std::max<size_t>(1, vals.size() * sizeof(double))));
+        if (!dst) throw std::bad_alloc();
+        if (!vals.empty()) std::memcpy(dst, vals.data(), vals.size() * sizeof(double));
+        *out_vals = dst;
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_read_alp_f32_col(
+    const char* data_path,
+    int64_t n_rows,
+    float** out_vals) {
+    if (out_vals) *out_vals = nullptr;
+    try {
+        clear_error();
+        if (!data_path || !*data_path || n_rows < 0 || !out_vals) {
+            throw std::runtime_error("Invalid arguments to warpdb_read_alp_f32_col");
+        }
+        std::vector<float> vals;
+        if (!warpdb::alp_read_file_f32(data_path, 0, n_rows, vals)) {
+            throw std::runtime_error("Failed to decode ALP_F32 column");
+        }
+        float* dst = static_cast<float*>(std::malloc(std::max<size_t>(1, vals.size() * sizeof(float))));
+        if (!dst) throw std::bad_alloc();
+        if (!vals.empty()) std::memcpy(dst, vals.data(), vals.size() * sizeof(float));
+        *out_vals = dst;
         return 0;
     } catch (const std::exception& ex) {
         set_error(ex.what());

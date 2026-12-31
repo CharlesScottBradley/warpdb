@@ -88,7 +88,8 @@ public:
         uint64_t memory_limit_bytes,
         const std::string& spill_dir,
         volatile uint32_t* cancel_flag,
-        MmapCache& mmap_cache);
+        MmapCache& mmap_cache,
+        const std::vector<ZoneMapStats>* stage_zone_maps = nullptr);
 
     void clear_loaded_cache();
     size_t loaded_count() const;

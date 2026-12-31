@@ -32,9 +32,15 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
                 auto lzit = lazy_out_col_.find(oi0);
                 if (lzit != lazy_out_col_.end()) {
                     int32_t ls = lzit->second.first, lci = lzit->second.second;
+                    const ColumnMeta* lcm = col_meta_for(ls, lci);
+                    bool is_fsst = lcm && lcm->phys_encoding == PhysEncoding::STR_FSST;
                     int64_t lrgs = (ls == 0 ? p_.probe_table : p_.joins[static_cast<size_t>(ls - 1)].build_table)->row_group_size;
                     std::string lf = "s" + std::to_string(ls) + "_c" + std::to_string(lci);
-                    out_ << "    { StrLz4Rg dec; GSView g = dec.decode_single(lzc." << lf << "_raw, rows[0].c" << oi0 << ", " << lrgs << "LL, lzc.rows_" << ls << "); char tb[12]; const char* p = gs_bytes(g, tb); dst.val_str.assign(p, p + g.len); }\n";
+                    if (is_fsst) {
+                        out_ << "    { GSView g = fsst_decode_single_raw(lzc." << lf << "_raw, rows[0].c" << oi0 << "); char tb[12]; const char* p = gs_bytes(g, tb); dst.val_str.assign(p, p + g.len); }\n";
+                    } else {
+                        out_ << "    { StrLz4Rg dec; GSView g = dec.decode_single(lzc." << lf << "_raw, rows[0].c" << oi0 << ", " << lrgs << "LL, lzc.rows_" << ls << "); char tb[12]; const char* p = gs_bytes(g, tb); dst.val_str.assign(p, p + g.len); }\n";
+                    }
                 } else {
                     out_ << "    { char tb[12]; const char* p = gs_bytes(rows[0].c" << oi0 << ", tb); dst.val_str.assign(p, p + rows[0].c" << oi0 << ".len); }\n";
                 }
@@ -52,20 +58,32 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
                 auto lzit = lazy_out_col_.find(oi);
                 if (lzit != lazy_out_col_.end()) {
                     int32_t ls = lzit->second.first, lci = lzit->second.second;
+                    const ColumnMeta* lcm = col_meta_for(ls, lci);
+                    bool is_fsst = lcm && lcm->phys_encoding == PhysEncoding::STR_FSST;
                     int64_t lrgs = (ls == 0 ? p_.probe_table : p_.joins[static_cast<size_t>(ls - 1)].build_table)->row_group_size;
                     std::string lf = "s" + std::to_string(ls) + "_c" + std::to_string(lci);
-                    out_ << "    { StrLz4Rg dec; dst.c" << vi << ".resize(n_out); dst.c" << vi << "_b.clear();\n"
-                         << "      struct _LzOrd { int32_t first; size_t second; bool operator<(const _LzOrd& o) const { return first < o.first || (first == o.first && second < o.second); } };\n"
-                         << "      WarpVec<_LzOrd> ord(n_out);\n"
-                         << "      for (size_t i = 0; i < n_out; ++i) ord[i] = {rows[i].c" << oi << ", i};\n"
-                         << "      warp_sort(ord.begin(), ord.end());\n"
-                         << "      for (const auto& pr : ord) {\n"
-                         << "          size_t i = pr.second;\n"
-                         << "          GSView g = dec.decode_single(lzc." << lf << "_raw, pr.first, " << lrgs << "LL, lzc.rows_" << ls << ");\n"
-                         << "          dst.c" << vi << "[i].len = g.len; dst.c" << vi << "[i].prefix = g.prefix;\n"
-                         << "          if (g.len <= 12) { dst.c" << vi << "[i].offset = 0; warp_memcpy(dst.c" << vi << "[i].inline_tail, g.inline_tail, 8); }\n"
-                         << "          else { dst.c" << vi << "[i].offset = dst.c" << vi << "_b.size(); dst.c" << vi << "_b.insert(dst.c" << vi << "_b.end(), g.ptr, g.ptr + g.len); }\n"
-                         << "      } }\n";
+                    if (is_fsst) {
+                        out_ << "    { FsstColView fv{}; fsst_init_view(fv, lzc." << lf << "_raw); dst.c" << vi << ".resize(n_out); dst.c" << vi << "_b.clear();\n"
+                             << "      for (size_t i = 0; i < n_out; ++i) {\n"
+                             << "          GSView g = fsst_decode_arena(fv, rows[i].c" << oi << ");\n"
+                             << "          dst.c" << vi << "[i].len = g.len; dst.c" << vi << "[i].prefix = g.prefix;\n"
+                             << "          if (g.len <= 12) { dst.c" << vi << "[i].offset = 0; warp_memcpy(dst.c" << vi << "[i].inline_tail, g.inline_tail, 8); }\n"
+                             << "          else { dst.c" << vi << "[i].offset = dst.c" << vi << "_b.size(); dst.c" << vi << "_b.insert(dst.c" << vi << "_b.end(), g.ptr, g.ptr + g.len); }\n"
+                             << "      } }\n";
+                    } else {
+                        out_ << "    { StrLz4Rg dec; dst.c" << vi << ".resize(n_out); dst.c" << vi << "_b.clear();\n"
+                             << "      struct _LzOrd { int32_t first; size_t second; bool operator<(const _LzOrd& o) const { return first < o.first || (first == o.first && second < o.second); } };\n"
+                             << "      WarpVec<_LzOrd> ord(n_out);\n"
+                             << "      for (size_t i = 0; i < n_out; ++i) ord[i] = {rows[i].c" << oi << ", i};\n"
+                             << "      warp_sort(ord.begin(), ord.end());\n"
+                             << "      for (const auto& pr : ord) {\n"
+                             << "          size_t i = pr.second;\n"
+                             << "          GSView g = dec.decode_single(lzc." << lf << "_raw, pr.first, " << lrgs << "LL, lzc.rows_" << ls << ");\n"
+                             << "          dst.c" << vi << "[i].len = g.len; dst.c" << vi << "[i].prefix = g.prefix;\n"
+                             << "          if (g.len <= 12) { dst.c" << vi << "[i].offset = 0; warp_memcpy(dst.c" << vi << "[i].inline_tail, g.inline_tail, 8); }\n"
+                             << "          else { dst.c" << vi << "[i].offset = dst.c" << vi << "_b.size(); dst.c" << vi << "_b.insert(dst.c" << vi << "_b.end(), g.ptr, g.ptr + g.len); }\n"
+                             << "      } }\n";
+                    }
                 } else if (oc.expr->dtype == WarpType::GERMAN_STRING) {
                     out_ << "    dst.c" << vi << ".resize(n_out); dst.c" << vi << "_b.clear();\n"
                          << "    for (size_t i = 0; i < n_out; ++i) {\n"
@@ -173,6 +191,8 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
                                  << "    const char* __restrict " << pfx << "_b = nullptr;\n";
                             full_lz4_cols.emplace_back(s, cm.index, stbl->row_group_size);
                         }
+                    } else if (cm.phys_encoding == PhysEncoding::STR_FSST) {
+                        out_ << "    const uint8_t* __restrict " << pfx << "_raw = " << dsrc << "_raw;\n";
                     } else {
                         out_ << "    const DiskGS* __restrict " << pfx << " = " << dsrc << ";\n"
                              << "    const char* __restrict " << pfx << "_b = " << dsrc << "_b;\n";
@@ -210,6 +230,10 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
             }
         } else if (!st.slot_inputs[0].is_stage && is_final) {
             out_ << "    WarpRgCursor active_rgs = make_rg_cursor_jit(ctx->active_rgs, ctx->active_rgs_len, ctx->has_active_rgs != 0U, t_rows[0], rg_size);\n";
+        } else if (!st.slot_inputs[0].is_stage && !msp.params.empty()) {
+            out_ << "    size_t _sr_len = 0; uint32_t _sr_has = 0;\n"
+                 << "    const int32_t* _sr_ptr = warpdb_host_stage_active_rgs(ctx->out_handle, " << sid << ", &_sr_len, &_sr_has);\n"
+                 << "    WarpRgCursor active_rgs = make_rg_cursor_jit(_sr_ptr, _sr_len, _sr_has != 0U, t_rows[0], rg_size);\n";
         } else {
             out_ << "    WarpRgCursor active_rgs = make_rg_cursor_jit(nullptr, 0, false, t_rows[0], rg_size);\n";
         }
@@ -238,7 +262,7 @@ std::string Codegen::generate_stage_namespace(const StageSpec& st, const MultiSt
         int32_t fci = std::get<1>(fl);
         int64_t frgs = std::get<2>(fl);
         std::string pfx = "_g_s" + std::to_string(fs) + "_c" + std::to_string(fci);
-        out_ << "    " << pfx << "_lzdec.load_parallel(" << pfx << "_raw, t_rows[" << fs << "], " << frgs << "LL, nthreads);\n"
+        out_ << "    " << pfx << "_lzdec.load_parallel(" << pfx << "_raw, t_rows[" << fs << "], " << frgs << "LL, req_threads);\n"
              << "    " << pfx << " = " << pfx << "_lzdec.dgs.data();\n"
              << "    " << pfx << "_b = " << pfx << "_lzdec.blob.data();\n";
     }
@@ -351,7 +375,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
             const auto& cm = kv.second;
             std::string f = "d" + std::to_string(d) + "_c" + std::to_string(cm.index);
             if (cm.dtype == WarpType::GERMAN_STRING) {
-                if (cm.phys_encoding == PhysEncoding::STR_LZ4) {
+                if (cm.phys_encoding == PhysEncoding::STR_LZ4 || cm.phys_encoding == PhysEncoding::STR_FSST) {
                     out << "    const uint8_t* " << f << "_raw = nullptr;\n";
                 } else {
                     out << "    const DiskGS* " << f << " = nullptr;\n"
@@ -475,7 +499,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
                 }
                 std::string cr = "ctx->tables[" + std::to_string(d) + "].cols[" + std::to_string(cm.index) + "]";
                 if (cm.dtype == WarpType::GERMAN_STRING) {
-                    if (cm.phys_encoding == PhysEncoding::STR_LZ4) {
+                    if (cm.phys_encoding == PhysEncoding::STR_LZ4 || cm.phys_encoding == PhysEncoding::STR_FSST) {
                         out << "    din." << f << "_raw = static_cast<const uint8_t*>(" << cr << ".data);\n";
                     } else {
                         out << "    din." << f << " = static_cast<const DiskGS*>(" << cr << ".data);\n"
@@ -603,7 +627,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
             }
             out << "    MmapBuf " << f << "_mb; std::snprintf(fpath, sizeof(fpath), \"%s/%s\", t_dirs[" << d << "], \"" << codegen_detail::cpp_escape(cm.data_file) << "\"); " << f << "_mb.open_ro(fpath);\n";
             if (cm.dtype == WarpType::GERMAN_STRING) {
-                if (cm.phys_encoding == PhysEncoding::STR_LZ4) {
+                if (cm.phys_encoding == PhysEncoding::STR_LZ4 || cm.phys_encoding == PhysEncoding::STR_FSST) {
                     out << "    din." << f << "_raw = static_cast<const uint8_t*>(" << f << "_mb.ptr);\n";
                 } else {
                     out << "    din." << f << " = static_cast<const DiskGS*>(" << f << "_mb.ptr);\n"
