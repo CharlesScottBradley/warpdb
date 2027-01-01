@@ -128,9 +128,21 @@ def _bind_lib_signatures(lib: ctypes.CDLL) -> None:
     if hasattr(lib, "warpdb_abi_version"):
         lib.warpdb_abi_version.argtypes = []
         lib.warpdb_abi_version.restype = ctypes.c_uint32
+    if hasattr(lib, "warpdb_capabilities"):
+        lib.warpdb_capabilities.argtypes = []
+        lib.warpdb_capabilities.restype = ctypes.c_uint64
     if hasattr(lib, "warpdb_set_warpcc_paths"):
         lib.warpdb_set_warpcc_paths.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
         lib.warpdb_set_warpcc_paths.restype = ctypes.c_int32
+    if hasattr(lib, "warpdb_set_gpu_mode"):
+        lib.warpdb_set_gpu_mode.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.warpdb_set_gpu_mode.restype = ctypes.c_int32
+    if hasattr(lib, "warpdb_set_gpu_memory_limit"):
+        lib.warpdb_set_gpu_memory_limit.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        lib.warpdb_set_gpu_memory_limit.restype = ctypes.c_int32
+    if hasattr(lib, "warpdb_set_warpcc_cuda_paths"):
+        lib.warpdb_set_warpcc_cuda_paths.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+        lib.warpdb_set_warpcc_cuda_paths.restype = ctypes.c_int32
 
     lib.warpdb_open.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_int32]
     lib.warpdb_open.restype = ctypes.c_void_p

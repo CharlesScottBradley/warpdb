@@ -60,10 +60,11 @@ jobs:
           ./build/warpdb --version
           ./build/warpdb --format csv -c "SELECT 20 + 22 AS ans"
           if [ "${{ runner.os }}" = "Linux" ]; then
-            ! ldd build/libwarpdb.so build/libwarpdb_adbc.so | grep -E "libwarpcc"
-            ! (ldd build/warpdb 2>&1 || true) | grep -E "libwarpcc"
+            ! ldd build/libwarpdb.so | grep -iE "libwarpcc|libcuda|libcudart|libnvrtc"
+            ! ldd build/libwarpdb_adbc.so | grep -iE "libwarpcc|libcuda|libcudart|libnvrtc"
+            ! (ldd build/warpdb 2>&1 || true) | grep -iE "libwarpcc|libcuda|libcudart|libnvrtc"
           else
-            ! otool -L build/warpdb build/libwarpdb.dylib build/libwarpdb_adbc.dylib | grep -E "libwarpcc"
+            ! otool -L build/warpdb build/libwarpdb.dylib build/libwarpdb_adbc.dylib | grep -iE "libwarpcc|libcuda|libcudart|libnvrtc"
           fi
 
       - name: Verify warpcc-jit (zero-header & non-zero-header) and C ABI v2 hardening

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <sys/mman.h>
 
 namespace warpdb {
 
@@ -169,6 +170,10 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
             if (vl == "true" || vl == "1" || vl == "on") auto_parameterize_ = true;
             else if (vl == "false" || vl == "0" || vl == "off") auto_parameterize_ = false;
             else throw std::runtime_error("auto_parameterize must be on/off or true/false");
+        } else if (k == "gpu" || k == "gpu_mode") {
+            set_gpu_mode(parse_gpu_mode(v));
+        } else if (k == "gpu_memory_limit") {
+            set_gpu_memory_limit_bytes(parse_memory_limit_str(v));
         } else if (k == "http_verify_ssl") {
             http_verify_ssl_ = (vl == "true" || vl == "1" || vl == "on");
         } else if (k == "http_ca_bundle") {
@@ -309,6 +314,21 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
             ResultColumn rc; rc.name = "auto_parameterize"; rc.dtype = WarpType::BOOL;
             uint8_t av = auto_parameterize_ ? 1U : 0U;
             rc.data.push_back(av);
+            rt.columns.push_back(std::move(rc));
+            out.table = std::move(rt);
+        } else if (pn == "gpu" || pn == "gpu_mode") {
+            if (!arg.empty()) {
+                set_gpu_mode(parse_gpu_mode(arg));
+            }
+            out.table = make_status_table("gpu", gpu_mode_name(gpu_mode_));
+        } else if (pn == "gpu_memory_limit") {
+            if (!arg.empty()) {
+                set_gpu_memory_limit_bytes(parse_memory_limit_str(arg));
+            }
+            ResultTable rt; rt.num_rows = 1;
+            ResultColumn rc; rc.name = "gpu_memory_limit_bytes"; rc.dtype = WarpType::INT64;
+            int64_t gl = static_cast<int64_t>(gpu_memory_limit_bytes_);
+            rc.data.assign(reinterpret_cast<const uint8_t*>(&gl), reinterpret_cast<const uint8_t*>(&gl) + 8);
             rt.columns.push_back(std::move(rc));
             out.table = std::move(rt);
         } else if (pn == "temp_directory") {
@@ -488,7 +508,66 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
         auto local_tables = tables_;
         ExecOptions qopts = opts;
         qopts.use_worker = 0;
-        auto qr = execute_query_stmt(*parsed.query, qopts, local_tables);
+        ExecResult qr;
+        bool cloned_direct = false;
+        // Zero-IPC direct table-clone fast path for pure `CREATE TABLE dst AS SELECT * FROM src`
+        // (avoids routing multi-GB vector / Arrow tables through compiled-query IPC buffers).
+        if (parsed.query && parsed.query->ctes.empty() && parsed.query->branches.size() == 1 &&
+            parsed.query->outer_order_by.empty() && !parsed.query->outer_limit.has_value() && parsed.query->outer_offset == 0) {
+            const auto& b0 = *parsed.query->branches[0];
+            if (b0.has_from && b0.joins.empty() && !b0.where_expr &&
+                b0.group_by.empty() && b0.grouping_sets.empty() && !b0.having_expr && !b0.qualify_expr &&
+                b0.order_by.empty() && !b0.limit.has_value() && b0.offset == 0 && !b0.distinct && b0.distinct_on.empty() &&
+                !b0.from.table_name.empty() && b0.from.file_path.empty() && !b0.from.subquery &&
+                b0.from.values_rows.empty() && b0.from.tvf_name.empty() && !b0.from.unnest_expr &&
+                b0.items.size() == 1 && b0.items[0].expr && b0.items[0].expr->kind == ExprAst::Kind::Star) {
+                auto sit = local_tables.find(to_lower(b0.from.table_name));
+                if (sit != local_tables.end() && sit->second && !sit->second->is_virtual &&
+                    !sit->second->needs_v4_materialize() && sit->second->deleted_count == 0) {
+                    const auto& stm = *sit->second;
+                    ResultTable direct_rt;
+                    direct_rt.num_rows = stm.num_rows;
+                    direct_rt.columns.resize(stm.columns.size());
+                    bool ok_all = true;
+                    if (stm.is_inmem_shm && stm.shm_fd >= 0) {
+                        struct stat sst{};
+                        if (::fstat(stm.shm_fd, &sst) == 0 && sst.st_size > 0) {
+                            void* sptr = ::mmap(nullptr, static_cast<size_t>(sst.st_size), PROT_READ, MAP_SHARED, stm.shm_fd, 0);
+                            if (sptr != MAP_FAILED) {
+                                for (size_t c = 0; c < stm.columns.size(); ++c) {
+                                    if (!slice_shm_column(static_cast<const uint8_t*>(sptr), static_cast<size_t>(sst.st_size),
+                                                          stm.columns[c], 0, stm.num_rows, stm.columns[c].name, direct_rt.columns[c])) {
+                                        ok_all = false;
+                                        break;
+                                    }
+                                }
+                                ::munmap(sptr, static_cast<size_t>(sst.st_size));
+                            } else {
+                                ok_all = false;
+                            }
+                        } else {
+                            ok_all = false;
+                        }
+                    } else {
+                        for (size_t c = 0; c < stm.columns.size(); ++c) {
+                            if (!slice_disk_column(stm, stm.columns[c], 0, stm.num_rows, stm.columns[c].name, direct_rt.columns[c])) {
+                                ok_all = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (ok_all) {
+                        qr.table = std::move(direct_rt);
+                        qr.stats.backend = "fastpath";
+                        qr.stats.num_compiles = 0;
+                        cloned_direct = true;
+                    }
+                }
+            }
+        }
+        if (!cloned_direct) {
+            qr = execute_query_stmt(*parsed.query, qopts, local_tables);
+        }
 
         std::vector<std::string> lock_dirs;
         if (tables_.contains(lname)) {

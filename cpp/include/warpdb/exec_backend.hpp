@@ -30,6 +30,7 @@ enum class BackendTier : uint8_t {
     Eval = 0,
     InProcJit = 1,
     Subprocess = 2,
+    CudaJit = 3,
 };
 
 struct JitRunOutcome {

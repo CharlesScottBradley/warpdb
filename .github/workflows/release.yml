@@ -150,16 +150,16 @@ jobs:
           cat > "$NOTES_FILE" <<EOF
           # WarpDB ${TAG}
 
-          In-process C++23 JIT analytical SQL engine built around FTLC and warpcc (with optional runtime-dlopen libwarpcc and automatic clang++/g++ fallback).
+          In-process C++23 JIT analytical SQL engine built around FTLC and warpcc (with optional runtime-dlopen libwarpcc, optional FTLC 0.6.1 CUDA GPU tier via runtime-dlopen libwarpcc_cuda and libcuda.so.1, and automatic clang++/g++ fallback).
 
-          **License:** MITNC-1.0 (source-available, SPDX \`LicenseRef-MITNC-1.0\`; \`cpp/include/warpdb/adbc.h\` is Apache-2.0; \`cpp/include/warpdb/warpcc_jit.h\` is MIT).
+          **License:** MITNC-1.0 (source-available, SPDX \`LicenseRef-MITNC-1.0\`; \`cpp/include/warpdb/adbc.h\` is Apache-2.0; \`cpp/include/warpdb/warpcc_jit.h\` and \`cpp/include/warpdb/warpcc_cuda.h\` are MIT).
 
           ## Prebuilt Assets
           - **Python Platform Wheels (\`*.whl\`):** Self-contained wheels bundling \`warpdb\`, \`libwarpdb\`, and \`libwarpdb_adbc\` for Apple Silicon macOS (\`darwin-arm64\`), ARM64 Linux (\`linux-aarch64\`), and x86_64 Linux (\`linux-x86_64\`).
           - **Standalone CLI & C/ADBC Archives (\`*.tar.gz\`):** Native \`warpdb\` CLI/REPL/pgwire binary, shared libraries (\`libwarpdb\`, \`libwarpdb_adbc\`), and C/ADBC headers (\`include/warpdb/{warpdb_c.h,adbc.h,version.hpp}\`).
           - **Checksums:** \`SHA256SUMS.txt\`.
 
-          See \`CHANGELOG.md\` and \`docs/milestones/V2_4_VERDICT.md\` for full release notes, cold and warm symmetric end-to-end benchmarks, and audit verification details.
+          See \`CHANGELOG.md\` and \`docs/milestones/V2_6_VERDICT.md\` for full release notes, benchmarks, and audit verification details.
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

@@ -2167,7 +2167,8 @@ bool slice_shm_column(
     const std::string& out_name,
     ResultColumn& rc) {
     constexpr uint64_t kWarpShmMagic = 0x5741525053484D31ULL;
-    if (is_nested(cm.dtype) || start_row < 0 || count < 0) return false;
+    if (start_row < 0 || count < 0) return false;
+    if (is_nested(cm.dtype) && cm.dtype != WarpType::LIST) return false;
     if (!shm_base || shm_len < 16) return false;
     const auto* hdr = reinterpret_cast<const uint64_t*>(shm_base);
     if (hdr[0] != kWarpShmMagic) return false;
@@ -2205,6 +2206,33 @@ bool slice_shm_column(
     rc.decimal_scale = cm.decimal_scale;
     rc.nullable = cm.has_nulls;
     rc.dict_values = cm.dict_values;
+
+    if (cm.dtype == WarpType::LIST) {
+        if (cm.children.size() != 1) return false;
+        rc.num_values = count;
+        if (count == 0) {
+            rc.data.resize(sizeof(int32_t), 0);
+            rc.children.resize(1);
+            return slice_shm_column(shm_base, shm_len, cm.children[0], 0, 0, cm.children[0].name, rc.children[0]);
+        }
+        uint64_t end_row = static_cast<uint64_t>(start_row) + static_cast<uint64_t>(count);
+        if (cm.has_nulls && v_len > 0) {
+            if (end_row > v_len || v_off > shm_len || end_row > shm_len - v_off) return false;
+            const uint8_t* vp = shm_base + v_off + start_row;
+            rc.valid.assign(vp, vp + count);
+        }
+        uint64_t need_off_bytes = (end_row + 1ULL) * sizeof(int32_t);
+        if (need_off_bytes > d_len || d_off > shm_len || need_off_bytes > shm_len - d_off) return false;
+        const auto* src_offs = reinterpret_cast<const int32_t*>(shm_base + d_off) + start_row;
+        int32_t base_c = src_offs[0];
+        int32_t end_c = src_offs[count];
+        if (base_c < 0 || end_c < base_c) return false;
+        rc.data.resize(static_cast<size_t>(count + 1) * sizeof(int32_t));
+        auto* dst_offs = reinterpret_cast<int32_t*>(rc.data.data());
+        for (int64_t i = 0; i <= count; ++i) dst_offs[i] = src_offs[i] - base_c;
+        rc.children.resize(1);
+        return slice_shm_column(shm_base, shm_len, cm.children[0], base_c, end_c - base_c, cm.children[0].name, rc.children[0]);
+    }
 
     if (count == 0) return true;
 

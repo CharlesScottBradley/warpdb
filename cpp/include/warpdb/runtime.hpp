@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "warpdb/codegen.hpp"
+#include "warpdb/cuda_backend.hpp"
 #include "warpdb/http_io.hpp"
 #include "warpdb/ir.hpp"
 #include "warpdb/storage.hpp"
@@ -93,6 +94,7 @@ struct ExecOptions {
 class PersistentWorker;
 class MmapCache;
 class InProcJitBackend;
+class CudaJitBackend;
 
 class Session {
 public:
@@ -161,6 +163,12 @@ public:
     const std::string& temp_directory() const { return temp_directory_; }
     void set_temp_directory(const std::string& dir);
     void set_warpcc_paths(const std::string& warpcc_bin, const std::string& libwarpcc_path);
+    GpuMode gpu_mode() const { return gpu_mode_; }
+    void set_gpu_mode(GpuMode m);
+    uint64_t gpu_memory_limit_bytes() const { return gpu_memory_limit_bytes_; }
+    void set_gpu_memory_limit_bytes(uint64_t bytes);
+    void set_warpcc_cuda_paths(const std::string& warpcc_ptx_bin, const std::string& libwarpcc_cuda_path);
+    CudaDeviceSummary gpu_device_summary();
     std::string effective_spill_dir();
     int64_t export_parquet_query(
         const std::string& select_sql,
@@ -195,6 +203,8 @@ private:
     std::string backend_;
     std::string warpcc_bin_override_;
     std::string libwarpcc_path_override_;
+    std::string warpcc_ptx_bin_override_;
+    std::string libwarpcc_cuda_path_override_;
     std::string temp_directory_;
     std::string session_spill_dir_;
     std::string shm_fallback_dir_;
@@ -203,7 +213,12 @@ private:
     size_t out_shm_bytes_ = 0;
     uint64_t tmp_seq_ = 0;
     uint64_t memory_limit_bytes_ = 0;
+    uint64_t gpu_memory_limit_bytes_ = 0;
     int64_t jit_threshold_ = 8192;
+    GpuMode gpu_mode_ = GpuMode::Auto;
+    bool cuda_probed_ = false;
+    int64_t cuda_probe_pid_ = 0;
+    CudaDeviceSummary cuda_probe_summary_{};
     volatile uint32_t* cancel_flag_ptr_ = nullptr;
     uint8_t* out_shm_ptr_ = nullptr;
     std::unordered_map<std::string, std::shared_ptr<TableMeta>> tables_;
@@ -233,6 +248,7 @@ private:
     std::list<WorkerEntry> workers_;
     std::unique_ptr<MmapCache> mmap_cache_;
     std::unique_ptr<InProcJitBackend> jit_backend_;
+    std::unique_ptr<CudaJitBackend> cuda_backend_;
     struct TxTableUndo {
         std::string lower_name;
         std::string orig_name;
@@ -272,6 +288,17 @@ private:
     std::string pick_default_backend() const;
     bool should_use_inproc_jit(const std::string& backend, bool emit_facts) const;
     InProcJitBackend* ensure_jit_backend();
+    CudaJitBackend* ensure_cuda_backend();
+    std::optional<ExecResult> try_execute_cuda_jit(
+        const QueryPlan& plan,
+        const std::vector<DiskTableRef>& disk_tables,
+        const ExecOptions& opts,
+        double ppc_ms,
+        double extra_compile_ms = 0.0,
+        double extra_exec_ms = 0.0,
+        double extra_wall_ms = 0.0,
+        int32_t extra_compiles = 0,
+        int32_t temp_dirs_used = 0);
 
     struct CompileArtifact {
         std::string binary_path;

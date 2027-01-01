@@ -1,0 +1,136 @@
+{
+  "version": "2.6.0",
+  "warpcc_version": "0.5.0",
+  "ftlc_base_version": "0.6.1",
+  "platform": {
+    "os": "linux",
+    "arch": "aarch64",
+    "cpu_cores": 20,
+    "gpu": "NVIDIA GB10 (Blackwell sm_121, 48 SMs, unified ATS memory)",
+    "cuda_driver": "libcuda.so.1 (driver-only, zero CUDA Toolkit)",
+    "notes": "Measured on live GB10 node with CPU and GPU run back-to-back on identical tables."
+  },
+  "gpu_mode_default": "auto",
+  "small_table_auto_backend": "warpcc-jit",
+  "benchmarks": {
+    "vec_topk_1m_128d_dot": {
+      "rows": 1000000,
+      "dim": 128,
+      "cpu": {
+        "backend": "warpcc-jit",
+        "cold_compile_ms": 21.078,
+        "cold_exec_ms": 15.111,
+        "cold_wall_ms": 15.135,
+        "warm_exec_median_ms": 7.994,
+        "warm_wall_median_ms": 8.649,
+        "binary_bytes": 13047
+      },
+      "gpu": {
+        "backend": "warpcc-cuda",
+        "cold_compile_ms": 21.17,
+        "cold_exec_ms": 8.996,
+        "cold_wall_ms": 30.355,
+        "warm_exec_median_ms": 7.384,
+        "warm_wall_median_ms": 7.927,
+        "binary_bytes": 15840
+      },
+      "warm_wall_speedup": 1.09,
+      "parity": "exact"
+    },
+    "vec_topk_250k_768d_cosine": {
+      "rows": 250000,
+      "dim": 768,
+      "cpu": {
+        "backend": "warpcc-jit",
+        "cold_compile_ms": 14.211,
+        "cold_exec_ms": 13.963,
+        "cold_wall_ms": 13.975,
+        "warm_exec_median_ms": 15.421,
+        "warm_wall_median_ms": 17.828,
+        "binary_bytes": 16343
+      },
+      "gpu": {
+        "backend": "warpcc-cuda",
+        "cold_compile_ms": 30.633,
+        "cold_exec_ms": 14.98,
+        "cold_wall_ms": 45.694,
+        "warm_exec_median_ms": 14.373,
+        "warm_wall_median_ms": 16.003,
+        "binary_bytes": 17504
+      },
+      "warm_wall_speedup": 1.11,
+      "parity": "exact"
+    },
+    "groupby_10m_1m": {
+      "rows": 10000000,
+      "groups": 1000000,
+      "cpu": {
+        "backend": "warpcc-jit",
+        "cold_compile_ms": 17.309,
+        "cold_exec_ms": 91.597,
+        "cold_wall_ms": 92.528,
+        "warm_exec_median_ms": 73.191,
+        "warm_wall_median_ms": 75.308,
+        "binary_bytes": 19850
+      },
+      "gpu": {
+        "backend": "warpcc-cuda",
+        "cold_compile_ms": 33.171,
+        "cold_exec_ms": 108.733,
+        "cold_wall_ms": 142.089,
+        "warm_exec_median_ms": 86.195,
+        "warm_wall_median_ms": 90.998,
+        "binary_bytes": 8936
+      },
+      "warm_wall_speedup": 0.83,
+      "parity": "exact"
+    },
+    "sparse_join_10m_x_1m": {
+      "probe_rows": 10000000,
+      "build_rows": 1000000,
+      "cpu": {
+        "backend": "warpcc-jit",
+        "cold_compile_ms": 14.11,
+        "cold_exec_ms": 59.403,
+        "cold_wall_ms": 59.415,
+        "warm_exec_median_ms": 44.991,
+        "warm_wall_median_ms": 45.9,
+        "binary_bytes": 23178
+      },
+      "gpu": {
+        "backend": "warpcc-cuda",
+        "cold_compile_ms": 26.693,
+        "cold_exec_ms": 28.247,
+        "cold_wall_ms": 55.115,
+        "warm_exec_median_ms": 27.269,
+        "warm_wall_median_ms": 28.169,
+        "binary_bytes": 24480
+      },
+      "warm_wall_speedup": 1.63,
+      "parity": "exact"
+    },
+    "scan_agg_30m_q6": {
+      "rows": 30000000,
+      "cpu": {
+        "backend": "warpcc-jit",
+        "cold_compile_ms": 18.202,
+        "cold_exec_ms": 7.322,
+        "cold_wall_ms": 7.337,
+        "warm_exec_median_ms": 6.488,
+        "warm_wall_median_ms": 8.951,
+        "binary_bytes": 4739
+      },
+      "gpu": {
+        "backend": "warpcc-cuda",
+        "cold_compile_ms": 39.299,
+        "cold_exec_ms": 7.696,
+        "cold_wall_ms": 47.227,
+        "warm_exec_median_ms": 6.134,
+        "warm_wall_median_ms": 7.241,
+        "binary_bytes": 10912
+      },
+      "warm_wall_speedup": 1.24,
+      "parity": "exact"
+    }
+  }
+}

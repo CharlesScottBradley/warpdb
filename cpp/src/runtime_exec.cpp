@@ -3778,12 +3778,14 @@ ExecResult Session::execute_select_stmt(
     for (auto& d : resolved.distinct_on) d = resolve_subqueries_in_expr(d, opts, scope_tables, nullptr, false, &temp_dirs, &extra_compile_ms, &extra_exec_ms, &extra_wall_ms, &extra_compiles);
 
     // Tiered Execution: Tiny-Table Zero-Compile Evaluator (VALUES, GENERATE_SERIES, RANGE, small files, and tiny tables in < 1 ms)
-    if (auto te = try_execute_tiny_eval(resolved, opts, scope_tables)) {
-        te->stats.compile_ms += extra_compile_ms;
-        te->stats.exec_ms += extra_exec_ms;
-        te->stats.wall_exec_ms += extra_wall_ms;
-        te->stats.num_compiles += extra_compiles;
-        return *te;
+    if (gpu_mode_ != GpuMode::On) {
+        if (auto te = try_execute_tiny_eval(resolved, opts, scope_tables)) {
+            te->stats.compile_ms += extra_compile_ms;
+            te->stats.exec_ms += extra_exec_ms;
+            te->stats.wall_exec_ms += extra_wall_ms;
+            te->stats.num_compiles += extra_compiles;
+            return *te;
+        }
     }
 
     auto t_ppc0 = std::chrono::steady_clock::now();
@@ -3791,12 +3793,6 @@ ExecResult Session::execute_select_stmt(
     QueryPlan plan = planner.plan_select(resolved, opts.params);
     std::string sp_dir = (memory_limit_bytes_ > 0) ? effective_spill_dir() : temp_directory_;
     apply_mem_limit_to_plan(plan, memory_limit_bytes_, sp_dir);
-    std::string b = opts.backend.empty() ? backend_ : opts.backend;
-    bool use_jit = should_use_inproc_jit(b, opts.emit_facts);
-    CodegenOptions cg_opts = codegen_options_for(b, !plan.udfs_used.empty(), plan.udfs_used);
-    cg_opts.emit_jit_entry = use_jit;
-    std::string cpp_src = generate_query_cpp(plan, false, true, cg_opts);
-    double ppc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ppc0).count();
 
     std::vector<DiskTableRef> cli_tables;
     cli_tables.reserve(1 + plan.joins.size());
@@ -3804,6 +3800,24 @@ ExecResult Session::execute_select_stmt(
     for (size_t j = 0; j < plan.joins.size(); ++j) {
         cli_tables.push_back({plan.joins[j].build_table, static_cast<int32_t>(j + 1)});
     }
+
+    if (gpu_mode_ != GpuMode::Off) {
+        double ppc_pre_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ppc0).count();
+        if (auto gr = try_execute_cuda_jit(
+                plan, cli_tables, opts, ppc_pre_ms,
+                extra_compile_ms, extra_exec_ms, extra_wall_ms, extra_compiles,
+                static_cast<int32_t>(temp_dirs.size()))) {
+            return *gr;
+        }
+    }
+
+    std::string b = opts.backend.empty() ? backend_ : opts.backend;
+    bool use_jit = should_use_inproc_jit(b, opts.emit_facts);
+    CodegenOptions cg_opts = codegen_options_for(b, !plan.udfs_used.empty(), plan.udfs_used);
+    cg_opts.emit_jit_entry = use_jit;
+    std::string cpp_src = generate_query_cpp(plan, false, true, cg_opts);
+    double ppc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ppc0).count();
+
     std::vector<const QueryPlan*> param_plans{&plan};
 
     ExecResult er;
@@ -4283,6 +4297,61 @@ bool Session::try_build_multistage_plan(
     return true;
 }
 
+std::optional<ExecResult> Session::try_execute_cuda_jit(
+    const QueryPlan& plan,
+    const std::vector<DiskTableRef>& disk_tables,
+    const ExecOptions& opts,
+    double ppc_ms,
+    double extra_compile_ms,
+    double extra_exec_ms,
+    double extra_wall_ms,
+    int32_t extra_compiles,
+    int32_t temp_dirs_used) {
+    if (gpu_mode_ == GpuMode::Off || opts.emit_facts) return std::nullopt;
+    if (!opts.backend.empty() && to_lower(opts.backend) != "warpcc-cuda" && to_lower(opts.backend) != "cuda") {
+        return std::nullopt;
+    }
+    // Cheap pre-filter BEFORE ever touching dlopen("libcuda.so.1") or cuInit():
+    // guarantees 0.00 ms overhead on all OLTP / small / non-GPU-eligible queries.
+    auto pre_spec = CudaPlanner::try_plan(plan, opts.params, gpu_mode_, true, gpu_memory_limit_bytes_);
+    if (!pre_spec.has_value()) return std::nullopt;
+
+    CudaDeviceSummary dev = gpu_device_summary();
+    if (!dev.available) {
+        return std::nullopt;
+    }
+    uint64_t budget = (gpu_memory_limit_bytes_ > 0 && gpu_memory_limit_bytes_ < dev.total_mem_bytes)
+        ? gpu_memory_limit_bytes_
+        : (dev.total_mem_bytes * 3ULL / 4ULL);
+    auto spec = CudaPlanner::try_plan(plan, opts.params, gpu_mode_, dev.unified_ats, budget);
+    if (!spec.has_value()) return std::nullopt;
+
+    auto jout = ensure_cuda_backend()->execute(
+        *spec, plan, disk_tables, opts.params, opts.use_cache, gpu_mode_,
+        cancel_flag_ptr_, *mmap_cache_);
+    if (!jout.has_value()) return std::nullopt;
+
+    ExecResult er;
+    er.table = std::move(jout->table);
+    er.stats.backend = jout->backend;
+    er.stats.parse_plan_codegen_ms = ppc_ms;
+    er.stats.compile_ms = jout->compile_ms + extra_compile_ms;
+    er.stats.exec_ms = jout->exec_ms + extra_exec_ms;
+    er.stats.wall_exec_ms = jout->wall_ms + extra_wall_ms;
+    er.stats.cache_hit = jout->cache_hit;
+    er.stats.binary_bytes = jout->binary_bytes;
+    er.stats.rows_returned = er.table.num_rows;
+    er.stats.row_groups_total = plan.zone_maps.total_row_groups;
+    er.stats.row_groups_scanned = plan.zone_maps.active_row_groups;
+    er.stats.row_groups_pruned = plan.zone_maps.pruned_row_groups;
+    er.stats.num_stages = 1;
+    er.stats.num_compiles = 1 + extra_compiles;
+    er.stats.temp_dirs_used = temp_dirs_used;
+    er.stats.http_requests = last_http_stats_.requests;
+    er.stats.http_bytes_read = last_http_stats_.bytes_read;
+    return er;
+}
+
 ExecResult Session::execute_multistage_plan(
     MultiStagePlan& msp,
     const ExecOptions& opts,
@@ -4297,6 +4366,23 @@ ExecResult Session::execute_multistage_plan(
             apply_mem_limit_to_plan(st.plan, memory_limit_bytes_, msp.spill_dir);
         }
     }
+
+    const auto& final_st_pre = msp.stages.back();
+    const bool single_direct_pre = (msp.stages.size() == 1 && !final_st_pre.is_scalar && !final_st_pre.is_exists);
+    if (single_direct_pre && gpu_mode_ != GpuMode::Off) {
+        std::vector<DiskTableRef> cuda_tables;
+        cuda_tables.reserve(1 + final_st_pre.plan.joins.size());
+        cuda_tables.push_back({final_st_pre.plan.probe_table, 0});
+        for (size_t j = 0; j < final_st_pre.plan.joins.size(); ++j) {
+            cuda_tables.push_back({final_st_pre.plan.joins[j].build_table, static_cast<int32_t>(j + 1)});
+        }
+        if (auto gr = try_execute_cuda_jit(
+                final_st_pre.plan, cuda_tables, opts, ppc_ms,
+                0.0, 0.0, 0.0, 0, static_cast<int32_t>(temp_dirs.size()))) {
+            return *gr;
+        }
+    }
+
     auto t_cg0 = std::chrono::steady_clock::now();
     std::string b = opts.backend.empty() ? backend_ : opts.backend;
     bool use_jit = should_use_inproc_jit(b, opts.emit_facts);
@@ -5564,14 +5650,14 @@ ExecResult Session::execute_query_stmt(
     }
 
     // Table O(1) COUNT(*) and unfiltered LIMIT k <= 1024 fast-path (after v4 refresh)
-    if (single_simple_branch) {
+    if (single_simple_branch && gpu_mode_ != GpuMode::On) {
         if (auto fast = try_execute_table_fastpath(*qstmt.branches[0], opts, scope_tables)) {
             return *fast;
         }
     }
 
     // Tiered Execution: Sub-millisecond Tiny-Table In-Process Evaluator before multi-stage codegen
-    if (jit_threshold_ > 0 && !opts.emit_facts && opts.use_cache && opts.use_worker != 1 && opts.backend.empty() &&
+    if (gpu_mode_ != GpuMode::On && jit_threshold_ > 0 && !opts.emit_facts && opts.use_cache && opts.use_worker != 1 && opts.backend.empty() &&
         qstmt.ctes.empty() && qstmt.branches.size() == 1 &&
         qstmt.outer_order_by.empty() && !qstmt.outer_limit.has_value() && qstmt.outer_offset == 0) {
         const auto& b0 = *qstmt.branches[0];

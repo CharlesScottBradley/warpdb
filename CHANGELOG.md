@@ -2,6 +2,19 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.6.0] - 2026-12-31
+
+### Optional FTLC 0.6.1 CUDA GPU Tier (`warpcc-cuda`), Arrow FixedSizeList (`+w:<dim>`), and Zero-IPC CTAS
+- **Dependency Alignment (`deps.env`, `scripts/fetch_warpcc.sh`, `cpp/include/warpdb/{warpcc_jit,warpcc_cuda}.h`):** Updated pinned toolchain metadata to `FTLC 0.6.1` and `warpcc v0.5.0`, vendored MIT `warpcc_cuda.h`, and added `--mode warpcc-cuda` SHA-256-verified archive support in `scripts/fetch_warpcc.sh`.
+- **Cost-Gated CUDA GPU Tier (`cpp/include/warpdb/{cuda_backend,exec_backend,runtime}.hpp`, `cpp/src/{cuda_backend,codegen_cuda,runtime_catalog,runtime_exec,runtime_ddl}.cpp`):**
+  - Added `BackendTier::CudaJit = 3` (`"warpcc-cuda"`) with zero hard CUDA link dependencies and zero CUDA Toolkit requirement at runtime: loads `libcuda.so.1` and `libwarpcc_cuda.so` exclusively via optional runtime `dlopen`, links PTX to native `cubin` through driver-only `cuLinkCreate` / `cuLinkAddData(CU_JIT_INPUT_PTX)` / `cuLinkComplete`, and caches compiled kernels in L1 RAM (`CUfunction` LRU) and L2 disk (`<cache_dir>/cuda/<hash>.cubin`).
+  - Implemented zero-header CUDA C++ codegen (`cpp/src/codegen_cuda.cpp`) for four Phase 1 operators: `VecTopK` (`VEC_DOT`, `VEC_L2`, `VEC_COSINE` over flat `LIST<FLOAT32>` with optional `WHERE`, NULL skipping, and block-level Top-K), `GroupByHashAgg` (1 or 2 integer/date/dict keys, dedicated sentinel and NULL slots, native `atom.global.add.f64`, exact 128-bit `DECIMAL128` accumulation, `4x` overflow resize, and on-demand `std::partial_sort`), 2-kernel `SparseHashJoinAgg` (build + probe with exact duplicate-key multiplicity and fused global or grouped agg), and `ScanFilterGlobalAgg` (block-reduced `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `DECIMAL128`, `FOR`, `DICT`, `SCALED`, `CONSTANT`, and `WALP0001` `ALP_F64`/`ALP_F32`).
+  - Added dual memory management (zero-copy direct `mmap` + `cuMemAdvise(SET_READ_MOSTLY)` on unified ATS GPUs and LRU device slabs bounded by `gpu_memory_limit` on discrete GPUs), cooperative GPU cancellation via pinned `cuMemHostAlloc(DEVICEMAP)` flags, strict post-fork PID verification with lazy context initialization only after clearing `CudaPlanner` cost gates, and silent CPU fallback under default `gpu = 'auto'`.
+  - Added SQL `SET`/`PRAGMA gpu` (`off`, `auto`, `on`) and `SET`/`PRAGMA gpu_memory_limit`.
+- **Arrow FixedSizeList (`+w:<dim>`) and Zero-IPC CTAS (`cpp/src/{capi,storage,runtime_ddl}.cpp`):** Added Arrow FixedSizeList (`+w:<dim>`) import in `import_arrow_column_recursive()`, recursive `WarpType::LIST` slicing in `slice_shm_column()`, and a zero-IPC direct table-clone fast path for pure `CREATE TABLE dst AS SELECT * FROM src`.
+- **Additive C ABI v2 Controls (`cpp/include/warpdb/warpdb_c.h`, `cpp/src/capi.cpp`, `src/warpdb/native.py`):** Preserved `WARPDB_C_ABI_VERSION == 2u`, added `WARPDB_CAP_CUDA_JIT (1ULL << 7)` (`warpdb_capabilities() == 0xFF`), and added `warpdb_set_gpu_mode()`, `warpdb_set_gpu_memory_limit()`, and `warpdb_set_warpcc_cuda_paths()`.
+- **Verification (`tests/test_v2_6_cuda.py`, `results/v2_6_cuda_linux_a64.json`, `docs/milestones/V2_6_VERDICT.md`):** Verified `0` warnings under `-std=c++23 -O3 -Wall -Wextra -Werror` across `warpcc v0.5.0`, `clang++`, and `g++`, `0` external CUDA/`libwarpcc` link dependencies via `otool -L` and `ldd`, full macOS pytest/UBSan/Rust/Node suites, ARM64 Linux `ASan + UBSan` (`0` findings), and `9/9` live NVIDIA Blackwell GB10 (`sm_121`) hardware differential parity, post-fork, and cancellation tests.
+
 ## [2.5.1] - 2026-12-31
 
 ### Phase 1 & Phase 2 Adversarial Red-Team Remediation, Sub-Morsel Scan Work-Stealing, and Zero-Copy Flat `LIST<T>` WJIT Fast Path

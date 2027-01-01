@@ -252,6 +252,11 @@ Session::Session(
         long long v = std::strtoll(jte, &ep, 10);
         if (ep != jte) jit_threshold_ = v < 0 ? 0 : static_cast<int64_t>(v);
     }
+    if (const char* gpue = std::getenv("WARPDB_GPU"); gpue && *gpue) {
+        try {
+            gpu_mode_ = parse_gpu_mode(gpue);
+        } catch (...) {}
+    }
     if (db_dir.empty()) {
         db_dir_ = make_temp_dir("warpdb_db_");
         owns_tmp_db_ = true;
@@ -1205,6 +1210,7 @@ void Session::unlink_table_shm(TableMeta& tm) {
 void Session::close_workers() {
     workers_.clear();
     if (mmap_cache_) mmap_cache_->clear();
+    if (cuda_backend_) cuda_backend_->clear_caches();
 }
 
 void Session::set_memory_limit_bytes(uint64_t bytes) {
@@ -1231,6 +1237,51 @@ void Session::set_warpcc_paths(const std::string& warpcc_bin, const std::string&
         backend_ = pick_default_backend();
         if (backend_ == "jit") backend_ = "warpcc-jit";
     }
+}
+
+void Session::set_gpu_mode(GpuMode m) {
+    gpu_mode_ = m;
+}
+
+void Session::set_gpu_memory_limit_bytes(uint64_t bytes) {
+    gpu_memory_limit_bytes_ = bytes;
+    if (cuda_backend_) cuda_backend_->set_memory_limit_bytes(bytes);
+}
+
+void Session::set_warpcc_cuda_paths(const std::string& warpcc_ptx_bin, const std::string& libwarpcc_cuda_path) {
+    if (!warpcc_ptx_bin.empty() && !is_executable_file(warpcc_ptx_bin)) {
+        throw std::runtime_error("Configured warpcc-ptx binary is not executable: " + warpcc_ptx_bin);
+    }
+    if (!libwarpcc_cuda_path.empty() && ::access(libwarpcc_cuda_path.c_str(), R_OK) != 0) {
+        throw std::runtime_error("Configured libwarpcc_cuda library is not readable: " + libwarpcc_cuda_path);
+    }
+    bool changed = (warpcc_ptx_bin != warpcc_ptx_bin_override_) || (libwarpcc_cuda_path != libwarpcc_cuda_path_override_);
+    warpcc_ptx_bin_override_ = warpcc_ptx_bin;
+    libwarpcc_cuda_path_override_ = libwarpcc_cuda_path;
+    if (changed) {
+        cuda_probed_ = false;
+        cuda_probe_pid_ = 0;
+        cuda_probe_summary_ = CudaDeviceSummary{};
+        if (cuda_backend_) cuda_backend_->set_warpcc_cuda_paths(warpcc_ptx_bin, libwarpcc_cuda_path);
+    }
+}
+
+CudaDeviceSummary Session::gpu_device_summary() {
+    int64_t cur_pid = static_cast<int64_t>(::getpid());
+    if (!cuda_probed_ || cuda_probe_pid_ != cur_pid) {
+        cuda_probe_summary_ = CudaJitBackend::probe_device(warpcc_ptx_bin_override_, libwarpcc_cuda_path_override_);
+        cuda_probed_ = true;
+        cuda_probe_pid_ = cur_pid;
+    }
+    return cuda_probe_summary_;
+}
+
+CudaJitBackend* Session::ensure_cuda_backend() {
+    if (!cuda_backend_) {
+        cuda_backend_ = std::make_unique<CudaJitBackend>(
+            cache_dir_, warpcc_ptx_bin_override_, libwarpcc_cuda_path_override_, gpu_memory_limit_bytes_, 64);
+    }
+    return cuda_backend_.get();
 }
 
 void Session::set_temp_directory(const std::string& dir) {

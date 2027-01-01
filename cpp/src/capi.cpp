@@ -373,6 +373,49 @@ void import_arrow_column_recursive(
         }
     };
 
+    if (fmt.size() >= 4 && fmt.substr(0, 3) == "+w:") {
+        if (cs->n_children < 1 || ca->n_children < 1 || !cs->children || !ca->children || !cs->children[0] || !ca->children[0]) {
+            throw std::runtime_error("Arrow FixedSizeList missing child schema/array");
+        }
+        int64_t list_sz = 0;
+        for (size_t k = 3; k < fmt.size(); ++k) {
+            char ch = fmt[k];
+            if (ch < '0' || ch > '9') throw std::runtime_error("Invalid Arrow FixedSizeList format: " + std::string(fmt));
+            if (list_sz > (std::numeric_limits<int64_t>::max() - 9) / 10) {
+                throw std::runtime_error("Arrow FixedSizeList width overflow");
+            }
+            list_sz = list_sz * 10 + (ch - '0');
+        }
+        if (list_sz <= 0 || list_sz > 1000000) {
+            throw std::runtime_error("Arrow FixedSizeList width out of range");
+        }
+        if (ca->children[0]->length < 0) {
+            throw std::runtime_error("Arrow FixedSizeList child array has negative length");
+        }
+        if (n > 0 && list_sz > std::numeric_limits<int32_t>::max() / n) {
+            throw std::runtime_error("Arrow FixedSizeList span exceeds 32-bit offset limit");
+        }
+        int64_t base_child = off * list_sz;
+        int64_t child_cnt = n * list_sz;
+        if (base_child < 0 || base_child > ca->children[0]->length || child_cnt > ca->children[0]->length - base_child) {
+            throw std::runtime_error("Arrow FixedSizeList child length out of bounds");
+        }
+        rc.dtype = warpdb::WarpType::LIST;
+        rc.data.resize(checked_alloc_bytes(checked_add_i64(n, 1, "Arrow fixed list offsets"), sizeof(int32_t), "Arrow fixed list offsets"), 0);
+        auto* dst_offs = reinterpret_cast<int32_t*>(rc.data.data());
+        for (int64_t i = 0; i <= n; ++i) {
+            dst_offs[i] = static_cast<int32_t>(i * list_sz);
+        }
+        rc.children.resize(1);
+        import_arrow_column_recursive(
+            cs->children[0], ca->children[0],
+            base_child, child_cnt,
+            "item",
+            rc.children[0],
+            depth + 1, active_schemas, active_arrays);
+        return;
+    }
+
     if (fmt == "+l" || fmt == "+L" || fmt == "+m") {
         if (cs->n_children < 1 || ca->n_children < 1 || !cs->children || !ca->children || !cs->children[0] || !ca->children[0]) {
             throw std::runtime_error("Arrow LIST/MAP missing child schema/array");
@@ -1217,7 +1260,8 @@ uint64_t warpdb_capabilities(void) {
            WARPDB_CAP_RECURSIVE_CTE |
            WARPDB_CAP_LATERAL |
            WARPDB_CAP_JSONB_EXT |
-           WARPDB_CAP_ARRAY_EXT;
+           WARPDB_CAP_ARRAY_EXT |
+           WARPDB_CAP_CUDA_JIT;
 }
 
 warpdb_session_t* warpdb_open(
@@ -1378,6 +1422,65 @@ int32_t warpdb_set_warpcc_paths(
         h->impl->set_warpcc_paths(
             (warpcc_bin && *warpcc_bin != '\0') ? std::string(warpcc_bin) : std::string(),
             (libwarpcc_path && *libwarpcc_path != '\0') ? std::string(libwarpcc_path) : std::string());
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_set_gpu_mode(warpdb_session_t* sess, const char* mode) {
+    auto h = lookup_session(sess);
+    if (!h || !mode || *mode == '\0') {
+        set_error("Invalid session or gpu mode");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->set_gpu_mode(warpdb::parse_gpu_mode(mode));
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_set_gpu_memory_limit(warpdb_session_t* sess, uint64_t limit_bytes) {
+    auto h = lookup_session(sess);
+    if (!h) {
+        set_error("Invalid session");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->set_gpu_memory_limit_bytes(limit_bytes);
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_set_warpcc_cuda_paths(
+    warpdb_session_t* sess,
+    const char* warpcc_ptx_bin,
+    const char* libwarpcc_cuda_path) {
+    auto h = lookup_session(sess);
+    if (!h) {
+        set_error("Invalid session");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->set_warpcc_cuda_paths(
+            (warpcc_ptx_bin && *warpcc_ptx_bin != '\0') ? std::string(warpcc_ptx_bin) : std::string(),
+            (libwarpcc_cuda_path && *libwarpcc_cuda_path != '\0') ? std::string(libwarpcc_cuda_path) : std::string());
         return 0;
     } catch (const std::exception& ex) {
         set_error(ex.what());

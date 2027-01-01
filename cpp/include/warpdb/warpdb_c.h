@@ -52,6 +52,7 @@ typedef struct warpdb_result warpdb_result_t;
 #define WARPDB_CAP_LATERAL       (1ULL << 4)
 #define WARPDB_CAP_JSONB_EXT     (1ULL << 5)
 #define WARPDB_CAP_ARRAY_EXT     (1ULL << 6)
+#define WARPDB_CAP_CUDA_JIT      (1ULL << 7)
 
 uint32_t warpdb_abi_version(void);
 uint64_t warpdb_capabilities(void);
@@ -85,6 +86,15 @@ int32_t warpdb_set_warpcc_paths(
     warpdb_session_t* sess,
     const char* warpcc_bin,
     const char* libwarpcc_path);
+
+// Configure optional FTLC 0.6.1 CUDA GPU tier (strictly additive ABI v2 exports):
+// mode: "off", "auto" (default), or "on".
+int32_t warpdb_set_gpu_mode(warpdb_session_t* sess, const char* mode);
+int32_t warpdb_set_gpu_memory_limit(warpdb_session_t* sess, uint64_t limit_bytes);
+int32_t warpdb_set_warpcc_cuda_paths(
+    warpdb_session_t* sess,
+    const char* warpcc_ptx_bin,
+    const char* libwarpcc_cuda_path);
 
 const char* warpdb_default_backend(warpdb_session_t* sess);
 

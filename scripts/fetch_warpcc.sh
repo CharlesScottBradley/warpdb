@@ -6,7 +6,7 @@
 # compiler runtimes declared in deps.env (zero unverified downloads).
 #
 # Usage:
-#   scripts/fetch_warpcc.sh [--mode <warpcc|ftlc>]
+#   scripts/fetch_warpcc.sh [--mode <warpcc|warpcc-cuda|ftlc>]
 #                           [--arch <darwin-arm64|linux-aarch64|linux-x86_64>]
 #                           [--prefix <dir>] [--env-file <path/to/deps.env>]
 
@@ -57,18 +57,21 @@ source "${ENV_FILE}"
 case "${OS_ARCH}" in
   darwin-arm64)
     WARPCC_SHA="${WARPCC_SHA256_DARWIN_ARM64}"
+    WARPCC_CUDA_SHA=""
     FTLC_SHA="${FTLC_SHA256_DARWIN_ARM64}"
     FTLC_TARGET="a64-macos"
     LIB_EXT="dylib"
     ;;
   linux-aarch64)
     WARPCC_SHA="${WARPCC_SHA256_LINUX_AARCH64}"
+    WARPCC_CUDA_SHA="${WARPCC_CUDA_SHA256_LINUX_AARCH64:-}"
     FTLC_SHA="${FTLC_SHA256_LINUX_AARCH64}"
     FTLC_TARGET="a64-linux"
     LIB_EXT="so"
     ;;
   linux-x86_64)
     WARPCC_SHA="${WARPCC_SHA256_LINUX_X86_64}"
+    WARPCC_CUDA_SHA="${WARPCC_CUDA_SHA256_LINUX_X86_64:-}"
     FTLC_SHA="${FTLC_SHA256_LINUX_X86_64}"
     FTLC_TARGET="x64-linux"
     LIB_EXT="so"
@@ -116,6 +119,28 @@ case "${MODE}" in
     install -m 755 "${WDIR}/lib/libwarpcc.${LIB_EXT}" "${PREFIX}/lib/libwarpcc.${LIB_EXT}"
     install -m 644 "${WDIR}/include/warpcc_jit.h" "${PREFIX}/include/warpcc_jit.h"
     echo "Installed warpcc ${WARPCC_TAG} (FTLC ${FTLC_BASE_VERSION} base) into ${PREFIX}"
+    ;;
+  warpcc-cuda)
+    if [ -z "${WARPCC_CUDA_SHA}" ]; then
+      echo "ERROR: warpcc-cuda is only published for Linux (linux-aarch64, linux-x86_64), not ${OS_ARCH}" >&2
+      exit 1
+    fi
+    TAR_NAME="warpcc-cuda-${WARPCC_TAG}-${OS_ARCH}.tar.gz"
+    URL="https://github.com/CharlesScottBradley/warpcc/releases/download/${WARPCC_TAG}/${TAR_NAME}"
+    echo "Fetching ${URL}"
+    curl -fsSL --retry 3 --retry-delay 2 "${URL}" -o "${TMPD}/${TAR_NAME}"
+    verify_sha256 "${WARPCC_CUDA_SHA}" "${TMPD}/${TAR_NAME}"
+    mkdir -p "${TMPD}/unpack"
+    tar -xzf "${TMPD}/${TAR_NAME}" -C "${TMPD}/unpack"
+    WDIR="$(find "${TMPD}/unpack" -maxdepth 1 -mindepth 1 -type d | head -n 1)"
+    if [ -z "${WDIR}" ]; then
+      echo "ERROR: archive ${TAR_NAME} did not contain a top-level directory" >&2
+      exit 1
+    fi
+    install -m 755 "${WDIR}/bin/warpcc-ptx" "${PREFIX}/bin/warpcc-ptx"
+    install -m 755 "${WDIR}/lib/libwarpcc_cuda.so" "${PREFIX}/lib/libwarpcc_cuda.so"
+    install -m 644 "${WDIR}/include/warpcc_cuda.h" "${PREFIX}/include/warpcc_cuda.h"
+    echo "Installed warpcc-cuda ${WARPCC_TAG} (FTLC ${FTLC_BASE_VERSION} base) into ${PREFIX}"
     ;;
   ftlc)
     BIN_NAME="ftlc-${FTLC_TARGET}"
