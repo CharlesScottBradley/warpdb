@@ -14,6 +14,7 @@
 
 #include "warpdb/exec_backend.hpp"
 #include "warpdb/ir.hpp"
+#include "warpdb/ivfpq_index.hpp"
 #include "warpdb/mmap_cache.hpp"
 #include "warpdb/storage.hpp"
 #ifdef __FTLC__
@@ -56,12 +57,19 @@ enum class CudaOpKind : uint8_t {
     GroupByHashAgg = 2,
     SparseHashJoinAgg = 3,
     ScanFilterGlobalAgg = 4,
+    OrderByTopK = 5,
+};
+
+enum class VecScoreMode : uint8_t {
+    Raw = 0,
+    OneMinusCosine = 1, // 1.0 - VEC_COSINE(col, q)  (pgvector <=>)
+    NegDot = 2,         // -VEC_DOT(col, q)          (pgvector <#>)
 };
 
 struct CudaColBinding {
     int64_t phys_base = 0;
     double phys_base_d = 0.0;
-    int32_t table_slot = 0;   // 0 = probe, 1 = build (for SparseHashJoinAgg)
+    int32_t table_slot = 0;   // 0 = probe, 1..6 = build dims
     int32_t col_index = 0;    // index into TableMeta::columns
     int32_t used_pos = 0;     // index into cols_used_per_slot[table_slot]
     int32_t phys_scale = 0;
@@ -69,7 +77,8 @@ struct CudaColBinding {
     WarpType dtype = WarpType::INT64;
     PhysEncoding phys = PhysEncoding::RAW;
     bool has_nulls = false;
-    bool is_list_f32 = false; // LIST<FLOAT32> flat vector column
+    bool is_list_f32 = false;   // LIST<FLOAT32> flat vector column
+    bool is_german_str = false; // GERMAN_STRING (16B structs + blob buffer)
 };
 
 struct CudaAggItem {
@@ -82,17 +91,42 @@ struct CudaAggItem {
     bool is_float = false;
 };
 
+struct CudaJoinSpec {
+    ExprIRPtr build_filter;
+    ExprIRPtr post_filter;
+    int32_t build_slot = 1;     // 1..6
+    int32_t probe_key_slot = 0; // 0 or earlier build_slot (< build_slot)
+    int32_t probe_key_bind = -1;
+    int32_t build_key_bind = -1;
+    bool build_has_tombstone = false;
+    bool reserved0 = false;
+    bool reserved1 = false;
+    bool reserved2 = false;
+};
+
 struct CudaVecTopKSpec {
     std::string metric; // VEC_DOT, VEC_L2, VEC_COSINE
-    int32_t vec_col_bind = -1;
-    int32_t id_col_bind = -1; // optional scalar column projected alongside score (or -1)
-    std::vector<int32_t> extra_proj_binds; // additional output scalar columns
+    std::vector<int32_t> extra_proj_binds;
     std::vector<float> query_vec;
+    int32_t vec_col_bind = -1;
+    int32_t id_col_bind = -1;
     float query_inv_norm = 1.0f;
     int32_t dim = 0;
     int32_t top_k = 10;
-    bool desc = true;
     int32_t score_out_idx = 0;
+    VecScoreMode score_mode = VecScoreMode::Raw;
+    bool desc = true;
+    bool reserved0 = false;
+    bool reserved1 = false;
+};
+
+struct CudaOrderTopKSpec {
+    int32_t sort_col_bind = -1;
+    int32_t top_k = 10;
+    WarpType sort_dtype = WarpType::INT64;
+    bool desc = true;
+    bool nulls_first = false;
+    bool is_float = false;
 };
 
 struct CudaPlanSpec {
@@ -101,25 +135,25 @@ struct CudaPlanSpec {
     std::vector<int32_t> param_ids;
     std::vector<WarpType> param_types;
     CudaVecTopKSpec vec_topk;
+    CudaOrderTopKSpec order_topk;
     std::vector<int32_t> group_key_binds;
     std::vector<WarpType> group_key_types;
     std::vector<int32_t> group_key_bitwidths; // 32 or 64
-    int64_t est_groups = 1;
-    ExprIRPtr build_filter;
+    std::vector<CudaJoinSpec> joins;          // 0..6 INNER star joins
+    std::vector<CudaAggItem> aggs;
     ExprIRPtr post_join_filter;
     ExprIRPtr probe_filter;
-    std::vector<CudaAggItem> aggs;
-    int32_t join_probe_key_bind = -1;
-    int32_t join_build_key_bind = -1;
+    int64_t est_groups = 1;
     CudaOpKind kind = CudaOpKind::None;
     bool probe_has_tombstone = false;
-    bool build_has_tombstone = false;
+    bool group_key_is_german_str = false;
+    bool reserved0 = false;
 };
 
 struct CudaCodegenResult {
     std::string cu_src;
-    std::string kernel_name;       // main kernel name
-    std::string build_kernel_name; // non-empty for SparseHashJoinAgg (2-kernel build + probe)
+    std::string kernel_name;                  // main kernel name
+    std::vector<std::string> build_kernel_names; // warp_gpu_join_build_0..J-1
     std::string cache_salt;
 };
 
@@ -136,13 +170,15 @@ public:
 CudaCodegenResult generate_cuda_kernel(const CudaPlanSpec& spec, const QueryPlan& plan);
 
 struct CudaDeviceSummary {
-    bool available = false;
-    bool unified_ats = false;
+    std::string device_name;
+    uint64_t total_mem_bytes = 0;
     int32_t sm_arch = 0;
     int32_t sm_count = 0;
     int32_t driver_version = 0;
-    uint64_t total_mem_bytes = 0;
-    std::string device_name;
+    bool available = false;
+    bool unified_ats = false;
+    bool reserved0 = false;
+    bool reserved1 = false;
 };
 
 class CudaJitBackend {
@@ -158,11 +194,12 @@ public:
     CudaJitBackend(const CudaJitBackend&) = delete;
     CudaJitBackend& operator=(const CudaJitBackend&) = delete;
 
-    // Lightweight availability probe: checks libcuda.so.1 + cuInit + device CC >= 7.0 + libwarpcc_cuda.so
-    // WITHOUT creating a CUcontext (0 ms context creation cost on CPU-only or small-query paths).
+    // Lightweight availability probe: checks libcuda.so.1 + cuInit + device CC >= 7.0 +
+    // (ptx_socket_path OR libwarpcc_cuda.so + warpcc-ptx) WITHOUT creating a CUcontext.
     static CudaDeviceSummary probe_device(
         const std::string& warpcc_ptx_bin = "",
-        const std::string& explicit_lib_path = "");
+        const std::string& explicit_lib_path = "",
+        const std::string& ptx_socket_path = "");
 
     static std::string resolve_cuda_lib_path(
         const std::string& warpcc_ptx_bin = "",
@@ -170,6 +207,7 @@ public:
 
     void set_memory_limit_bytes(uint64_t limit_bytes);
     void set_warpcc_cuda_paths(const std::string& ptx_bin, const std::string& lib_path);
+    void set_ptx_socket_path(const std::string& sock_path);
     void clear_caches();
 
     // Execute a certified CudaPlanSpec. Returns std::nullopt on recoverable fallback (overflow/OOM/error)
@@ -183,6 +221,21 @@ public:
         GpuMode mode,
         volatile uint32_t* cancel_flag,
         MmapCache& mmap_cache);
+
+    // GPU-accelerated IVF-PQ Stage 2 posting-list ADC LUT scan (returns candidates for host exact FP32 rerank).
+    // Returns std::nullopt on fallback so caller transparently falls back to CPU IVF-PQ search.
+    std::optional<std::vector<IvfPqCandidate>> search_ivfpq_gpu(
+        const IvfPqMmapView& idx,
+        const float* query_vec,
+        int32_t dim,
+        int32_t nprobe,
+        int32_t rerank_k,
+        const uint64_t* tombstone,
+        int64_t tombstone_rows,
+        bool use_cache,
+        volatile uint32_t* cancel_flag,
+        double* out_compile_ms = nullptr,
+        bool* out_cache_hit = nullptr);
 
     struct Impl;
 

@@ -1307,7 +1307,10 @@ uint64_t warpdb_capabilities(void) {
            WARPDB_CAP_GROUPING_TIES |
            WARPDB_CAP_REGEX_FULL |
            WARPDB_CAP_INTERVAL_RANGE_WIN |
-           WARPDB_CAP_JSONB_AGG;
+           WARPDB_CAP_JSONB_AGG |
+           WARPDB_CAP_CUDA_PHASE2 |
+           WARPDB_CAP_IVFPQ_ANN |
+           WARPDB_CAP_PTX_SOCKET;
 }
 
 warpdb_session_t* warpdb_open(
@@ -1527,6 +1530,43 @@ int32_t warpdb_set_warpcc_cuda_paths(
         h->impl->set_warpcc_cuda_paths(
             (warpcc_ptx_bin && *warpcc_ptx_bin != '\0') ? std::string(warpcc_ptx_bin) : std::string(),
             (libwarpcc_cuda_path && *libwarpcc_cuda_path != '\0') ? std::string(libwarpcc_cuda_path) : std::string());
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_set_warpcc_ptx_socket(warpdb_session_t* sess, const char* sock_path) {
+    auto h = lookup_session(sess);
+    if (!h) {
+        set_error("Invalid session");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->set_warpcc_ptx_socket(
+            (sock_path && *sock_path != '\0') ? std::string(sock_path) : std::string());
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_set_ann_nprobe(warpdb_session_t* sess, int32_t nprobe) {
+    auto h = lookup_session(sess);
+    if (!h) {
+        set_error("Invalid session");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->set_ann_nprobe(nprobe);
         return 0;
     } catch (const std::exception& ex) {
         set_error(ex.what());

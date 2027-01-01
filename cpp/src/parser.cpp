@@ -359,9 +359,21 @@ public:
             next();
             if (match_kw("TABLE")) out.kind = ParsedStmt::Kind::DropTable;
             else if (match_kw("VIEW")) out.kind = ParsedStmt::Kind::DropView;
+            else if (match_kw("INDEX")) {
+                out.kind = ParsedStmt::Kind::DropIndex;
+                if (match_kw("IF")) { expect_kw("EXISTS"); out.drop_index_stmt.if_exists = true; out.if_exists_or_not_exists = true; }
+                out.drop_index_stmt.index_name = parse_ident_name();
+                out.target_name = out.drop_index_stmt.index_name;
+                if (match_kw("ON")) {
+                    out.drop_index_stmt.table_name = parse_ident_name();
+                }
+                match(TokKind::Semicolon);
+                expect(TokKind::Eof);
+                return out;
+            }
             else if (match_kw("SECRET")) out.kind = ParsedStmt::Kind::DropSecret;
             else if (match_kw("AGGREGATE")) out.kind = ParsedStmt::Kind::DropAggregate;
-            else err("Expected TABLE, VIEW, SECRET, or AGGREGATE after DROP");
+            else err("Expected TABLE, VIEW, INDEX, SECRET, or AGGREGATE after DROP");
             if (match_kw("IF")) { expect_kw("EXISTS"); out.if_exists_or_not_exists = true; }
             out.target_name = parse_ident_name();
             match(TokKind::Semicolon);
@@ -649,6 +661,46 @@ public:
                     out.kind = ParsedStmt::Kind::CreateTableAs;
                     expect_kw("AS");
                     out.query = parse_query();
+                }
+                match(TokKind::Semicolon);
+                expect(TokKind::Eof);
+                return out;
+            }
+            if (match_kw("INDEX")) {
+                out.kind = ParsedStmt::Kind::CreateIndex;
+                if (match_kw("IF")) { expect_kw("NOT"); expect_kw("EXISTS"); out.create_index_stmt.if_not_exists = true; out.if_exists_or_not_exists = true; }
+                out.create_index_stmt.index_name = parse_ident_name();
+                out.target_name = out.create_index_stmt.index_name;
+                expect_kw("ON");
+                out.create_index_stmt.table_name = parse_ident_name();
+                if (match_kw("USING")) {
+                    out.create_index_stmt.using_method = to_lower(parse_ident_name());
+                }
+                expect(TokKind::LParen, "'('");
+                out.create_index_stmt.col_name = parse_ident_name();
+                expect(TokKind::RParen, "')'");
+                if (match_kw("WITH")) {
+                    expect(TokKind::LParen, "'('");
+                    if (!check(TokKind::RParen)) {
+                        for (;;) {
+                            std::string k = to_lower(parse_ident_name());
+                            expect(TokKind::Eq, "'='");
+                            if (k == "lists" || k == "nlist") {
+                                if (!check(TokKind::IntLit)) err("Expected integer for lists");
+                                out.create_index_stmt.nlist = static_cast<int32_t>(std::stoll(next().text));
+                            } else if (k == "m" || k == "pq_m") {
+                                if (!check(TokKind::IntLit)) err("Expected integer for m");
+                                out.create_index_stmt.pq_m = static_cast<int32_t>(std::stoll(next().text));
+                            } else if (k == "metric") {
+                                if (check(TokKind::StrLit)) out.create_index_stmt.metric = to_lower(next().text);
+                                else out.create_index_stmt.metric = to_lower(parse_ident_name());
+                            } else {
+                                err("Unknown CREATE INDEX WITH option: " + k);
+                            }
+                            if (!match(TokKind::Comma)) break;
+                        }
+                    }
+                    expect(TokKind::RParen, "')'");
                 }
                 match(TokKind::Semicolon);
                 expect(TokKind::Eof);

@@ -89,6 +89,7 @@ std::string cu_zero_val(WarpType t) {
 
 std::string cu_phys_ptr_type(const CudaColBinding& cb) {
     if (cb.is_list_f32) return "const wi32* __restrict__";
+    if (cb.is_german_str) return "const wu8* __restrict__";
     switch (cb.phys) {
         case PhysEncoding::CONSTANT: return "const wu8* __restrict__";
         case PhysEncoding::FOR_U8:
@@ -115,6 +116,8 @@ struct CudaNeeds {
     bool need_atomic_f64_mm = false;
     bool need_atomic_i128_add = false;
     bool need_hash64 = false;
+    bool need_german_str = false;
+    bool need_fsst_str = false;
 };
 
 class CudaEmitter {
@@ -129,6 +132,10 @@ public:
         CudaCodegenResult res;
         switch (spec_.kind) {
             case CudaOpKind::VecTopK:
+                for (size_t ji = 0; ji < spec_.joins.size(); ++ji) {
+                    res.build_kernel_names.push_back("warp_gpu_join_build_" + std::to_string(ji));
+                    emit_join_build_kernel(ji, /*track_dups=*/true);
+                }
                 res.kernel_name = "warp_gpu_vec_topk";
                 emit_vec_topk_kernel();
                 break;
@@ -141,9 +148,16 @@ public:
                 emit_group_agg_kernel();
                 break;
             case CudaOpKind::SparseHashJoinAgg:
-                res.build_kernel_name = "warp_gpu_join_build";
+                for (size_t ji = 0; ji < spec_.joins.size(); ++ji) {
+                    res.build_kernel_names.push_back("warp_gpu_join_build_" + std::to_string(ji));
+                    emit_join_build_kernel(ji, /*track_dups=*/false);
+                }
                 res.kernel_name = "warp_gpu_join_probe";
-                emit_sparse_join_kernels();
+                emit_sparse_join_probe_kernel();
+                break;
+            case CudaOpKind::OrderByTopK:
+                res.kernel_name = "warp_gpu_order_topk";
+                emit_order_topk_kernel();
                 break;
             default:
                 throw std::runtime_error("Unsupported CudaOpKind in generate_cuda_kernel");
@@ -202,12 +216,19 @@ private:
             if (cb.dtype == WarpType::DECIMAL128) needs_.need_i128 = true;
             if (cb.phys == PhysEncoding::ALP_F64) needs_.need_alp_f64 = true;
             if (cb.phys == PhysEncoding::ALP_F32) needs_.need_alp_f32 = true;
+            if (cb.is_german_str) {
+                if (cb.phys == PhysEncoding::STR_FSST) needs_.need_fsst_str = true;
+                else needs_.need_german_str = true;
+            }
         }
         for (WarpType pt : spec_.param_types) {
             if (pt == WarpType::DECIMAL128) needs_.need_i128 = true;
         }
         scan_expr_needs(spec_.probe_filter);
-        scan_expr_needs(spec_.build_filter);
+        for (const auto& j : spec_.joins) {
+            scan_expr_needs(j.build_filter);
+            scan_expr_needs(j.post_filter);
+        }
         scan_expr_needs(spec_.post_join_filter);
         for (const auto& ag : spec_.aggs) {
             if (ag.use_i128 || ag.dtype == WarpType::DECIMAL128) needs_.need_i128 = true;
@@ -225,7 +246,7 @@ private:
                 }
             }
         }
-        if (spec_.kind == CudaOpKind::SparseHashJoinAgg) {
+        if (!spec_.joins.empty()) {
             needs_.need_hash64 = true;
         }
     }
@@ -452,6 +473,103 @@ private:
                  << "    atomicAdd(hi_addr, (wu64)d.hi + carry);\n"
                  << "}\n\n";
         }
+        if (needs_.need_fsst_str) {
+            out_ << "__device__ __forceinline__ wu32 warp_fsst_u32(const wu8* p) {\n"
+                 << "    return (wu32)p[0] | ((wu32)p[1] << 8) | ((wu32)p[2] << 16) | ((wu32)p[3] << 24);\n"
+                 << "}\n"
+                 << "__device__ __forceinline__ wu64 warp_fsst_u64(const wu8* p) {\n"
+                 << "    return (wu64)warp_fsst_u32(p) | ((wu64)warp_fsst_u32(p + 4) << 32);\n"
+                 << "}\n"
+                 << "__device__ __forceinline__ void warp_fsst_slice(const wu8* raw, wi64 row, const wu8** out_ptr, wu32* out_len) {\n"
+                 << "    wu64 file_rows = warp_fsst_u64(raw + 8);\n"
+                 << "    wu64 file_rgs = warp_fsst_u64(raw + 16);\n"
+                 << "    wu64 r = (wu64)row;\n"
+                 << "    wu64 g = r / file_rgs;\n"
+                 << "    wu64 k = r % file_rgs;\n"
+                 << "    wu64 bo = warp_fsst_u64(raw + 2344ULL + g * 8ULL);\n"
+                 << "    wu64 rem = file_rows - g * file_rgs;\n"
+                 << "    wu64 rcnt = (rem < file_rgs) ? rem : file_rgs;\n"
+                 << "    const wu8* blk = raw + bo;\n"
+                 << "    wu32 rg_flags = warp_fsst_u32(blk);\n"
+                 << "    if ((rg_flags & 1u) != 0u) {\n"
+                 << "        wu64 n_chk = ((rcnt + 63ULL) >> 6) + 1ULL;\n"
+                 << "        const wu8* chk_p = blk + 8;\n"
+                 << "        const wu8* lens = blk + 8ULL + n_chk * 4ULL;\n"
+                 << "        const wu8* pay = lens + rcnt;\n"
+                 << "        wu32 off = warp_fsst_u32(chk_p + (k >> 6) * 4ULL);\n"
+                 << "        for (wu64 j = (k & ~63ULL); j < k; ++j) off += (wu32)lens[j];\n"
+                 << "        *out_ptr = pay + off;\n"
+                 << "        *out_len = (wu32)lens[k];\n"
+                 << "    } else {\n"
+                 << "        const wu8* offs = blk + 8;\n"
+                 << "        const wu8* pay = blk + 8ULL + (rcnt + 1ULL) * 4ULL;\n"
+                 << "        wu32 c0 = warp_fsst_u32(offs + k * 4ULL);\n"
+                 << "        wu32 c1 = warp_fsst_u32(offs + (k + 1ULL) * 4ULL);\n"
+                 << "        *out_ptr = pay + c0;\n"
+                 << "        *out_len = c1 - c0;\n"
+                 << "    }\n"
+                 << "}\n"
+                 << "__device__ __forceinline__ wu64 warp_fsst_hash64(const wu8* raw, wi64 row) {\n"
+                 << "    const wu8* p = 0;\n"
+                 << "    wu32 len = 0u;\n"
+                 << "    warp_fsst_slice(raw, row, &p, &len);\n"
+                 << "    wu64 h = 14695981039346656037ULL ^ (wu64)len;\n"
+                 << "    for (wu32 i = 0u; i < len; ++i) {\n"
+                 << "        h ^= (wu64)p[i];\n"
+                 << "        h *= 1099511628211ULL;\n"
+                 << "    }\n"
+                 << "    return warp_hash64(h);\n"
+                 << "}\n"
+                 << "__device__ __forceinline__ int warp_fsst_eq(const wu8* raw, wi64 ra, wi64 rb) {\n"
+                 << "    const wu8* pa = 0; const wu8* pb = 0;\n"
+                 << "    wu32 la = 0u, lb = 0u;\n"
+                 << "    warp_fsst_slice(raw, ra, &pa, &la);\n"
+                 << "    warp_fsst_slice(raw, rb, &pb, &lb);\n"
+                 << "    if (la != lb) return 0;\n"
+                 << "    for (wu32 i = 0u; i < la; ++i) {\n"
+                 << "        if (pa[i] != pb[i]) return 0;\n"
+                 << "    }\n"
+                 << "    return 1;\n"
+                 << "}\n\n";
+        }
+        if (needs_.need_german_str) {
+            out_ << "__device__ __forceinline__ wu64 warp_gs_hash64(const wu8* gs_arr, const wu8* blob, wi64 row) {\n"
+                 << "    const wu8* s = gs_arr + row * 16LL;\n"
+                 << "    wu32 len = *(const wu32*)s;\n"
+                 << "    wu64 h = 14695981039346656037ULL ^ (wu64)len;\n"
+                 << "    if (len <= 12u) {\n"
+                 << "        h ^= (wu64)(*(const wu32*)(s + 4));\n"
+                 << "        h *= 1099511628211ULL;\n"
+                 << "        for (wu32 i = 4u; i < len; ++i) {\n"
+                 << "            h ^= (wu64)s[4u + i];\n"
+                 << "            h *= 1099511628211ULL;\n"
+                 << "        }\n"
+                 << "    } else {\n"
+                 << "        const wu8* p = blob + (*(const wu64*)(s + 8));\n"
+                 << "        for (wu32 i = 0u; i < len; ++i) {\n"
+                 << "            h ^= (wu64)p[i];\n"
+                 << "            h *= 1099511628211ULL;\n"
+                 << "        }\n"
+                 << "    }\n"
+                 << "    return warp_hash64(h);\n"
+                 << "}\n"
+                 << "__device__ __forceinline__ int warp_gs_eq(const wu8* gs_arr, const wu8* blob, wi64 ra, wi64 rb) {\n"
+                 << "    const wu8* sa = gs_arr + ra * 16LL;\n"
+                 << "    const wu8* sb = gs_arr + rb * 16LL;\n"
+                 << "    wu32 la = *(const wu32*)sa;\n"
+                 << "    wu32 lb = *(const wu32*)sb;\n"
+                 << "    if (la != lb) return 0;\n"
+                 << "    if (*(const wu32*)(sa + 4) != *(const wu32*)(sb + 4)) return 0;\n"
+                 << "    if (la <= 12u) {\n"
+                 << "        for (wu32 i = 4u; i < la; ++i) if (sa[4u + i] != sb[4u + i]) return 0;\n"
+                 << "        return 1;\n"
+                 << "    }\n"
+                 << "    const wu8* pa = blob + (*(const wu64*)(sa + 8));\n"
+                 << "    const wu8* pb = blob + (*(const wu64*)(sb + 8));\n"
+                 << "    for (wu32 i = 4u; i < la; ++i) if (pa[i] != pb[i]) return 0;\n"
+                 << "    return 1;\n"
+                 << "}\n\n";
+        }
     }
 
     // Emit column load expression for binding `bi` at row variable `idx`
@@ -548,12 +666,20 @@ private:
         return "(wi64)(" + val + ")";
     }
 
+    std::vector<std::string> default_slot_rows() const {
+        std::vector<std::string> rows(spec_.joins.size() + 1, "_r");
+        rows[0] = "_r";
+        for (size_t ji = 0; ji < spec_.joins.size(); ++ji) {
+            rows[ji + 1] = "_b" + std::to_string(ji);
+        }
+        return rows;
+    }
+
     // Emit ExprIR returning (val_expr, ok_expr) where ok_expr is 1 (true) or 0 (false/NULL)
     std::pair<std::string, std::string> emit_expr(
         const ExprIRPtr& e,
         std::vector<std::string>& stmts,
-        const std::string& probe_idx,
-        const std::string& build_idx) {
+        const std::vector<std::string>& slot_rows) {
         if (!e) return {"0", "0"};
         switch (e->kind) {
             case ExprIR::Kind::Lit: {
@@ -578,7 +704,9 @@ private:
             }
             case ExprIR::Kind::ColRef: {
                 int32_t bi = find_bind(e->table_slot, e->col_index);
-                const std::string& ridx = (e->table_slot == 0) ? probe_idx : build_idx;
+                const std::string& ridx = (e->table_slot >= 0 && static_cast<size_t>(e->table_slot) < slot_rows.size())
+                    ? slot_rows[static_cast<size_t>(e->table_slot)]
+                    : slot_rows[0];
                 std::string v = fresh("cv");
                 std::string ok = emit_col_valid(bi, ridx);
                 std::string ld = emit_col_load(bi, ridx);
@@ -593,7 +721,7 @@ private:
                 return {v, ok};
             }
             case ExprIR::Kind::Unary: {
-                auto [av, aok] = emit_expr(e->left, stmts, probe_idx, build_idx);
+                auto [av, aok] = emit_expr(e->left, stmts, slot_rows);
                 if (e->op == "IS_NULL") {
                     return {"(wu8)(!(" + aok + "))", "1"};
                 }
@@ -616,7 +744,7 @@ private:
                 throw std::runtime_error("Unsupported CUDA unary op: " + e->op);
             }
             case ExprIR::Kind::Cast: {
-                auto [av, aok] = emit_expr(e->left, stmts, probe_idx, build_idx);
+                auto [av, aok] = emit_expr(e->left, stmts, slot_rows);
                 if (e->dtype == e->left->dtype && e->decimal_scale == e->left->decimal_scale) {
                     return {av, aok};
                 }
@@ -634,7 +762,7 @@ private:
                 stmts.push_back("int " + rok + " = 0;");
                 for (const auto& a : e->args) {
                     std::vector<std::string> sub;
-                    auto [av, aok] = emit_expr(a, sub, probe_idx, build_idx);
+                    auto [av, aok] = emit_expr(a, sub, slot_rows);
                     stmts.push_back("if (!" + rok + ") {");
                     for (const auto& s : sub) stmts.push_back("  " + s);
                     stmts.push_back("  if (" + aok + ") { " + rv + " = " + av + "; " + rok + " = 1; }");
@@ -650,8 +778,8 @@ private:
                 stmts.push_back("int " + rok + " = 0; int " + done + " = 0;");
                 for (const auto& w : e->whens) {
                     std::vector<std::string> csub, tsub;
-                    auto [cv, cok] = emit_expr(w.first, csub, probe_idx, build_idx);
-                    auto [tv, tok] = emit_expr(w.second, tsub, probe_idx, build_idx);
+                    auto [cv, cok] = emit_expr(w.first, csub, slot_rows);
+                    auto [tv, tok] = emit_expr(w.second, tsub, slot_rows);
                     stmts.push_back("if (!" + done + ") {");
                     for (const auto& s : csub) stmts.push_back("  " + s);
                     stmts.push_back("  if ((" + cok + ") && (" + cv + ")) {");
@@ -662,7 +790,7 @@ private:
                 }
                 if (e->left) {
                     std::vector<std::string> esub;
-                    auto [ev, eok] = emit_expr(e->left, esub, probe_idx, build_idx);
+                    auto [ev, eok] = emit_expr(e->left, esub, slot_rows);
                     stmts.push_back("if (!" + done + ") {");
                     for (const auto& s : esub) stmts.push_back("  " + s);
                     stmts.push_back("  " + rv + " = " + ev + "; " + rok + " = (" + eok + ");");
@@ -671,12 +799,12 @@ private:
                 return {rv, rok};
             }
             case ExprIR::Kind::InList: {
-                auto [lv, lok] = emit_expr(e->left, stmts, probe_idx, build_idx);
+                auto [lv, lok] = emit_expr(e->left, stmts, slot_rows);
                 std::string matched = fresh("inm");
                 std::string any_null = fresh("inn");
                 stmts.push_back("int " + matched + " = 0; int " + any_null + " = 0;");
                 for (const auto& a : e->args) {
-                    auto [av, aok] = emit_expr(a, stmts, probe_idx, build_idx);
+                    auto [av, aok] = emit_expr(a, stmts, slot_rows);
                     std::string eq;
                     if (e->left->dtype == WarpType::DECIMAL128 || a->dtype == WarpType::DECIMAL128) {
                         int32_t sc = std::max(e->left->decimal_scale, a->decimal_scale);
@@ -700,12 +828,12 @@ private:
             }
             case ExprIR::Kind::Binary: {
                 if (e->op == "AND") {
-                    auto [lv, lok] = emit_expr(e->left, stmts, probe_idx, build_idx);
+                    auto [lv, lok] = emit_expr(e->left, stmts, slot_rows);
                     std::string rv = fresh("andv"), rok = fresh("andok");
                     stmts.push_back("wu8 " + rv + " = 0; int " + rok + " = 0;");
                     stmts.push_back("if ((" + lok + ") && !(" + lv + ")) { " + rv + " = 0; " + rok + " = 1; } else {");
                     std::vector<std::string> rsub;
-                    auto [rv2, rok2] = emit_expr(e->right, rsub, probe_idx, build_idx);
+                    auto [rv2, rok2] = emit_expr(e->right, rsub, slot_rows);
                     for (const auto& s : rsub) stmts.push_back("  " + s);
                     stmts.push_back("  if ((" + rok2 + ") && !(" + rv2 + ")) { " + rv + " = 0; " + rok + " = 1; }");
                     stmts.push_back("  else if ((" + lok + ") && (" + rok2 + ")) { " + rv + " = 1; " + rok + " = 1; }");
@@ -713,20 +841,20 @@ private:
                     return {rv, rok};
                 }
                 if (e->op == "OR") {
-                    auto [lv, lok] = emit_expr(e->left, stmts, probe_idx, build_idx);
+                    auto [lv, lok] = emit_expr(e->left, stmts, slot_rows);
                     std::string rv = fresh("orv"), rok = fresh("orok");
                     stmts.push_back("wu8 " + rv + " = 0; int " + rok + " = 0;");
                     stmts.push_back("if ((" + lok + ") && (" + lv + ")) { " + rv + " = 1; " + rok + " = 1; } else {");
                     std::vector<std::string> rsub;
-                    auto [rv2, rok2] = emit_expr(e->right, rsub, probe_idx, build_idx);
+                    auto [rv2, rok2] = emit_expr(e->right, rsub, slot_rows);
                     for (const auto& s : rsub) stmts.push_back("  " + s);
                     stmts.push_back("  if ((" + rok2 + ") && (" + rv2 + ")) { " + rv + " = 1; " + rok + " = 1; }");
                     stmts.push_back("  else if ((" + lok + ") && (" + rok2 + ")) { " + rv + " = 0; " + rok + " = 1; }");
                     stmts.push_back("}");
                     return {rv, rok};
                 }
-                auto [lv, lok] = emit_expr(e->left, stmts, probe_idx, build_idx);
-                auto [rv, rok] = emit_expr(e->right, stmts, probe_idx, build_idx);
+                auto [lv, lok] = emit_expr(e->left, stmts, slot_rows);
+                auto [rv, rok] = emit_expr(e->right, stmts, slot_rows);
                 std::string both_ok = (lok == "1" && rok == "1") ? "1" : ("((" + lok + ") && (" + rok + "))");
                 if (e->op == "=" || e->op == "!=" || e->op == "<" || e->op == "<=" || e->op == ">" || e->op == ">=") {
                     std::string cop = e->op;
@@ -821,6 +949,9 @@ private:
             if (cb.is_list_f32) {
                 out_ << "    const float* __restrict__ c" << bi << "_ch0,\n";
             }
+            if (cb.is_german_str && cb.phys != PhysEncoding::STR_FSST) {
+                out_ << "    const wu8* __restrict__ c" << bi << "_blob,\n";
+            }
         }
         for (size_t pi = 0; pi < spec_.param_ids.size(); ++pi) {
             WarpType pt = spec_.param_types[pi];
@@ -853,8 +984,15 @@ private:
     void emit_vec_topk_kernel() {
         const auto& vt = spec_.vec_topk;
         int32_t vb = vt.vec_col_bind;
+        const size_t n_joins = spec_.joins.size();
+        const auto srows = default_slot_rows();
         out_ << "extern \"C\" __global__ void warp_gpu_vec_topk(\n";
-        emit_col_and_param_args(0);
+        emit_col_and_param_args(n_joins > 0 ? -1 : 0);
+        for (size_t ji = 0; ji < n_joins; ++ji) {
+            out_ << "    const wu64* __restrict__ jht_keys_" << ji << ",\n"
+                 << "    const wu64* __restrict__ jht_row_p1_" << ji << ",\n"
+                 << "    wu64 jht_mask_" << ji << ",\n";
+        }
         out_ << "    wi64 n_rows,\n"
              << "    const wi32* __restrict__ active_rgs,\n"
              << "    wi32 n_active_rgs,\n"
@@ -868,10 +1006,18 @@ private:
              << "    wi32 dim,\n"
              << "    wi32 top_k,\n"
              << "    float* __restrict__ out_scores,\n"
-             << "    wi64* __restrict__ out_row_ids) {\n"
+             << "    wi64* __restrict__ out_row_ids";
+        if (n_joins > 0) {
+            out_ << ",\n    wi64* __restrict__ out_dim_rids";
+        }
+        out_ << ") {\n"
              << "    __shared__ float b_sc[256];\n"
-             << "    __shared__ wi64  b_id[256];\n"
-             << "    __shared__ float cand_sc[8];\n"
+             << "    __shared__ wi64  b_id[256];\n";
+        if (n_joins > 0) {
+            out_ << "    __shared__ wi64  b_dim[256 * " << n_joins << "];\n"
+                 << "    __shared__ wi64  cand_dim[8 * " << n_joins << "];\n";
+        }
+        out_ << "    __shared__ float cand_sc[8];\n"
              << "    __shared__ wi64  cand_id[8];\n"
              << "    __shared__ float b_worst;\n"
              << "    __shared__ wi32  b_worst_idx;\n"
@@ -879,8 +1025,11 @@ private:
              << "    const float init_bad = " << (vt.desc ? "-3.402823466e+38f" : "3.402823466e+38f") << ";\n"
              << "    if ((wi32)threadIdx.x < top_k) {\n"
              << "        b_sc[threadIdx.x] = init_bad;\n"
-             << "        b_id[threadIdx.x] = -1LL;\n"
-             << "    }\n"
+             << "        b_id[threadIdx.x] = -1LL;\n";
+        if (n_joins > 0) {
+            out_ << "        for (wi32 _dj = 0; _dj < " << n_joins << "; ++_dj) b_dim[threadIdx.x * " << n_joins << " + _dj] = -1LL;\n";
+        }
+        out_ << "    }\n"
              << "    if (threadIdx.x == 0u) {\n"
              << "        b_worst = init_bad;\n"
              << "        b_worst_idx = 0;\n"
@@ -912,7 +1061,7 @@ private:
         }
         if (spec_.probe_filter) {
             std::vector<std::string> fstmts;
-            auto [fv, fok] = emit_expr(spec_.probe_filter, fstmts, "_r", "_r");
+            auto [fv, fok] = emit_expr(spec_.probe_filter, fstmts, srows);
             out_ << "            if (_ok) {\n"
                  << "                int _fp = 0;\n"
                  << "                if (lane == 0) {\n";
@@ -920,6 +1069,55 @@ private:
             out_ << "                    _fp = ((" << fok << ") && (" << fv << ")) ? 1 : 0;\n"
                  << "                }\n"
                  << "                _ok = __shfl_sync(0xffffffffu, _fp, 0);\n"
+                 << "            }\n";
+        }
+        for (size_t ji = 0; ji < n_joins; ++ji) {
+            out_ << "            wi64 _b" << ji << " = -1LL;\n";
+        }
+        if (n_joins > 0) {
+            out_ << "            if (_ok) {\n"
+                 << "                int _jm = 0;\n"
+                 << "                if (lane == 0) {\n"
+                 << "                    int _all_ok = 1;\n";
+            for (size_t ji = 0; ji < n_joins; ++ji) {
+                const auto& j = spec_.joins[ji];
+                const std::string& pk_row = srows[static_cast<size_t>(j.probe_key_slot)];
+                std::string pkok = emit_col_valid(j.probe_key_bind, pk_row);
+                out_ << "                    if (_all_ok) {\n"
+                     << "                        _all_ok = 0;\n";
+                if (pkok != "1") out_ << "                        if (" << pkok << ") {\n";
+                out_ << "                            wu64 _pk = (wu64)(wi64)(" << emit_col_load(j.probe_key_bind, pk_row) << ");\n"
+                     << "                            wu64 _pos = warp_hash64(_pk) & jht_mask_" << ji << ";\n"
+                     << "                            for (int _p = 0; _p < 256; ++_p) {\n"
+                     << "                                wu64 _rp1 = jht_row_p1_" << ji << "[_pos];\n"
+                     << "                                if (_rp1 == 0ULL) break;\n"
+                     << "                                if (jht_keys_" << ji << "[_pos] == _pk) {\n"
+                     << "                                    _b" << ji << " = (wi64)(_rp1 - 1ULL);\n";
+                if (j.post_filter) {
+                    std::vector<std::string> pfstmts;
+                    auto [pfv, pfok] = emit_expr(j.post_filter, pfstmts, srows);
+                    for (const auto& s : pfstmts) out_ << "                                    " << s << "\n";
+                    out_ << "                                    if ((" << pfok << ") && (" << pfv << ")) { _all_ok = 1; break; }\n";
+                } else {
+                    out_ << "                                    _all_ok = 1; break;\n";
+                }
+                out_ << "                                }\n"
+                     << "                                _pos = (_pos + 1ULL) & jht_mask_" << ji << ";\n"
+                     << "                            }\n";
+                if (pkok != "1") out_ << "                        }\n";
+                out_ << "                    }\n";
+            }
+            if (spec_.post_join_filter) {
+                std::vector<std::string> pstmts;
+                auto [pv, pok] = emit_expr(spec_.post_join_filter, pstmts, srows);
+                out_ << "                    if (_all_ok) {\n";
+                for (const auto& s : pstmts) out_ << "                        " << s << "\n";
+                out_ << "                        if (!((" << pok << ") && (" << pv << "))) _all_ok = 0;\n"
+                     << "                    }\n";
+            }
+            out_ << "                    _jm = _all_ok;\n"
+                 << "                }\n"
+                 << "                _ok = __shfl_sync(0xffffffffu, _jm, 0);\n"
                  << "            }\n";
         }
         out_ << "            float _sc = init_bad;\n"
@@ -933,7 +1131,7 @@ private:
             out_ << "                    float _acc = 0.0f;\n"
                  << "                    for (wi32 _d = lane; _d < dim; _d += 32) _acc += _vp[_d] * q_vec[_d];\n"
                  << "                    for (int _o = 16; _o > 0; _o >>= 1) _acc += __shfl_down_sync(0xffffffffu, _acc, _o);\n"
-                 << "                    _sc = _acc;\n";
+                 << "                    _sc = " << (vt.score_mode == VecScoreMode::NegDot ? "(-_acc)" : "_acc") << ";\n";
         } else if (vt.metric == "VEC_L2") {
             out_ << "                    float _acc = 0.0f;\n"
                  << "                    for (wi32 _d = lane; _d < dim; _d += 32) { float _df = _vp[_d] - q_vec[_d]; _acc += _df * _df; }\n"
@@ -946,15 +1144,19 @@ private:
                  << "                        _dot += __shfl_down_sync(0xffffffffu, _dot, _o);\n"
                  << "                        _aa  += __shfl_down_sync(0xffffffffu, _aa, _o);\n"
                  << "                    }\n"
-                 << "                    _sc = (_aa > 0.0f && q_inv_norm > 0.0f) ? (_dot * rsqrtf(_aa) * q_inv_norm) : 0.0f;\n";
+                 << "                    float _cos = (_aa > 0.0f && q_inv_norm > 0.0f) ? (_dot * rsqrtf(_aa) * q_inv_norm) : 0.0f;\n"
+                 << "                    _sc = " << (vt.score_mode == VecScoreMode::OneMinusCosine ? "(1.0f - _cos)" : "_cos") << ";\n";
         }
         out_ << "                    if (_sc == _sc) _valid_row = 1;\n"
              << "                }\n"
              << "            }\n"
              << "            if (lane == 0) {\n"
              << "                cand_sc[warp_in_blk] = _valid_row ? _sc : init_bad;\n"
-             << "                cand_id[warp_in_blk] = _valid_row ? _r : -1LL;\n"
-             << "            }\n"
+             << "                cand_id[warp_in_blk] = _valid_row ? _r : -1LL;\n";
+        for (size_t ji = 0; ji < n_joins; ++ji) {
+            out_ << "                cand_dim[warp_in_blk * " << n_joins << " + " << ji << "] = _valid_row ? _b" << ji << " : -1LL;\n";
+        }
+        out_ << "            }\n"
              << "            __syncthreads();\n"
              << "            if (threadIdx.x == 0u) {\n"
              << "                for (int _w = 0; _w < 8; ++_w) {\n"
@@ -965,8 +1167,11 @@ private:
              << (vt.desc ? "_csc > b_worst" : "_csc < b_worst") << ");\n"
              << "                    if (_better) {\n"
              << "                        b_sc[b_worst_idx] = _csc;\n"
-             << "                        b_id[b_worst_idx] = _cid;\n"
-             << "                        float _nw = b_sc[0];\n"
+             << "                        b_id[b_worst_idx] = _cid;\n";
+        if (n_joins > 0) {
+            out_ << "                        for (wi32 _dj = 0; _dj < " << n_joins << "; ++_dj) b_dim[b_worst_idx * " << n_joins << " + _dj] = cand_dim[_w * " << n_joins << " + _dj];\n";
+        }
+        out_ << "                        float _nw = b_sc[0];\n"
              << "                        wi32 _nwi = 0;\n"
              << "                        for (wi32 _k = 1; _k < top_k; ++_k) {\n"
              << "                            if (b_id[_k] < 0LL) { _nw = init_bad; _nwi = _k; break; }\n"
@@ -982,9 +1187,13 @@ private:
              << "        if (b_cancel != 0) break;\n"
              << "    }\n"
              << "    if ((wi32)threadIdx.x < top_k) {\n"
-             << "        out_scores[(wi64)blockIdx.x * (wi64)top_k + (wi64)threadIdx.x] = b_sc[threadIdx.x];\n"
-             << "        out_row_ids[(wi64)blockIdx.x * (wi64)top_k + (wi64)threadIdx.x] = b_id[threadIdx.x];\n"
-             << "    }\n"
+             << "        wi64 _oi = (wi64)blockIdx.x * (wi64)top_k + (wi64)threadIdx.x;\n"
+             << "        out_scores[_oi] = b_sc[threadIdx.x];\n"
+             << "        out_row_ids[_oi] = b_id[threadIdx.x];\n";
+        if (n_joins > 0) {
+            out_ << "        for (wi32 _dj = 0; _dj < " << n_joins << "; ++_dj) out_dim_rids[_oi * " << n_joins << " + _dj] = b_dim[threadIdx.x * " << n_joins << " + _dj];\n";
+        }
+        out_ << "    }\n"
              << "}\n";
     }
 
@@ -1038,7 +1247,7 @@ private:
         }
     }
 
-    void emit_global_agg_update(const std::string& indent, const std::string& probe_idx, const std::string& build_idx) {
+    void emit_global_agg_update(const std::string& indent, const std::vector<std::string>& slot_rows) {
         for (size_t ai = 0; ai < spec_.aggs.size(); ++ai) {
             const auto& ag = spec_.aggs[ai];
             if (ag.func == "COUNT_STAR") {
@@ -1046,7 +1255,7 @@ private:
                 continue;
             }
             std::vector<std::string> astmts;
-            auto [av, aok] = emit_expr(ag.arg, astmts, probe_idx, build_idx);
+            auto [av, aok] = emit_expr(ag.arg, astmts, slot_rows);
             for (const auto& s : astmts) out_ << indent << s << "\n";
             out_ << indent << "if (" << aok << ") {\n";
             if (ag.func == "COUNT") {
@@ -1194,13 +1403,14 @@ private:
         out_ << "    wi64 _tid_start = (wi64)blockIdx.x * (wi64)blockDim.x + (wi64)threadIdx.x;\n"
              << "    wi64 _step = (wi64)gridDim.x * (wi64)blockDim.x;\n";
         emit_rg_loop_open("_r", "_step", spec_.probe_has_tombstone);
+        const auto srows = default_slot_rows();
         if (spec_.probe_filter) {
             std::vector<std::string> fstmts;
-            auto [fv, fok] = emit_expr(spec_.probe_filter, fstmts, "_r", "_r");
+            auto [fv, fok] = emit_expr(spec_.probe_filter, fstmts, srows);
             for (const auto& s : fstmts) out_ << "            " << s << "\n";
             out_ << "            if (!((" << fok << ") && (" << fv << "))) continue;\n";
         }
-        emit_global_agg_update("            ", "_r", "_r");
+        emit_global_agg_update("            ", srows);
         out_ << "        }\n"
              << "    }\n";
         emit_global_agg_block_reduce();
@@ -1235,50 +1445,88 @@ private:
 
     void emit_group_ht_insert_and_update(
         const std::string& indent,
-        const std::string& probe_idx,
-        const std::string& build_idx) {
-        // Compute packed 64-bit group key + null flag
-        if (spec_.group_key_binds.size() == 1) {
+        const std::vector<std::string>& slot_rows) {
+        if (spec_.group_key_is_german_str) {
             int32_t kb = spec_.group_key_binds[0];
             const auto& cb = spec_.cols[static_cast<size_t>(kb)];
-            const std::string& kidx = (cb.table_slot == 0) ? probe_idx : build_idx;
+            const std::string& kidx = slot_rows[static_cast<size_t>(cb.table_slot)];
             std::string kok = emit_col_valid(kb, kidx);
-            std::string kld = emit_col_load(kb, kidx);
+            std::string cnm = "c" + std::to_string(kb);
             out_ << indent << "int _gk_ok = " << kok << ";\n"
-                 << indent << "wu64 _gk = _gk_ok ? (wu64)(wi64)(" << kld << ") : 0ULL;\n";
+                 << indent << "wu64 _slot = 0ULL;\n"
+                 << indent << "int _found = 0;\n"
+                 << indent << "if (!_gk_ok) {\n"
+                 << indent << "    _slot = ht_cap + 1ULL;\n"
+                 << indent << "    atomicExch(&ht_keys[_slot], 1ULL);\n"
+                 << indent << "    _found = 1;\n"
+                 << indent << "} else {\n"
+                 << indent << "    wu64 _h = "
+                 << (cb.phys == PhysEncoding::STR_FSST
+                     ? ("warp_fsst_hash64(" + cnm + ", " + kidx + ")")
+                     : ("warp_gs_hash64(" + cnm + ", " + cnm + "_blob, " + kidx + ")"))
+                 << ";\n"
+                 << indent << "    wu64 _pos = _h & ht_mask;\n"
+                 << indent << "    wu64 _rp1_new = (wu64)(" << kidx << " + 1LL);\n"
+                 << indent << "    for (int _p = 0; _p < 256; ++_p) {\n"
+                 << indent << "        wu64 _cur = ht_keys[_pos];\n"
+                 << indent << "        if (_cur == 0ULL) {\n"
+                 << indent << "            wu64 _prev = atomicCAS(&ht_keys[_pos], 0ULL, _rp1_new);\n"
+                 << indent << "            if (_prev == 0ULL) { _slot = _pos; _found = 1; break; }\n"
+                 << indent << "            _cur = _prev;\n"
+                 << indent << "        }\n"
+                 << indent << "        if ("
+                 << (cb.phys == PhysEncoding::STR_FSST
+                     ? ("warp_fsst_eq(" + cnm + ", " + kidx + ", (wi64)(_cur - 1ULL))")
+                     : ("warp_gs_eq(" + cnm + ", " + cnm + "_blob, " + kidx + ", (wi64)(_cur - 1ULL))"))
+                 << ") { _slot = _pos; _found = 1; break; }\n"
+                 << indent << "        _pos = (_pos + 1ULL) & ht_mask;\n"
+                 << indent << "    }\n"
+                 << indent << "}\n"
+                 << indent << "if (!_found) { atomicExch(overflow_flag, 1u); return; }\n";
         } else {
-            int32_t kb0 = spec_.group_key_binds[0];
-            int32_t kb1 = spec_.group_key_binds[1];
-            const auto& cb0 = spec_.cols[static_cast<size_t>(kb0)];
-            const auto& cb1 = spec_.cols[static_cast<size_t>(kb1)];
-            const std::string& i0 = (cb0.table_slot == 0) ? probe_idx : build_idx;
-            const std::string& i1 = (cb1.table_slot == 0) ? probe_idx : build_idx;
-            out_ << indent << "int _gk_ok = 1;\n"
-                 << indent << "wu64 _gk = (((wu64)(wu32)(wi32)(" << emit_col_load(kb0, i0) << ")) << 32) | ((wu64)(wu32)(wi32)(" << emit_col_load(kb1, i1) << "));\n";
+            // Compute packed 64-bit group key + null flag
+            if (spec_.group_key_binds.size() == 1) {
+                int32_t kb = spec_.group_key_binds[0];
+                const auto& cb = spec_.cols[static_cast<size_t>(kb)];
+                const std::string& kidx = slot_rows[static_cast<size_t>(cb.table_slot)];
+                std::string kok = emit_col_valid(kb, kidx);
+                std::string kld = emit_col_load(kb, kidx);
+                out_ << indent << "int _gk_ok = " << kok << ";\n"
+                     << indent << "wu64 _gk = _gk_ok ? (wu64)(wi64)(" << kld << ") : 0ULL;\n";
+            } else {
+                int32_t kb0 = spec_.group_key_binds[0];
+                int32_t kb1 = spec_.group_key_binds[1];
+                const auto& cb0 = spec_.cols[static_cast<size_t>(kb0)];
+                const auto& cb1 = spec_.cols[static_cast<size_t>(kb1)];
+                const std::string& i0 = slot_rows[static_cast<size_t>(cb0.table_slot)];
+                const std::string& i1 = slot_rows[static_cast<size_t>(cb1.table_slot)];
+                out_ << indent << "int _gk_ok = 1;\n"
+                     << indent << "wu64 _gk = (((wu64)(wu32)(wi32)(" << emit_col_load(kb0, i0) << ")) << 32) | ((wu64)(wu32)(wi32)(" << emit_col_load(kb1, i1) << "));\n";
+            }
+            out_ << indent << "wu64 _slot = 0ULL;\n"
+                 << indent << "int _found = 0;\n"
+                 << indent << "if (!_gk_ok) {\n"
+                 << indent << "    _slot = ht_cap + 1ULL;\n"
+                 << indent << "    atomicExch(&ht_keys[_slot], 1ULL);\n"
+                 << indent << "    _found = 1;\n"
+                 << indent << "} else if (_gk == 0xffffffffffffffffULL) {\n"
+                 << indent << "    _slot = ht_cap;\n"
+                 << indent << "    atomicExch(&ht_keys[_slot], 1ULL);\n"
+                 << indent << "    _found = 1;\n"
+                 << indent << "} else {\n"
+                 << indent << "    wu64 _pos = warp_hash64(_gk) & ht_mask;\n"
+                 << indent << "    for (int _p = 0; _p < 256; ++_p) {\n"
+                 << indent << "        wu64 _cur = ht_keys[_pos];\n"
+                 << indent << "        if (_cur == _gk) { _slot = _pos; _found = 1; break; }\n"
+                 << indent << "        if (_cur == 0xffffffffffffffffULL) {\n"
+                 << indent << "            wu64 _prev = atomicCAS(&ht_keys[_pos], 0xffffffffffffffffULL, _gk);\n"
+                 << indent << "            if (_prev == 0xffffffffffffffffULL || _prev == _gk) { _slot = _pos; _found = 1; break; }\n"
+                 << indent << "        }\n"
+                 << indent << "        _pos = (_pos + 1ULL) & ht_mask;\n"
+                 << indent << "    }\n"
+                 << indent << "}\n"
+                 << indent << "if (!_found) { atomicExch(overflow_flag, 1u); return; }\n";
         }
-        out_ << indent << "wu64 _slot = 0ULL;\n"
-             << indent << "int _found = 0;\n"
-             << indent << "if (!_gk_ok) {\n"
-             << indent << "    _slot = ht_cap + 1ULL;\n"
-             << indent << "    atomicExch(&ht_keys[_slot], 1ULL);\n"
-             << indent << "    _found = 1;\n"
-             << indent << "} else if (_gk == 0xffffffffffffffffULL) {\n"
-             << indent << "    _slot = ht_cap;\n"
-             << indent << "    atomicExch(&ht_keys[_slot], 1ULL);\n"
-             << indent << "    _found = 1;\n"
-             << indent << "} else {\n"
-             << indent << "    wu64 _pos = warp_hash64(_gk) & ht_mask;\n"
-             << indent << "    for (int _p = 0; _p < 256; ++_p) {\n"
-             << indent << "        wu64 _cur = ht_keys[_pos];\n"
-             << indent << "        if (_cur == _gk) { _slot = _pos; _found = 1; break; }\n"
-             << indent << "        if (_cur == 0xffffffffffffffffULL) {\n"
-             << indent << "            wu64 _prev = atomicCAS(&ht_keys[_pos], 0xffffffffffffffffULL, _gk);\n"
-             << indent << "            if (_prev == 0xffffffffffffffffULL || _prev == _gk) { _slot = _pos; _found = 1; break; }\n"
-             << indent << "        }\n"
-             << indent << "        _pos = (_pos + 1ULL) & ht_mask;\n"
-             << indent << "    }\n"
-             << indent << "}\n"
-             << indent << "if (!_found) { atomicExch(overflow_flag, 1u); return; }\n";
 
         for (size_t ai = 0; ai < spec_.aggs.size(); ++ai) {
             const auto& ag = spec_.aggs[ai];
@@ -1287,7 +1535,7 @@ private:
                 continue;
             }
             std::vector<std::string> astmts;
-            auto [av, aok] = emit_expr(ag.arg, astmts, probe_idx, build_idx);
+            auto [av, aok] = emit_expr(ag.arg, astmts, slot_rows);
             for (const auto& s : astmts) out_ << indent << s << "\n";
             out_ << indent << "if (" << aok << ") {\n";
             if (ag.func == "COUNT") {
@@ -1333,29 +1581,33 @@ private:
              << "    wi64 _tid_start = (wi64)blockIdx.x * (wi64)blockDim.x + (wi64)threadIdx.x;\n"
              << "    wi64 _step = (wi64)gridDim.x * (wi64)blockDim.x;\n";
         emit_rg_loop_open("_r", "_step", spec_.probe_has_tombstone);
+        const auto srows = default_slot_rows();
         if (spec_.probe_filter) {
             std::vector<std::string> fstmts;
-            auto [fv, fok] = emit_expr(spec_.probe_filter, fstmts, "_r", "_r");
+            auto [fv, fok] = emit_expr(spec_.probe_filter, fstmts, srows);
             for (const auto& s : fstmts) out_ << "            " << s << "\n";
             out_ << "            if (!((" << fok << ") && (" << fv << "))) continue;\n";
         }
-        emit_group_ht_insert_and_update("            ", "_r", "_r");
+        emit_group_ht_insert_and_update("            ", srows);
         out_ << "        }\n"
              << "    }\n"
              << "}\n";
     }
 
-    void emit_sparse_join_kernels() {
-        // Kernel 1: Build open-addressing hash table on build side (slot 1)
-        // Uses ht_row_p1[slot] == 0 as empty sentinel (row + 1 >= 1), so ALL 64-bit keys are valid!
-        out_ << "extern \"C\" __global__ void warp_gpu_join_build(\n";
-        emit_col_and_param_args(1);
+    void emit_join_build_kernel(size_t ji, bool track_dups) {
+        const auto& j = spec_.joins[ji];
+        std::vector<std::string> brows(spec_.joins.size() + 1, "_b");
+        out_ << "extern \"C\" __global__ void warp_gpu_join_build_" << ji << "(\n";
+        emit_col_and_param_args(j.build_slot);
         out_ << "    wu64* __restrict__ jht_keys,\n"
              << "    wu64* __restrict__ jht_row_p1,\n"
-             << "    wu32* __restrict__ jht_overflow,\n"
-             << "    wu64 jht_mask,\n"
+             << "    wu32* __restrict__ jht_overflow,\n";
+        if (track_dups) {
+            out_ << "    wu32* __restrict__ jht_has_dup,\n";
+        }
+        out_ << "    wu64 jht_mask,\n"
              << "    wi64 build_rows,\n";
-        if (spec_.build_has_tombstone) {
+        if (j.build_has_tombstone) {
             out_ << "    const wu64* __restrict__ build_tombstone,\n";
         }
         out_ << "    volatile wu32* cancel_flag) {\n"
@@ -1364,16 +1616,16 @@ private:
              << "    wu64 _ic = 0ULL;\n"
              << "    for (wi64 _b = _tid; _b < build_rows; _b += _step) {\n"
              << "        if (((++_ic) & 4095ULL) == 0ULL && cancel_flag != 0 && *cancel_flag != 0u) return;\n";
-        if (spec_.build_has_tombstone) {
+        if (j.build_has_tombstone) {
             out_ << "        if (build_tombstone != 0 && ((build_tombstone[_b >> 6] >> (_b & 63)) & 1ULL) != 0ULL) continue;\n";
         }
-        if (spec_.build_filter) {
+        if (j.build_filter) {
             std::vector<std::string> bstmts;
-            auto [bv, bok] = emit_expr(spec_.build_filter, bstmts, "_b", "_b");
+            auto [bv, bok] = emit_expr(j.build_filter, bstmts, brows);
             for (const auto& s : bstmts) out_ << "        " << s << "\n";
             out_ << "        if (!((" << bok << ") && (" << bv << "))) continue;\n";
         }
-        int32_t bkb = spec_.join_build_key_bind;
+        int32_t bkb = j.build_key_bind;
         std::string bkok = emit_col_valid(bkb, "_b");
         if (bkok != "1") {
             out_ << "        if (!(" << bkok << ")) continue;\n";
@@ -1382,21 +1634,84 @@ private:
              << "        wu64 _pos = warp_hash64(_bk) & jht_mask;\n"
              << "        int _ins = 0;\n"
              << "        for (int _p = 0; _p < 256; ++_p) {\n"
-             << "            if (jht_row_p1[_pos] == 0ULL) {\n"
+             << "            wu64 _cur = jht_row_p1[_pos];\n"
+             << "            if (_cur == 0ULL) {\n"
              << "                if (atomicCAS(&jht_row_p1[_pos], 0ULL, (wu64)(_b + 1LL)) == 0ULL) {\n"
              << "                    jht_keys[_pos] = _bk;\n"
              << "                    _ins = 1;\n"
              << "                    break;\n"
              << "                }\n"
-             << "            }\n"
+             << "            }";
+        if (track_dups) {
+            out_ << " else if (jht_keys[_pos] == _bk) {\n"
+                 << "                atomicOr(jht_has_dup, 1u);\n"
+                 << "            }";
+        }
+        out_ << "\n"
              << "            _pos = (_pos + 1ULL) & jht_mask;\n"
              << "        }\n"
              << "        if (!_ins) { atomicExch(jht_overflow, 1u); return; }\n"
              << "    }\n"
              << "}\n\n";
+    }
 
-        // Kernel 2: Probe join HT + fused agg (global per-block reduction OR grouped HT)
+    void emit_join_probe_chain(
+        size_t ji,
+        const std::string& indent,
+        const std::vector<std::string>& srows,
+        bool is_grouped) {
+        if (ji == spec_.joins.size()) {
+            if (spec_.post_join_filter) {
+                std::vector<std::string> pstmts;
+                auto [pv, pok] = emit_expr(spec_.post_join_filter, pstmts, srows);
+                for (const auto& s : pstmts) out_ << indent << s << "\n";
+                out_ << indent << "if ((" << pok << ") && (" << pv << ")) {\n";
+                if (is_grouped) emit_group_ht_insert_and_update(indent + "    ", srows);
+                else emit_global_agg_update(indent + "    ", srows);
+                out_ << indent << "}\n";
+            } else {
+                if (is_grouped) emit_group_ht_insert_and_update(indent, srows);
+                else emit_global_agg_update(indent, srows);
+            }
+            return;
+        }
+        const auto& j = spec_.joins[ji];
+        const std::string& pk_row = srows[static_cast<size_t>(j.probe_key_slot)];
+        const std::string& b_var = srows[static_cast<size_t>(j.build_slot)];
+        std::string pkok = emit_col_valid(j.probe_key_bind, pk_row);
+        std::string sub_ind = indent;
+        if (pkok != "1") {
+            out_ << indent << "if (" << pkok << ") {\n";
+            sub_ind += "    ";
+        }
+        out_ << sub_ind << "wu64 _pk" << ji << " = (wu64)(wi64)(" << emit_col_load(j.probe_key_bind, pk_row) << ");\n"
+             << sub_ind << "wu64 _pos" << ji << " = warp_hash64(_pk" << ji << ") & jht_mask_" << ji << ";\n"
+             << sub_ind << "for (int _p" << ji << " = 0; _p" << ji << " < 256; ++_p" << ji << ") {\n"
+             << sub_ind << "    wu64 _rp1_" << ji << " = jht_row_p1_" << ji << "[_pos" << ji << "];\n"
+             << sub_ind << "    if (_rp1_" << ji << " == 0ULL) break;\n"
+             << sub_ind << "    if (jht_keys_" << ji << "[_pos" << ji << "] == _pk" << ji << ") {\n"
+             << sub_ind << "        wi64 " << b_var << " = (wi64)(_rp1_" << ji << " - 1ULL);\n";
+        if (j.post_filter) {
+            std::vector<std::string> pfstmts;
+            auto [pfv, pfok] = emit_expr(j.post_filter, pfstmts, srows);
+            for (const auto& s : pfstmts) out_ << sub_ind << "        " << s << "\n";
+            out_ << sub_ind << "        if ((" << pfok << ") && (" << pfv << ")) {\n";
+            emit_join_probe_chain(ji + 1, sub_ind + "            ", srows, is_grouped);
+            out_ << sub_ind << "        }\n";
+        } else {
+            emit_join_probe_chain(ji + 1, sub_ind + "        ", srows, is_grouped);
+        }
+        out_ << sub_ind << "    }\n"
+             << sub_ind << "    _pos" << ji << " = (_pos" << ji << " + 1ULL) & jht_mask_" << ji << ";\n"
+             << sub_ind << "}\n";
+        if (pkok != "1") {
+            out_ << indent << "}\n";
+        }
+    }
+
+    void emit_sparse_join_probe_kernel() {
         const bool is_grouped = !spec_.group_key_binds.empty();
+        const auto srows = default_slot_rows();
         out_ << "extern \"C\" __global__ void warp_gpu_join_probe(\n";
         if (is_grouped) {
             emit_col_and_param_args(-1);
@@ -1404,10 +1719,12 @@ private:
         } else {
             emit_global_agg_args(-1);
         }
-        out_ << "    const wu64* __restrict__ jht_keys,\n"
-             << "    const wu64* __restrict__ jht_row_p1,\n"
-             << "    wu64 jht_mask,\n"
-             << "    wi64 n_rows,\n"
+        for (size_t ji = 0; ji < spec_.joins.size(); ++ji) {
+            out_ << "    const wu64* __restrict__ jht_keys_" << ji << ",\n"
+                 << "    const wu64* __restrict__ jht_row_p1_" << ji << ",\n"
+                 << "    wu64 jht_mask_" << ji << ",\n";
+        }
+        out_ << "    wi64 n_rows,\n"
              << "    const wi32* __restrict__ active_rgs,\n"
              << "    wi32 n_active_rgs,\n"
              << "    wi64 rg_size,\n";
@@ -1421,41 +1738,135 @@ private:
         emit_rg_loop_open("_r", "_step", spec_.probe_has_tombstone);
         if (spec_.probe_filter) {
             std::vector<std::string> fstmts;
-            auto [fv, fok] = emit_expr(spec_.probe_filter, fstmts, "_r", "_r");
+            auto [fv, fok] = emit_expr(spec_.probe_filter, fstmts, srows);
             for (const auto& s : fstmts) out_ << "            " << s << "\n";
             out_ << "            if (!((" << fok << ") && (" << fv << "))) continue;\n";
         }
-        int32_t pkb = spec_.join_probe_key_bind;
-        std::string pkok = emit_col_valid(pkb, "_r");
-        if (pkok != "1") {
-            out_ << "            if (!(" << pkok << ")) continue;\n";
-        }
-        out_ << "            wu64 _pk = (wu64)(wi64)(" << emit_col_load(pkb, "_r") << ");\n"
-             << "            wu64 _pos = warp_hash64(_pk) & jht_mask;\n"
-             << "            for (int _p = 0; _p < 256; ++_p) {\n"
-             << "                wu64 _rp1 = jht_row_p1[_pos];\n"
-             << "                if (_rp1 == 0ULL) break;\n"
-             << "                if (jht_keys[_pos] == _pk) {\n"
-             << "                    wi64 _b = (wi64)(_rp1 - 1ULL);\n";
-        if (spec_.post_join_filter) {
-            std::vector<std::string> pstmts;
-            auto [pv, pok] = emit_expr(spec_.post_join_filter, pstmts, "_r", "_b");
-            for (const auto& s : pstmts) out_ << "                    " << s << "\n";
-            out_ << "                    if ((" << pok << ") && (" << pv << ")) {\n";
-            if (is_grouped) emit_group_ht_insert_and_update("                        ", "_r", "_b");
-            else emit_global_agg_update("                        ", "_r", "_b");
-            out_ << "                    }\n";
-        } else {
-            if (is_grouped) emit_group_ht_insert_and_update("                    ", "_r", "_b");
-            else emit_global_agg_update("                    ", "_r", "_b");
-        }
-        out_ << "                }\n"
-             << "                _pos = (_pos + 1ULL) & jht_mask;\n"
-             << "            }\n"
-             << "        }\n"
+        emit_join_probe_chain(0, "            ", srows, is_grouped);
+        out_ << "        }\n"
              << "    }\n";
         if (!is_grouped) emit_global_agg_block_reduce();
         out_ << "}\n";
+    }
+
+    void emit_order_topk_kernel() {
+        const auto& ot = spec_.order_topk;
+        int32_t sb = ot.sort_col_bind;
+        const auto srows = default_slot_rows();
+        const std::string kt = ot.is_float ? "double" : "wi64";
+        const std::string init_k = ot.is_float
+            ? (ot.desc ? "-1.7976931348623157e+308" : "1.7976931348623157e+308")
+            : (ot.desc ? "(-9223372036854775807LL - 1LL)" : "9223372036854775807LL");
+
+        out_ << "__device__ __forceinline__ int warp_otk_better("
+             << kt << " ak, wu8 an, wi64 aid, " << kt << " bk, wu8 bn, wi64 bid) {\n"
+             << "    if (aid < 0LL) return 0;\n"
+             << "    if (bid < 0LL) return 1;\n"
+             << "    if (an != bn) return " << (ot.nulls_first ? "(an > bn)" : "(an < bn)") << ";\n"
+             << "    if (an != 0u) return (aid < bid);\n";
+        if (ot.is_float) {
+            out_ << "    int anan = (ak != ak); int bnan = (bk != bk);\n"
+                 << "    if (anan != bnan) return " << (ot.desc ? "(anan > bnan)" : "(anan < bnan)") << ";\n"
+                 << "    if (anan) return (aid < bid);\n";
+        }
+        out_ << "    if (ak != bk) return " << (ot.desc ? "(ak > bk)" : "(ak < bk)") << ";\n"
+             << "    return (aid < bid);\n"
+             << "}\n\n"
+             << "extern \"C\" __global__ void warp_gpu_order_topk(\n";
+        emit_col_and_param_args(0);
+        out_ << "    wi64 n_rows,\n"
+             << "    const wi32* __restrict__ active_rgs,\n"
+             << "    wi32 n_active_rgs,\n"
+             << "    wi64 rg_size,\n";
+        if (spec_.probe_has_tombstone) {
+            out_ << "    const wu64* __restrict__ probe_tombstone,\n";
+        }
+        out_ << "    volatile wu32* cancel_flag,\n"
+             << "    wi32 top_k,\n"
+             << "    " << kt << "* __restrict__ out_keys,\n"
+             << "    wu8* __restrict__ out_nulls,\n"
+             << "    wi64* __restrict__ out_row_ids) {\n"
+             << "    __shared__ " << kt << " b_k[256];\n"
+             << "    __shared__ wu8  b_n[256];\n"
+             << "    __shared__ wi64 b_id[256];\n"
+             << "    __shared__ " << kt << " s_k[256];\n"
+             << "    __shared__ wu8  s_n[256];\n"
+             << "    __shared__ wi64 s_id[256];\n"
+             << "    __shared__ wi32 b_cancel;\n"
+             << "    const " << kt << " init_bad = " << init_k << ";\n"
+             << "    const wu32 tid = threadIdx.x;\n"
+             << "    if ((wi32)tid < top_k) {\n"
+             << "        b_k[tid] = init_bad;\n"
+             << "        b_n[tid] = 0u;\n"
+             << "        b_id[tid] = -1LL;\n"
+             << "    }\n"
+             << "    if (tid == 0u) b_cancel = 0;\n"
+             << "    __syncthreads();\n"
+             << "    wi64 blk_step = (wi64)gridDim.x * 256LL;\n"
+             << "    wi32 _n_spans = (n_active_rgs > 0) ? n_active_rgs : 1;\n"
+             << "    wu64 _scnt = 0ULL;\n"
+             << "    for (wi32 _sp = 0; _sp < _n_spans; ++_sp) {\n"
+             << "        wi64 _lo = (n_active_rgs > 0) ? ((wi64)active_rgs[_sp] * rg_size) : 0LL;\n"
+             << "        wi64 _hi = (n_active_rgs > 0) ? (_lo + rg_size) : n_rows;\n"
+             << "        if (_hi > n_rows) _hi = n_rows;\n"
+             << "        for (wi64 _base = _lo + (wi64)blockIdx.x * 256LL; _base < _hi; _base += blk_step) {\n"
+             << "            if (((++_scnt) & 511ULL) == 0ULL) {\n"
+             << "                if (tid == 0u && cancel_flag != 0 && *cancel_flag != 0u) b_cancel = 1;\n"
+             << "                __syncthreads();\n"
+             << "                if (b_cancel != 0) break;\n"
+             << "            }\n"
+             << "            wi64 _r = _base + (wi64)tid;\n"
+             << "            int _ok = (_r < _hi) ? 1 : 0;\n";
+        if (spec_.probe_has_tombstone) {
+            out_ << "            if (_ok && probe_tombstone != 0 && ((probe_tombstone[_r >> 6] >> (_r & 63)) & 1ULL) != 0ULL) _ok = 0;\n";
+        }
+        if (spec_.probe_filter) {
+            std::vector<std::string> fstmts;
+            auto [fv, fok] = emit_expr(spec_.probe_filter, fstmts, srows);
+            out_ << "            if (_ok) {\n";
+            for (const auto& s : fstmts) out_ << "                " << s << "\n";
+            out_ << "                if (!((" << fok << ") && (" << fv << "))) _ok = 0;\n"
+                 << "            }\n";
+        }
+        std::string skok = emit_col_valid(sb, "_r");
+        std::string skld = emit_col_load(sb, "_r");
+        out_ << "            s_id[tid] = -1LL;\n"
+             << "            s_k[tid] = init_bad;\n"
+             << "            s_n[tid] = 0u;\n"
+             << "            if (_ok) {\n"
+             << "                int _vok = " << skok << ";\n"
+             << "                s_id[tid] = _r;\n"
+             << "                s_n[tid] = _vok ? 0u : 1u;\n"
+             << "                s_k[tid] = _vok ? (" << kt << ")(" << skld << ") : init_bad;\n"
+             << "            }\n"
+             << "            __syncthreads();\n"
+             << "            if (tid == 0u) {\n"
+             << "                wi32 wi = 0;\n"
+             << "                for (wi32 k = 1; k < top_k; ++k) {\n"
+             << "                    if (warp_otk_better(b_k[wi], b_n[wi], b_id[wi], b_k[k], b_n[k], b_id[k])) wi = k;\n"
+             << "                }\n"
+             << "                for (int i = 0; i < 256; ++i) {\n"
+             << "                    if (s_id[i] < 0LL) continue;\n"
+             << "                    if (warp_otk_better(s_k[i], s_n[i], s_id[i], b_k[wi], b_n[wi], b_id[wi])) {\n"
+             << "                        b_k[wi] = s_k[i]; b_n[wi] = s_n[i]; b_id[wi] = s_id[i];\n"
+             << "                        wi = 0;\n"
+             << "                        for (wi32 k = 1; k < top_k; ++k) {\n"
+             << "                            if (warp_otk_better(b_k[wi], b_n[wi], b_id[wi], b_k[k], b_n[k], b_id[k])) wi = k;\n"
+             << "                        }\n"
+             << "                    }\n"
+             << "                }\n"
+             << "            }\n"
+             << "            __syncthreads();\n"
+             << "        }\n"
+             << "        if (b_cancel != 0) break;\n"
+             << "    }\n"
+             << "    if ((wi32)tid < top_k) {\n"
+             << "        wi64 oi = (wi64)blockIdx.x * (wi64)top_k + (wi64)tid;\n"
+             << "        out_keys[oi] = b_k[tid];\n"
+             << "        out_nulls[oi] = b_n[tid];\n"
+             << "        out_row_ids[oi] = b_id[tid];\n"
+             << "    }\n"
+             << "}\n";
     }
 };
 

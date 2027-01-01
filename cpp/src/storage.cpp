@@ -560,6 +560,24 @@ std::shared_ptr<TableMeta> open_table_meta(const std::string& dir_path, const st
         tm->col_index_by_lower[to_lower(cm.name)] = static_cast<int32_t>(tm->columns.size());
         tm->columns.push_back(std::move(cm));
     }
+    if (root.has("indexes") && root.at("indexes").is_array()) {
+        for (const auto& ij : root.at("indexes").arr) {
+            TableIndexMeta im;
+            im.name = ij.at("name").sval;
+            im.col_name = ij.at("col_name").sval;
+            im.index_type = ij.has("index_type") ? ij.at("index_type").sval : "ivfpq";
+            im.metric = ij.has("metric") ? ij.at("metric").sval : "cosine";
+            im.file_name = ij.at("file_name").sval;
+            validate_safe_meta_filename(im.file_name, "index file_name");
+            if (ij.has("col_id")) im.col_id = ij.at("col_id").as_int();
+            if (ij.has("built_epoch")) im.built_epoch = static_cast<uint64_t>(ij.at("built_epoch").as_int());
+            if (ij.has("indexed_base_rows")) im.indexed_base_rows = ij.at("indexed_base_rows").as_int();
+            if (ij.has("nlist")) im.nlist = static_cast<int32_t>(ij.at("nlist").as_int());
+            if (ij.has("pq_m")) im.pq_m = static_cast<int32_t>(ij.at("pq_m").as_int());
+            if (ij.has("dim")) im.dim = static_cast<int32_t>(ij.at("dim").as_int());
+            tm->indexes.push_back(std::move(im));
+        }
+    }
     return tm;
 }
 

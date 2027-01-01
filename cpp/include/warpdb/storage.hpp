@@ -124,6 +124,21 @@ struct SegmentRef {
     int64_t deleted_count = 0;
 };
 
+struct TableIndexMeta {
+    std::string name;
+    std::string col_name;
+    std::string index_type; // "ivfpq"
+    std::string metric;     // "cosine", "l2", "ip"
+    std::string file_name;  // relative to table root dir (or absolute for in-mem shm cache)
+    int64_t col_id = 0;
+    uint64_t built_epoch = 0;
+    int64_t indexed_base_rows = 0;
+    int32_t nlist = 0;
+    int32_t pq_m = 0;
+    int32_t dim = 0;
+    int32_t reserved = 0;
+};
+
 struct TableMeta {
     std::string name;
     std::string path;
@@ -140,6 +155,7 @@ struct TableMeta {
     std::string tombstone_file; // relative to path; non-empty on single-segment v4 tables with deletions
     std::string v4_root_dir;    // root directory containing manifest.json + wal.bin + seg_*
     std::vector<SegmentRef> segments;
+    std::vector<TableIndexMeta> indexes;
     int32_t format_version = 2;
     int32_t producer_stage = -1;
     int shm_fd = -1;

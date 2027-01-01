@@ -4,7 +4,7 @@ WarpDB is an in-process C++23 JIT analytical SQL engine built around Rysana's **
 
 Vectorized interpreters (`DuckDB`, `Polars`) avoid compile lag by interpreting row batches through fixed operators, paying for intermediate vector materialization and slow Python/FFI UDF boundaries. LLVM JIT engines (`HyPer`, `SingleStore`) fuse loops into CPU registers at the cost of `500` to `2,000 ms` compile times. WarpDB v2.4 pairs a pure-AST auto-parameterizing query cache with a pre-warmed `4.6` to `13.0 ms` zero-header single-pass C++23 compiler zygote, in-process `WJIT` loading (`MAP_JIT` on macOS ARM64, W^X `mmap` on Linux), and zero-dependency native `ALP` float and `STR_FSST` string compression to compile SQL queries, inline C++23 UDFs/UDAFs, and filtered SIMD vector top-K scans directly into memory with zero subprocess spawns and zero temporary `.cpp` files, while routing small tables (`<= 8,192` rows) to an in-process evaluator (`0.13 ms` cold, `0` compiles).
 
-**Version:** `2.7.0` | **License:** `MITNC-1.0` (source-available, SPDX `LicenseRef-MITNC-1.0`) | **Author:** Charles Scott Bradley (Copyright 2026)
+**Version:** `2.8.0` | **License:** `MITNC-1.0` (source-available, SPDX `LicenseRef-MITNC-1.0`) | **Author:** Charles Scott Bradley (Copyright 2026)
 
 ![WarpDB v2.1 Benchmark Overview](docs/warpdb_v2_1_benchmarks.png)
 

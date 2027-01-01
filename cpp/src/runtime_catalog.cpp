@@ -1266,10 +1266,25 @@ void Session::set_warpcc_cuda_paths(const std::string& warpcc_ptx_bin, const std
     }
 }
 
+void Session::set_warpcc_ptx_socket(const std::string& sock_path) {
+    if (sock_path != warpcc_ptx_socket_override_) {
+        warpcc_ptx_socket_override_ = sock_path;
+        cuda_probed_ = false;
+        cuda_probe_pid_ = 0;
+        cuda_probe_summary_ = CudaDeviceSummary{};
+        if (cuda_backend_) cuda_backend_->set_ptx_socket_path(sock_path);
+    }
+}
+
+void Session::set_ann_nprobe(int32_t nprobe) {
+    ann_nprobe_ = nprobe;
+}
+
 CudaDeviceSummary Session::gpu_device_summary() {
     int64_t cur_pid = static_cast<int64_t>(::getpid());
     if (!cuda_probed_ || cuda_probe_pid_ != cur_pid) {
-        cuda_probe_summary_ = CudaJitBackend::probe_device(warpcc_ptx_bin_override_, libwarpcc_cuda_path_override_);
+        cuda_probe_summary_ = CudaJitBackend::probe_device(
+            warpcc_ptx_bin_override_, libwarpcc_cuda_path_override_, warpcc_ptx_socket_override_);
         cuda_probed_ = true;
         cuda_probe_pid_ = cur_pid;
     }
@@ -1280,6 +1295,9 @@ CudaJitBackend* Session::ensure_cuda_backend() {
     if (!cuda_backend_) {
         cuda_backend_ = std::make_unique<CudaJitBackend>(
             cache_dir_, warpcc_ptx_bin_override_, libwarpcc_cuda_path_override_, gpu_memory_limit_bytes_, 64);
+        if (!warpcc_ptx_socket_override_.empty()) {
+            cuda_backend_->set_ptx_socket_path(warpcc_ptx_socket_override_);
+        }
     }
     return cuda_backend_.get();
 }

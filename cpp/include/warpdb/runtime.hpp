@@ -168,6 +168,9 @@ public:
     uint64_t gpu_memory_limit_bytes() const { return gpu_memory_limit_bytes_; }
     void set_gpu_memory_limit_bytes(uint64_t bytes);
     void set_warpcc_cuda_paths(const std::string& warpcc_ptx_bin, const std::string& libwarpcc_cuda_path);
+    void set_warpcc_ptx_socket(const std::string& sock_path);
+    void set_ann_nprobe(int32_t nprobe);
+    int32_t ann_nprobe() const { return ann_nprobe_; }
     CudaDeviceSummary gpu_device_summary();
     std::string effective_spill_dir();
     int64_t export_parquet_query(
@@ -205,6 +208,7 @@ private:
     std::string libwarpcc_path_override_;
     std::string warpcc_ptx_bin_override_;
     std::string libwarpcc_cuda_path_override_;
+    std::string warpcc_ptx_socket_override_;
     std::string temp_directory_;
     std::string session_spill_dir_;
     std::string shm_fallback_dir_;
@@ -273,6 +277,7 @@ private:
     std::unordered_map<std::string, int> tx_table_locks_;
     std::unordered_map<std::string, std::pair<int, int>> tx_read_locks_;
     int32_t threads_ = 0;
+    int32_t ann_nprobe_ = 16;
     bool http_verify_ssl_ = true;
     bool http_cache_ = true;
     bool persistent_workers_ = true;
@@ -289,6 +294,11 @@ private:
     bool should_use_inproc_jit(const std::string& backend, bool emit_facts) const;
     InProcJitBackend* ensure_jit_backend();
     CudaJitBackend* ensure_cuda_backend();
+    std::optional<ExecResult> try_execute_ivfpq_ann(
+        const QueryPlan& plan,
+        const std::vector<DiskTableRef>& disk_tables,
+        const ExecOptions& opts,
+        double ppc_ms);
     std::optional<ExecResult> try_execute_cuda_jit(
         const QueryPlan& plan,
         const std::vector<DiskTableRef>& disk_tables,

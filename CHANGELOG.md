@@ -2,6 +2,20 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.8.0] - 2027-01-01
+
+### CUDA GPU Tier Phase 2, Zero-Dependency `.warpdb` IVF-PQ ANN Index, and Shared CPU-Only PTX Socket IPC
+- **Additive C ABI v2 & Capabilities (`cpp/include/warpdb/warpdb_c.h`, `cpp/src/capi.cpp`, `src/warpdb/native.py`):** Preserved `WARPDB_C_ABI_VERSION == 2u` untouched, added bits 14 through 16 (`WARPDB_CAP_CUDA_PHASE2`, `WARPDB_CAP_IVFPQ_ANN`, `WARPDB_CAP_PTX_SOCKET`; `warpdb_capabilities() == 0x1FFFF`), and exported `warpdb_set_warpcc_ptx_socket()` and `warpdb_set_ann_nprobe()`.
+- **Zero-Dependency IVF-PQ ANN Index (`cpp/include/warpdb/ivfpq_index.hpp`, `cpp/src/ivfpq_index.cpp`, `cpp/src/{parser,storage,v4_storage,runtime_ddl,runtime_exec}.cpp`):**
+  - Implemented the 64-byte-aligned `WIVF0001` mmap binary index format with deterministic k-means++ coarse centroids, parallel residual PQ training and CSR encoding, and strict mmap header/bounds validation.
+  - Added `CREATE INDEX [IF NOT EXISTS] <name> ON <table> USING ivfpq (<col>) [WITH (lists=N, m=M, metric='cosine'|'l2'|'ip')]`, `DROP INDEX [IF EXISTS] <name> [ON <table>]`, `SET`/`PRAGMA ann_nprobe`, and `TableIndexMeta` persistence in both `table.meta.json` (v3/v5) and `manifest.json` (v4).
+  - Routed unjoined cosine (`VEC_COSINE`, `1.0 - VEC_COSINE`), L2 (`VEC_L2`), and inner-product (`VEC_DOT`, `-VEC_DOT`) top-K queries through `ivfpq-cpu` or `ivfpq-cuda` with exact FP32 candidate reranking, tombstone skipping, and exact scanning of rows appended after `indexed_base_rows`.
+- **CUDA GPU Tier Phase 2 & Shared PTX Socket IPC (`cpp/include/warpdb/cuda_backend.hpp`, `cpp/src/{codegen_cuda,cuda_backend}.cpp`):**
+  - Extended `SparseHashJoinAgg` to multi-table INNER star joins (up to 6 dimension tables) and `VecTopK` to filtered joins (up to 4 dimension tables) plus `1.0 - VEC_COSINE` and `-VEC_DOT` distance wrappers.
+  - Added GPU string `GROUP BY` for both raw 16-byte Umbra `GERMAN_STRING` and compressed-domain `WFST0001` `STR_FSST` (`4.03x` faster than CPU WJIT on 2M rows / 200K unique strings on GB10) and fixed lexicographical `DICT_STRING` ordering on GPU.
+  - Added `CudaOpKind::OrderByTopK` (`K <= 256`), `CudaJitBackend::search_ivfpq_gpu()` shared-memory ADC LUT scan, and `compile_ptx_via_socket()` AF_UNIX v2 PTX IPC client with transparent fallback to local `libwarpcc_cuda.so` / `warpcc-ptx`.
+- **Verification (`tests/test_v2_8_cuda_phase2_and_ivfpq.py`, `results/v2_8_cuda_ann_linux_a64.json`, `docs/milestones/V2_8_VERDICT.md`):** Verified `0` warnings under `-std=c++23 -O3 -Wall -Wextra -Werror` across `ftlc 0.6.1`, `clang++`, and `g++`, `0` external CUDA/library link dependencies via `otool -L` and `ldd`, macOS `UBSan` (`0` findings), Rust and Node binding suites, and `37/37` live NVIDIA GB10 (`sm_121`) + Linux `ASan + UBSan` (`0` findings) tests.
+
 ## [2.7.0] - 2027-01-01
 
 ### Production PostgreSQL SQL & Type Surface (`BYTEA`, `INET`/`CIDR`, PG `C.UTF-8` Unicode Case Folding, `GROUPING()`, `FETCH ... WITH TIES`, Ordered `STRING_AGG`/`ARRAY_AGG`/`JSONB_AGG`, and Interval `RANGE` Windows)

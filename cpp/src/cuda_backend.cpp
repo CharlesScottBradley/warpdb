@@ -1,5 +1,7 @@
 #include "warpdb/cuda_backend.hpp"
 #include "warpdb/alp_codec.hpp"
+#include "warpdb/fsst_codec.hpp"
+#include "warpdb/german_string.hpp"
 #include "warpdb/runtime_internal.hpp"
 
 #include <algorithm>
@@ -19,7 +21,10 @@
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -331,7 +336,8 @@ int32_t ensure_col_binding(
     const QueryPlan& plan,
     int32_t slot,
     int32_t col_idx,
-    bool allow_list_f32 = false) {
+    bool allow_list_f32 = false,
+    bool allow_german_str = false) {
     uint64_t k = (static_cast<uint64_t>(static_cast<uint32_t>(slot)) << 32) |
                  static_cast<uint32_t>(col_idx);
     auto it = spec.col_key_to_bind.find(k);
@@ -360,6 +366,12 @@ int32_t ensure_col_binding(
             return -1;
         }
         cb.is_list_f32 = true;
+    } else if (cm->dtype == WarpType::GERMAN_STRING) {
+        if (!allow_german_str ||
+            (cm->phys_encoding != PhysEncoding::RAW && cm->phys_encoding != PhysEncoding::STR_FSST)) {
+            return -1;
+        }
+        cb.is_german_str = true;
     } else {
         if (!is_gpu_scalar_type(cm->dtype) || !is_gpu_phys_encoding(cm->phys_encoding)) return -1;
     }
@@ -393,14 +405,15 @@ bool certify_expr(
     bool allow_build_slot) {
     if (!e) return true;
     if (!is_gpu_scalar_type(e->dtype)) return false;
+    const int32_t max_slot = allow_build_slot ? static_cast<int32_t>(plan.joins.size()) : 0;
     switch (e->kind) {
         case ExprIR::Kind::Lit:
             return true;
         case ExprIR::Kind::Param:
             return ensure_param_binding(spec, raw_params, e->param_index, e->dtype);
         case ExprIR::Kind::ColRef:
-            if (e->table_slot < 0 || (e->table_slot > 0 && !allow_build_slot) || e->table_slot > 1) return false;
-            return ensure_col_binding(spec, plan, e->table_slot, e->col_index, false) >= 0;
+            if (e->table_slot < 0 || e->table_slot > max_slot) return false;
+            return ensure_col_binding(spec, plan, e->table_slot, e->col_index, false, false) >= 0;
         case ExprIR::Kind::Unary:
             if (e->op != "IS_NULL" && e->op != "IS_NOT_NULL" && e->op != "NOT" && e->op != "-" && e->op != "ABS") {
                 return false;
@@ -548,13 +561,24 @@ bool certify_group_keys(
     bool allow_build_slot,
     CudaPlanSpec& spec) {
     if (plan.group_keys.empty() || plan.group_keys.size() > 2) return false;
+    const int32_t max_slot = allow_build_slot ? static_cast<int32_t>(plan.joins.size()) : 0;
     for (size_t gi = 0; gi < plan.group_keys.size(); ++gi) {
         const auto& ke = std::get<1>(plan.group_keys[gi]);
         if (!ke || ke->kind != ExprIR::Kind::ColRef) return false;
-        if (ke->table_slot < 0 || (ke->table_slot > 0 && !allow_build_slot) || ke->table_slot > 1) return false;
+        if (ke->table_slot < 0 || ke->table_slot > max_slot) return false;
+        if (ke->dtype == WarpType::GERMAN_STRING) {
+            if (plan.group_keys.size() != 1) return false;
+            int32_t bi = ensure_col_binding(spec, plan, ke->table_slot, ke->col_index, false, true);
+            if (bi < 0) return false;
+            spec.group_key_binds.push_back(bi);
+            spec.group_key_types.push_back(ke->dtype);
+            spec.group_key_bitwidths.push_back(64);
+            spec.group_key_is_german_str = true;
+            continue;
+        }
         if (!is_gpu_int_key_type(ke->dtype)) return false;
         if (plan.group_keys.size() == 2 && !is_gpu_32bit_key_type(ke->dtype)) return false;
-        int32_t bi = ensure_col_binding(spec, plan, ke->table_slot, ke->col_index, false);
+        int32_t bi = ensure_col_binding(spec, plan, ke->table_slot, ke->col_index, false, false);
         if (bi < 0) return false;
         if (plan.group_keys.size() == 2 && spec.cols[static_cast<size_t>(bi)].has_nulls) return false;
         spec.group_key_binds.push_back(bi);
@@ -562,6 +586,112 @@ bool certify_group_keys(
         spec.group_key_bitwidths.push_back(is_gpu_32bit_key_type(ke->dtype) ? 32 : 64);
     }
     spec.est_groups = std::max<int64_t>(1, plan.est_groups);
+    return true;
+}
+
+bool match_vec_score_expr(
+    const ExprIRPtr& e,
+    std::string& out_metric,
+    VecScoreMode& out_mode,
+    ExprIRPtr& out_col_arg,
+    std::vector<float>& out_qvec) {
+    if (!e) return false;
+    ExprIRPtr inner = e;
+    out_mode = VecScoreMode::Raw;
+
+    // Match 1.0 - VEC_COSINE(col, q) (pgvector <=>) or 0.0 - VEC_DOT(col, q)
+    if (e->kind == ExprIR::Kind::Binary && e->op == "-" && e->left && e->right) {
+        if (e->left->kind == ExprIR::Kind::Lit && !e->left->is_null) {
+            double lv = is_float(e->left->dtype) ? e->left->dval : static_cast<double>(e->left->ival);
+            if (e->right->kind == ExprIR::Kind::NestedFunc && e->right->op == "VEC_COSINE" &&
+                std::fabs(lv - 1.0) < 1e-12) {
+                inner = e->right;
+                out_mode = VecScoreMode::OneMinusCosine;
+            } else if (e->right->kind == ExprIR::Kind::NestedFunc && e->right->op == "VEC_DOT" &&
+                       std::fabs(lv) < 1e-12) {
+                inner = e->right;
+                out_mode = VecScoreMode::NegDot;
+            }
+        }
+    } else if (e->kind == ExprIR::Kind::Unary && (e->op == "-" || e->op == "NEG") && e->left &&
+               e->left->kind == ExprIR::Kind::NestedFunc && e->left->op == "VEC_DOT") {
+        inner = e->left;
+        out_mode = VecScoreMode::NegDot;
+    }
+
+    if (!inner || inner->kind != ExprIR::Kind::NestedFunc || inner->args.size() != 2) return false;
+    if (inner->op != "VEC_DOT" && inner->op != "VEC_L2" && inner->op != "VEC_COSINE") return false;
+    if (inner->args[0] && inner->args[0]->kind == ExprIR::Kind::ColRef &&
+        extract_const_float_vec(inner->args[1], out_qvec)) {
+        out_col_arg = inner->args[0];
+        out_metric = inner->op;
+        return true;
+    }
+    if (inner->args[1] && inner->args[1]->kind == ExprIR::Kind::ColRef &&
+        extract_const_float_vec(inner->args[0], out_qvec)) {
+        out_col_arg = inner->args[1];
+        out_metric = inner->op;
+        return true;
+    }
+    return false;
+}
+
+// Helper: bind up to max_joins INNER star-schema joins into spec.joins
+bool bind_cuda_star_joins(
+    const QueryPlan& plan,
+    const std::map<int32_t, ParamValue>& raw_params,
+    size_t max_joins,
+    bool forced,
+    int64_t probe_rows,
+    bool require_sparse_cost_gate,
+    CudaPlanSpec& spec) {
+    if (plan.joins.empty() || plan.joins.size() > max_joins) return false;
+    bool any_large_non_perfect = false;
+    for (size_t ji = 0; ji < plan.joins.size(); ++ji) {
+        const auto& j = plan.joins[ji];
+        if (j.join_type != "INNER" || j.late_build_inverted) {
+            return false;
+        }
+        if (!j.build_table || j.build_table->is_virtual || j.build_table->needs_v4_materialize()) {
+            return false;
+        }
+        if (j.probe_keys.size() != 1 || j.build_keys.size() != 1) return false;
+        const auto& pk = j.probe_keys[0];
+        const auto& bk = j.build_keys[0];
+        if (!pk || !bk || pk->kind != ExprIR::Kind::ColRef || bk->kind != ExprIR::Kind::ColRef) return false;
+        int32_t bslot = static_cast<int32_t>(ji + 1);
+        if (pk->table_slot < 0 || pk->table_slot >= bslot || bk->table_slot != bslot) return false;
+        if (pk->dtype != bk->dtype || !is_gpu_int_key_type(pk->dtype)) return false;
+
+        int64_t brows = j.build_table->num_rows;
+        if (!forced && brows > 16000000) return false;
+        if (!j.perfect_join_range.has_value() && brows >= 100000) any_large_non_perfect = true;
+
+        CudaJoinSpec js;
+        js.build_slot = bslot;
+        js.probe_key_slot = pk->table_slot;
+        js.build_has_tombstone = !j.build_table->tombstone_file.empty();
+        js.probe_key_bind = ensure_col_binding(spec, plan, pk->table_slot, pk->col_index, false, false);
+        js.build_key_bind = ensure_col_binding(spec, plan, bslot, bk->col_index, false, false);
+        if (js.probe_key_bind < 0 || js.build_key_bind < 0) return false;
+        if (j.build_filter) {
+            js.build_filter = j.build_filter;
+            if (!certify_expr(j.build_filter, spec, plan, raw_params, true)) return false;
+        }
+        if (j.post_filter) {
+            js.post_filter = j.post_filter;
+            if (!certify_expr(j.post_filter, spec, plan, raw_params, true)) return false;
+        }
+        spec.joins.push_back(std::move(js));
+    }
+    if (!forced && require_sparse_cost_gate) {
+        // Multi-table star joins (2+ dims) on >= 5M rows OR single sparse join on >= 1M x >= 100K
+        if (plan.joins.size() == 1) {
+            if (!any_large_non_perfect || probe_rows < 1000000) return false;
+        } else {
+            if (probe_rows < 5000000 && !any_large_non_perfect) return false;
+        }
+    }
     return true;
 }
 
@@ -578,16 +708,38 @@ int64_t effective_scan_rows(const QueryPlan& plan) {
 // Host Result Assembly Utilities
 // ============================================================================
 struct HostCell {
-    bool is_null = false;
-    int64_t i64 = 0;
     __int128 i128 = 0;
+    std::string str;
+    int64_t i64 = 0;
     double f64 = 0.0;
+    bool is_null = false;
 };
 
-int compare_host_cell(const HostCell& a, const HostCell& b, WarpType t, bool nulls_first) {
+int compare_host_cell(
+    const HostCell& a,
+    const HostCell& b,
+    WarpType t,
+    bool nulls_first,
+    const std::vector<std::string>* dict_vals = nullptr) {
     if (a.is_null && b.is_null) return 0;
     if (a.is_null) return nulls_first ? -1 : 1;
     if (b.is_null) return nulls_first ? 1 : -1;
+    if (t == WarpType::GERMAN_STRING) {
+        if (a.str < b.str) return -1;
+        if (a.str > b.str) return 1;
+        return 0;
+    }
+    if (t == WarpType::DICT_STRING && dict_vals && !dict_vals->empty()) {
+        size_t ia = static_cast<size_t>(a.i64);
+        size_t ib = static_cast<size_t>(b.i64);
+        if (ia < dict_vals->size() && ib < dict_vals->size()) {
+            const auto& sa = (*dict_vals)[ia];
+            const auto& sb = (*dict_vals)[ib];
+            if (sa < sb) return -1;
+            if (sa > sb) return 1;
+            return 0;
+        }
+    }
     if (t == WarpType::FLOAT32 || t == WarpType::FLOAT64) {
         bool an = std::isnan(a.f64), bn = std::isnan(b.f64);
         if (an && bn) return 0;
@@ -614,7 +766,7 @@ void append_host_cell(ResultColumn& rc, const HostCell& c) {
             if (rc.dtype == WarpType::BOOL) prev = rc.data.size();
             else if (rc.dtype == WarpType::INT32 || rc.dtype == WarpType::FLOAT32 ||
                      rc.dtype == WarpType::DATE32 || rc.dtype == WarpType::DICT_STRING) prev = rc.data.size() / 4;
-            else if (rc.dtype == WarpType::DECIMAL128) prev = rc.data.size() / 16;
+            else if (rc.dtype == WarpType::DECIMAL128 || rc.dtype == WarpType::GERMAN_STRING) prev = rc.data.size() / 16;
             else prev = rc.data.size() / 8;
             rc.valid.assign(prev, 1u);
             rc.nullable = true;
@@ -653,6 +805,11 @@ void append_host_cell(ResultColumn& rc, const HostCell& c) {
             push_raw(&v, 16);
             break;
         }
+        case WarpType::GERMAN_STRING: {
+            GermanString gs = c.is_null ? GermanString{} : gs_encode(c.str, rc.blob);
+            push_raw(&gs, sizeof(GermanString));
+            break;
+        }
         default: {
             int64_t v = c.is_null ? 0 : c.i64;
             push_raw(&v, 8);
@@ -677,13 +834,14 @@ void init_result_columns_from_plan(const QueryPlan& plan, ResultTable& rt) {
 
 double recompute_exact_vec_score(
     const std::string& metric,
+    VecScoreMode mode,
     const float* vp,
     const std::vector<float>& qv,
     int32_t dim) {
     if (metric == "VEC_DOT") {
         double acc = 0.0;
         for (int32_t d = 0; d < dim; ++d) acc += static_cast<double>(vp[d]) * static_cast<double>(qv[static_cast<size_t>(d)]);
-        return acc;
+        return (mode == VecScoreMode::NegDot) ? (-acc) : acc;
     }
     if (metric == "VEC_L2") {
         double acc = 0.0;
@@ -702,7 +860,8 @@ double recompute_exact_vec_score(
         bb += y * y;
     }
     double denom = std::sqrt(aa * bb);
-    return (denom > 0.0) ? (dot / denom) : 0.0;
+    double cos_v = (denom > 0.0) ? (dot / denom) : 0.0;
+    return (mode == VecScoreMode::OneMinusCosine) ? (1.0 - cos_v) : cos_v;
 }
 
 } // namespace
@@ -721,73 +880,115 @@ std::optional<CudaPlanSpec> CudaPlanner::try_plan(
         return std::nullopt;
     }
     if (!plan.udfs_used.empty() || plan.has_windows || plan.has_unnest ||
-        !plan.distinct_on_cols.empty() || plan.distinct || plan.witness.enabled) {
+        !plan.distinct_on_cols.empty() || plan.distinct || plan.witness.enabled || plan.with_ties) {
         return std::nullopt;
     }
-    if (plan.joins.size() > 1) return std::nullopt;
+    if (plan.joins.size() > 6) return std::nullopt;
 
     const int64_t probe_rows = effective_scan_rows(plan);
     const bool forced = (mode == GpuMode::On);
 
     // ------------------------------------------------------------------------
-    // Op 1: VEC_TOPK (SELECT ..., VEC_{DOT|L2|COSINE}(vec, [...]) AS sc ... ORDER BY sc LIMIT K)
+    // Op 1: VEC_TOPK (SELECT ..., VEC_{DOT|L2|COSINE} / (1-VEC_COSINE) / (-VEC_DOT) ... [JOIN dims] ORDER BY sc LIMIT K)
     // ------------------------------------------------------------------------
-    if (plan.joins.empty() && !plan.is_aggregate && plan.group_keys.empty() && plan.aggregates.empty() &&
+    if (plan.joins.size() <= 4 && !plan.is_aggregate && plan.group_keys.empty() && plan.aggregates.empty() &&
         !plan.having && plan.limit.has_value() && *plan.limit > 0 && plan.offset >= 0 &&
         (*plan.limit + plan.offset) <= 256 && plan.order_by.size() == 1) {
         const auto& ob = plan.order_by[0];
         if (ob.col_index >= 0 && static_cast<size_t>(ob.col_index) < plan.outputs.size()) {
             const auto& sc_expr = plan.outputs[static_cast<size_t>(ob.col_index)].expr;
-            if (sc_expr && sc_expr->kind == ExprIR::Kind::NestedFunc &&
-                (sc_expr->op == "VEC_DOT" || sc_expr->op == "VEC_L2" || sc_expr->op == "VEC_COSINE") &&
-                sc_expr->args.size() == 2) {
-                ExprIRPtr col_arg, lit_arg;
-                std::vector<float> qvec;
-                if (sc_expr->args[0] && sc_expr->args[0]->kind == ExprIR::Kind::ColRef &&
-                    extract_const_float_vec(sc_expr->args[1], qvec)) {
-                    col_arg = sc_expr->args[0];
-                    lit_arg = sc_expr->args[1];
-                } else if (sc_expr->args[1] && sc_expr->args[1]->kind == ExprIR::Kind::ColRef &&
-                           extract_const_float_vec(sc_expr->args[0], qvec)) {
-                    col_arg = sc_expr->args[1];
-                    lit_arg = sc_expr->args[0];
-                }
-                if (col_arg && col_arg->table_slot == 0) {
-                    int64_t dim = static_cast<int64_t>(qvec.size());
-                    if (forced || (probe_rows * dim >= 100000LL * 64LL)) {
-                        CudaPlanSpec spec;
-                        spec.kind = CudaOpKind::VecTopK;
-                        spec.probe_has_tombstone = !plan.probe_table->tombstone_file.empty();
-                        int32_t vb = ensure_col_binding(spec, plan, 0, col_arg->col_index, true);
-                        bool ok = (vb >= 0);
-                        if (ok && plan.probe_filter) {
-                            spec.probe_filter = plan.probe_filter;
-                            ok = certify_expr(plan.probe_filter, spec, plan, raw_params, false);
-                        }
-                        // All non-score outputs must be direct ColRefs on slot 0 (read on host for the K winners)
-                        if (ok) {
-                            for (size_t oi = 0; oi < plan.outputs.size(); ++oi) {
-                                if (static_cast<int32_t>(oi) == ob.col_index) continue;
-                                const auto& oe = plan.outputs[oi].expr;
-                                if (!oe || oe->kind != ExprIR::Kind::ColRef || oe->table_slot != 0) {
-                                    ok = false;
-                                    break;
-                                }
+            std::string vmetric;
+            VecScoreMode vmode = VecScoreMode::Raw;
+            ExprIRPtr col_arg;
+            std::vector<float> qvec;
+            if (match_vec_score_expr(sc_expr, vmetric, vmode, col_arg, qvec) &&
+                col_arg && col_arg->table_slot == 0) {
+                int64_t dim = static_cast<int64_t>(qvec.size());
+                if (forced || (probe_rows * dim >= 100000LL * 64LL)) {
+                    CudaPlanSpec spec;
+                    spec.kind = CudaOpKind::VecTopK;
+                    spec.probe_has_tombstone = !plan.probe_table->tombstone_file.empty();
+                    int32_t vb = ensure_col_binding(spec, plan, 0, col_arg->col_index, true, false);
+                    bool ok = (vb >= 0);
+                    if (ok && !plan.joins.empty()) {
+                        ok = bind_cuda_star_joins(plan, raw_params, 4, forced, probe_rows, false, spec);
+                    }
+                    if (ok && plan.probe_filter) {
+                        spec.probe_filter = plan.probe_filter;
+                        ok = certify_expr(plan.probe_filter, spec, plan, raw_params, false);
+                    }
+                    if (ok && plan.post_join_filter) {
+                        spec.post_join_filter = plan.post_join_filter;
+                        ok = certify_expr(plan.post_join_filter, spec, plan, raw_params, !plan.joins.empty());
+                    }
+                    // All non-score outputs must be direct ColRefs on slot 0 or joined dim slots (read on host for K winners)
+                    const int32_t max_slot = static_cast<int32_t>(plan.joins.size());
+                    if (ok) {
+                        for (size_t oi = 0; oi < plan.outputs.size(); ++oi) {
+                            if (static_cast<int32_t>(oi) == ob.col_index) continue;
+                            const auto& oe = plan.outputs[oi].expr;
+                            if (!oe || oe->kind != ExprIR::Kind::ColRef || oe->table_slot < 0 || oe->table_slot > max_slot) {
+                                ok = false;
+                                break;
                             }
                         }
-                        if (ok) {
-                            double qn2 = 0.0;
-                            for (float v : qvec) qn2 += static_cast<double>(v) * static_cast<double>(v);
-                            spec.vec_topk.metric = sc_expr->op;
-                            spec.vec_topk.vec_col_bind = vb;
-                            spec.vec_topk.query_vec = std::move(qvec);
-                            spec.vec_topk.query_inv_norm = (qn2 > 0.0) ? static_cast<float>(1.0 / std::sqrt(qn2)) : 0.0f;
-                            spec.vec_topk.dim = static_cast<int32_t>(dim);
-                            spec.vec_topk.top_k = static_cast<int32_t>(*plan.limit + plan.offset);
-                            spec.vec_topk.desc = ob.desc;
-                            spec.vec_topk.score_out_idx = ob.col_index;
-                            return spec;
+                    }
+                    if (ok) {
+                        double qn2 = 0.0;
+                        for (float v : qvec) qn2 += static_cast<double>(v) * static_cast<double>(v);
+                        spec.vec_topk.metric = std::move(vmetric);
+                        spec.vec_topk.score_mode = vmode;
+                        spec.vec_topk.vec_col_bind = vb;
+                        spec.vec_topk.query_vec = std::move(qvec);
+                        spec.vec_topk.query_inv_norm = (qn2 > 0.0) ? static_cast<float>(1.0 / std::sqrt(qn2)) : 0.0f;
+                        spec.vec_topk.dim = static_cast<int32_t>(dim);
+                        spec.vec_topk.top_k = static_cast<int32_t>(*plan.limit + plan.offset);
+                        spec.vec_topk.desc = ob.desc;
+                        spec.vec_topk.score_out_idx = ob.col_index;
+                        return spec;
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Op 5: OrderByTopK (single-table scan + filter + scalar ORDER BY col LIMIT K, K <= 256)
+    // ------------------------------------------------------------------------
+    if (plan.joins.empty() && !plan.is_aggregate && plan.group_keys.empty() && plan.aggregates.empty() &&
+        !plan.having && plan.limit.has_value() && *plan.limit > 0 && plan.offset >= 0 &&
+        (*plan.limit + plan.offset) <= 256 && plan.order_by.size() == 1) {
+        if (forced) {
+            const auto& ob = plan.order_by[0];
+            if (ob.col_index >= 0 && static_cast<size_t>(ob.col_index) < plan.outputs.size()) {
+                const auto& oe_sort = plan.outputs[static_cast<size_t>(ob.col_index)].expr;
+                if (oe_sort && oe_sort->kind == ExprIR::Kind::ColRef && oe_sort->table_slot == 0 &&
+                    is_gpu_scalar_type(oe_sort->dtype) && oe_sort->dtype != WarpType::DECIMAL128) {
+                    CudaPlanSpec spec;
+                    spec.kind = CudaOpKind::OrderByTopK;
+                    spec.probe_has_tombstone = !plan.probe_table->tombstone_file.empty();
+                    int32_t sb = ensure_col_binding(spec, plan, 0, oe_sort->col_index, false, false);
+                    bool ok = (sb >= 0);
+                    if (ok && plan.probe_filter) {
+                        spec.probe_filter = plan.probe_filter;
+                        ok = certify_expr(plan.probe_filter, spec, plan, raw_params, false);
+                    }
+                    if (ok) {
+                        for (const auto& oc : plan.outputs) {
+                            if (!oc.expr || oc.expr->kind != ExprIR::Kind::ColRef || oc.expr->table_slot != 0) {
+                                ok = false;
+                                break;
+                            }
                         }
+                    }
+                    if (ok) {
+                        spec.order_topk.sort_col_bind = sb;
+                        spec.order_topk.sort_dtype = oe_sort->dtype;
+                        spec.order_topk.top_k = static_cast<int32_t>(*plan.limit + plan.offset);
+                        spec.order_topk.desc = ob.desc;
+                        spec.order_topk.nulls_first = ob.nulls_first;
+                        spec.order_topk.is_float = is_float(oe_sort->dtype);
+                        return spec;
                     }
                 }
             }
@@ -796,61 +997,22 @@ std::optional<CudaPlanSpec> CudaPlanner::try_plan(
     }
 
     // ------------------------------------------------------------------------
-    // Op 3: SparseHashJoinAgg (2-table INNER join on non-dense int/date/dict key + global/grouped agg)
+    // Op 3: SparseHashJoinAgg (1..6 INNER star-schema joins + global/grouped agg)
     // ------------------------------------------------------------------------
-    if (plan.joins.size() == 1 && plan.is_aggregate && !plan.aggregates.empty() && !plan.having) {
-        const auto& j = plan.joins[0];
-        if (j.join_type != "INNER" || j.swapped || j.late_build_inverted || !j.build_semi_checks.empty()) {
-            return std::nullopt;
-        }
-        if (!j.build_table || j.build_table->is_virtual || j.build_table->needs_v4_materialize()) {
-            return std::nullopt;
-        }
-        if (j.probe_keys.size() != 1 || j.build_keys.size() != 1) return std::nullopt;
-        const auto& pk = j.probe_keys[0];
-        const auto& bk = j.build_keys[0];
-        if (!pk || !bk || pk->kind != ExprIR::Kind::ColRef || bk->kind != ExprIR::Kind::ColRef) return std::nullopt;
-        if (pk->table_slot != 0 || bk->table_slot != 1) return std::nullopt;
-        if (pk->dtype != bk->dtype || !is_gpu_int_key_type(pk->dtype)) return std::nullopt;
-
-        const int64_t build_rows = j.build_table->num_rows;
-        if (!forced) {
-            if (j.perfect_join_range.has_value()) return std::nullopt; // CPU direct-array join wins!
-            if (probe_rows < 1000000 || build_rows < 100000 || build_rows > 16000000) return std::nullopt;
-        }
-
+    if (!plan.joins.empty() && plan.is_aggregate && !plan.aggregates.empty() && !plan.having) {
         CudaPlanSpec spec;
         spec.kind = CudaOpKind::SparseHashJoinAgg;
         spec.probe_has_tombstone = !plan.probe_table->tombstone_file.empty();
-        spec.build_has_tombstone = !j.build_table->tombstone_file.empty();
-        spec.join_probe_key_bind = ensure_col_binding(spec, plan, 0, pk->col_index, false);
-        spec.join_build_key_bind = ensure_col_binding(spec, plan, 1, bk->col_index, false);
-        if (spec.join_probe_key_bind < 0 || spec.join_build_key_bind < 0) return std::nullopt;
-
+        if (!bind_cuda_star_joins(plan, raw_params, 6, forced, probe_rows, true, spec)) {
+            return std::nullopt;
+        }
         if (plan.probe_filter) {
             spec.probe_filter = plan.probe_filter;
             if (!certify_expr(plan.probe_filter, spec, plan, raw_params, false)) return std::nullopt;
         }
-        if (j.build_filter) {
-            spec.build_filter = j.build_filter;
-            if (!certify_expr(j.build_filter, spec, plan, raw_params, true)) return std::nullopt;
-        }
-        ExprIRPtr post_f = j.post_filter;
         if (plan.post_join_filter) {
-            if (!post_f) post_f = plan.post_join_filter;
-            else {
-                auto conj = std::make_shared<ExprIR>();
-                conj->kind = ExprIR::Kind::Binary;
-                conj->op = "AND";
-                conj->dtype = WarpType::BOOL;
-                conj->left = post_f;
-                conj->right = plan.post_join_filter;
-                post_f = conj;
-            }
-        }
-        if (post_f) {
-            spec.post_join_filter = post_f;
-            if (!certify_expr(post_f, spec, plan, raw_params, true)) return std::nullopt;
+            spec.post_join_filter = plan.post_join_filter;
+            if (!certify_expr(plan.post_join_filter, spec, plan, raw_params, true)) return std::nullopt;
         }
         const bool is_grouped = !plan.group_keys.empty();
         if (is_grouped && !certify_group_keys(plan, true, spec)) return std::nullopt;
@@ -911,6 +1073,130 @@ std::optional<CudaPlanSpec> CudaPlanner::try_plan(
 }
 
 // ============================================================================
+// Shared CPU-Only warpcc-ptx Zygote Unix Socket IPC Client (v2 protocol)
+// ============================================================================
+struct WarpPtxZygoteReqHdr {
+    uint32_t magic;      // 0x574A4954U ("WJIT")
+    uint32_t version;    // 2U
+    uint32_t src_len;
+    uint32_t opt_level;  // (1U << 16) | ((sm_arch & 0xFFU) << 8) | (opt & 0xFFU)
+    uint64_t src_hash;
+    uint64_t reserved;
+};
+static_assert(sizeof(WarpPtxZygoteReqHdr) == 32, "ReqHdr must be 32 bytes");
+
+struct WarpPtxZygoteRespHdr {
+    uint32_t magic;      // 0x574A4954U
+    uint32_t status;     // 0 = OK
+    uint32_t blob_len;
+    uint32_t err_len;
+};
+static_assert(sizeof(WarpPtxZygoteRespHdr) == 16, "RespHdr must be 16 bytes");
+
+bool ptx_sock_write_all(int fd, const void* buf, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(buf);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = ::send(fd, p + off, len - off,
+#ifdef MSG_NOSIGNAL
+                           MSG_NOSIGNAL
+#else
+                           0
+#endif
+        );
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool ptx_sock_read_all(int fd, void* buf, size_t len) {
+    auto* p = static_cast<uint8_t*>(buf);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = ::recv(fd, p + off, len - off, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool compile_ptx_via_socket(
+    const std::string& sock_path,
+    const std::string& cu_src,
+    uint32_t sm_arch,
+    std::string& out_ptx,
+    std::string& out_err) {
+    out_ptx.clear();
+    out_err.clear();
+    if (sock_path.empty() || sock_path.size() >= sizeof(sockaddr_un::sun_path)) return false;
+
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    struct FdGuard { int f; ~FdGuard() { if (f >= 0) ::close(f); } } fg{fd};
+
+    struct timeval tv{};
+    tv.tv_sec = 15;
+    tv.tv_usec = 0;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        return false;
+    }
+
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : cu_src) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+
+    WarpPtxZygoteReqHdr req{};
+    req.magic = 0x574A4954u;
+    req.version = 2u;
+    req.src_len = static_cast<uint32_t>(cu_src.size());
+    req.opt_level = (1u << 16) | ((sm_arch & 0xFFu) << 8) | 3u;
+    req.src_hash = h;
+    req.reserved = 0ULL;
+
+    if (!ptx_sock_write_all(fd, &req, sizeof(req)) ||
+        !ptx_sock_write_all(fd, cu_src.data(), cu_src.size())) {
+        return false;
+    }
+
+    WarpPtxZygoteRespHdr resp{};
+    if (!ptx_sock_read_all(fd, &resp, sizeof(resp)) || resp.magic != 0x574A4954u) {
+        return false;
+    }
+    if (resp.blob_len > (32u << 20) || resp.err_len > (1u << 20)) return false;
+
+    if (resp.blob_len > 0) {
+        out_ptx.resize(resp.blob_len);
+        if (!ptx_sock_read_all(fd, out_ptx.data(), resp.blob_len)) {
+            out_ptx.clear();
+            return false;
+        }
+    }
+    if (resp.err_len > 0) {
+        out_err.resize(resp.err_len);
+        if (!ptx_sock_read_all(fd, out_err.data(), resp.err_len)) {
+            out_err.clear();
+            return false;
+        }
+    }
+    return resp.status == 0u && !out_ptx.empty();
+}
+
+// ============================================================================
 // CudaJitBackend::Impl
 // ============================================================================
 struct CudaJitBackend::Impl {
@@ -918,7 +1204,7 @@ struct CudaJitBackend::Impl {
         std::string key;
         CUmodule mod = nullptr;
         CUfunction main_fn = nullptr;
-        CUfunction build_fn = nullptr;
+        std::vector<CUfunction> build_fns;
         int64_t cubin_bytes = 0;
     };
 
@@ -947,6 +1233,7 @@ struct CudaJitBackend::Impl {
     std::string cache_dir;
     std::string ptx_bin;
     std::string lib_path;
+    std::string ptx_socket_path;
     uint64_t mem_limit_bytes = 0;
     size_t max_loaded_mods = 64;
 
@@ -1047,12 +1334,37 @@ struct CudaJitBackend::Impl {
         owner_pid = 0;
     }
 
+    void ensure_local_ptx_compiler_locked() {
+        if (ptx_ctx) return;
+        std::string resolved_lib = CudaJitBackend::resolve_cuda_lib_path(ptx_bin, lib_path);
+        if (!wcuda.loaded()) {
+            wcuda = load_warpcc_cuda_api(resolved_lib);
+            if (!wcuda.loaded()) {
+                throw std::runtime_error("libwarpcc_cuda.so not found or incompatible ABI");
+            }
+        }
+        WarpccCudaOpts copts;
+        wcuda.opts_init(&copts);
+        std::string rbin = resolve_ptx_bin(ptx_bin);
+        if (!rbin.empty()) copts.warpcc_ptx_bin = rbin.c_str();
+        copts.opt_level = 3;
+        copts.max_workers = 2;
+        copts.allow_host_includes = 0;
+        char* err = nullptr;
+        ptx_ctx = wcuda.create(&copts, &err);
+        if (!ptx_ctx) {
+            std::string msg = err ? std::string(err) : "warpcc_cuda_create failed";
+            if (err) wcuda.free_ptr(err);
+            throw std::runtime_error(msg);
+        }
+    }
+
     void ensure_initialized_locked() {
         pid_t cur_pid = ::getpid();
         if (owner_pid != 0 && owner_pid != cur_pid) {
             reset_after_fork_locked();
         }
-        if (cu_ctx && ptx_ctx && owner_pid == cur_pid) return;
+        if (cu_ctx && owner_pid == cur_pid) return;
 
         if (!cu.loaded()) {
             cu = load_cuda_driver_api();
@@ -1097,28 +1409,11 @@ struct CudaJitBackend::Impl {
         dev_info.total_mem_bytes = static_cast<uint64_t>(tot_mem);
         dev_info.device_name = dname;
 
-        std::string resolved_lib = CudaJitBackend::resolve_cuda_lib_path(ptx_bin, lib_path);
-        if (!wcuda.loaded()) {
-            wcuda = load_warpcc_cuda_api(resolved_lib);
-            if (!wcuda.loaded()) {
-                throw std::runtime_error("libwarpcc_cuda.so not found or incompatible ABI");
-            }
-        }
-        if (!ptx_ctx) {
-            WarpccCudaOpts copts;
-            wcuda.opts_init(&copts);
-            std::string rbin = resolve_ptx_bin(ptx_bin);
-            if (!rbin.empty()) copts.warpcc_ptx_bin = rbin.c_str();
-            copts.opt_level = 3;
-            copts.max_workers = 2;
-            copts.allow_host_includes = 0;
-            char* err = nullptr;
-            ptx_ctx = wcuda.create(&copts, &err);
-            if (!ptx_ctx) {
-                std::string msg = err ? std::string(err) : "warpcc_cuda_create failed";
-                if (err) wcuda.free_ptr(err);
-                throw std::runtime_error(msg);
-            }
+        // If a shared CPU-only PTX zygote socket is configured and accessible, skip spawning
+        // local warpcc-ptx subprocesses (falls back lazily only if socket compile fails).
+        const bool has_ptx_sock = !ptx_socket_path.empty() && ::access(ptx_socket_path.c_str(), R_OK | W_OK) == 0;
+        if (!has_ptx_sock) {
+            ensure_local_ptx_compiler_locked();
         }
         if (!cu_ctx) {
             r = cu.cuDevicePrimaryCtxRetain(&cu_ctx, cu_dev);
@@ -1310,20 +1605,36 @@ struct CudaJitBackend::Impl {
         }
 
         if (!l2_hit) {
-            char* ptx = nullptr;
-            size_t ptx_len = 0;
-            char* diag = nullptr;
-            int rc = wcuda.compile_ptx(
-                ptx_ctx, cg.cu_src.data(), cg.cu_src.size(),
-                static_cast<uint32_t>(dev_info.sm_arch), 0u,
-                &ptx, &ptx_len, &diag);
-            if (rc != 0 || !ptx || ptx_len == 0) {
-                std::string msg = diag ? std::string(diag) : "warpcc_cuda_compile_ptx failed";
-                if (ptx) wcuda.free_ptr(ptx);
-                if (diag) wcuda.free_ptr(diag);
-                throw std::runtime_error("CUDA PTX compile error: " + msg);
+            std::string sock_ptx;
+            std::string sock_err;
+            bool got_ptx = false;
+            if (!ptx_socket_path.empty()) {
+                got_ptx = compile_ptx_via_socket(
+                    ptx_socket_path, cg.cu_src, static_cast<uint32_t>(dev_info.sm_arch),
+                    sock_ptx, sock_err);
             }
-            if (diag) wcuda.free_ptr(diag);
+            const char* ptx_ptr = nullptr;
+            size_t ptx_len = 0;
+            char* local_ptx = nullptr;
+            if (got_ptx) {
+                ptx_ptr = sock_ptx.data();
+                ptx_len = sock_ptx.size();
+            } else {
+                ensure_local_ptx_compiler_locked();
+                char* diag = nullptr;
+                int rc = wcuda.compile_ptx(
+                    ptx_ctx, cg.cu_src.data(), cg.cu_src.size(),
+                    static_cast<uint32_t>(dev_info.sm_arch), 0u,
+                    &local_ptx, &ptx_len, &diag);
+                if (rc != 0 || !local_ptx || ptx_len == 0) {
+                    std::string msg = diag ? std::string(diag) : "warpcc_cuda_compile_ptx failed";
+                    if (local_ptx) wcuda.free_ptr(local_ptx);
+                    if (diag) wcuda.free_ptr(diag);
+                    throw std::runtime_error("CUDA PTX compile error: " + msg);
+                }
+                if (diag) wcuda.free_ptr(diag);
+                ptx_ptr = local_ptx;
+            }
 
             char err_log[2048] = {};
             size_t err_log_sz = sizeof(err_log);
@@ -1332,11 +1643,11 @@ struct CudaJitBackend::Impl {
             CUlinkState lst = nullptr;
             CUresult lr = cu.cuLinkCreate(2, lopts, lvals, &lst);
             if (lr != kCudaSuccess || !lst) {
-                wcuda.free_ptr(ptx);
+                if (local_ptx) wcuda.free_ptr(local_ptx);
                 throw std::runtime_error("cuLinkCreate failed: " + cu.err_str(lr));
             }
-            lr = cu.cuLinkAddData(lst, kCuJitInputPtx, ptx, ptx_len, "warpdb_query.ptx", 0, nullptr, nullptr);
-            wcuda.free_ptr(ptx);
+            lr = cu.cuLinkAddData(lst, kCuJitInputPtx, const_cast<char*>(ptx_ptr), ptx_len, "warpdb_query.ptx", 0, nullptr, nullptr);
+            if (local_ptx) wcuda.free_ptr(local_ptx);
             if (lr != kCudaSuccess) {
                 cu.cuLinkDestroy(lst);
                 throw std::runtime_error("cuLinkAddData(PTX) failed: " + cu.err_str(lr) +
@@ -1379,13 +1690,16 @@ struct CudaJitBackend::Impl {
             cu.cuModuleUnload(mod);
             throw std::runtime_error("cuModuleGetFunction(" + cg.kernel_name + ") failed: " + cu.err_str(mr));
         }
-        CUfunction build_fn = nullptr;
-        if (!cg.build_kernel_name.empty()) {
-            mr = cu.cuModuleGetFunction(&build_fn, mod, cg.build_kernel_name.c_str());
-            if (mr != kCudaSuccess || !build_fn) {
+        std::vector<CUfunction> build_fns;
+        build_fns.reserve(cg.build_kernel_names.size());
+        for (const auto& bname : cg.build_kernel_names) {
+            CUfunction bfn = nullptr;
+            mr = cu.cuModuleGetFunction(&bfn, mod, bname.c_str());
+            if (mr != kCudaSuccess || !bfn) {
                 cu.cuModuleUnload(mod);
-                throw std::runtime_error("cuModuleGetFunction(" + cg.build_kernel_name + ") failed: " + cu.err_str(mr));
+                throw std::runtime_error("cuModuleGetFunction(" + bname + ") failed: " + cu.err_str(mr));
             }
+            build_fns.push_back(bfn);
         }
 
         out_compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1406,7 +1720,7 @@ struct CudaJitBackend::Impl {
             mod_by_key.erase(victim.key);
             mod_lru.pop_back();
         }
-        mod_lru.push_front({ckey, mod, main_fn, build_fn, static_cast<int64_t>(cubin_bytes.size())});
+        mod_lru.push_front({ckey, mod, main_fn, std::move(build_fns), static_cast<int64_t>(cubin_bytes.size())});
         mod_by_key[ckey] = mod_lru.begin();
         return *mod_lru.begin();
     }
@@ -1489,6 +1803,10 @@ struct CudaJitBackend::Impl {
                                              ht.num_rows, cb.phys == PhysEncoding::ALP_F64)) {
                         throw std::runtime_error("Corrupt ALP column buffer detected before GPU launch");
                     }
+                } else if (cb.phys == PhysEncoding::STR_FSST) {
+                    if (!fsst_validate_buffer(static_cast<const uint8_t*>(hc.data), hc.data_bytes, ht.num_rows)) {
+                        throw std::runtime_error("Corrupt STR_FSST column buffer detected before GPU launch");
+                    }
                 }
                 store.push_dptr(kargs, map_ro_buffer_locked(hc.data, hc.data_bytes));
             }
@@ -1500,6 +1818,9 @@ struct CudaJitBackend::Impl {
                     throw std::runtime_error("Missing LIST<FLOAT32> child buffer for GPU VEC_TOPK");
                 }
                 store.push_dptr(kargs, map_ro_buffer_locked(hc.children[0].data, hc.children[0].data_bytes));
+            }
+            if (cb.is_german_str && cb.phys != PhysEncoding::STR_FSST) {
+                store.push_dptr(kargs, map_ro_buffer_locked(hc.blob, hc.blob_bytes));
             }
         }
         for (size_t pi = 0; pi < spec.param_ids.size(); ++pi) {
@@ -1533,7 +1854,154 @@ struct CudaJitBackend::Impl {
         }
     }
 
-    ResultTable run_vec_topk_locked(
+    struct JoinHtDev {
+        TempDevBuf d_keys;
+        TempDevBuf d_row_p1;
+        uint64_t mask = 0;
+    };
+
+    bool build_join_hts_locked(
+        const CudaPlanSpec& spec,
+        const BoundHostTables& bound,
+        const std::map<int32_t, ParamValue>& raw_params,
+        LoadedMod& lmod,
+        bool reject_dups,
+        volatile uint32_t* ext_cancel,
+        std::vector<JoinHtDev>& out_jhts) {
+        out_jhts.clear();
+        out_jhts.reserve(spec.joins.size());
+        const uint64_t max_cap = 64ULL << 20;
+        const uint64_t budget = effective_budget_locked();
+        uint64_t total_ht_bytes = 0;
+
+        for (size_t ji = 0; ji < spec.joins.size(); ++ji) {
+            const auto& j = spec.joins[ji];
+            const int64_t build_rows = bound.tables[static_cast<size_t>(j.build_slot)].num_rows;
+            uint64_t jht_cap = 1024ULL;
+            uint64_t target = static_cast<uint64_t>(std::max<int64_t>(build_rows, 256)) * 2ULL;
+            while (jht_cap < target && jht_cap < max_cap) jht_cap <<= 1;
+
+            const unsigned int b_grid = static_cast<unsigned int>(
+                std::min<int64_t>(std::max<int64_t>(1, (build_rows + 255) / 256),
+                                  static_cast<int64_t>(dev_info.sm_count) * 8LL));
+            bool built_ok = false;
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                uint64_t need = jht_cap * 16ULL;
+                if (total_ht_bytes + need > budget / 2ULL) return false;
+                TempDevBuf d_jkeys(&cu, static_cast<size_t>(jht_cap) * 8);
+                TempDevBuf d_jrowp1(&cu, static_cast<size_t>(jht_cap) * 8);
+                TempDevBuf d_jovf(&cu, 4);
+                TempDevBuf d_jdup(&cu, reject_dups ? 4 : 0);
+                cu.cuMemsetD8Async(d_jrowp1.ptr, 0u, d_jrowp1.bytes, cu_stream);
+                cu.cuMemsetD32Async(d_jovf.ptr, 0u, 1, cu_stream);
+                if (reject_dups) cu.cuMemsetD32Async(d_jdup.ptr, 0u, 1, cu_stream);
+
+                PackedColParamArgs bstore;
+                bstore.reserve_for(spec.cols.size() + 10, spec.param_ids.size());
+                std::vector<void*> bargs;
+                append_col_and_param_kargs_locked(spec, bound, raw_params, j.build_slot, bstore, bargs);
+                bstore.push_dptr(bargs, d_jkeys.ptr);
+                bstore.push_dptr(bargs, d_jrowp1.ptr);
+                bstore.push_dptr(bargs, d_jovf.ptr);
+                if (reject_dups) bstore.push_dptr(bargs, d_jdup.ptr);
+                bstore.push_u64(bargs, jht_cap - 1ULL);
+                bstore.push_i64(bargs, build_rows);
+                if (j.build_has_tombstone) {
+                    CUdeviceptr bt = map_ro_buffer_locked(
+                        bound.tables[static_cast<size_t>(j.build_slot)].tombstone,
+                        static_cast<size_t>((build_rows + 63) / 64) * 8);
+                    bstore.push_dptr(bargs, bt);
+                }
+                bstore.push_dptr(bargs, dev_cancel);
+
+                if (host_cancel) *host_cancel = (ext_cancel && *ext_cancel != 0u) ? 1u : 0u;
+                CUresult lr = cu.cuLaunchKernel(lmod.build_fns[ji], b_grid, 1, 1, 256, 1, 1, 0, cu_stream, bargs.data(), nullptr);
+                if (lr != kCudaSuccess) throw std::runtime_error("cuLaunchKernel(join_build) failed: " + cu.err_str(lr));
+
+                uint32_t h_ovf = 0, h_dup = 0;
+                cu.cuMemcpyDtoHAsync(&h_ovf, d_jovf.ptr, 4, cu_stream);
+                if (reject_dups) cu.cuMemcpyDtoHAsync(&h_dup, d_jdup.ptr, 4, cu_stream);
+                wait_stream_cancellable_locked(ext_cancel);
+
+                if (h_ovf != 0u) {
+                    if (jht_cap * 2ULL <= max_cap) {
+                        jht_cap <<= 1;
+                        continue;
+                    }
+                    return false;
+                }
+                if (reject_dups && h_dup != 0u) {
+                    return false; // non-unique dim key -> fallback to exact CPU join+topk
+                }
+                total_ht_bytes += need;
+                out_jhts.push_back({std::move(d_jkeys), std::move(d_jrowp1), jht_cap - 1ULL});
+                built_ok = true;
+                break;
+            }
+            if (!built_ok) return false;
+        }
+        return true;
+    }
+
+    // Shared helper: gather winning rows from any table slot (0 = probe, 1..J = dims) into rc
+    static void gather_slot_column_rows(
+        const TableMeta& tbl,
+        const ColumnMeta& cm,
+        const std::vector<int64_t>& rids,
+        ResultColumn& rc) {
+        const uint8_t* shm_base = nullptr;
+        size_t shm_len = 0;
+        struct ShmUnmapGuard {
+            const uint8_t*& base;
+            size_t& len;
+            ~ShmUnmapGuard() {
+                if (base && len > 0) ::munmap(const_cast<uint8_t*>(base), len);
+            }
+        } shm_guard{shm_base, shm_len};
+        if (tbl.is_inmem_shm && tbl.shm_fd >= 0 && !rids.empty()) {
+            struct stat st{};
+            if (::fstat(tbl.shm_fd, &st) == 0 && st.st_size > 0) {
+                void* p = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED, tbl.shm_fd, 0);
+                if (p != MAP_FAILED) {
+                    shm_base = static_cast<const uint8_t*>(p);
+                    shm_len = static_cast<size_t>(st.st_size);
+                }
+            }
+        }
+        for (int64_t rid : rids) {
+            ResultColumn single;
+            bool ok_sl = false;
+            if (tbl.is_inmem_shm) {
+                ok_sl = (shm_base != nullptr) && slice_shm_column(shm_base, shm_len, cm, rid, 1, rc.name, single);
+            } else {
+                ok_sl = slice_disk_column(tbl, cm, rid, 1, rc.name, single);
+            }
+            if (!ok_sl) {
+                throw std::runtime_error("Failed to slice winning column '" + cm.name + "'");
+            }
+            if (single.nullable && !single.valid.empty() && single.valid[0] == 0) {
+                if (!rc.nullable) {
+                    rc.valid.assign(static_cast<size_t>(rc.data.size() / std::max<size_t>(1, single.data.size())), 1u);
+                    rc.nullable = true;
+                }
+                rc.valid.push_back(0u);
+            } else if (rc.nullable) {
+                rc.valid.push_back(1u);
+            }
+            if (is_gs_backed(rc.dtype)) {
+                GermanString gs{};
+                std::memcpy(&gs, single.data.data(), sizeof(GermanString));
+                std::string sv = gs_decode(gs, single.blob.data());
+                GermanString enc = gs_encode(sv, rc.blob);
+                const auto* bp = reinterpret_cast<const uint8_t*>(&enc);
+                rc.data.insert(rc.data.end(), bp, bp + sizeof(GermanString));
+            } else {
+                rc.data.insert(rc.data.end(), single.data.begin(), single.data.end());
+            }
+        }
+    }
+
+    std::optional<ResultTable> run_vec_topk_locked(
         const CudaPlanSpec& spec,
         const QueryPlan& plan,
         const BoundHostTables& bound,
@@ -1541,6 +2009,14 @@ struct CudaJitBackend::Impl {
         LoadedMod& lmod,
         volatile uint32_t* ext_cancel) {
         const auto& vt = spec.vec_topk;
+        const size_t n_joins = spec.joins.size();
+        std::vector<JoinHtDev> jhts;
+        if (n_joins > 0) {
+            if (!build_join_hts_locked(spec, bound, raw_params, lmod, /*reject_dups=*/true, ext_cancel, jhts)) {
+                return std::nullopt;
+            }
+        }
+
         const int64_t n_rows = bound.tables[0].num_rows;
         const int32_t top_k = vt.top_k;
         const unsigned int grid_x = static_cast<unsigned int>(
@@ -1558,11 +2034,17 @@ struct CudaJitBackend::Impl {
         const size_t total_cands = static_cast<size_t>(grid_x) * static_cast<size_t>(top_k);
         TempDevBuf d_scores(&cu, total_cands * sizeof(float));
         TempDevBuf d_rids(&cu, total_cands * sizeof(int64_t));
+        TempDevBuf d_dim_rids(&cu, n_joins > 0 ? total_cands * n_joins * sizeof(int64_t) : 0);
 
         PackedColParamArgs store;
-        store.reserve_for(spec.cols.size(), spec.param_ids.size());
+        store.reserve_for(spec.cols.size() + n_joins * 3 + 16, spec.param_ids.size());
         std::vector<void*> kargs;
-        append_col_and_param_kargs_locked(spec, bound, raw_params, 0, store, kargs);
+        append_col_and_param_kargs_locked(spec, bound, raw_params, n_joins > 0 ? -1 : 0, store, kargs);
+        for (size_t ji = 0; ji < n_joins; ++ji) {
+            store.push_dptr(kargs, jhts[ji].d_keys.ptr);
+            store.push_dptr(kargs, jhts[ji].d_row_p1.ptr);
+            store.push_u64(kargs, jhts[ji].mask);
+        }
 
         int32_t n_rgs = static_cast<int32_t>(plan.zone_maps.active_rg_indices.size());
         int64_t rg_sz = bound.tables[0].row_group_size;
@@ -1581,6 +2063,7 @@ struct CudaJitBackend::Impl {
         store.push_i32(kargs, top_k);
         store.push_dptr(kargs, d_scores.ptr);
         store.push_dptr(kargs, d_rids.ptr);
+        if (n_joins > 0) store.push_dptr(kargs, d_dim_rids.ptr);
 
         if (host_cancel) *host_cancel = (ext_cancel && *ext_cancel != 0u) ? 1u : 0u;
         CUresult lr = cu.cuLaunchKernel(lmod.main_fn, grid_x, 1, 1, 256, 1, 1, 0, cu_stream, kargs.data(), nullptr);
@@ -1588,11 +2071,13 @@ struct CudaJitBackend::Impl {
 
         std::vector<float> h_scores(total_cands, 0.0f);
         std::vector<int64_t> h_rids(total_cands, -1);
+        std::vector<int64_t> h_dim_rids(n_joins > 0 ? total_cands * n_joins : 0, -1);
         cu.cuMemcpyDtoHAsync(h_scores.data(), d_scores.ptr, d_scores.bytes, cu_stream);
         cu.cuMemcpyDtoHAsync(h_rids.data(), d_rids.ptr, d_rids.bytes, cu_stream);
+        if (n_joins > 0) cu.cuMemcpyDtoHAsync(h_dim_rids.data(), d_dim_rids.ptr, d_dim_rids.bytes, cu_stream);
         wait_stream_cancellable_locked(ext_cancel);
 
-        struct Cand { double sc; int64_t rid; };
+        struct Cand { double sc; int64_t rid; size_t raw_idx; };
         std::vector<Cand> cands;
         cands.reserve(total_cands);
         const auto& vcb = spec.cols[static_cast<size_t>(vt.vec_col_bind)];
@@ -1603,9 +2088,8 @@ struct CudaJitBackend::Impl {
         for (size_t i = 0; i < total_cands; ++i) {
             int64_t r = h_rids[i];
             if (r < 0 || r >= n_rows) continue;
-            // Recompute exact double score on host for the tiny set of K*grid winners
-            double exact_sc = recompute_exact_vec_score(vt.metric, v_ch0 + v_offs[r], vt.query_vec, vt.dim);
-            if (!std::isnan(exact_sc)) cands.push_back({exact_sc, r});
+            double exact_sc = recompute_exact_vec_score(vt.metric, vt.score_mode, v_ch0 + v_offs[r], vt.query_vec, vt.dim);
+            if (!std::isnan(exact_sc)) cands.push_back({exact_sc, r, i});
         }
         std::sort(cands.begin(), cands.end(), [&](const Cand& a, const Cand& b) {
             if (a.sc != b.sc) return vt.desc ? (a.sc > b.sc) : (a.sc < b.sc);
@@ -1621,33 +2105,16 @@ struct CudaJitBackend::Impl {
             return rt;
         }
         size_t end_i = std::min(cands.size(), static_cast<size_t>(off + lim));
-        std::vector<int64_t> win_rids;
+        std::vector<std::vector<int64_t>> win_rids_by_slot(n_joins + 1);
         std::vector<double> win_scores;
         for (size_t i = static_cast<size_t>(off); i < end_i; ++i) {
-            win_rids.push_back(cands[i].rid);
+            win_rids_by_slot[0].push_back(cands[i].rid);
+            for (size_t ji = 0; ji < n_joins; ++ji) {
+                win_rids_by_slot[ji + 1].push_back(h_dim_rids[cands[i].raw_idx * n_joins + ji]);
+            }
             win_scores.push_back(cands[i].sc);
         }
-        rt.num_rows = static_cast<int64_t>(win_rids.size());
-
-        const uint8_t* shm_base = nullptr;
-        size_t shm_len = 0;
-        struct ShmUnmapGuard {
-            const uint8_t*& base;
-            size_t& len;
-            ~ShmUnmapGuard() {
-                if (base && len > 0) ::munmap(const_cast<uint8_t*>(base), len);
-            }
-        } shm_guard{shm_base, shm_len};
-        if (plan.probe_table->is_inmem_shm && plan.probe_table->shm_fd >= 0 && !win_rids.empty()) {
-            struct stat st{};
-            if (::fstat(plan.probe_table->shm_fd, &st) == 0 && st.st_size > 0) {
-                void* p = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED, plan.probe_table->shm_fd, 0);
-                if (p != MAP_FAILED) {
-                    shm_base = static_cast<const uint8_t*>(p);
-                    shm_len = static_cast<size_t>(st.st_size);
-                }
-            }
-        }
+        rt.num_rows = static_cast<int64_t>(win_scores.size());
 
         size_t vis_ci = 0;
         for (size_t oi = 0; oi < plan.outputs.size(); ++oi) {
@@ -1661,39 +2128,112 @@ struct CudaJitBackend::Impl {
                 }
             } else {
                 const auto& oe = plan.outputs[oi].expr;
-                const auto& cm = plan.probe_table->columns[static_cast<size_t>(oe->col_index)];
-                for (int64_t rid : win_rids) {
-                    ResultColumn single;
-                    bool ok_sl = false;
-                    if (plan.probe_table->is_inmem_shm) {
-                        ok_sl = (shm_base != nullptr) && slice_shm_column(shm_base, shm_len, cm, rid, 1, rc.name, single);
-                    } else {
-                        ok_sl = slice_disk_column(*plan.probe_table, cm, rid, 1, rc.name, single);
-                    }
-                    if (!ok_sl) {
-                        throw std::runtime_error("Failed to slice winning VEC_TOPK column '" + cm.name + "'");
-                    }
-                    if (single.nullable && !single.valid.empty() && single.valid[0] == 0) {
-                        if (!rc.nullable) {
-                            rc.valid.assign(static_cast<size_t>(rc.data.size() / std::max<size_t>(1, single.data.size())), 1u);
-                            rc.nullable = true;
-                        }
-                        rc.valid.push_back(0u);
-                    } else if (rc.nullable) {
-                        rc.valid.push_back(1u);
-                    }
-                    if (rc.dtype == WarpType::GERMAN_STRING) {
-                        GermanString gs{};
-                        std::memcpy(&gs, single.data.data(), sizeof(GermanString));
-                        std::string sv = gs_decode(gs, single.blob.data());
-                        GermanString enc = gs_encode(sv, rc.blob);
-                        const auto* bp = reinterpret_cast<const uint8_t*>(&enc);
-                        rc.data.insert(rc.data.end(), bp, bp + sizeof(GermanString));
-                    } else {
-                        rc.data.insert(rc.data.end(), single.data.begin(), single.data.end());
-                    }
-                }
+                const auto& tbl = (oe->table_slot == 0)
+                    ? *plan.probe_table
+                    : *plan.joins[static_cast<size_t>(oe->table_slot - 1)].build_table;
+                const auto& cm = tbl.columns[static_cast<size_t>(oe->col_index)];
+                gather_slot_column_rows(tbl, cm, win_rids_by_slot[static_cast<size_t>(oe->table_slot)], rc);
             }
+        }
+        return rt;
+    }
+
+    ResultTable run_order_topk_locked(
+        const CudaPlanSpec& spec,
+        const QueryPlan& plan,
+        const BoundHostTables& bound,
+        const std::map<int32_t, ParamValue>& raw_params,
+        LoadedMod& lmod,
+        volatile uint32_t* ext_cancel) {
+        const auto& ot = spec.order_topk;
+        const int64_t n_rows = bound.tables[0].num_rows;
+        const int32_t top_k = ot.top_k;
+        const unsigned int grid_x = static_cast<unsigned int>(
+            std::min<int64_t>(std::max<int64_t>(1, (n_rows + 255) / 256),
+                              static_cast<int64_t>(dev_info.sm_count) * 4LL));
+
+        TempDevBuf d_rgs(&cu, plan.zone_maps.active_rg_indices.size() * sizeof(int32_t));
+        if (!plan.zone_maps.active_rg_indices.empty()) {
+            cu.cuMemcpyHtoDAsync(d_rgs.ptr, plan.zone_maps.active_rg_indices.data(), d_rgs.bytes, cu_stream);
+        }
+
+        const size_t total_cands = static_cast<size_t>(grid_x) * static_cast<size_t>(top_k);
+        TempDevBuf d_keys(&cu, total_cands * 8);
+        TempDevBuf d_nulls(&cu, total_cands);
+        TempDevBuf d_rids(&cu, total_cands * 8);
+
+        PackedColParamArgs store;
+        store.reserve_for(spec.cols.size() + 12, spec.param_ids.size());
+        std::vector<void*> kargs;
+        append_col_and_param_kargs_locked(spec, bound, raw_params, 0, store, kargs);
+
+        int32_t n_rgs = static_cast<int32_t>(plan.zone_maps.active_rg_indices.size());
+        int64_t rg_sz = bound.tables[0].row_group_size;
+        CUdeviceptr d_tomb = spec.probe_has_tombstone
+            ? map_ro_buffer_locked(bound.tables[0].tombstone, static_cast<size_t>((n_rows + 63) / 64) * 8)
+            : 0;
+        store.push_i64(kargs, n_rows);
+        store.push_dptr(kargs, d_rgs.ptr);
+        store.push_i32(kargs, n_rgs);
+        store.push_i64(kargs, rg_sz);
+        if (spec.probe_has_tombstone) store.push_dptr(kargs, d_tomb);
+        store.push_dptr(kargs, dev_cancel);
+        store.push_i32(kargs, top_k);
+        store.push_dptr(kargs, d_keys.ptr);
+        store.push_dptr(kargs, d_nulls.ptr);
+        store.push_dptr(kargs, d_rids.ptr);
+
+        if (host_cancel) *host_cancel = (ext_cancel && *ext_cancel != 0u) ? 1u : 0u;
+        CUresult lr = cu.cuLaunchKernel(lmod.main_fn, grid_x, 1, 1, 256, 1, 1, 0, cu_stream, kargs.data(), nullptr);
+        if (lr != kCudaSuccess) throw std::runtime_error("cuLaunchKernel(order_topk) failed: " + cu.err_str(lr));
+
+        std::vector<uint64_t> h_keys(total_cands, 0);
+        std::vector<uint8_t> h_nulls(total_cands, 0);
+        std::vector<int64_t> h_rids(total_cands, -1);
+        cu.cuMemcpyDtoHAsync(h_keys.data(), d_keys.ptr, d_keys.bytes, cu_stream);
+        cu.cuMemcpyDtoHAsync(h_nulls.data(), d_nulls.ptr, d_nulls.bytes, cu_stream);
+        cu.cuMemcpyDtoHAsync(h_rids.data(), d_rids.ptr, d_rids.bytes, cu_stream);
+        wait_stream_cancellable_locked(ext_cancel);
+
+        struct Cand { HostCell key; int64_t rid; };
+        std::vector<Cand> cands;
+        cands.reserve(total_cands);
+        for (size_t i = 0; i < total_cands; ++i) {
+            if (h_rids[i] < 0 || h_rids[i] >= n_rows) continue;
+            HostCell hc;
+            hc.is_null = (h_nulls[i] != 0u);
+            if (!hc.is_null) {
+                if (ot.is_float) std::memcpy(&hc.f64, &h_keys[i], 8);
+                else hc.i64 = static_cast<int64_t>(h_keys[i]);
+            }
+            cands.push_back({std::move(hc), h_rids[i]});
+        }
+        std::sort(cands.begin(), cands.end(), [&](const Cand& a, const Cand& b) {
+            int c = compare_host_cell(a.key, b.key, ot.sort_dtype, ot.nulls_first);
+            if (c != 0) return ot.desc ? (c > 0) : (c < 0);
+            return a.rid < b.rid;
+        });
+
+        int64_t off = plan.offset;
+        int64_t lim = plan.limit.value_or(static_cast<int64_t>(cands.size()));
+        ResultTable rt;
+        init_result_columns_from_plan(plan, rt);
+        if (off >= static_cast<int64_t>(cands.size())) {
+            rt.num_rows = 0;
+            return rt;
+        }
+        size_t end_i = std::min(cands.size(), static_cast<size_t>(off + lim));
+        std::vector<int64_t> win_rids;
+        for (size_t i = static_cast<size_t>(off); i < end_i; ++i) win_rids.push_back(cands[i].rid);
+        rt.num_rows = static_cast<int64_t>(win_rids.size());
+
+        size_t vis_ci = 0;
+        for (size_t oi = 0; oi < plan.outputs.size(); ++oi) {
+            if (plan.outputs[oi].hidden_order_col) continue;
+            ResultColumn& rc = rt.columns[vis_ci++];
+            const auto& oe = plan.outputs[oi].expr;
+            const auto& cm = plan.probe_table->columns[static_cast<size_t>(oe->col_index)];
+            gather_slot_column_rows(*plan.probe_table, cm, win_rids, rc);
         }
         return rt;
     }
@@ -1704,9 +2244,7 @@ struct CudaJitBackend::Impl {
         const BoundHostTables& bound,
         const std::map<int32_t, ParamValue>& raw_params,
         LoadedMod& lmod,
-        CUdeviceptr jht_keys,
-        CUdeviceptr jht_row_p1,
-        uint64_t jht_mask,
+        const std::vector<JoinHtDev>& jhts,
         volatile uint32_t* ext_cancel) {
         const int64_t n_rows = bound.tables[0].num_rows;
         const unsigned int grid_x = static_cast<unsigned int>(
@@ -1749,7 +2287,7 @@ struct CudaJitBackend::Impl {
         }
 
         PackedColParamArgs store;
-        store.reserve_for(spec.cols.size() + spec.aggs.size() * 3, spec.param_ids.size());
+        store.reserve_for(spec.cols.size() + spec.aggs.size() * 3 + jhts.size() * 3 + 12, spec.param_ids.size());
         std::vector<void*> kargs;
         const int32_t filter_slot = (spec.kind == CudaOpKind::SparseHashJoinAgg) ? -1 : 0;
         append_col_and_param_kargs_locked(spec, bound, raw_params, filter_slot, store, kargs);
@@ -1768,10 +2306,10 @@ struct CudaJitBackend::Impl {
                 if (ag.use_i128) store.push_dptr(kargs, abufs[ai].b2.ptr);
             }
         }
-        if (spec.kind == CudaOpKind::SparseHashJoinAgg) {
-            store.push_dptr(kargs, jht_keys);
-            store.push_dptr(kargs, jht_row_p1);
-            store.push_u64(kargs, jht_mask);
+        for (const auto& jh : jhts) {
+            store.push_dptr(kargs, jh.d_keys.ptr);
+            store.push_dptr(kargs, jh.d_row_p1.ptr);
+            store.push_u64(kargs, jh.mask);
         }
         int32_t n_rgs = static_cast<int32_t>(plan.zone_maps.active_rg_indices.size());
         int64_t rg_sz = bound.tables[0].row_group_size;
@@ -1920,9 +2458,7 @@ struct CudaJitBackend::Impl {
         const BoundHostTables& bound,
         const std::map<int32_t, ParamValue>& raw_params,
         LoadedMod& lmod,
-        CUdeviceptr jht_keys,
-        CUdeviceptr jht_row_p1,
-        uint64_t jht_mask,
+        const std::vector<JoinHtDev>& jhts,
         volatile uint32_t* ext_cancel) {
         const int64_t n_rows = bound.tables[0].num_rows;
         uint64_t ht_cap = 1024ULL;
@@ -1958,8 +2494,12 @@ struct CudaJitBackend::Impl {
             TempDevBuf d_keys(&cu, static_cast<size_t>(n_slots) * 8);
             TempDevBuf d_vmask(&cu, static_cast<size_t>(n_slots) * 4);
             TempDevBuf d_ovf(&cu, 4);
-            cu.cuMemsetD8Async(d_keys.ptr, 0xFFu, static_cast<size_t>(ht_cap) * 8, cu_stream);
-            cu.cuMemsetD8Async(d_keys.ptr + ht_cap * 8, 0u, 16, cu_stream); // sentinel + null slots = 0
+            if (spec.group_key_is_german_str) {
+                cu.cuMemsetD8Async(d_keys.ptr, 0u, static_cast<size_t>(n_slots) * 8, cu_stream);
+            } else {
+                cu.cuMemsetD8Async(d_keys.ptr, 0xFFu, static_cast<size_t>(ht_cap) * 8, cu_stream);
+                cu.cuMemsetD8Async(d_keys.ptr + ht_cap * 8, 0u, 16, cu_stream); // sentinel + null slots = 0
+            }
             cu.cuMemsetD8Async(d_vmask.ptr, 0u, d_vmask.bytes, cu_stream);
             cu.cuMemsetD32Async(d_ovf.ptr, 0u, 1, cu_stream);
 
@@ -1999,7 +2539,7 @@ struct CudaJitBackend::Impl {
             }
 
             PackedColParamArgs store;
-            store.reserve_for(spec.cols.size() + spec.aggs.size() * 3 + 8, spec.param_ids.size());
+            store.reserve_for(spec.cols.size() + spec.aggs.size() * 3 + jhts.size() * 3 + 12, spec.param_ids.size());
             std::vector<void*> kargs;
             const int32_t filter_slot = (spec.kind == CudaOpKind::SparseHashJoinAgg) ? -1 : 0;
             append_col_and_param_kargs_locked(spec, bound, raw_params, filter_slot, store, kargs);
@@ -2015,10 +2555,10 @@ struct CudaJitBackend::Impl {
             store.push_dptr(kargs, d_ovf.ptr);
             store.push_u64(kargs, ht_cap - 1ULL);
             store.push_u64(kargs, ht_cap);
-            if (spec.kind == CudaOpKind::SparseHashJoinAgg) {
-                store.push_dptr(kargs, jht_keys);
-                store.push_dptr(kargs, jht_row_p1);
-                store.push_u64(kargs, jht_mask);
+            for (const auto& jh : jhts) {
+                store.push_dptr(kargs, jh.d_keys.ptr);
+                store.push_dptr(kargs, jh.d_row_p1.ptr);
+                store.push_u64(kargs, jh.mask);
             }
             int32_t n_rgs = static_cast<int32_t>(plan.zone_maps.active_rg_indices.size());
             int64_t rg_sz = bound.tables[0].row_group_size;
@@ -2072,14 +2612,38 @@ struct CudaJitBackend::Impl {
             // Gather occupied slot indices only (zero intermediate HostCell matrix allocation!)
             std::vector<uint64_t> occ_slots;
             occ_slots.reserve(static_cast<size_t>(std::min<uint64_t>(n_slots, 1048576ULL)));
-            for (uint64_t s = 0; s < ht_cap; ++s) {
-                if (h_keys[s] != 0xFFFFFFFFFFFFFFFFULL) occ_slots.push_back(s);
+            if (spec.group_key_is_german_str) {
+                for (uint64_t s = 0; s < ht_cap; ++s) {
+                    if (h_keys[s] != 0ULL) occ_slots.push_back(s);
+                }
+                if (h_keys[ht_cap + 1ULL] != 0ULL) occ_slots.push_back(ht_cap + 1ULL);
+            } else {
+                for (uint64_t s = 0; s < ht_cap; ++s) {
+                    if (h_keys[s] != 0xFFFFFFFFFFFFFFFFULL) occ_slots.push_back(s);
+                }
+                if (h_keys[ht_cap] != 0ULL) occ_slots.push_back(ht_cap);
+                if (h_keys[ht_cap + 1ULL] != 0ULL) occ_slots.push_back(ht_cap + 1ULL);
             }
-            if (h_keys[ht_cap] != 0ULL) occ_slots.push_back(ht_cap);
-            if (h_keys[ht_cap + 1ULL] != 0ULL) occ_slots.push_back(ht_cap + 1ULL);
 
             const size_t n_out = plan.outputs.size();
             const size_t n_grp = occ_slots.size();
+            const GermanString* gs_col_arr = nullptr;
+            const char* gs_col_blob = nullptr;
+            const uint8_t* fsst_raw = nullptr;
+            size_t fsst_bytes = 0;
+            bool gs_is_fsst = false;
+            if (spec.group_key_is_german_str) {
+                const auto& gcb = spec.cols[static_cast<size_t>(spec.group_key_binds[0])];
+                const auto& ghc = bound.tables[static_cast<size_t>(gcb.table_slot)].cols[static_cast<size_t>(gcb.col_index)];
+                if (gcb.phys == PhysEncoding::STR_FSST) {
+                    gs_is_fsst = true;
+                    fsst_raw = static_cast<const uint8_t*>(ghc.data);
+                    fsst_bytes = ghc.data_bytes;
+                } else {
+                    gs_col_arr = static_cast<const GermanString*>(ghc.data);
+                    gs_col_blob = ghc.blob;
+                }
+            }
 
             auto extract_cell = [&](uint64_t s, size_t oi) -> HostCell {
                 HostCell cell{};
@@ -2088,6 +2652,15 @@ struct CudaJitBackend::Impl {
                     int32_t gi = oe->ref_index;
                     if (s == ht_cap + 1ULL) {
                         cell.is_null = true;
+                    } else if (spec.group_key_is_german_str) {
+                        uint64_t rep_row = h_keys[s] - 1ULL;
+                        if (gs_is_fsst) {
+                            if (!fsst_decode_single_from_mem(fsst_raw, fsst_bytes, static_cast<int64_t>(rep_row), cell.str)) {
+                                cell.str.clear();
+                            }
+                        } else {
+                            cell.str = gs_decode(gs_col_arr[rep_row], gs_col_blob);
+                        }
                     } else {
                         uint64_t packed_k = (s == ht_cap) ? 0xFFFFFFFFFFFFFFFFULL : h_keys[s];
                         if (spec.group_key_binds.size() == 1) {
@@ -2160,7 +2733,8 @@ struct CudaJitBackend::Impl {
                     for (const auto& ob : plan.order_by) {
                         size_t ci = static_cast<size_t>(ob.col_index);
                         int cmp = compare_host_cell(extract_cell(sa, ci), extract_cell(sb, ci),
-                                                    plan.outputs[ci].expr->dtype, ob.nulls_first);
+                                                    plan.outputs[ci].expr->dtype, ob.nulls_first,
+                                                    &plan.outputs[ci].dict_values);
                         if (cmp != 0) return ob.desc ? (cmp > 0) : (cmp < 0);
                     }
                     return sa < sb;
@@ -2200,64 +2774,14 @@ struct CudaJitBackend::Impl {
         const std::map<int32_t, ParamValue>& raw_params,
         LoadedMod& lmod,
         volatile uint32_t* ext_cancel) {
-        const int64_t build_rows = bound.tables[1].num_rows;
-        uint64_t jht_cap = 1024ULL;
-        uint64_t target = static_cast<uint64_t>(std::max<int64_t>(build_rows, 256)) * 2ULL;
-        while (jht_cap < target && jht_cap < (64ULL << 20)) jht_cap <<= 1;
-
-        const uint64_t max_cap = 64ULL << 20;
-        const uint64_t budget = effective_budget_locked();
-        const unsigned int b_grid = static_cast<unsigned int>(
-            std::min<int64_t>(std::max<int64_t>(1, (build_rows + 255) / 256),
-                              static_cast<int64_t>(dev_info.sm_count) * 8LL));
-
-        for (int attempt = 0; attempt < 3; ++attempt) {
-            if (jht_cap * 16ULL > budget / 2ULL) return std::nullopt;
-            TempDevBuf d_jkeys(&cu, static_cast<size_t>(jht_cap) * 8);
-            TempDevBuf d_jrowp1(&cu, static_cast<size_t>(jht_cap) * 8);
-            TempDevBuf d_jovf(&cu, 4);
-            cu.cuMemsetD8Async(d_jrowp1.ptr, 0u, d_jrowp1.bytes, cu_stream);
-            cu.cuMemsetD32Async(d_jovf.ptr, 0u, 1, cu_stream);
-
-            PackedColParamArgs bstore;
-            bstore.reserve_for(spec.cols.size() + 8, spec.param_ids.size());
-            std::vector<void*> bargs;
-            append_col_and_param_kargs_locked(spec, bound, raw_params, 1, bstore, bargs);
-            bstore.push_dptr(bargs, d_jkeys.ptr);
-            bstore.push_dptr(bargs, d_jrowp1.ptr);
-            bstore.push_dptr(bargs, d_jovf.ptr);
-            bstore.push_u64(bargs, jht_cap - 1ULL);
-            bstore.push_i64(bargs, build_rows);
-            if (spec.build_has_tombstone) {
-                CUdeviceptr bt = map_ro_buffer_locked(bound.tables[1].tombstone, static_cast<size_t>((build_rows + 63) / 64) * 8);
-                bstore.push_dptr(bargs, bt);
-            }
-            bstore.push_dptr(bargs, dev_cancel);
-
-            if (host_cancel) *host_cancel = (ext_cancel && *ext_cancel != 0u) ? 1u : 0u;
-            CUresult lr = cu.cuLaunchKernel(lmod.build_fn, b_grid, 1, 1, 256, 1, 1, 0, cu_stream, bargs.data(), nullptr);
-            if (lr != kCudaSuccess) throw std::runtime_error("cuLaunchKernel(join_build) failed: " + cu.err_str(lr));
-
-            uint32_t h_ovf = 0;
-            cu.cuMemcpyDtoHAsync(&h_ovf, d_jovf.ptr, 4, cu_stream);
-            wait_stream_cancellable_locked(ext_cancel);
-
-            if (h_ovf != 0u) {
-                if (jht_cap * 2ULL <= max_cap) {
-                    jht_cap <<= 1;
-                    continue;
-                }
-                return std::nullopt;
-            }
-
-            if (spec.group_key_binds.empty()) {
-                return run_global_agg_locked(spec, plan, bound, raw_params, lmod,
-                                             d_jkeys.ptr, d_jrowp1.ptr, jht_cap - 1ULL, ext_cancel);
-            }
-            return run_group_agg_locked(spec, plan, bound, raw_params, lmod,
-                                        d_jkeys.ptr, d_jrowp1.ptr, jht_cap - 1ULL, ext_cancel);
+        std::vector<JoinHtDev> jhts;
+        if (!build_join_hts_locked(spec, bound, raw_params, lmod, /*reject_dups=*/false, ext_cancel, jhts)) {
+            return std::nullopt;
         }
-        return std::nullopt;
+        if (spec.group_key_binds.empty()) {
+            return run_global_agg_locked(spec, plan, bound, raw_params, lmod, jhts, ext_cancel);
+        }
+        return run_group_agg_locked(spec, plan, bound, raw_params, lmod, jhts, ext_cancel);
     }
 };
 
@@ -2314,17 +2838,22 @@ std::string CudaJitBackend::resolve_cuda_lib_path(
 
 CudaDeviceSummary CudaJitBackend::probe_device(
     const std::string& warpcc_ptx_bin,
-    const std::string& explicit_lib_path) {
+    const std::string& explicit_lib_path,
+    const std::string& ptx_socket_path) {
     CudaDeviceSummary out;
 #if !defined(__linux__)
     (void)warpcc_ptx_bin;
     (void)explicit_lib_path;
+    (void)ptx_socket_path;
     return out;
 #else
-    std::string lpath = resolve_cuda_lib_path(warpcc_ptx_bin, explicit_lib_path);
-    if (lpath.empty()) return out;
-    std::string rbin = resolve_ptx_bin(warpcc_ptx_bin);
-    if (rbin.empty() || !file_executable(rbin)) return out;
+    const bool has_sock = !ptx_socket_path.empty() && ::access(ptx_socket_path.c_str(), R_OK | W_OK) == 0;
+    if (!has_sock) {
+        std::string lpath = resolve_cuda_lib_path(warpcc_ptx_bin, explicit_lib_path);
+        if (lpath.empty()) return out;
+        std::string rbin = resolve_ptx_bin(warpcc_ptx_bin);
+        if (rbin.empty() || !file_executable(rbin)) return out;
+    }
 
     CudaDriverApi cu = load_cuda_driver_api();
     if (!cu.loaded()) return out;
@@ -2379,6 +2908,11 @@ void CudaJitBackend::set_warpcc_cuda_paths(const std::string& ptx_bin, const std
     }
 }
 
+void CudaJitBackend::set_ptx_socket_path(const std::string& sock_path) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->ptx_socket_path = sock_path;
+}
+
 void CudaJitBackend::clear_caches() {
     std::lock_guard<std::mutex> lk(impl_->mu);
     if (impl_->owner_pid != ::getpid()) {
@@ -2424,7 +2958,12 @@ std::optional<JitRunOutcome> CudaJitBackend::execute(
 
         BoundHostTables bound;
         for (size_t ti = 0; ti < disk_tables.size(); ++ti) {
-            bool need_tomb = (ti == 0) ? spec.probe_has_tombstone : spec.build_has_tombstone;
+            bool need_tomb = false;
+            if (ti == 0) {
+                need_tomb = spec.probe_has_tombstone;
+            } else if (ti - 1 < spec.joins.size()) {
+                need_tomb = spec.joins[ti - 1].build_has_tombstone;
+            }
             const auto& used = (ti < plan.cols_used_per_slot.size())
                 ? plan.cols_used_per_slot[ti]
                 : std::vector<ColumnMeta>{};
@@ -2433,15 +2972,19 @@ std::optional<JitRunOutcome> CudaJitBackend::execute(
 
         auto t_ex0 = std::chrono::steady_clock::now();
         std::optional<ResultTable> rt;
+        std::vector<Impl::JoinHtDev> empty_jhts;
         switch (spec.kind) {
             case CudaOpKind::VecTopK:
                 rt = impl_->run_vec_topk_locked(spec, plan, bound, raw_params, lmod, cancel_flag);
                 break;
+            case CudaOpKind::OrderByTopK:
+                rt = impl_->run_order_topk_locked(spec, plan, bound, raw_params, lmod, cancel_flag);
+                break;
             case CudaOpKind::ScanFilterGlobalAgg:
-                rt = impl_->run_global_agg_locked(spec, plan, bound, raw_params, lmod, 0, 0, 0, cancel_flag);
+                rt = impl_->run_global_agg_locked(spec, plan, bound, raw_params, lmod, empty_jhts, cancel_flag);
                 break;
             case CudaOpKind::GroupByHashAgg:
-                rt = impl_->run_group_agg_locked(spec, plan, bound, raw_params, lmod, 0, 0, 0, cancel_flag);
+                rt = impl_->run_group_agg_locked(spec, plan, bound, raw_params, lmod, empty_jhts, cancel_flag);
                 break;
             case CudaOpKind::SparseHashJoinAgg:
                 rt = impl_->run_sparse_join_locked(spec, plan, bound, raw_params, lmod, cancel_flag);
@@ -2471,6 +3014,187 @@ std::optional<JitRunOutcome> CudaJitBackend::execute(
         if (std::string_view(ex.what()) == "Query cancelled") throw;
         if (mode == GpuMode::On) throw;
         return std::nullopt; // Silent fail-closed CPU fallback in Auto mode
+    }
+}
+
+std::optional<std::vector<IvfPqCandidate>> CudaJitBackend::search_ivfpq_gpu(
+    const IvfPqMmapView& idx,
+    const float* query_vec,
+    int32_t dim,
+    int32_t nprobe,
+    int32_t rerank_k,
+    const uint64_t* tombstone,
+    int64_t tombstone_rows,
+    bool use_cache,
+    volatile uint32_t* cancel_flag,
+    double* out_compile_ms,
+    bool* out_cache_hit) {
+    if (!idx.is_open() || !query_vec || dim != static_cast<int32_t>(idx.dim()) || rerank_k <= 0) {
+        return std::nullopt;
+    }
+    const uint32_t pq_m = idx.pq_m();
+    const uint32_t pq_ksub = idx.pq_ksub();
+    // Shared memory budget: LUT = pq_m * pq_ksub * 4 bytes (must fit comfortably in <= 32 KiB)
+    const size_t lut_elems = static_cast<size_t>(pq_m) * static_cast<size_t>(pq_ksub);
+    if (lut_elems == 0 || lut_elems > 8192) return std::nullopt;
+    const int32_t per_blk_k = std::min<int32_t>(rerank_k, 128);
+
+    std::vector<uint32_t> probe_lists;
+    std::vector<float> luts;
+    ivfpq_prepare_probe_and_luts(idx, query_vec, dim, nprobe, probe_lists, luts);
+    if (probe_lists.empty()) return std::vector<IvfPqCandidate>{};
+
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    try {
+        impl_->ensure_initialized_locked();
+        Impl::CtxGuard cg(impl_->cu, impl_->cu_ctx);
+
+        // Compile/reuse a compact parameterized CUDA kernel for this (pq_m, pq_ksub, per_blk_k)
+        std::ostringstream ks;
+        ks << "typedef unsigned char wu8;\n"
+           << "typedef unsigned int wu32;\n"
+           << "typedef int wi32;\n"
+           << "typedef unsigned long long wu64;\n"
+           << "typedef long long wi64;\n"
+           << "extern \"C\" __global__ void warp_gpu_ivfpq_scan(\n"
+           << "    const wu32* __restrict__ probe_lists,\n"
+           << "    const float* __restrict__ all_luts,\n"
+           << "    const wu64* __restrict__ list_offsets,\n"
+           << "    const wu32* __restrict__ list_rowids,\n"
+           << "    const wu8* __restrict__ list_codes,\n"
+           << "    const wu64* __restrict__ tombstone,\n"
+           << "    wi64 tombstone_rows,\n"
+           << "    wi32 per_blk_k,\n"
+           << "    float* __restrict__ out_dists,\n"
+           << "    wu32* __restrict__ out_rids,\n"
+           << "    volatile wu32* cancel_flag) {\n"
+           << "    const wu32 pi = blockIdx.x;\n"
+           << "    const wu32 tid = threadIdx.x;\n"
+           << "    const wu32 lid = probe_lists[pi];\n"
+           << "    const wu64 beg = list_offsets[lid];\n"
+           << "    const wu64 end = list_offsets[lid + 1u];\n"
+           << "    __shared__ float s_lut[" << lut_elems << "];\n"
+           << "    __shared__ float b_d[128];\n"
+           << "    __shared__ wu32  b_r[128];\n"
+           << "    __shared__ float s_d[256];\n"
+           << "    __shared__ wu32  s_r[256];\n"
+           << "    const float* g_lut = all_luts + (wu64)pi * " << lut_elems << "ULL;\n"
+           << "    for (wu32 i = tid; i < " << lut_elems << "u; i += 256u) s_lut[i] = g_lut[i];\n"
+           << "    if ((wi32)tid < per_blk_k) { b_d[tid] = 3.402823466e+38f; b_r[tid] = 0xffffffffu; }\n"
+           << "    __syncthreads();\n"
+           << "    for (wu64 base = beg; base < end; base += 256ULL) {\n"
+           << "        if (cancel_flag != 0 && *cancel_flag != 0u) break;\n"
+           << "        wu64 pos = base + (wu64)tid;\n"
+           << "        float dist = 3.402823466e+38f;\n"
+           << "        wu32 rid = 0xffffffffu;\n"
+           << "        if (pos < end) {\n"
+           << "            wu32 cand_r = list_rowids[pos];\n"
+           << "            int dead = (tombstone != 0 && (wi64)cand_r < tombstone_rows && ((tombstone[cand_r >> 6] >> (cand_r & 63)) & 1ULL) != 0ULL) ? 1 : 0;\n"
+           << "            if (!dead) {\n"
+           << "                const wu8* cp = list_codes + pos * " << pq_m << "ULL;\n"
+           << "                float acc = 0.0f;\n"
+           << "                for (wu32 m = 0u; m < " << pq_m << "u; ++m) {\n"
+           << "                    acc += s_lut[m * " << pq_ksub << "u + (wu32)cp[m]];\n"
+           << "                }\n"
+           << "                dist = acc;\n"
+           << "                rid = cand_r;\n"
+           << "            }\n"
+           << "        }\n"
+           << "        s_d[tid] = dist;\n"
+           << "        s_r[tid] = rid;\n"
+           << "        __syncthreads();\n"
+           << "        if (tid == 0u) {\n"
+           << "            wi32 wi = 0;\n"
+           << "            for (wi32 k = 1; k < per_blk_k; ++k) {\n"
+           << "                if (b_r[k] == 0xffffffffu) { wi = k; break; }\n"
+           << "                if (b_d[k] > b_d[wi]) wi = k;\n"
+           << "            }\n"
+           << "            for (int i = 0; i < 256; ++i) {\n"
+           << "                if (s_r[i] == 0xffffffffu) continue;\n"
+           << "                if (b_r[wi] == 0xffffffffu || s_d[i] < b_d[wi]) {\n"
+           << "                    b_d[wi] = s_d[i]; b_r[wi] = s_r[i];\n"
+           << "                    wi = 0;\n"
+           << "                    for (wi32 k = 1; k < per_blk_k; ++k) {\n"
+           << "                        if (b_r[k] == 0xffffffffu) { wi = k; break; }\n"
+           << "                        if (b_d[k] > b_d[wi]) wi = k;\n"
+           << "                    }\n"
+           << "                }\n"
+           << "            }\n"
+           << "        }\n"
+           << "        __syncthreads();\n"
+           << "    }\n"
+           << "    if ((wi32)tid < per_blk_k) {\n"
+           << "        wu64 oi = (wu64)pi * (wu64)per_blk_k + (wu64)tid;\n"
+           << "        out_dists[oi] = b_d[tid];\n"
+           << "        out_rids[oi] = b_r[tid];\n"
+           << "    }\n"
+           << "}\n";
+
+        CudaCodegenResult cgr;
+        cgr.cu_src = ks.str();
+        cgr.kernel_name = "warp_gpu_ivfpq_scan";
+        double comp_ms = 0.0;
+        bool chit = false;
+        Impl::LoadedMod& lmod = impl_->get_or_compile_mod_locked(cgr, use_cache, comp_ms, chit);
+        if (out_compile_ms) *out_compile_ms = comp_ms;
+        if (out_cache_hit) *out_cache_hit = chit;
+
+        const unsigned int grid_x = static_cast<unsigned int>(probe_lists.size());
+        const size_t total_out = static_cast<size_t>(grid_x) * static_cast<size_t>(per_blk_k);
+
+        Impl::TempDevBuf d_plists(&impl_->cu, probe_lists.size() * sizeof(uint32_t));
+        Impl::TempDevBuf d_luts(&impl_->cu, luts.size() * sizeof(float));
+        Impl::TempDevBuf d_od(&impl_->cu, total_out * sizeof(float));
+        Impl::TempDevBuf d_or(&impl_->cu, total_out * sizeof(uint32_t));
+        impl_->cu.cuMemcpyHtoDAsync(d_plists.ptr, probe_lists.data(), d_plists.bytes, impl_->cu_stream);
+        impl_->cu.cuMemcpyHtoDAsync(d_luts.ptr, luts.data(), d_luts.bytes, impl_->cu_stream);
+
+        CUdeviceptr d_lo = impl_->map_ro_buffer_locked(idx.list_offsets(), idx.list_offsets_bytes());
+        CUdeviceptr d_rids = impl_->map_ro_buffer_locked(idx.list_rowids(), idx.list_rowids_bytes());
+        CUdeviceptr d_codes = impl_->map_ro_buffer_locked(idx.list_codes(), idx.list_codes_bytes());
+        CUdeviceptr d_tomb = (tombstone && tombstone_rows > 0)
+            ? impl_->map_ro_buffer_locked(tombstone, static_cast<size_t>((tombstone_rows + 63) / 64) * 8)
+            : 0;
+
+        Impl::PackedColParamArgs store;
+        store.reserve_for(16, 0);
+        std::vector<void*> kargs;
+        store.push_dptr(kargs, d_plists.ptr);
+        store.push_dptr(kargs, d_luts.ptr);
+        store.push_dptr(kargs, d_lo);
+        store.push_dptr(kargs, d_rids);
+        store.push_dptr(kargs, d_codes);
+        store.push_dptr(kargs, d_tomb);
+        store.push_i64(kargs, tombstone_rows);
+        store.push_i32(kargs, per_blk_k);
+        store.push_dptr(kargs, d_od.ptr);
+        store.push_dptr(kargs, d_or.ptr);
+        store.push_dptr(kargs, impl_->dev_cancel);
+
+        if (impl_->host_cancel) *impl_->host_cancel = (cancel_flag && *cancel_flag != 0u) ? 1u : 0u;
+        CUresult lr = impl_->cu.cuLaunchKernel(lmod.main_fn, grid_x, 1, 1, 256, 1, 1, 0, impl_->cu_stream, kargs.data(), nullptr);
+        if (lr != kCudaSuccess) return std::nullopt;
+
+        std::vector<float> h_d(total_out);
+        std::vector<uint32_t> h_r(total_out);
+        impl_->cu.cuMemcpyDtoHAsync(h_d.data(), d_od.ptr, d_od.bytes, impl_->cu_stream);
+        impl_->cu.cuMemcpyDtoHAsync(h_r.data(), d_or.ptr, d_or.bytes, impl_->cu_stream);
+        impl_->wait_stream_cancellable_locked(cancel_flag);
+
+        std::vector<IvfPqCandidate> cands;
+        cands.reserve(total_out);
+        for (size_t i = 0; i < total_out; ++i) {
+            if (h_r[i] == 0xFFFFFFFFu) continue;
+            cands.push_back({h_d[i], h_r[i]});
+        }
+        std::sort(cands.begin(), cands.end(), [](const IvfPqCandidate& a, const IvfPqCandidate& b) {
+            return (a.approx_dist != b.approx_dist) ? (a.approx_dist < b.approx_dist) : (a.row_id < b.row_id);
+        });
+        if (cands.size() > static_cast<size_t>(rerank_k)) cands.resize(static_cast<size_t>(rerank_k));
+        return cands;
+    } catch (const std::exception& ex) {
+        if (std::string_view(ex.what()) == "Query cancelled") throw;
+        return std::nullopt;
     }
 }
 

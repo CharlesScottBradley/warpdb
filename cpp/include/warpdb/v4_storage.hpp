@@ -32,6 +32,7 @@ struct V4Manifest {
     int64_t next_col_id = 1;
     std::vector<V4ColSchema> schema;
     std::vector<SegmentRef> segments;
+    std::vector<TableIndexMeta> indexes;
     int32_t version = 4;
     int32_t next_seg_id = 0;
 };

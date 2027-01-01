@@ -59,6 +59,9 @@ typedef struct warpdb_result warpdb_result_t;
 #define WARPDB_CAP_REGEX_FULL         (1ULL << 11)
 #define WARPDB_CAP_INTERVAL_RANGE_WIN (1ULL << 12)
 #define WARPDB_CAP_JSONB_AGG          (1ULL << 13)
+#define WARPDB_CAP_CUDA_PHASE2        (1ULL << 14)
+#define WARPDB_CAP_IVFPQ_ANN          (1ULL << 15)
+#define WARPDB_CAP_PTX_SOCKET         (1ULL << 16)
 
 uint32_t warpdb_abi_version(void);
 uint64_t warpdb_capabilities(void);
@@ -101,6 +104,13 @@ int32_t warpdb_set_warpcc_cuda_paths(
     warpdb_session_t* sess,
     const char* warpcc_ptx_bin,
     const char* libwarpcc_cuda_path);
+
+// Configure shared CPU-only warpcc-ptx Unix domain socket path (e.g. pg_warp_zygote)
+// so worker backends share PTX compilation without spawning local warpcc-ptx servers.
+int32_t warpdb_set_warpcc_ptx_socket(warpdb_session_t* sess, const char* sock_path);
+
+// Configure default IVF-PQ ANN probe list count (default 16; <= 0 forces exact scan).
+int32_t warpdb_set_ann_nprobe(warpdb_session_t* sess, int32_t nprobe);
 
 const char* warpdb_default_backend(warpdb_session_t* sess);
 

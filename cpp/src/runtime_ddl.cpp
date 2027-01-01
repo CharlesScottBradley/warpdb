@@ -1,3 +1,4 @@
+#include "warpdb/ivfpq_index.hpp"
 #include "warpdb/runtime_internal.hpp"
 
 #include <algorithm>
@@ -195,6 +196,9 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
             set_gpu_mode(parse_gpu_mode(v));
         } else if (k == "gpu_memory_limit") {
             set_gpu_memory_limit_bytes(parse_memory_limit_str(v));
+        } else if (k == "ann_nprobe") {
+            int32_t np = static_cast<int32_t>(std::strtoll(v.c_str(), nullptr, 10));
+            set_ann_nprobe(np);
         } else if (k == "http_verify_ssl") {
             http_verify_ssl_ = (vl == "true" || vl == "1" || vl == "on");
         } else if (k == "http_ca_bundle") {
@@ -350,6 +354,16 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
             ResultColumn rc; rc.name = "gpu_memory_limit_bytes"; rc.dtype = WarpType::INT64;
             int64_t gl = static_cast<int64_t>(gpu_memory_limit_bytes_);
             rc.data.assign(reinterpret_cast<const uint8_t*>(&gl), reinterpret_cast<const uint8_t*>(&gl) + 8);
+            rt.columns.push_back(std::move(rc));
+            out.table = std::move(rt);
+        } else if (pn == "ann_nprobe") {
+            if (!arg.empty()) {
+                set_ann_nprobe(static_cast<int32_t>(std::strtoll(arg.c_str(), nullptr, 10)));
+            }
+            ResultTable rt; rt.num_rows = 1;
+            ResultColumn rc; rc.name = "ann_nprobe"; rc.dtype = WarpType::INT64;
+            int64_t np = static_cast<int64_t>(ann_nprobe_);
+            rc.data.assign(reinterpret_cast<const uint8_t*>(&np), reinterpret_cast<const uint8_t*>(&np) + 8);
             rt.columns.push_back(std::move(rc));
             out.table = std::move(rt);
         } else if (pn == "temp_directory") {
@@ -835,6 +849,192 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
         save_views_catalog();
         out = ExecResult{};
         out.table = make_status_table("status", "dropped_view:" + lname);
+        out.stats.rows_returned = 1;
+        return true;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::CreateIndex) {
+        const auto& ci = parsed.create_index_stmt;
+        if (to_lower(ci.using_method) != "ivfpq") {
+            throw std::runtime_error("Unsupported index method '" + ci.using_method + "' (supported: ivfpq)");
+        }
+        std::string tname = to_lower(ci.table_name);
+        auto it = tables_.find(tname);
+        if (it == tables_.end()) {
+            refresh_catalog_from_disk();
+            it = tables_.find(tname);
+        }
+        if (it == tables_.end()) {
+            throw std::runtime_error("Unknown table in CREATE INDEX: " + ci.table_name);
+        }
+        auto tm = it->second;
+        std::string idx_lower = to_lower(ci.index_name);
+        for (const auto& ex : tm->indexes) {
+            if (to_lower(ex.name) == idx_lower) {
+                if (ci.if_not_exists) {
+                    out = ExecResult{};
+                    out.table = make_status_table("status", "index_exists:" + ci.index_name);
+                    out.stats.rows_returned = 1;
+                    return true;
+                }
+                throw std::runtime_error("Index already exists: " + ci.index_name);
+            }
+        }
+        int32_t cidx = tm->find_col(ci.col_name);
+        if (cidx < 0) {
+            throw std::runtime_error("Unknown column '" + ci.col_name + "' on table '" + ci.table_name + "'");
+        }
+        const auto& cm = tm->columns[static_cast<size_t>(cidx)];
+        if (cm.dtype != WarpType::LIST || cm.children.size() != 1 || cm.children[0].dtype != WarpType::FLOAT32) {
+            throw std::runtime_error("IVF-PQ index requires a FLOAT32[] / vector column (got " +
+                                     std::string(warp_type_name(cm.dtype)) + ")");
+        }
+
+        BoundHostTables bound;
+        bool need_tomb = !tm->tombstone_file.empty();
+        mmap_cache_->bind_table(*tm, {cm}, need_tomb, bound);
+        const auto& ht = bound.tables[0];
+        const auto& hc = ht.cols[static_cast<size_t>(cidx)];
+        if (hc.n_children < 1 || !hc.children || !hc.children[0].data) {
+            throw std::runtime_error("Vector column missing flat float32 child buffer");
+        }
+
+        IvfPqBuildParams bp;
+        bp.nlist = ci.nlist;
+        bp.pq_m = ci.pq_m;
+        bp.metric = parse_ann_metric(ci.metric);
+
+        std::string fname = "idx_" + std::to_string(cidx) + "_" + idx_lower + "_ivfpq.bin";
+        std::string out_path;
+        if (!tm->is_inmem_shm && !tm->path.empty()) {
+            std::string root_dir = !tm->v4_root_dir.empty() ? tm->v4_root_dir : tm->path;
+            out_path = root_dir + "/" + fname;
+        } else {
+            std::string idir = cache_dir_ + "/indexes";
+            ensure_dir(idir);
+            fname = idir + "/" + tname + "_" + idx_lower + "_" + std::to_string(::getpid()) + ".bin";
+            out_path = fname;
+        }
+
+        IvfPqBuildResult bres = build_ivfpq_index_file(
+            ht.num_rows,
+            static_cast<const int32_t*>(hc.data),
+            static_cast<const float*>(hc.children[0].data),
+            static_cast<int64_t>(hc.children[0].data_bytes / sizeof(float)),
+            hc.valid ? static_cast<const uint8_t*>(hc.valid) : nullptr,
+            need_tomb ? static_cast<const uint64_t*>(ht.tombstone) : nullptr,
+            tm->epoch,
+            bp,
+            out_path);
+
+        TableIndexMeta im;
+        im.name = ci.index_name;
+        im.col_name = cm.name;
+        im.col_id = cm.col_id > 0 ? cm.col_id : static_cast<int64_t>(cidx + 1);
+        im.index_type = "ivfpq";
+        im.metric = ann_metric_name(bp.metric);
+        im.file_name = fname;
+        im.built_epoch = tm->epoch;
+        im.indexed_base_rows = ht.num_rows;
+        im.nlist = bres.nlist;
+        im.pq_m = bres.pq_m;
+        im.dim = bres.dim;
+
+        // Replace any existing index on same column + metric or append cleanly
+        tm->indexes.push_back(im);
+
+        // Persist index metadata into disk table.meta.json for non-shm tables so it survives restart
+        if (!tm->is_inmem_shm && !tm->path.empty() && tm->v4_root_dir.empty()) {
+            std::string mpath = tm->path + "/table.meta.json";
+            if (::access(mpath.c_str(), R_OK) == 0) {
+                std::string mtxt = read_file_text(mpath);
+                // Strip any previous "indexes" block or insert cleanly before closing '}'
+                size_t pos_idx = mtxt.rfind("\"indexes\"");
+                if (pos_idx != std::string::npos) {
+                    size_t comma = mtxt.rfind(',', pos_idx);
+                    size_t arr_end = mtxt.find(']', pos_idx);
+                    if (comma != std::string::npos && arr_end != std::string::npos) {
+                        mtxt.erase(comma, (arr_end - comma) + 1);
+                    }
+                }
+                size_t close_b = mtxt.rfind('}');
+                if (close_b != std::string::npos) {
+                    std::ostringstream ios;
+                    ios << ",\n  \"indexes\": [\n";
+                    for (size_t k = 0; k < tm->indexes.size(); ++k) {
+                        const auto& ix = tm->indexes[k];
+                        ios << "    {\"name\": " << json_escape(ix.name)
+                            << ", \"col_name\": " << json_escape(ix.col_name)
+                            << ", \"col_id\": " << ix.col_id
+                            << ", \"index_type\": " << json_escape(ix.index_type)
+                            << ", \"metric\": " << json_escape(ix.metric)
+                            << ", \"file_name\": " << json_escape(ix.file_name)
+                            << ", \"built_epoch\": " << ix.built_epoch
+                            << ", \"indexed_base_rows\": " << ix.indexed_base_rows
+                            << ", \"nlist\": " << ix.nlist
+                            << ", \"pq_m\": " << ix.pq_m
+                            << ", \"dim\": " << ix.dim << "}";
+                        if (k + 1 < tm->indexes.size()) ios << ",";
+                        ios << "\n";
+                    }
+                    ios << "  ]\n";
+                    mtxt.insert(close_b, ios.str());
+                    atomic_write_text_durable(mpath, mtxt, false);
+                }
+            }
+        }
+
+        out = ExecResult{};
+        out.table = make_status_table(
+            "status",
+            "created_index:" + ci.index_name + ":ivfpq(lists=" + std::to_string(bres.nlist) +
+                ",m=" + std::to_string(bres.pq_m) + ",rows=" + std::to_string(bres.indexed_rows) +
+                ",bytes=" + std::to_string(bres.file_bytes) + ")");
+        out.stats.rows_returned = 1;
+        return true;
+    }
+
+    if (parsed.kind == ParsedStmt::Kind::DropIndex) {
+        const auto& di = parsed.drop_index_stmt;
+        std::string idx_lower = to_lower(di.index_name);
+        std::string tbl_filter = to_lower(di.table_name);
+        bool removed = false;
+        for (auto& kv : tables_) {
+            if (!tbl_filter.empty() && kv.first != tbl_filter) continue;
+            auto& idxs = kv.second->indexes;
+            for (auto it = idxs.begin(); it != idxs.end(); ) {
+                if (to_lower(it->name) == idx_lower) {
+                    std::string fpath = (!it->file_name.empty() && it->file_name[0] == '/')
+                        ? it->file_name
+                        : (((!kv.second->v4_root_dir.empty()) ? kv.second->v4_root_dir : kv.second->path) + "/" + it->file_name);
+                    std::remove(fpath.c_str());
+                    it = idxs.erase(it);
+                    removed = true;
+                } else {
+                    ++it;
+                }
+            }
+            if (removed && !kv.second->is_inmem_shm && !kv.second->path.empty() && kv.second->v4_root_dir.empty()) {
+                std::string mpath = kv.second->path + "/table.meta.json";
+                if (::access(mpath.c_str(), R_OK) == 0) {
+                    std::string mtxt = read_file_text(mpath);
+                    size_t pos_idx = mtxt.rfind("\"indexes\"");
+                    if (pos_idx != std::string::npos) {
+                        size_t comma = mtxt.rfind(',', pos_idx);
+                        size_t arr_end = mtxt.find(']', pos_idx);
+                        if (comma != std::string::npos && arr_end != std::string::npos) {
+                            mtxt.erase(comma, (arr_end - comma) + 1);
+                            atomic_write_text_durable(mpath, mtxt, false);
+                        }
+                    }
+                }
+            }
+        }
+        if (!removed && !di.if_exists) {
+            throw std::runtime_error("Index does not exist: " + di.index_name);
+        }
+        out = ExecResult{};
+        out.table = make_status_table("status", removed ? ("dropped_index:" + di.index_name) : ("index_not_found:" + di.index_name));
         out.stats.rows_returned = 1;
         return true;
     }

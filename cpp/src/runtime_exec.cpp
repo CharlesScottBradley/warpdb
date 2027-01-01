@@ -1,4 +1,5 @@
 #include "warpdb/auto_param.hpp"
+#include "warpdb/ivfpq_index.hpp"
 #include "warpdb/runtime_internal.hpp"
 #include "warpdb/exec_backend.hpp"
 #include "warpdb/mmap_cache.hpp"
@@ -3798,7 +3799,16 @@ ExecResult Session::execute_select_stmt(
     for (auto& d : resolved.distinct_on) d = resolve_subqueries_in_expr(d, opts, scope_tables, nullptr, false, &temp_dirs, &extra_compile_ms, &extra_exec_ms, &extra_wall_ms, &extra_compiles);
 
     // Tiered Execution: Tiny-Table Zero-Compile Evaluator (VALUES, GENERATE_SERIES, RANGE, small files, and tiny tables in < 1 ms)
-    if (gpu_mode_ != GpuMode::On) {
+    bool any_ann_index = false;
+    if (ann_nprobe_ > 0) {
+        for (const auto& kv : scope_tables) {
+            if (kv.second && !kv.second->indexes.empty()) {
+                any_ann_index = true;
+                break;
+            }
+        }
+    }
+    if (gpu_mode_ != GpuMode::On && !any_ann_index) {
         if (auto te = try_execute_tiny_eval(resolved, opts, scope_tables)) {
             te->stats.compile_ms += extra_compile_ms;
             te->stats.exec_ms += extra_exec_ms;
@@ -3819,6 +3829,18 @@ ExecResult Session::execute_select_stmt(
     cli_tables.push_back({plan.probe_table, 0});
     for (size_t j = 0; j < plan.joins.size(); ++j) {
         cli_tables.push_back({plan.joins[j].build_table, static_cast<int32_t>(j + 1)});
+    }
+
+    if (ann_nprobe_ > 0 && plan.probe_table && !plan.probe_table->indexes.empty()) {
+        double ppc_pre_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ppc0).count();
+        if (auto ar = try_execute_ivfpq_ann(plan, cli_tables, opts, ppc_pre_ms)) {
+            ar->stats.compile_ms += extra_compile_ms;
+            ar->stats.exec_ms += extra_exec_ms;
+            ar->stats.wall_exec_ms += extra_wall_ms;
+            ar->stats.num_compiles += extra_compiles;
+            ar->stats.temp_dirs_used = static_cast<int32_t>(temp_dirs.size());
+            return *ar;
+        }
     }
 
     if (gpu_mode_ != GpuMode::Off) {
@@ -4315,6 +4337,306 @@ bool Session::try_build_multistage_plan(
     if (out_msp.stages.empty()) return false;
     out_msp.root_zone_maps = out_msp.stages.back().plan.zone_maps;
     return true;
+}
+
+std::optional<ExecResult> Session::try_execute_ivfpq_ann(
+    const QueryPlan& plan,
+    const std::vector<DiskTableRef>& disk_tables,
+    const ExecOptions& opts,
+    double ppc_ms) {
+    if (ann_nprobe_ <= 0 || opts.emit_facts || !plan.probe_table || plan.probe_table->indexes.empty()) {
+        return std::nullopt;
+    }
+    if (!plan.joins.empty() || plan.is_aggregate || !plan.group_keys.empty() || !plan.aggregates.empty() ||
+        plan.having || plan.probe_filter || plan.has_windows || plan.has_unnest ||
+        !plan.distinct_on_cols.empty() || plan.distinct || plan.with_ties ||
+        !plan.limit.has_value() || *plan.limit <= 0 || plan.offset < 0 ||
+        (*plan.limit + plan.offset) > 256 || plan.order_by.size() != 1) {
+        return std::nullopt;
+    }
+
+    const auto& ob = plan.order_by[0];
+    if (ob.col_index < 0 || static_cast<size_t>(ob.col_index) >= plan.outputs.size()) return std::nullopt;
+    const auto& sc_expr = plan.outputs[static_cast<size_t>(ob.col_index)].expr;
+    if (!sc_expr) return std::nullopt;
+
+    // Match VEC_COSINE, 1.0 - VEC_COSINE, VEC_L2, VEC_DOT, -VEC_DOT
+    ExprIRPtr inner = sc_expr;
+    VecScoreMode smode = VecScoreMode::Raw;
+    if (sc_expr->kind == ExprIR::Kind::Binary && sc_expr->op == "-" && sc_expr->left && sc_expr->right &&
+        sc_expr->left->kind == ExprIR::Kind::Lit && !sc_expr->left->is_null) {
+        double lv = is_float(sc_expr->left->dtype) ? sc_expr->left->dval : static_cast<double>(sc_expr->left->ival);
+        if (sc_expr->right->kind == ExprIR::Kind::NestedFunc && sc_expr->right->op == "VEC_COSINE" && std::fabs(lv - 1.0) < 1e-12) {
+            inner = sc_expr->right;
+            smode = VecScoreMode::OneMinusCosine;
+        } else if (sc_expr->right->kind == ExprIR::Kind::NestedFunc && sc_expr->right->op == "VEC_DOT" && std::fabs(lv) < 1e-12) {
+            inner = sc_expr->right;
+            smode = VecScoreMode::NegDot;
+        }
+    } else if (sc_expr->kind == ExprIR::Kind::Unary && (sc_expr->op == "-" || sc_expr->op == "NEG") && sc_expr->left &&
+               sc_expr->left->kind == ExprIR::Kind::NestedFunc && sc_expr->left->op == "VEC_DOT") {
+        inner = sc_expr->left;
+        smode = VecScoreMode::NegDot;
+    }
+
+    if (!inner || inner->kind != ExprIR::Kind::NestedFunc || inner->args.size() != 2) return std::nullopt;
+    if (inner->op != "VEC_COSINE" && inner->op != "VEC_L2" && inner->op != "VEC_DOT") return std::nullopt;
+
+    // Require ordering direction to seek nearest neighbors (smallest distance / highest similarity)
+    bool wants_nearest = false;
+    AnnMetric req_metric = AnnMetric::Cosine;
+    if (inner->op == "VEC_COSINE") {
+        req_metric = AnnMetric::Cosine;
+        wants_nearest = (smode == VecScoreMode::OneMinusCosine) ? !ob.desc : ob.desc;
+    } else if (inner->op == "VEC_L2") {
+        req_metric = AnnMetric::L2;
+        wants_nearest = !ob.desc;
+    } else {
+        req_metric = AnnMetric::InnerProduct;
+        wants_nearest = (smode == VecScoreMode::NegDot) ? !ob.desc : ob.desc;
+    }
+    if (!wants_nearest) return std::nullopt;
+
+    auto extract_fvec = [](const ExprIRPtr& arg, std::vector<float>& out) -> bool {
+        if (!arg || arg->kind != ExprIR::Kind::NestedFunc || arg->op != "LIST_LIT") return false;
+        if (arg->args.empty() || arg->args.size() > 16384) return false;
+        out.clear();
+        out.reserve(arg->args.size());
+        for (const auto& el : arg->args) {
+            if (!el || el->kind != ExprIR::Kind::Lit || el->is_null) return false;
+            double v = is_float(el->dtype) ? el->dval : static_cast<double>(el->ival);
+            if (!std::isfinite(v)) return false;
+            out.push_back(static_cast<float>(v));
+        }
+        return true;
+    };
+
+    ExprIRPtr col_arg;
+    std::vector<float> qvec;
+    if (inner->args[0] && inner->args[0]->kind == ExprIR::Kind::ColRef && extract_fvec(inner->args[1], qvec)) {
+        col_arg = inner->args[0];
+    } else if (inner->args[1] && inner->args[1]->kind == ExprIR::Kind::ColRef && extract_fvec(inner->args[0], qvec)) {
+        col_arg = inner->args[1];
+    } else {
+        return std::nullopt;
+    }
+    if (col_arg->table_slot != 0) return std::nullopt;
+
+    // All non-score outputs must be direct ColRefs on slot 0
+    for (size_t oi = 0; oi < plan.outputs.size(); ++oi) {
+        if (static_cast<int32_t>(oi) == ob.col_index) continue;
+        const auto& oe = plan.outputs[oi].expr;
+        if (!oe || oe->kind != ExprIR::Kind::ColRef || oe->table_slot != 0) return std::nullopt;
+    }
+
+    const auto& tbl = *plan.probe_table;
+    if (col_arg->col_index < 0 || static_cast<size_t>(col_arg->col_index) >= tbl.columns.size()) return std::nullopt;
+    const auto& vcm = tbl.columns[static_cast<size_t>(col_arg->col_index)];
+
+    // Find matching IVF-PQ index
+    const TableIndexMeta* chosen = nullptr;
+    for (const auto& ix : tbl.indexes) {
+        if (to_lower(ix.index_type) == "ivfpq" &&
+            to_lower(ix.col_name) == to_lower(vcm.name) &&
+            parse_ann_metric(ix.metric) == req_metric &&
+            ix.dim == static_cast<int32_t>(qvec.size())) {
+            chosen = &ix;
+            break;
+        }
+    }
+    if (!chosen) return std::nullopt;
+
+    std::string idx_path = (!chosen->file_name.empty() && chosen->file_name[0] == '/')
+        ? chosen->file_name
+        : (((!tbl.v4_root_dir.empty()) ? tbl.v4_root_dir : tbl.path) + "/" + chosen->file_name);
+
+    IvfPqMmapView ivf;
+    if (!ivf.open(idx_path)) return std::nullopt;
+    if (static_cast<int32_t>(ivf.dim()) != static_cast<int32_t>(qvec.size())) return std::nullopt;
+
+    auto t_ex0 = std::chrono::steady_clock::now();
+    BoundHostTables bound;
+    bool need_tomb = !tbl.tombstone_file.empty();
+    mmap_cache_->bind_table(*disk_tables[0].meta, {vcm}, need_tomb, bound);
+    const auto& ht = bound.tables[0];
+    const auto& hc = ht.cols[static_cast<size_t>(col_arg->col_index)];
+    if (hc.n_children < 1 || !hc.children || !hc.children[0].data) return std::nullopt;
+
+    const auto* v_offs = static_cast<const int32_t*>(hc.data);
+    const auto* v_ch0 = static_cast<const float*>(hc.children[0].data);
+    const auto* v_valid = hc.valid ? static_cast<const uint8_t*>(hc.valid) : nullptr;
+    const auto* tomb = need_tomb ? static_cast<const uint64_t*>(ht.tombstone) : nullptr;
+
+    const int32_t top_k = static_cast<int32_t>(*plan.limit + plan.offset);
+    const int32_t rerank_k = std::max<int32_t>(8 * top_k, 128);
+    const int32_t dim = static_cast<int32_t>(qvec.size());
+
+    std::vector<IvfPqCandidate> cands;
+    std::string used_backend = "ivfpq-cpu";
+    double compile_ms = 0.0;
+    bool cache_hit = true;
+
+    const bool try_gpu = (gpu_mode_ != GpuMode::Off) &&
+                         (gpu_mode_ == GpuMode::On || ivf.indexed_rows() >= 5000000ULL) &&
+                         gpu_device_summary().available;
+    if (try_gpu) {
+        auto gres = ensure_cuda_backend()->search_ivfpq_gpu(
+            ivf, qvec.data(), dim, ann_nprobe_, rerank_k, tomb, ht.num_rows,
+            opts.use_cache, cancel_flag_ptr_, &compile_ms, &cache_hit);
+        if (gres.has_value()) {
+            cands = std::move(*gres);
+            used_backend = "ivfpq-cuda";
+        }
+    }
+    if (used_backend == "ivfpq-cpu") {
+        cands = search_ivfpq_cpu(ivf, qvec.data(), dim, ann_nprobe_, rerank_k, tomb, ht.num_rows);
+    }
+
+    // Exact FP32 rerank of IVF-PQ candidates + exact delta scan of any unindexed rows >= indexed_base_rows
+    auto exact_score = [&](int64_t r) -> double {
+        const float* vp = v_ch0 + v_offs[r];
+        if (inner->op == "VEC_DOT") {
+            double acc = 0.0;
+            for (int32_t d = 0; d < dim; ++d) acc += static_cast<double>(vp[d]) * static_cast<double>(qvec[static_cast<size_t>(d)]);
+            return (smode == VecScoreMode::NegDot) ? (-acc) : acc;
+        }
+        if (inner->op == "VEC_L2") {
+            double acc = 0.0;
+            for (int32_t d = 0; d < dim; ++d) {
+                double df = static_cast<double>(vp[d]) - static_cast<double>(qvec[static_cast<size_t>(d)]);
+                acc += df * df;
+            }
+            return std::sqrt(acc);
+        }
+        double dot = 0.0, aa = 0.0, bb = 0.0;
+        for (int32_t d = 0; d < dim; ++d) {
+            double x = static_cast<double>(vp[d]);
+            double y = static_cast<double>(qvec[static_cast<size_t>(d)]);
+            dot += x * y; aa += x * x; bb += y * y;
+        }
+        double denom = std::sqrt(aa * bb);
+        double cos_v = (denom > 0.0) ? (dot / denom) : 0.0;
+        return (smode == VecScoreMode::OneMinusCosine) ? (1.0 - cos_v) : cos_v;
+    };
+
+    struct RerankItem { double sc; int64_t rid; };
+    std::vector<RerankItem> reranked;
+    reranked.reserve(cands.size() + 64);
+    std::unordered_set<int64_t> seen_rids;
+    seen_rids.reserve(cands.size() * 2 + 16);
+
+    auto push_if_valid = [&](int64_t r) {
+        if (r < 0 || r >= ht.num_rows) return;
+        if (!seen_rids.insert(r).second) return;
+        if (tomb && ((tomb[static_cast<size_t>(r >> 6)] >> (r & 63)) & 1ULL) != 0ULL) return;
+        if (v_valid && v_valid[r] == 0u) return;
+        if (v_offs[r + 1] - v_offs[r] != dim) return;
+        double s = exact_score(r);
+        if (!std::isnan(s)) reranked.push_back({s, r});
+    };
+
+    for (const auto& c : cands) push_if_valid(static_cast<int64_t>(c.row_id));
+    for (int64_t r = chosen->indexed_base_rows; r < ht.num_rows; ++r) push_if_valid(r);
+
+    std::sort(reranked.begin(), reranked.end(), [&](const RerankItem& a, const RerankItem& b) {
+        if (a.sc != b.sc) return ob.desc ? (a.sc > b.sc) : (a.sc < b.sc);
+        return a.rid < b.rid;
+    });
+
+    ResultTable rt;
+    for (const auto& oc : plan.outputs) {
+        if (oc.hidden_order_col) continue;
+        ResultColumn rc;
+        rc.name = oc.name;
+        rc.dtype = oc.expr->dtype;
+        rc.decimal_precision = oc.decimal_precision > 0 ? oc.decimal_precision : oc.expr->decimal_precision;
+        rc.decimal_scale = oc.decimal_scale > 0 ? oc.decimal_scale : oc.expr->decimal_scale;
+        rc.dict_values = oc.dict_values;
+        rt.columns.push_back(std::move(rc));
+    }
+
+    int64_t off = plan.offset;
+    int64_t lim = *plan.limit;
+    if (off < static_cast<int64_t>(reranked.size())) {
+        size_t end_i = std::min(reranked.size(), static_cast<size_t>(off + lim));
+        std::vector<int64_t> win_rids;
+        std::vector<double> win_scores;
+        for (size_t i = static_cast<size_t>(off); i < end_i; ++i) {
+            win_rids.push_back(reranked[i].rid);
+            win_scores.push_back(reranked[i].sc);
+        }
+        rt.num_rows = static_cast<int64_t>(win_rids.size());
+
+        const uint8_t* shm_base = nullptr;
+        size_t shm_len = 0;
+        struct ShmUnmapGuard {
+            const uint8_t*& base;
+            size_t& len;
+            ~ShmUnmapGuard() { if (base && len > 0) ::munmap(const_cast<uint8_t*>(base), len); }
+        } shm_guard{shm_base, shm_len};
+        if (tbl.is_inmem_shm && tbl.shm_fd >= 0 && !win_rids.empty()) {
+            struct stat st{};
+            if (::fstat(tbl.shm_fd, &st) == 0 && st.st_size > 0) {
+                void* p = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED, tbl.shm_fd, 0);
+                if (p != MAP_FAILED) { shm_base = static_cast<const uint8_t*>(p); shm_len = static_cast<size_t>(st.st_size); }
+            }
+        }
+
+        size_t vis_ci = 0;
+        for (size_t oi = 0; oi < plan.outputs.size(); ++oi) {
+            if (plan.outputs[oi].hidden_order_col) continue;
+            ResultColumn& rc = rt.columns[vis_ci++];
+            if (static_cast<int32_t>(oi) == ob.col_index) {
+                for (double s : win_scores) {
+                    const auto* bp = reinterpret_cast<const uint8_t*>(&s);
+                    rc.data.insert(rc.data.end(), bp, bp + 8);
+                }
+            } else {
+                const auto& oe = plan.outputs[oi].expr;
+                const auto& cm = tbl.columns[static_cast<size_t>(oe->col_index)];
+                for (int64_t rid : win_rids) {
+                    ResultColumn single;
+                    bool ok_sl = tbl.is_inmem_shm
+                        ? (shm_base != nullptr && slice_shm_column(shm_base, shm_len, cm, rid, 1, rc.name, single))
+                        : slice_disk_column(tbl, cm, rid, 1, rc.name, single);
+                    if (!ok_sl) return std::nullopt;
+                    if (single.nullable && !single.valid.empty() && single.valid[0] == 0) {
+                        if (!rc.nullable) {
+                            rc.valid.assign(static_cast<size_t>(rc.data.size() / std::max<size_t>(1, single.data.size())), 1u);
+                            rc.nullable = true;
+                        }
+                        rc.valid.push_back(0u);
+                    } else if (rc.nullable) {
+                        rc.valid.push_back(1u);
+                    }
+                    if (is_gs_backed(rc.dtype)) {
+                        GermanString gs{};
+                        std::memcpy(&gs, single.data.data(), sizeof(GermanString));
+                        std::string sv = gs_decode(gs, single.blob.data());
+                        GermanString enc = gs_encode(sv, rc.blob);
+                        const auto* bp = reinterpret_cast<const uint8_t*>(&enc);
+                        rc.data.insert(rc.data.end(), bp, bp + sizeof(GermanString));
+                    } else {
+                        rc.data.insert(rc.data.end(), single.data.begin(), single.data.end());
+                    }
+                }
+            }
+        }
+    }
+
+    double exec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ex0).count();
+    ExecResult er;
+    er.table = std::move(rt);
+    er.stats.backend = used_backend;
+    er.stats.parse_plan_codegen_ms = ppc_ms;
+    er.stats.compile_ms = compile_ms;
+    er.stats.exec_ms = exec_ms;
+    er.stats.wall_exec_ms = exec_ms;
+    er.stats.cache_hit = cache_hit;
+    er.stats.rows_returned = er.table.num_rows;
+    er.stats.num_stages = 1;
+    er.stats.num_compiles = (compile_ms > 0.0) ? 1 : 0;
+    return er;
 }
 
 std::optional<ExecResult> Session::try_execute_cuda_jit(
@@ -6409,6 +6731,16 @@ ExecResult Session::execute_single_stmt(const std::string& sql, const ExecOption
             break;
         case ParsedStmt::Kind::Vacuum:
             if (!parsed.vacuum_stmt.table_name.empty() && !tables_.contains(to_lower(parsed.vacuum_stmt.table_name))) {
+                refresh_catalog_from_disk();
+            }
+            break;
+        case ParsedStmt::Kind::CreateIndex:
+            if (!parsed.create_index_stmt.table_name.empty() && !tables_.contains(to_lower(parsed.create_index_stmt.table_name))) {
+                refresh_catalog_from_disk();
+            }
+            break;
+        case ParsedStmt::Kind::DropIndex:
+            if (!parsed.drop_index_stmt.table_name.empty() && !tables_.contains(to_lower(parsed.drop_index_stmt.table_name))) {
                 refresh_catalog_from_disk();
             }
             break;

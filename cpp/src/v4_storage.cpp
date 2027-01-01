@@ -297,7 +297,29 @@ std::string serialize_manifest_json(const V4Manifest& m) {
         if (i + 1 < m.segments.size()) os << ",";
         os << "\n";
     }
-    os << "  ]\n}\n";
+    os << "  ]";
+    if (!m.indexes.empty()) {
+        os << ",\n  \"indexes\": [\n";
+        for (size_t i = 0; i < m.indexes.size(); ++i) {
+            const auto& ix = m.indexes[i];
+            os << "    {\"name\": " << json_escape(ix.name)
+               << ", \"col_name\": " << json_escape(ix.col_name)
+               << ", \"col_id\": " << ix.col_id
+               << ", \"index_type\": " << json_escape(ix.index_type)
+               << ", \"metric\": " << json_escape(ix.metric)
+               << ", \"file_name\": " << json_escape(ix.file_name)
+               << ", \"built_epoch\": " << ix.built_epoch
+               << ", \"indexed_base_rows\": " << ix.indexed_base_rows
+               << ", \"nlist\": " << ix.nlist
+               << ", \"pq_m\": " << ix.pq_m
+               << ", \"dim\": " << ix.dim
+               << "}";
+            if (i + 1 < m.indexes.size()) os << ",";
+            os << "\n";
+        }
+        os << "  ]";
+    }
+    os << "\n}\n";
     return os.str();
 }
 
@@ -352,6 +374,24 @@ V4Manifest parse_manifest_file(const std::string& dir_path) {
             s.num_rows = sj.at("num_rows").as_int();
             s.deleted_count = sj.has("deleted_count") ? sj.at("deleted_count").as_int() : 0;
             m.segments.push_back(std::move(s));
+        }
+    }
+    if (root.has("indexes") && root.at("indexes").is_array()) {
+        for (const auto& ij : root.at("indexes").arr) {
+            TableIndexMeta ix;
+            ix.name = ij.at("name").sval;
+            ix.col_name = ij.at("col_name").sval;
+            ix.index_type = ij.has("index_type") ? ij.at("index_type").sval : "ivfpq";
+            ix.metric = ij.has("metric") ? ij.at("metric").sval : "cosine";
+            ix.file_name = ij.at("file_name").sval;
+            validate_safe_meta_filename(ix.file_name, "manifest index file_name");
+            if (ij.has("col_id")) ix.col_id = ij.at("col_id").as_int();
+            if (ij.has("built_epoch")) ix.built_epoch = static_cast<uint64_t>(ij.at("built_epoch").as_int());
+            if (ij.has("indexed_base_rows")) ix.indexed_base_rows = ij.at("indexed_base_rows").as_int();
+            if (ij.has("nlist")) ix.nlist = static_cast<int32_t>(ij.at("nlist").as_int());
+            if (ij.has("pq_m")) ix.pq_m = static_cast<int32_t>(ij.at("pq_m").as_int());
+            if (ij.has("dim")) ix.dim = static_cast<int32_t>(ij.at("dim").as_int());
+            m.indexes.push_back(std::move(ix));
         }
     }
     return m;
@@ -1791,6 +1831,7 @@ std::shared_ptr<TableMeta> open_v4_table_meta(const std::string& dir_path, const
             seg_tm->v4_root_dir = dir_path;
             seg_tm->epoch = m.epoch;
             seg_tm->segments = m.segments;
+            seg_tm->indexes = m.indexes;
             seg_tm->wal_rows = 0;
             seg_tm->wal_deletes = 0;
             seg_tm->deleted_count = m.segments[0].deleted_count;
@@ -1814,6 +1855,7 @@ std::shared_ptr<TableMeta> open_v4_table_meta(const std::string& dir_path, const
     tm->epoch = m.epoch;
     tm->row_group_size = m.row_group_size;
     tm->segments = m.segments;
+    tm->indexes = m.indexes;
     tm->wal_rows = wal_rows;
     tm->wal_deletes = wal_deletes;
 

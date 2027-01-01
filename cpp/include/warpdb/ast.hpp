@@ -257,6 +257,23 @@ struct VacuumStmt {
     bool desc = false;
 };
 
+struct CreateIndexStmt {
+    std::string index_name;
+    std::string table_name;
+    std::string col_name;
+    std::string using_method = "ivfpq";
+    std::string metric = "cosine";
+    int32_t nlist = 0;
+    int32_t pq_m = 0;
+    bool if_not_exists = false;
+};
+
+struct DropIndexStmt {
+    std::string index_name;
+    std::string table_name;
+    bool if_exists = false;
+};
+
 struct SetStmt {
     std::string key;
     std::string value;
@@ -278,8 +295,10 @@ struct ParsedStmt {
         CreateTableAs,
         CreateTableDef,
         CreateView,
+        CreateIndex,
         DropTable,
         DropView,
+        DropIndex,
         Insert,
         Delete,
         Update,
@@ -309,6 +328,8 @@ struct ParsedStmt {
     UpdateStmt update_stmt;
     AlterTableStmt alter_stmt;
     VacuumStmt vacuum_stmt;
+    CreateIndexStmt create_index_stmt;
+    DropIndexStmt drop_index_stmt;
     SetStmt set_stmt;
     PragmaStmt pragma_stmt;
     std::string target_name;
