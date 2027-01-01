@@ -21,12 +21,11 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, Sequence, Tuple
 
 import duckdb
 import numpy as np
 import polars as pl
-import pyarrow as pa
 
 import warpdb
 from warpdb.storage import open_table, write_numpy_columns
