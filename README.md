@@ -186,3 +186,7 @@ WarpDB is engineered for analytical SQL, filtered vector top-K, inline native C+
 - `bench/` & `results/`: Reproducible symmetric benchmark suites (`run_v2_0_tpch_bench.py`, `run_v2_0_vec_topk_bench.py`, `demo_udaf.py`, `reproduce_all.sh`, `run_tpch_shootout.py`) and locked 3-architecture JSON artifacts.
 - `docs/`: Interactive 100% JSON-driven benchmark dashboard ([benchmarks.html](docs/benchmarks.html)), benchmark summary cards, and archived milestone verdicts ([milestones/](docs/milestones/)).
 - `tests/`, `scripts/`, `Formula/warpdb.rb`, `.github/workflows/`.
+
+---
+
+Built by **[Picasso Studio](https://picassostudio.cc)** ([@picassostudioai](https://x.com/picassostudioai)). Native C++23 and in-process JIT primitives from the Warp family power Picasso Studio — our local accelerator for Claude Code, Codex, Cursor, and OpenCode.
