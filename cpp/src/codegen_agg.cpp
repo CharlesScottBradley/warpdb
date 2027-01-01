@@ -8,7 +8,7 @@ bool Codegen::can_use_fast_4way_global_agg() const {
     for (const auto& a : p_.aggregates) {
         if (a.filter != nullptr || a.distinct) return false;
         if (a.func != "COUNT_STAR" && a.func != "COUNT" && a.func != "SUM" && a.func != "AVG") return false;
-        if (a.arg && (a.arg->nullable || a.arg->dtype == WarpType::GERMAN_STRING || a.arg->dtype == WarpType::UUID || a.arg->dtype == WarpType::INTERVAL)) return false;
+        if (a.arg && (a.arg->nullable || is_gs_backed(a.arg->dtype) || a.arg->dtype == WarpType::UUID || a.arg->dtype == WarpType::INTERVAL || a.arg->dtype == WarpType::INET)) return false;
     }
     if (p_.probe_filter && p_.probe_filter->nullable) return false;
     if (!probe_stream_lz4_cols_.empty()) return false;
@@ -108,14 +108,15 @@ bool Codegen::can_use_intvec_global_agg(int& out_width_bits) const {
                     if (opnd->table_slot != 0) return false;
                     const ColumnMeta* cm = col_meta_for(0, opnd->col_index);
                     if (!cm || col_is_nullable(cm) || cm->phys_encoding == PhysEncoding::CONSTANT) return false;
-                    if (cm->dtype == WarpType::GERMAN_STRING || cm->dtype == WarpType::UUID || cm->dtype == WarpType::INTERVAL ||
+                    if (is_gs_backed(cm->dtype) || cm->dtype == WarpType::UUID || cm->dtype == WarpType::INTERVAL || cm->dtype == WarpType::INET ||
                         is_float(cm->dtype) || cm->dtype == WarpType::DECIMAL128 || is_nested(cm->dtype)) {
                         return false;
                     }
                     int w = 0;
                     if (cm->phys_encoding == PhysEncoding::FOR_U32) {
                         if (other->kind != ExprIR::Kind::Lit || other->is_null || is_float(other->dtype) ||
-                            other->dtype == WarpType::DECIMAL128 || is_string(other->dtype) || other->dtype == WarpType::UUID || other->dtype == WarpType::INTERVAL) {
+                            other->dtype == WarpType::DECIMAL128 || is_string(other->dtype) || other->dtype == WarpType::BYTEA ||
+                            other->dtype == WarpType::UUID || other->dtype == WarpType::INTERVAL || other->dtype == WarpType::INET) {
                             return false;
                         }
                         if (is_decimal(opnd->dtype) != is_decimal(other->dtype) ||
@@ -127,7 +128,8 @@ bool Codegen::can_use_intvec_global_agg(int& out_width_bits) const {
                                (cm->dtype == WarpType::INT32 || cm->dtype == WarpType::DATE32)) {
                         if (other->kind == ExprIR::Kind::Lit) {
                             if (other->is_null || is_float(other->dtype) || other->dtype == WarpType::DECIMAL128 ||
-                                is_string(other->dtype) || other->dtype == WarpType::UUID || other->dtype == WarpType::INTERVAL ||
+                                is_string(other->dtype) || other->dtype == WarpType::BYTEA || other->dtype == WarpType::UUID ||
+                                other->dtype == WarpType::INTERVAL || other->dtype == WarpType::INET ||
                                 other->ival < INT32_MIN || other->ival > INT32_MAX) {
                                 return false;
                             }
@@ -140,7 +142,8 @@ bool Codegen::can_use_intvec_global_agg(int& out_width_bits) const {
                                 cm->dtype == WarpType::TIMESTAMPTZ || cm->dtype == WarpType::DECIMAL64)) {
                         if (other->kind == ExprIR::Kind::Lit &&
                             (other->is_null || is_float(other->dtype) || other->dtype == WarpType::DECIMAL128 ||
-                             is_string(other->dtype) || other->dtype == WarpType::UUID || other->dtype == WarpType::INTERVAL)) {
+                             is_string(other->dtype) || other->dtype == WarpType::BYTEA || other->dtype == WarpType::UUID ||
+                             other->dtype == WarpType::INTERVAL || other->dtype == WarpType::INET)) {
                             return false;
                         }
                         w = 64;
@@ -154,11 +157,13 @@ bool Codegen::can_use_intvec_global_agg(int& out_width_bits) const {
                 }
                 if (opnd->kind == ExprIR::Kind::Lit) {
                     return !opnd->is_null && !is_float(opnd->dtype) && opnd->dtype != WarpType::DECIMAL128 &&
-                           !is_string(opnd->dtype) && opnd->dtype != WarpType::UUID && opnd->dtype != WarpType::INTERVAL;
+                           !is_string(opnd->dtype) && opnd->dtype != WarpType::BYTEA && opnd->dtype != WarpType::UUID &&
+                           opnd->dtype != WarpType::INTERVAL && opnd->dtype != WarpType::INET;
                 }
                 if (opnd->kind == ExprIR::Kind::Param) {
                     return !is_float(opnd->dtype) && opnd->dtype != WarpType::DECIMAL128 &&
-                           !is_string(opnd->dtype) && opnd->dtype != WarpType::UUID && opnd->dtype != WarpType::INTERVAL;
+                           !is_string(opnd->dtype) && opnd->dtype != WarpType::BYTEA && opnd->dtype != WarpType::UUID &&
+                           opnd->dtype != WarpType::INTERVAL && opnd->dtype != WarpType::INET;
                 }
                 return false;
             };
@@ -199,7 +204,8 @@ bool Codegen::agg_is_all_zero_init() const {
     }
     for (const auto& a : p_.aggregates) {
         if (a.distinct || a.func == "COUNT_DISTINCT" || a.func == "STRING_AGG" || a.func == "ARRAY_AGG" ||
-            a.func == "QUANTILE" || a.func == "CPP_UDAF" || is_nested(a.dtype)) {
+            a.func == "JSONB_AGG" || a.func == "QUANTILE" || a.func == "CPP_UDAF" || is_nested(a.dtype) ||
+            !a.order_by.empty()) {
             return false;
         }
     }
@@ -331,7 +337,7 @@ void Codegen::emit_agg_structs() {
             out_ << "    " << cpp_type_name(a.dtype) << " a" << ai << "{};\n    int32_t a" << ai << "_has = 0;\n";
         } else if (a.func == "COUNT_DISTINCT") {
             std::string cd_ct = cpp_type_name(a.arg->dtype);
-            if (a.arg->dtype == WarpType::GERMAN_STRING || is_nested(a.arg->dtype)) {
+            if (is_gs_backed(a.arg->dtype) || is_nested(a.arg->dtype)) {
                 out_ << "    WarpVec<" << cd_ct << "> a" << ai << "_vals;\n    int64_t a" << ai << " = 0;\n";
             } else {
                 std::string eq_inl = eq_expr("a" + std::to_string(ai) + "_inl[_k]", "v", a.arg->dtype);
@@ -350,9 +356,31 @@ void Codegen::emit_agg_structs() {
                      << "    }\n";
             }
         } else if (a.func == "STRING_AGG") {
-            out_ << "    WarpVec<GSView> a" << ai << "_parts;\n    GSView a" << ai << "_sep{};\n    GSView a" << ai << "{};\n    int32_t a" << ai << "_has = 0;\n";
-        } else if (a.func == "ARRAY_AGG") {
-            out_ << "    WarpVec<WarpNested> a" << ai << "_items;\n    WarpNested a" << ai << "{};\n    int32_t a" << ai << "_has = 0;\n";
+            if (!a.order_by.empty()) {
+                out_ << "    struct OrdItem_" << ai << " {\n        GSView val{};\n";
+                for (size_t ok_i = 0; ok_i < a.order_by.size(); ++ok_i) {
+                    WarpType odt = a.order_by[ok_i].expr->dtype;
+                    out_ << "        " << (odt == WarpType::DICT_STRING ? "GSView" : cpp_type_name(odt)) << " k" << ok_i << "{};\n";
+                    if (a.order_by[ok_i].expr->nullable) out_ << "        uint8_t kv" << ok_i << " = 0;\n";
+                }
+                out_ << "    };\n    WarpVec<OrdItem_" << ai << "> a" << ai << "_oitems;\n";
+            } else {
+                out_ << "    WarpVec<GSView> a" << ai << "_parts;\n";
+            }
+            out_ << "    GSView a" << ai << "_sep{};\n    GSView a" << ai << "{};\n    int32_t a" << ai << "_has = 0;\n";
+        } else if (a.func == "ARRAY_AGG" || a.func == "JSONB_AGG") {
+            if (!a.order_by.empty()) {
+                out_ << "    struct OrdItem_" << ai << " {\n        WarpNested val{};\n";
+                for (size_t ok_i = 0; ok_i < a.order_by.size(); ++ok_i) {
+                    WarpType odt = a.order_by[ok_i].expr->dtype;
+                    out_ << "        " << (odt == WarpType::DICT_STRING ? "GSView" : cpp_type_name(odt)) << " k" << ok_i << "{};\n";
+                    if (a.order_by[ok_i].expr->nullable) out_ << "        uint8_t kv" << ok_i << " = 0;\n";
+                }
+                out_ << "    };\n    WarpVec<OrdItem_" << ai << "> a" << ai << "_oitems;\n";
+            } else {
+                out_ << "    WarpVec<WarpNested> a" << ai << "_items;\n";
+            }
+            out_ << "    " << (a.func == "JSONB_AGG" ? "GSView" : "WarpNested") << " a" << ai << "{};\n    int32_t a" << ai << "_has = 0;\n";
         } else if (a.func == "STDDEV_SAMP" || a.func == "STDDEV_POP" || a.func == "VAR_SAMP" || a.func == "VAR_POP") {
             out_ << "    int64_t a" << ai << "_cnt = 0;\n    double a" << ai << "_mean = 0.0;\n    double a" << ai << "_m2 = 0.0;\n";
         } else if (a.func == "QUANTILE") {
@@ -407,7 +435,7 @@ void Codegen::emit_agg_structs() {
         } else if (a.func == "MAX") {
             out_ << "        if (o.a" << id << "_has) { if (!a" << id << "_has || " << gt_expr("o.a" + id, "a" + id, a.dtype) << ") a" << id << " = o.a" << id << "; a" << id << "_has = 1; }\n";
         } else if (a.func == "COUNT_DISTINCT") {
-            if (a.arg->dtype == WarpType::GERMAN_STRING || is_nested(a.arg->dtype)) {
+            if (is_gs_backed(a.arg->dtype) || is_nested(a.arg->dtype)) {
                 out_ << "        a" << id << "_vals.insert(a" << id << "_vals.end(), o.a" << id << "_vals.begin(), o.a" << id << "_vals.end());\n";
             } else {
                 out_ << "        if (o.a" << id << "_vals.empty()) {\n"
@@ -421,9 +449,17 @@ void Codegen::emit_agg_structs() {
                      << "        }\n";
             }
         } else if (a.func == "STRING_AGG") {
-            out_ << "        if (!o.a" << id << "_parts.empty()) { a" << id << "_parts.insert(a" << id << "_parts.end(), o.a" << id << "_parts.begin(), o.a" << id << "_parts.end()); if (!a" << id << "_has) a" << id << "_sep = o.a" << id << "_sep; a" << id << "_has = 1; }\n";
-        } else if (a.func == "ARRAY_AGG") {
-            out_ << "        if (o.a" << id << "_has) { a" << id << "_items.insert(a" << id << "_items.end(), o.a" << id << "_items.begin(), o.a" << id << "_items.end()); a" << id << "_has = 1; }\n";
+            if (!a.order_by.empty()) {
+                out_ << "        if (!o.a" << id << "_oitems.empty()) { a" << id << "_oitems.insert(a" << id << "_oitems.end(), o.a" << id << "_oitems.begin(), o.a" << id << "_oitems.end()); if (!a" << id << "_has) a" << id << "_sep = o.a" << id << "_sep; a" << id << "_has = 1; }\n";
+            } else {
+                out_ << "        if (!o.a" << id << "_parts.empty()) { a" << id << "_parts.insert(a" << id << "_parts.end(), o.a" << id << "_parts.begin(), o.a" << id << "_parts.end()); if (!a" << id << "_has) a" << id << "_sep = o.a" << id << "_sep; a" << id << "_has = 1; }\n";
+            }
+        } else if (a.func == "ARRAY_AGG" || a.func == "JSONB_AGG") {
+            if (!a.order_by.empty()) {
+                out_ << "        if (o.a" << id << "_has) { a" << id << "_oitems.insert(a" << id << "_oitems.end(), o.a" << id << "_oitems.begin(), o.a" << id << "_oitems.end()); a" << id << "_has = 1; }\n";
+            } else {
+                out_ << "        if (o.a" << id << "_has) { a" << id << "_items.insert(a" << id << "_items.end(), o.a" << id << "_items.begin(), o.a" << id << "_items.end()); a" << id << "_has = 1; }\n";
+            }
         } else if (a.func == "STDDEV_SAMP" || a.func == "STDDEV_POP" || a.func == "VAR_SAMP" || a.func == "VAR_POP") {
             out_ << "        if (o.a" << id << "_cnt > 0) {\n"
                  << "            if (a" << id << "_cnt == 0) { a" << id << "_cnt = o.a" << id << "_cnt; a" << id << "_mean = o.a" << id << "_mean; a" << id << "_m2 = o.a" << id << "_m2; }\n"
@@ -461,7 +497,7 @@ void Codegen::emit_agg_structs() {
                 std::string act = cpp_type_name(adt);
                 out_ << "        {\n"
                      << "            auto& dv = a" << ai << "_dvals;\n";
-                if (adt == WarpType::GERMAN_STRING) {
+                if (is_gs_backed(adt)) {
                     out_ << "            warp_sort(dv.begin(), dv.end(), [](const GSView& x, const GSView& y){ return gs_cmp(x, y) < 0; });\n"
                          << "            auto dend = warp_unique(dv.begin(), dv.end(), [](const GSView& x, const GSView& y){ return gs_eq(x, y); });\n";
                 } else if (is_nested(adt)) {
@@ -509,7 +545,7 @@ void Codegen::emit_agg_structs() {
                 (void)act;
                 out_ << "        }\n";
             } else if (a.func == "COUNT_DISTINCT") {
-                if (a.arg->dtype == WarpType::GERMAN_STRING) {
+                if (is_gs_backed(a.arg->dtype)) {
                     out_ << "        auto& v" << ai << " = a" << ai << "_vals;\n";
                     out_ << "        warp_sort(v" << ai << ".begin(), v" << ai << ".end(), [](const GSView& x, const GSView& y){ return gs_cmp(x,y) < 0; });\n";
                     out_ << "        a" << ai << " = static_cast<int64_t>(warp_unique(v" << ai << ".begin(), v" << ai << ".end(), [](const GSView& x, const GSView& y){ return gs_eq(x,y); }) - v" << ai << ".begin());\n";
@@ -538,31 +574,120 @@ void Codegen::emit_agg_structs() {
                          << "        }\n";
                 }
             } else if (a.func == "STRING_AGG") {
-                out_ << "        if (!a" << ai << "_parts.empty()) {\n";
-                if (a.distinct) {
-                    out_ << "            warp_sort(a" << ai << "_parts.begin(), a" << ai << "_parts.end(), [](const GSView& x, const GSView& y){ return gs_cmp(x, y) < 0; });\n"
-                         << "            a" << ai << "_parts.erase(warp_unique(a" << ai << "_parts.begin(), a" << ai << "_parts.end(), [](const GSView& x, const GSView& y){ return gs_eq(x, y); }), a" << ai << "_parts.end());\n";
+                if (!a.order_by.empty()) {
+                    out_ << "        if (!a" << ai << "_oitems.empty()) {\n"
+                         << "            warp_sort(a" << ai << "_oitems.begin(), a" << ai << "_oitems.end(), [](const OrdItem_" << ai << "& _x, const OrdItem_" << ai << "& _y) {\n";
+                    for (size_t ok_i = 0; ok_i < a.order_by.size(); ++ok_i) {
+                        const auto& ob = a.order_by[ok_i];
+                        std::string kf = "k" + std::to_string(ok_i);
+                        std::string kvf = "kv" + std::to_string(ok_i);
+                        WarpType dt = ob.expr->dtype;
+                        if (ob.expr->nullable) {
+                            out_ << "                if (_x." << kvf << " != _y." << kvf << ") return " << (ob.nulls_first ? ("_x." + kvf + " == 0") : ("_x." + kvf + " != 0")) << ";\n"
+                                 << "                if (_x." << kvf << ") {\n";
+                        }
+                        if (is_gs_backed(dt) || dt == WarpType::DICT_STRING) {
+                            out_ << "                int _c = gs_cmp(_x." << kf << ", _y." << kf << "); if (_c != 0) return _c " << (ob.desc ? "> 0" : "< 0") << ";\n";
+                        } else if (is_nested(dt)) {
+                            out_ << "                if (!wn_eq(_x." << kf << ", _y." << kf << ")) return " << (ob.desc ? ("wn_lt(_y." + kf + ", _x." + kf + ")") : ("wn_lt(_x." + kf + ", _y." + kf + ")")) << ";\n";
+                        } else if (is_float(dt)) {
+                            std::string feq = (dt == WarpType::FLOAT32) ? "warp_f32_eq" : "warp_f64_eq";
+                            std::string flt = (dt == WarpType::FLOAT32) ? "warp_f32_lt" : "warp_f64_lt";
+                            out_ << "                if (!" << feq << "(_x." << kf << ", _y." << kf << ")) return "
+                                 << (ob.desc ? (flt + "(_y." + kf + ", _x." + kf + ")") : (flt + "(_x." + kf + ", _y." + kf + ")")) << ";\n";
+                        } else {
+                            out_ << "                if (!(" << eq_expr("_x." + kf, "_y." + kf, dt) << ")) return "
+                                 << (ob.desc ? gt_expr("_x." + kf, "_y." + kf, dt) : lt_expr("_x." + kf, "_y." + kf, dt)) << ";\n";
+                        }
+                        if (ob.expr->nullable) out_ << "                }\n";
+                    }
+                    out_ << "                return false;\n            });\n";
+                    if (a.distinct) {
+                        out_ << "            a" << ai << "_oitems.erase(warp_unique(a" << ai << "_oitems.begin(), a" << ai << "_oitems.end(), [](const OrdItem_" << ai << "& _x, const OrdItem_" << ai << "& _y){ return gs_eq(_x.val, _y.val); }), a" << ai << "_oitems.end());\n";
+                    }
+                    out_ << "            size_t tot = (a" << ai << "_oitems.size() - 1) * a" << ai << "_sep.len;\n"
+                         << "            for (const auto& pt : a" << ai << "_oitems) tot += pt.val.len;\n"
+                         << "            WarpVec<char> buf; buf.reserve(tot);\n"
+                         << "            char tsep[12]; const char* sp = gs_bytes(a" << ai << "_sep, tsep);\n"
+                         << "            for (size_t k = 0; k < a" << ai << "_oitems.size(); ++k) {\n"
+                         << "                if (k > 0 && a" << ai << "_sep.len > 0) buf.insert(buf.end(), sp, sp + a" << ai << "_sep.len);\n"
+                         << "                char tp[12]; const char* pp = gs_bytes(a" << ai << "_oitems[k].val, tp);\n"
+                         << "                buf.insert(buf.end(), pp, pp + a" << ai << "_oitems[k].val.len);\n"
+                         << "            }\n"
+                         << "            a" << ai << " = gs_make_owned(buf.data(), static_cast<uint32_t>(buf.size()));\n"
+                         << "            a" << ai << "_has = 1;\n"
+                         << "        }\n";
+                } else {
+                    out_ << "        if (!a" << ai << "_parts.empty()) {\n";
+                    if (a.distinct) {
+                        out_ << "            warp_sort(a" << ai << "_parts.begin(), a" << ai << "_parts.end(), [](const GSView& x, const GSView& y){ return gs_cmp(x, y) < 0; });\n"
+                             << "            a" << ai << "_parts.erase(warp_unique(a" << ai << "_parts.begin(), a" << ai << "_parts.end(), [](const GSView& x, const GSView& y){ return gs_eq(x, y); }), a" << ai << "_parts.end());\n";
+                    }
+                    out_ << "            size_t tot = (a" << ai << "_parts.size() - 1) * a" << ai << "_sep.len;\n"
+                         << "            for (const auto& pt : a" << ai << "_parts) tot += pt.len;\n"
+                         << "            WarpVec<char> buf; buf.reserve(tot);\n"
+                         << "            char tsep[12]; const char* sp = gs_bytes(a" << ai << "_sep, tsep);\n"
+                         << "            for (size_t k = 0; k < a" << ai << "_parts.size(); ++k) {\n"
+                         << "                if (k > 0 && a" << ai << "_sep.len > 0) buf.insert(buf.end(), sp, sp + a" << ai << "_sep.len);\n"
+                         << "                char tp[12]; const char* pp = gs_bytes(a" << ai << "_parts[k], tp);\n"
+                         << "                buf.insert(buf.end(), pp, pp + a" << ai << "_parts[k].len);\n"
+                         << "            }\n"
+                         << "            a" << ai << " = gs_make_owned(buf.data(), static_cast<uint32_t>(buf.size()));\n"
+                         << "            a" << ai << "_has = 1;\n"
+                         << "        }\n";
                 }
-                out_ << "            size_t tot = (a" << ai << "_parts.size() - 1) * a" << ai << "_sep.len;\n"
-                     << "            for (const auto& pt : a" << ai << "_parts) tot += pt.len;\n"
-                     << "            WarpVec<char> buf; buf.reserve(tot);\n"
-                     << "            char tsep[12]; const char* sp = gs_bytes(a" << ai << "_sep, tsep);\n"
-                     << "            for (size_t k = 0; k < a" << ai << "_parts.size(); ++k) {\n"
-                     << "                if (k > 0 && a" << ai << "_sep.len > 0) buf.insert(buf.end(), sp, sp + a" << ai << "_sep.len);\n"
-                     << "                char tp[12]; const char* pp = gs_bytes(a" << ai << "_parts[k], tp);\n"
-                     << "                buf.insert(buf.end(), pp, pp + a" << ai << "_parts[k].len);\n"
-                     << "            }\n"
-                     << "            a" << ai << " = gs_make_owned(buf.data(), static_cast<uint32_t>(buf.size()));\n"
-                     << "            a" << ai << "_has = 1;\n"
-                     << "        }\n";
-            } else if (a.func == "ARRAY_AGG") {
+            } else if (a.func == "ARRAY_AGG" || a.func == "JSONB_AGG") {
                 out_ << "        if (a" << ai << "_has) {\n";
-                if (a.distinct) {
-                    out_ << "            warp_sort(a" << ai << "_items.begin(), a" << ai << "_items.end(), [](const WarpNested& x, const WarpNested& y){ return wn_lt(x, y); });\n"
-                         << "            a" << ai << "_items.erase(warp_unique(a" << ai << "_items.begin(), a" << ai << "_items.end(), [](const WarpNested& x, const WarpNested& y){ return wn_eq(x, y); }), a" << ai << "_items.end());\n";
+                if (!a.order_by.empty()) {
+                    out_ << "            warp_sort(a" << ai << "_oitems.begin(), a" << ai << "_oitems.end(), [](const OrdItem_" << ai << "& _x, const OrdItem_" << ai << "& _y) {\n";
+                    for (size_t ok_i = 0; ok_i < a.order_by.size(); ++ok_i) {
+                        const auto& ob = a.order_by[ok_i];
+                        std::string kf = "k" + std::to_string(ok_i);
+                        std::string kvf = "kv" + std::to_string(ok_i);
+                        WarpType dt = ob.expr->dtype;
+                        if (ob.expr->nullable) {
+                            out_ << "                if (_x." << kvf << " != _y." << kvf << ") return " << (ob.nulls_first ? ("_x." + kvf + " == 0") : ("_x." + kvf + " != 0")) << ";\n"
+                                 << "                if (_x." << kvf << ") {\n";
+                        }
+                        if (is_gs_backed(dt) || dt == WarpType::DICT_STRING) {
+                            out_ << "                int _c = gs_cmp(_x." << kf << ", _y." << kf << "); if (_c != 0) return _c " << (ob.desc ? "> 0" : "< 0") << ";\n";
+                        } else if (is_nested(dt)) {
+                            out_ << "                if (!wn_eq(_x." << kf << ", _y." << kf << ")) return " << (ob.desc ? ("wn_lt(_y." + kf + ", _x." + kf + ")") : ("wn_lt(_x." + kf + ", _y." + kf + ")")) << ";\n";
+                        } else if (is_float(dt)) {
+                            std::string feq = (dt == WarpType::FLOAT32) ? "warp_f32_eq" : "warp_f64_eq";
+                            std::string flt = (dt == WarpType::FLOAT32) ? "warp_f32_lt" : "warp_f64_lt";
+                            out_ << "                if (!" << feq << "(_x." << kf << ", _y." << kf << ")) return "
+                                 << (ob.desc ? (flt + "(_y." + kf + ", _x." + kf + ")") : (flt + "(_x." + kf + ", _y." + kf + ")")) << ";\n";
+                        } else {
+                            out_ << "                if (!(" << eq_expr("_x." + kf, "_y." + kf, dt) << ")) return "
+                                 << (ob.desc ? gt_expr("_x." + kf, "_y." + kf, dt) : lt_expr("_x." + kf, "_y." + kf, dt)) << ";\n";
+                        }
+                        if (ob.expr->nullable) out_ << "                }\n";
+                    }
+                    out_ << "                return false;\n            });\n";
+                    if (a.distinct) {
+                        out_ << "            a" << ai << "_oitems.erase(warp_unique(a" << ai << "_oitems.begin(), a" << ai << "_oitems.end(), [](const OrdItem_" << ai << "& _x, const OrdItem_" << ai << "& _y){ return wn_eq(_x.val, _y.val); }), a" << ai << "_oitems.end());\n";
+                    }
+                    out_ << "            WarpNested _arr{}; _arr.tag = 5; _arr.elems.reserve(a" << ai << "_oitems.size());\n"
+                         << "            for (const auto& _oi : a" << ai << "_oitems) _arr.elems.push_back(_oi.val);\n";
+                    if (a.func == "JSONB_AGG") {
+                        out_ << "            a" << ai << " = wn_to_json_gs(_arr);\n";
+                    } else {
+                        out_ << "            a" << ai << " = warp_move(_arr);\n";
+                    }
+                } else {
+                    if (a.distinct) {
+                        out_ << "            warp_sort(a" << ai << "_items.begin(), a" << ai << "_items.end(), [](const WarpNested& x, const WarpNested& y){ return wn_lt(x, y); });\n"
+                             << "            a" << ai << "_items.erase(warp_unique(a" << ai << "_items.begin(), a" << ai << "_items.end(), [](const WarpNested& x, const WarpNested& y){ return wn_eq(x, y); }), a" << ai << "_items.end());\n";
+                    }
+                    if (a.func == "JSONB_AGG") {
+                        out_ << "            WarpNested _arr{}; _arr.tag = 5; _arr.elems = a" << ai << "_items;\n"
+                             << "            a" << ai << " = wn_to_json_gs(_arr);\n";
+                    } else {
+                        out_ << "            a" << ai << ".tag = 5; a" << ai << ".elems = a" << ai << "_items;\n";
+                    }
                 }
-                out_ << "            a" << ai << ".tag = 5; a" << ai << ".elems = a" << ai << "_items;\n"
-                     << "        }\n";
+                out_ << "        }\n";
             } else if (a.func == "QUANTILE") {
                 out_ << "        auto& qv" << ai << " = a" << ai << "_vals;\n"
                      << "        if (!qv" << ai << ".empty()) {\n"
@@ -808,7 +933,7 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
             if (a.filter) stmts.push_back(ind + "}");
             continue;
         }
-        if (a.func == "ARRAY_AGG") {
+        if (a.func == "ARRAY_AGG" || a.func == "JSONB_AGG") {
             std::vector<std::string> sub;
             auto [av, aok] = emit_expr(a.arg, sub, "i", "st", "gk", "wr", use_row_cse);
             for (const auto& s : sub) stmts.push_back(cur_ind + s);
@@ -821,7 +946,30 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
                     dlen = dict_table_lens_[static_cast<size_t>(did)];
                 }
             }
-            stmts.push_back(cur_ind + target_var + ".a" + aid + "_items.push_back(" + emit_wrap_to_wn(av, aok, a.arg->dtype, dref, dlen, a.arg->decimal_scale) + "); " + target_var + ".a" + aid + "_has = 1;");
+            std::string wnv = emit_wrap_to_wn(av, aok, a.arg->dtype, dref, dlen, a.arg->decimal_scale);
+            if (!a.order_by.empty()) {
+                std::string oi_v = fresh("oi");
+                stmts.push_back(cur_ind + "AggState::OrdItem_" + aid + " " + oi_v + "{}; " + oi_v + ".val = " + wnv + ";");
+                for (size_t ok_i = 0; ok_i < a.order_by.size(); ++ok_i) {
+                    std::vector<std::string> osub;
+                    auto [okv, okok] = emit_expr(a.order_by[ok_i].expr, osub, "i", "st", "gk", "wr", use_row_cse);
+                    for (const auto& s : osub) stmts.push_back(cur_ind + s);
+                    std::string ocv = (a.order_by[ok_i].expr->dtype == WarpType::DICT_STRING)
+                        ? as_gs(a.order_by[ok_i].expr, okv)
+                        : (is_gs_backed(a.order_by[ok_i].expr->dtype)
+                               ? okv
+                               : ("static_cast<" + std::string(cpp_type_name(a.order_by[ok_i].expr->dtype)) + ">(" + okv + ")"));
+                    if (a.order_by[ok_i].expr->nullable) {
+                        stmts.push_back(cur_ind + oi_v + ".kv" + std::to_string(ok_i) + " = (" + okok + ") ? 1U : 0U;");
+                        stmts.push_back(cur_ind + "if (" + oi_v + ".kv" + std::to_string(ok_i) + ") " + oi_v + ".k" + std::to_string(ok_i) + " = " + ocv + ";");
+                    } else {
+                        stmts.push_back(cur_ind + oi_v + ".k" + std::to_string(ok_i) + " = " + ocv + ";");
+                    }
+                }
+                stmts.push_back(cur_ind + target_var + ".a" + aid + "_oitems.push_back(warp_move(" + oi_v + ")); " + target_var + ".a" + aid + "_has = 1;");
+            } else {
+                stmts.push_back(cur_ind + target_var + ".a" + aid + "_items.push_back(" + wnv + "); " + target_var + ".a" + aid + "_has = 1;");
+            }
             if (a.filter) stmts.push_back(ind + "}");
             continue;
         }
@@ -833,7 +981,7 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
         if (a.distinct && (a.func == "SUM" || a.func == "AVG" || a.func == "COUNT" ||
                            a.func == "STDDEV_SAMP" || a.func == "STDDEV_POP" ||
                            a.func == "VAR_SAMP" || a.func == "VAR_POP")) {
-            std::string cv = (a.arg->dtype == WarpType::GERMAN_STRING || is_nested(a.arg->dtype))
+            std::string cv = (is_gs_backed(a.arg->dtype) || is_nested(a.arg->dtype))
                 ? av
                 : ("static_cast<" + std::string(cpp_type_name(a.arg->dtype)) + ">(" + av + ")");
             stmts.push_back(in2 + target_var + ".a" + aid + "_dvals.push_back(" + cv + ");");
@@ -857,17 +1005,17 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
             if (agg_has_own_cnt(ai)) stmts.push_back(in2 + target_var + ".a" + aid + "_cnt += 1;");
         } else if (a.func == "MIN") {
             std::string v = fresh("mn");
-            std::string cv = (a.dtype == WarpType::GERMAN_STRING) ? av : ("static_cast<" + std::string(cpp_type_name(a.dtype)) + ">(" + av + ")");
+            std::string cv = is_gs_backed(a.dtype) ? av : ("static_cast<" + std::string(cpp_type_name(a.dtype)) + ">(" + av + ")");
             stmts.push_back(in2 + std::string(cpp_type_name(a.dtype)) + " " + v + " = " + cv + ";");
             stmts.push_back(in2 + "if (!" + target_var + ".a" + aid + "_has || " + lt_expr(v, target_var + ".a" + aid, a.dtype) + ") { " + target_var + ".a" + aid + " = " + v + "; " + target_var + ".a" + aid + "_has = 1; }");
         } else if (a.func == "MAX") {
             std::string v = fresh("mx");
-            std::string cv = (a.dtype == WarpType::GERMAN_STRING) ? av : ("static_cast<" + std::string(cpp_type_name(a.dtype)) + ">(" + av + ")");
+            std::string cv = is_gs_backed(a.dtype) ? av : ("static_cast<" + std::string(cpp_type_name(a.dtype)) + ">(" + av + ")");
             stmts.push_back(in2 + std::string(cpp_type_name(a.dtype)) + " " + v + " = " + cv + ";");
             stmts.push_back(in2 + "if (!" + target_var + ".a" + aid + "_has || " + gt_expr(v, target_var + ".a" + aid, a.dtype) + ") { " + target_var + ".a" + aid + " = " + v + "; " + target_var + ".a" + aid + "_has = 1; }");
         } else if (a.func == "COUNT_DISTINCT") {
-            std::string cv = (a.arg->dtype == WarpType::GERMAN_STRING || is_nested(a.arg->dtype)) ? av : ("static_cast<" + std::string(cpp_type_name(a.arg->dtype)) + ">(" + av + ")");
-            if (a.arg->dtype == WarpType::GERMAN_STRING || is_nested(a.arg->dtype)) {
+            std::string cv = (is_gs_backed(a.arg->dtype) || is_nested(a.arg->dtype)) ? av : ("static_cast<" + std::string(cpp_type_name(a.arg->dtype)) + ">(" + av + ")");
+            if (is_gs_backed(a.arg->dtype) || is_nested(a.arg->dtype)) {
                 stmts.push_back(in2 + target_var + ".a" + aid + "_vals.push_back(" + cv + ");");
             } else {
                 stmts.push_back(in2 + target_var + ".a" + aid + "_add(" + cv + ");");
@@ -876,41 +1024,32 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
             std::vector<std::string> sub2;
             auto [sv, sok] = emit_expr(a.arg2, sub2);
             for (const auto& s : sub2) stmts.push_back(in2 + s);
-            std::string gval;
-            if (a.arg->dtype == WarpType::GERMAN_STRING) {
-                gval = av;
-            } else if (is_nested(a.arg->dtype)) {
-                gval = "wn_to_json_gs(" + av + ")";
-            } else if (a.arg->dtype == WarpType::DICT_STRING) {
-                int32_t did = dict_id_for(a.arg);
-                if (did >= 0) {
-                    std::string dn = std::to_string(did);
-                    gval = "([](int32_t _dc){ return (_dc >= 0 && _dc < kColDictLen_" + dn + ") ? gs_lit(kColDictStr_" + dn + "[_dc], kColDictStrLen_" + dn + "[_dc]) : GSView{}; }(static_cast<int32_t>(" + av + ")))";
-                } else {
-                    gval = "gs_from_i64(static_cast<int64_t>(" + av + "))";
+            std::string gval = as_gs(a.arg, av);
+            if (!a.order_by.empty()) {
+                std::string oi_v = fresh("oi");
+                stmts.push_back(in2 + "if (" + sok + ") {");
+                stmts.push_back(in2 + "    AggState::OrdItem_" + aid + " " + oi_v + "{}; " + oi_v + ".val = " + gval + ";");
+                for (size_t ok_i = 0; ok_i < a.order_by.size(); ++ok_i) {
+                    std::vector<std::string> osub;
+                    auto [okv, okok] = emit_expr(a.order_by[ok_i].expr, osub, "i", "st", "gk", "wr", use_row_cse);
+                    for (const auto& s : osub) stmts.push_back(in2 + "    " + s);
+                    std::string ocv = (a.order_by[ok_i].expr->dtype == WarpType::DICT_STRING)
+                        ? as_gs(a.order_by[ok_i].expr, okv)
+                        : (is_gs_backed(a.order_by[ok_i].expr->dtype)
+                               ? okv
+                               : ("static_cast<" + std::string(cpp_type_name(a.order_by[ok_i].expr->dtype)) + ">(" + okv + ")"));
+                    if (a.order_by[ok_i].expr->nullable) {
+                        stmts.push_back(in2 + "    " + oi_v + ".kv" + std::to_string(ok_i) + " = (" + okok + ") ? 1U : 0U;");
+                        stmts.push_back(in2 + "    if (" + oi_v + ".kv" + std::to_string(ok_i) + ") " + oi_v + ".k" + std::to_string(ok_i) + " = " + ocv + ";");
+                    } else {
+                        stmts.push_back(in2 + "    " + oi_v + ".k" + std::to_string(ok_i) + " = " + ocv + ";");
+                    }
                 }
-            } else if (a.arg->dtype == WarpType::BOOL) {
-                gval = "gs_from_bool(static_cast<uint8_t>(" + av + "))";
-            } else if (a.arg->dtype == WarpType::INT32 || a.arg->dtype == WarpType::INT64) {
-                gval = "gs_from_i64(static_cast<int64_t>(" + av + "))";
-            } else if (is_decimal(a.arg->dtype)) {
-                gval = "gs_from_dec128(static_cast<__int128>(" + av + "), " + std::to_string(a.arg->decimal_scale) + ")";
-            } else if (a.arg->dtype == WarpType::DATE32) {
-                gval = "gs_from_date32(static_cast<int32_t>(" + av + "))";
-            } else if (a.arg->dtype == WarpType::TIMESTAMP) {
-                gval = "gs_from_timestamp(static_cast<int64_t>(" + av + "), false)";
-            } else if (a.arg->dtype == WarpType::TIMESTAMPTZ) {
-                gval = "gs_from_timestamp(static_cast<int64_t>(" + av + "), true)";
-            } else if (a.arg->dtype == WarpType::TIME) {
-                gval = "gs_from_time(static_cast<int64_t>(" + av + "))";
-            } else if (a.arg->dtype == WarpType::UUID) {
-                gval = "gs_from_uuid(" + av + ")";
-            } else if (a.arg->dtype == WarpType::INTERVAL) {
-                gval = "gs_from_interval(" + av + ")";
+                stmts.push_back(in2 + "    " + target_var + ".a" + aid + "_oitems.push_back(" + oi_v + "); if (!" + target_var + ".a" + aid + "_has) { " + target_var + ".a" + aid + "_sep = " + sv + "; " + target_var + ".a" + aid + "_has = 1; }");
+                stmts.push_back(in2 + "}");
             } else {
-                gval = "gs_from_num(double(" + av + "))";
+                stmts.push_back(in2 + "if (" + sok + ") { " + target_var + ".a" + aid + "_parts.push_back(" + gval + "); if (!" + target_var + ".a" + aid + "_has) { " + target_var + ".a" + aid + "_sep = " + sv + "; " + target_var + ".a" + aid + "_has = 1; } }");
             }
-            stmts.push_back(in2 + "if (" + sok + ") { " + target_var + ".a" + aid + "_parts.push_back(" + gval + "); if (!" + target_var + ".a" + aid + "_has) { " + target_var + ".a" + aid + "_sep = " + sv + "; " + target_var + ".a" + aid + "_has = 1; } }");
         } else if (a.func == "STDDEV_SAMP" || a.func == "STDDEV_POP" || a.func == "VAR_SAMP" || a.func == "VAR_POP") {
             std::string xv = fresh("wx"), d1 = fresh("wd1"), d2 = fresh("wd2");
             std::string dex = is_decimal(a.arg->dtype) ? ("(static_cast<double>(" + av + ") / " + cpp_double_lit(std::pow(10.0, a.arg->decimal_scale)) + ")") : ("double(" + av + ")");
@@ -1426,7 +1565,7 @@ void Codegen::emit_global_agg_direct_jit() {
         if (oc.expr->nullable) {
             out_ << "                uint8_t _ok = (" << ook << ") ? 1U : 0U;\n";
         }
-        if (oc.expr->dtype == WarpType::GERMAN_STRING) {
+        if (is_gs_backed(oc.expr->dtype)) {
             out_ << "                GSView _g = " << ov << ";\n"
                  << "                DiskGS _d{};\n"
                  << "                const char* _bp = nullptr;\n"
@@ -1543,7 +1682,8 @@ void Codegen::emit_dense_array_group_agg() {
         if (!is_branchless_safe(std::get<1>(p_.group_keys[k]))) all_keys_bl = false;
     }
     for (const auto& a : p_.aggregates) {
-        if (a.distinct || a.func == "CPP_UDAF" || a.func == "ARRAY_AGG" || a.filter != nullptr) all_agg_bl = false;
+        if (a.distinct || a.func == "CPP_UDAF" || a.func == "ARRAY_AGG" || a.func == "JSONB_AGG" ||
+            a.filter != nullptr || !a.order_by.empty()) all_agg_bl = false;
         if (a.arg && !is_branchless_safe(a.arg)) all_agg_bl = false;
     }
     auto count_and_d = [](auto&& self, const ExprIRPtr& e) -> int {
@@ -2213,13 +2353,13 @@ bool Codegen::can_spill_radix() const {
     if (p_.memory_limit_bytes == 0 || use_radix_rle() || !agg_is_all_zero_init()) return false;
     for (const auto& gk : p_.group_keys) {
         WarpType dt = std::get<1>(gk)->dtype;
-        if (dt == WarpType::GERMAN_STRING || is_nested(dt)) return false;
+        if (is_gs_backed(dt) || is_nested(dt)) return false;
     }
     for (const auto& a : p_.aggregates) {
-        if (a.arg && (a.arg->dtype == WarpType::GERMAN_STRING || is_nested(a.arg->dtype))) return false;
+        if (a.arg && (is_gs_backed(a.arg->dtype) || is_nested(a.arg->dtype))) return false;
         if (a.func == "CPP_UDAF") {
             for (const auto& ua : a.udaf_args) {
-                if (ua && (ua->dtype == WarpType::GERMAN_STRING || is_nested(ua->dtype))) return false;
+                if (ua && (is_gs_backed(ua->dtype) || is_nested(ua->dtype))) return false;
             }
         }
     }
@@ -2840,7 +2980,7 @@ void Codegen::emit_window_pipeline() {
                         out_ << "                if (a." << fv << " != b." << fv << ") return a." << fv << " > b." << fv << ";\n";
                         out_ << "                if (a." << fv << ") {\n";
                     }
-                    if (dt == WarpType::GERMAN_STRING) {
+                    if (is_gs_backed(dt)) {
                         out_ << "                int c = gs_cmp(a." << f << ", b." << f << "); if (c != 0) return c < 0;\n";
                     } else if (is_nested(dt)) {
                         out_ << "                if (!wn_eq(a." << f << ", b." << f << ")) return wn_lt(a." << f << ", b." << f << ");\n";
@@ -2862,7 +3002,7 @@ void Codegen::emit_window_pipeline() {
                     out_ << "                if (a." << fv << " != b." << fv << ") return " << (ws.order_by[oi].nulls_first ? ("a." + fv + " == 0") : ("a." + fv + " != 0")) << ";\n";
                     out_ << "                if (a." << fv << ") {\n";
                 }
-                if (dt == WarpType::GERMAN_STRING) {
+                if (is_gs_backed(dt)) {
                     out_ << "                int c = gs_cmp(a." << f << ", b." << f << "); if (c != 0) return c " << (ws.order_by[oi].desc ? "> 0" : "< 0") << ";\n";
                 } else if (is_nested(dt)) {
                     out_ << "                if (!wn_eq(a." << f << ", b." << f << ")) return " << (ws.order_by[oi].desc ? ("wn_lt(b." + f + ", a." + f + ")") : ("wn_lt(a." + f + ", b." + f + ")")) << ";\n";
@@ -2914,15 +3054,21 @@ void Codegen::emit_window_pipeline() {
             return cond;
         };
 
-        auto is_zero_or_unbounded = [](const FrameBoundAst& fb) -> bool {
+        auto fb_is_zero = [](const FrameBoundAst& fb) -> bool {
+            if (fb.is_interval) {
+                return fb.interval_offset.months == 0 && fb.interval_offset.days == 0 && fb.interval_offset.micros == 0;
+            }
+            return fb.offset == 0;
+        };
+        auto is_zero_or_unbounded = [&](const FrameBoundAst& fb) -> bool {
             return fb.kind == FrameBoundAst::Kind::UnboundedPreceding ||
                    fb.kind == FrameBoundAst::Kind::UnboundedFollowing ||
                    fb.kind == FrameBoundAst::Kind::CurrentRow ||
-                   ((fb.kind == FrameBoundAst::Kind::Preceding || fb.kind == FrameBoundAst::Kind::Following) && fb.offset == 0);
+                   ((fb.kind == FrameBoundAst::Kind::Preceding || fb.kind == FrameBoundAst::Kind::Following) && fb_is_zero(fb));
         };
-        auto is_cur_peer_bound = [](const FrameBoundAst& fb) -> bool {
+        auto is_cur_peer_bound = [&](const FrameBoundAst& fb) -> bool {
             return fb.kind == FrameBoundAst::Kind::CurrentRow ||
-                   ((fb.kind == FrameBoundAst::Kind::Preceding || fb.kind == FrameBoundAst::Kind::Following) && fb.offset == 0);
+                   ((fb.kind == FrameBoundAst::Kind::Preceding || fb.kind == FrameBoundAst::Kind::Following) && fb_is_zero(fb));
         };
         auto emit_range_peer_loop = [&](auto&& emit_frame_body) {
             bool peer_only = is_zero_or_unbounded(ws.frame_start) && is_zero_or_unbounded(ws.frame_end);
@@ -2931,7 +3077,8 @@ void Codegen::emit_window_pipeline() {
                     throw std::runtime_error("RANGE frame with non-zero offset requires exactly one ORDER BY expression");
                 }
                 WarpType odt = ws.order_by[0].expr->dtype;
-                if (!is_integer(odt) && !is_float(odt) && !is_decimal(odt)) {
+                const bool otemp = (odt == WarpType::DATE32 || odt == WarpType::TIMESTAMP || odt == WarpType::TIMESTAMPTZ);
+                if (!is_integer(odt) && !is_float(odt) && !is_decimal(odt) && !otemp) {
                     throw std::runtime_error("RANGE frame with non-zero offset requires a numeric or temporal ORDER BY expression");
                 }
                 const bool onull = ws.order_by[0].expr->nullable;
@@ -2941,7 +3088,7 @@ void Codegen::emit_window_pipeline() {
                 const int32_t oscale = ws.order_by[0].expr->decimal_scale;
                 const std::string ofld = "wo" + w + "_0";
                 const std::string ovfld = "wov" + w + "_0";
-                const std::string vtype = ofloat ? "double" : "__int128";
+                const std::string vtype = otemp ? "int64_t" : (ofloat ? "double" : "__int128");
                 auto valid_ord = [&](const std::string& ix) -> std::string {
                     if (onull && ofloat) return "(buf[" + ix + "]." + ovfld + " != 0 && !warp_isnan(buf[" + ix + "]." + ofld + "))";
                     if (onull) return "(buf[" + ix + "]." + ovfld + " != 0)";
@@ -2949,12 +3096,35 @@ void Codegen::emit_window_pipeline() {
                     return "true";
                 };
                 auto ord_val = [&](const std::string& ix) -> std::string {
+                    if (odt == WarpType::DATE32) return "(static_cast<int64_t>(buf[" + ix + "]." + ofld + ") * 86400000000LL)";
                     return "static_cast<" + vtype + ">(buf[" + ix + "]." + ofld + ")";
                 };
                 auto off_lit = [&](int64_t off) -> std::string {
                     if (ofloat) return cpp_double_lit(static_cast<double>(off));
                     if (odec && oscale > 0) return "(static_cast<__int128>(" + cpp_i64_lit(off) + ") * " + cpp_pow10_i128_lit(oscale) + ")";
                     return "static_cast<__int128>(" + cpp_i64_lit(off) + ")";
+                };
+                auto emit_bound_expr = [&](const FrameBoundAst& fb, bool add_off, const std::string& bvar) {
+                    if (otemp) {
+                        WarpInterval iv = fb.is_interval
+                            ? fb.interval_offset
+                            : WarpInterval{0, static_cast<int32_t>(fb.offset), 0};
+                        std::string iv_lit = "WarpInterval{" + std::to_string(iv.months) + ", " +
+                                             std::to_string(iv.days) + ", " + cpp_i64_lit(iv.micros) + "}";
+                        std::string clamp_v = add_off ? "INT64_MAX" : "INT64_MIN";
+                        if (odt == WarpType::DATE32) {
+                            out_ << "                        { bool _iok = false; int64_t " << bvar
+                                 << " = warp_date_add_iv(buf[k]." << ofld << ", " << iv_lit << ", "
+                                 << (add_off ? "false" : "true") << ", _iok); if (!_iok) " << bvar << " = " << clamp_v << ";\n";
+                        } else {
+                            out_ << "                        { bool _iok = false; int64_t " << bvar
+                                 << " = warp_ts_add_iv(buf[k]." << ofld << ", " << iv_lit << ", "
+                                 << (add_off ? "false" : "true") << ", _iok); if (!_iok) " << bvar << " = " << clamp_v << ";\n";
+                        }
+                    } else {
+                        std::string be = "(_cur " + std::string(add_off ? "+" : "-") + " " + off_lit(fb.offset) + ")";
+                        out_ << "                        { " << vtype << " " << bvar << " = " << be << ";\n";
+                    }
                 };
                 out_ << "                size_t _nn_lo = p_lo, _nn_hi = p_hi;\n"
                      << "                while (_nn_lo < _nn_hi && !(" << valid_ord("_nn_lo") << ")) ++_nn_lo;\n"
@@ -2971,8 +3141,8 @@ void Codegen::emit_window_pipeline() {
                 if (ws.frame_end.kind == FrameBoundAst::Kind::UnboundedFollowing) out_ << "                        fhi = static_cast<int64_t>(p_hi) - 1;\n";
                 else if (ws.frame_end.kind == FrameBoundAst::Kind::UnboundedPreceding) out_ << "                        fhi = static_cast<int64_t>(p_lo) - 1;\n";
                 else out_ << "                        fhi = static_cast<int64_t>(peer_hi) - 1;\n";
-                out_ << "                    } else {\n"
-                     << "                        " << vtype << " _cur = " << ord_val("k") << ";\n";
+                out_ << "                    } else {\n";
+                if (!otemp) out_ << "                        " << vtype << " _cur = " << ord_val("k") << ";\n";
                 // Start bound
                 if (ws.frame_start.kind == FrameBoundAst::Kind::UnboundedPreceding) {
                     out_ << "                        flo = static_cast<int64_t>(p_lo);\n";
@@ -2982,9 +3152,9 @@ void Codegen::emit_window_pipeline() {
                     out_ << "                        flo = static_cast<int64_t>(k);\n";
                 } else {
                     bool add_off = (ws.frame_start.kind == FrameBoundAst::Kind::Preceding) ? odesc : !odesc;
-                    std::string sbound = "(_cur " + std::string(add_off ? "+" : "-") + " " + off_lit(ws.frame_start.offset) + ")";
                     std::string cmp_op = odesc ? ">" : "<";
-                    out_ << "                        { " << vtype << " _sb = " << sbound << "; size_t _bl = _nn_lo, _bh = _nn_hi;\n"
+                    emit_bound_expr(ws.frame_start, add_off, "_sb");
+                    out_ << "                          size_t _bl = _nn_lo, _bh = _nn_hi;\n"
                          << "                          while (_bl < _bh) { size_t _bm = _bl + ((_bh - _bl) >> 1); if (" << ord_val("_bm") << " " << cmp_op << " _sb) _bl = _bm + 1; else _bh = _bm; }\n"
                          << "                          flo = static_cast<int64_t>(_bl); }\n";
                 }
@@ -2997,9 +3167,9 @@ void Codegen::emit_window_pipeline() {
                     out_ << "                        fhi = static_cast<int64_t>(peer_hi) - 1;\n";
                 } else {
                     bool add_off = (ws.frame_end.kind == FrameBoundAst::Kind::Preceding) ? odesc : !odesc;
-                    std::string ebound = "(_cur " + std::string(add_off ? "+" : "-") + " " + off_lit(ws.frame_end.offset) + ")";
                     std::string cmp_op = odesc ? ">=" : "<=";
-                    out_ << "                        { " << vtype << " _eb = " << ebound << "; size_t _bl = _nn_lo, _bh = _nn_hi;\n"
+                    emit_bound_expr(ws.frame_end, add_off, "_eb");
+                    out_ << "                          size_t _bl = _nn_lo, _bh = _nn_hi;\n"
                          << "                          while (_bl < _bh) { size_t _bm = _bl + ((_bh - _bl) >> 1); if (" << ord_val("_bm") << " " << cmp_op << " _eb) _bl = _bm + 1; else _bh = _bm; }\n"
                          << "                          fhi = static_cast<int64_t>(_bl) - 1; }\n";
                 }
@@ -3301,7 +3471,7 @@ void Codegen::emit_window_pipeline() {
 }
 
 void Codegen::emit_unaggregated_scan() {
-    bool fuse_topk = (!p_.order_by.empty() && p_.limit.has_value() &&
+    bool fuse_topk = (!p_.order_by.empty() && p_.limit.has_value() && !p_.with_ties &&
                       (*p_.limit + p_.offset) > 0 && (*p_.limit + p_.offset) <= 4096 &&
                       !p_.distinct && p_.distinct_on_cols.empty() && !has_full_or_right_join());
     bool stream_ext_sort = (!fuse_topk && can_spill_external_sort() && !p_.distinct && p_.distinct_on_cols.empty() && !has_full_or_right_join());

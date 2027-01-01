@@ -1388,7 +1388,7 @@ JitRunOutcome InProcJitBackend::execute(
         hp.id = kv.first;
         auto tit = plan_params.find(kv.first);
         WarpType wt = (tit != plan_params.end()) ? tit->second : WarpType::INT64;
-        if (wt == WarpType::GERMAN_STRING) {
+        if (wt == WarpType::GERMAN_STRING || wt == WarpType::BYTEA || wt == WarpType::INET) {
             hp.kind = 2;
             hp.sval = kv.second.data();
             hp.slen = kv.second.size();

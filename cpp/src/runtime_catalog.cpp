@@ -1701,6 +1701,8 @@ std::shared_ptr<TableMeta> Session::pack_result_to_shm(const std::string& name, 
                         break;
                     }
                     case WarpType::GERMAN_STRING:
+                    case WarpType::BYTEA:
+                    case WarpType::INET:
                     case WarpType::LIST:
                     case WarpType::STRUCT:
                     case WarpType::MAP:

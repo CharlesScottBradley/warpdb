@@ -44,6 +44,12 @@ enum class TokKind {
     DoubleArrow,// ->>
     Tilde,      // ~
     NotTilde,   // !~
+    TildeStar,  // ~*
+    NotTildeStar,// !~*
+    LtLt,       // <<
+    LtLtEq,     // <<=
+    GtGt,       // >>
+    GtGtEq,     // >>=
     LBracket,   // [
     RBracket,   // ]
     LBrace,     // {
@@ -108,9 +114,19 @@ public:
                 adv(); push_tok(TokKind::Eq, "=", "="); continue;
             }
             if (c == '!' && peek(1) == '=') { adv(); adv(); push_tok(TokKind::Neq, "!=", "!="); continue; }
-            if (c == '!' && peek(1) == '~') { adv(); adv(); push_tok(TokKind::NotTilde, "!~", "!~"); continue; }
-            if (c == '~') { adv(); push_tok(TokKind::Tilde, "~", "~"); continue; }
+            if (c == '!' && peek(1) == '~') {
+                if (peek(2) == '*') { adv(); adv(); adv(); push_tok(TokKind::NotTildeStar, "!~*", "!~*"); continue; }
+                adv(); adv(); push_tok(TokKind::NotTilde, "!~", "!~"); continue;
+            }
+            if (c == '~') {
+                if (peek(1) == '*') { adv(); adv(); push_tok(TokKind::TildeStar, "~*", "~*"); continue; }
+                adv(); push_tok(TokKind::Tilde, "~", "~"); continue;
+            }
             if (c == '<') {
+                if (peek(1) == '<') {
+                    if (peek(2) == '=') { adv(); adv(); adv(); push_tok(TokKind::LtLtEq, "<<=", "<<="); continue; }
+                    adv(); adv(); push_tok(TokKind::LtLt, "<<", "<<"); continue;
+                }
                 if (peek(1) == '=') { adv(); adv(); push_tok(TokKind::Le, "<=", "<="); continue; }
                 if (peek(1) == '>') { adv(); adv(); push_tok(TokKind::Neq, "<>", "<>"); continue; }
                 if (peek(1) == '@') { adv(); adv(); push_tok(TokKind::LtAt, "<@", "<@"); continue; }
@@ -122,6 +138,10 @@ public:
             if (c == '&' && peek(1) == '&') { adv(); adv(); push_tok(TokKind::AmpAmp, "&&", "&&"); continue; }
             if (c == '?') { adv(); push_tok(TokKind::Question, "?", "?"); continue; }
             if (c == '>') {
+                if (peek(1) == '>') {
+                    if (peek(2) == '=') { adv(); adv(); adv(); push_tok(TokKind::GtGtEq, ">>=", ">>="); continue; }
+                    adv(); adv(); push_tok(TokKind::GtGt, ">>", ">>"); continue;
+                }
                 if (peek(1) == '=') { adv(); adv(); push_tok(TokKind::Ge, ">=", ">="); continue; }
                 adv(); push_tok(TokKind::Gt, ">", ">"); continue;
             }
@@ -1133,7 +1153,7 @@ private:
                 }
             }
         }
-        // If set op present and last branch was unparenthesized, move trailing ORDER BY / LIMIT / OFFSET to outer query
+        // If set op present and last branch was unparenthesized, move trailing ORDER BY / LIMIT / OFFSET / FETCH to outer query
         if (q->branches.size() > 1 && !last_was_paren) {
             auto& last = q->branches.back();
             q->outer_order_by = std::move(last->order_by);
@@ -1142,15 +1162,18 @@ private:
             last->limit.reset();
             q->outer_offset = last->offset;
             last->offset = 0;
+            q->outer_with_ties = last->with_ties;
+            last->with_ties = false;
         }
-        // Handle trailing ORDER BY / LIMIT / OFFSET following a parenthesized branch, e.g. (SELECT 1) UNION (SELECT 2) ORDER BY 1 LIMIT 1
-        if (check_kw("ORDER") || check_kw("LIMIT") || check_kw("OFFSET")) {
+        // Handle trailing ORDER BY / LIMIT / OFFSET / FETCH following a parenthesized branch
+        if (check_kw("ORDER") || check_kw("LIMIT") || check_kw("OFFSET") || check_kw("FETCH")) {
             std::vector<OrderAst> trail_ord;
             bool trail_ord_all = false;
             bool trail_ord_all_desc = false;
             std::optional<int64_t> trail_lim;
             int64_t trail_off = 0;
             bool has_trail_off = false;
+            bool trail_ties = false;
             if (match_kw("ORDER")) {
                 expect_kw("BY");
                 if (match_kw("ALL")) {
@@ -1161,20 +1184,8 @@ private:
                     trail_ord = parse_order_list();
                 }
             }
-            if (match_kw("LIMIT")) {
-                if (!check(TokKind::IntLit)) err("Expected integer after LIMIT");
-                trail_lim = std::strtoll(next().text.c_str(), nullptr, 10);
-            }
-            if (match_kw("OFFSET")) {
-                if (!check(TokKind::IntLit)) err("Expected integer after OFFSET");
-                trail_off = std::strtoll(next().text.c_str(), nullptr, 10);
-                has_trail_off = true;
-            }
-            if (!trail_lim.has_value() && match_kw("LIMIT")) {
-                if (!check(TokKind::IntLit)) err("Expected integer after LIMIT");
-                trail_lim = std::strtoll(next().text.c_str(), nullptr, 10);
-            }
-            bool outer_already_has_clauses = !q->outer_order_by.empty() || q->outer_limit.has_value() || q->outer_offset > 0;
+            parse_limit_offset_fetch(trail_lim, trail_off, has_trail_off, trail_ties);
+            bool outer_already_has_clauses = !q->outer_order_by.empty() || q->outer_limit.has_value() || q->outer_offset > 0 || q->outer_with_ties;
             if (q->branches.size() > 1 && outer_already_has_clauses) {
                 auto inner_q = std::make_shared<QueryStmt>(*q);
                 inner_q->ctes.clear();
@@ -1183,10 +1194,11 @@ private:
                 q->outer_order_by.clear();
                 q->outer_limit.reset();
                 q->outer_offset = 0;
+                q->outer_with_ties = false;
             }
             if (q->branches.size() == 1) {
                 auto& b0 = q->branches[0];
-                bool inner_has_clauses = !b0->order_by.empty() || b0->order_by_all || b0->limit.has_value() || b0->offset > 0;
+                bool inner_has_clauses = !b0->order_by.empty() || b0->order_by_all || b0->limit.has_value() || b0->offset > 0 || b0->with_ties;
                 if (inner_has_clauses) {
                     auto inner_q = std::make_shared<QueryStmt>();
                     inner_q->branches.push_back(std::move(b0));
@@ -1196,10 +1208,12 @@ private:
                 if (trail_ord_all) { b0->order_by_all = true; b0->order_by_all_desc = trail_ord_all_desc; }
                 if (trail_lim.has_value()) b0->limit = trail_lim;
                 if (has_trail_off) b0->offset = trail_off;
+                if (trail_ties) b0->with_ties = true;
             } else {
                 if (!trail_ord.empty()) q->outer_order_by = std::move(trail_ord);
                 if (trail_lim.has_value()) q->outer_limit = trail_lim;
                 if (has_trail_off) q->outer_offset = trail_off;
+                if (trail_ties) q->outer_with_ties = true;
             }
         }
         return q;
@@ -1617,19 +1631,49 @@ private:
                 s->order_by = parse_order_list();
             }
         }
-        if (match_kw("LIMIT")) {
-            if (!check(TokKind::IntLit)) err("Expected integer after LIMIT");
-            s->limit = std::strtoll(next().text.c_str(), nullptr, 10);
-        }
-        if (match_kw("OFFSET")) {
-            if (!check(TokKind::IntLit)) err("Expected integer after OFFSET");
-            s->offset = std::strtoll(next().text.c_str(), nullptr, 10);
-        }
-        if (!s->limit.has_value() && match_kw("LIMIT")) {
-            if (!check(TokKind::IntLit)) err("Expected integer after LIMIT");
-            s->limit = std::strtoll(next().text.c_str(), nullptr, 10);
-        }
+        bool has_off = false;
+        parse_limit_offset_fetch(s->limit, s->offset, has_off, s->with_ties);
         return s;
+    }
+
+    void parse_limit_offset_fetch(
+        std::optional<int64_t>& lim,
+        int64_t& off,
+        bool& has_off,
+        bool& with_ties) {
+        for (int pass = 0; pass < 3; ++pass) {
+            if (!lim.has_value() && match_kw("LIMIT")) {
+                if (!check(TokKind::IntLit)) err("Expected integer after LIMIT");
+                lim = std::strtoll(next().text.c_str(), nullptr, 10);
+                if (match_kw("WITH")) {
+                    expect_kw("TIES");
+                    with_ties = true;
+                }
+            } else if (!has_off && match_kw("OFFSET")) {
+                if (!check(TokKind::IntLit)) err("Expected integer after OFFSET");
+                off = std::strtoll(next().text.c_str(), nullptr, 10);
+                has_off = true;
+                if (!match_kw("ROWS")) match_kw("ROW");
+            } else if (!lim.has_value() && match_kw("FETCH")) {
+                if (!match_kw("FIRST")) expect_kw("NEXT");
+                if (check(TokKind::IntLit)) {
+                    lim = std::strtoll(next().text.c_str(), nullptr, 10);
+                } else {
+                    lim = 1;
+                }
+                if (!match_kw("ROWS")) expect_kw("ROW");
+                if (match_kw("ONLY")) {
+                    with_ties = false;
+                } else if (match_kw("WITH")) {
+                    expect_kw("TIES");
+                    with_ties = true;
+                } else {
+                    err("Expected ONLY or WITH TIES after FETCH ... ROW(S)");
+                }
+            } else {
+                break;
+            }
+        }
     }
 
     std::vector<OrderAst> parse_order_list() {
@@ -1777,13 +1821,22 @@ private:
                 continue;
             }
 
-            if (match(TokKind::Tilde) || match(TokKind::NotTilde)) {
-                bool is_not = (toks_[i_ - 1].kind == TokKind::NotTilde);
+            if (match(TokKind::Tilde) || match(TokKind::NotTilde) ||
+                match(TokKind::TildeStar) || match(TokKind::NotTildeStar)) {
+                TokKind tk = toks_[i_ - 1].kind;
+                bool is_not = (tk == TokKind::NotTilde || tk == TokKind::NotTildeStar);
+                bool is_ci = (tk == TokKind::TildeStar || tk == TokKind::NotTildeStar);
                 auto pat = parse_additive();
                 auto fn = std::make_shared<ExprAst>();
                 fn->kind = ExprAst::Kind::FuncCall;
                 fn->sval = "REGEXP_MATCHES";
                 fn->args = {lhs, pat};
+                if (is_ci) {
+                    auto fl = std::make_shared<ExprAst>();
+                    fl->kind = ExprAst::Kind::LitString;
+                    fl->sval = "i";
+                    fn->args.push_back(fl);
+                }
                 if (is_not) {
                     auto un = std::make_shared<ExprAst>();
                     un->kind = ExprAst::Kind::Unary;
@@ -1804,7 +1857,9 @@ private:
                 lhs = fn;
                 continue;
             }
-            if (match(TokKind::AtGt) || match(TokKind::LtAt) || match(TokKind::AmpAmp)) {
+            if (match(TokKind::AtGt) || match(TokKind::LtAt) || match(TokKind::AmpAmp) ||
+                match(TokKind::LtLt) || match(TokKind::LtLtEq) ||
+                match(TokKind::GtGt) || match(TokKind::GtGtEq)) {
                 std::string op_s = toks_[i_ - 1].text;
                 auto n = std::make_shared<ExprAst>();
                 n->kind = ExprAst::Kind::Binary;
@@ -2030,7 +2085,7 @@ private:
                 ws.end = parse_frame_bound();
             } else {
                 ws.start = parse_frame_bound();
-                ws.end = {FrameBoundAst::Kind::CurrentRow, 0};
+                ws.end = FrameBoundAst{.kind = FrameBoundAst::Kind::CurrentRow};
             }
         }
         expect(TokKind::RParen, "')'");
@@ -2039,19 +2094,34 @@ private:
 
     FrameBoundAst parse_frame_bound() {
         if (match_kw("UNBOUNDED")) {
-            if (match_kw("PRECEDING")) return {FrameBoundAst::Kind::UnboundedPreceding, 0};
-            if (match_kw("FOLLOWING")) return {FrameBoundAst::Kind::UnboundedFollowing, 0};
+            if (match_kw("PRECEDING")) return FrameBoundAst{.kind = FrameBoundAst::Kind::UnboundedPreceding};
+            if (match_kw("FOLLOWING")) return FrameBoundAst{.kind = FrameBoundAst::Kind::UnboundedFollowing};
             err("Expected PRECEDING or FOLLOWING after UNBOUNDED");
         }
         if (match_kw("CURRENT")) {
             expect_kw("ROW");
-            return {FrameBoundAst::Kind::CurrentRow, 0};
+            return FrameBoundAst{.kind = FrameBoundAst::Kind::CurrentRow};
         }
         if (check(TokKind::IntLit)) {
             int64_t off = std::strtoll(next().text.c_str(), nullptr, 10);
-            if (match_kw("PRECEDING")) return {FrameBoundAst::Kind::Preceding, off};
-            if (match_kw("FOLLOWING")) return {FrameBoundAst::Kind::Following, off};
+            if (match_kw("PRECEDING")) return FrameBoundAst{.offset = off, .kind = FrameBoundAst::Kind::Preceding};
+            if (match_kw("FOLLOWING")) return FrameBoundAst{.offset = off, .kind = FrameBoundAst::Kind::Following};
             err("Expected PRECEDING or FOLLOWING");
+        }
+        if (check_kw("INTERVAL") || check_kw("CAST")) {
+            auto ie = parse_expr();
+            WarpInterval iv{};
+            if (ie && ie->kind == ExprAst::Kind::LitInterval) {
+                iv = ie->iv_val;
+            } else if (ie && ie->kind == ExprAst::Kind::Cast && to_upper(ie->sval) == "INTERVAL" &&
+                       ie->left && ie->left->kind == ExprAst::Kind::LitString) {
+                iv = parse_interval_literal(ie->left->sval);
+            } else {
+                err("Window RANGE interval bound requires a constant INTERVAL literal");
+            }
+            if (match_kw("PRECEDING")) return FrameBoundAst{.interval_offset = iv, .kind = FrameBoundAst::Kind::Preceding, .is_interval = true};
+            if (match_kw("FOLLOWING")) return FrameBoundAst{.interval_offset = iv, .kind = FrameBoundAst::Kind::Following, .is_interval = true};
+            err("Expected PRECEDING or FOLLOWING after INTERVAL");
         }
         err("Invalid window frame bound");
     }
@@ -2238,6 +2308,26 @@ private:
             std::string raw = next().text;
             WarpUuid u = parse_uuid_literal(raw);
             n->sval = format_uuid_literal(u);
+            return n;
+        }
+        if (check_kw("BYTEA") && cur(1).kind == TokKind::StrLit) {
+            next();
+            auto n = std::make_shared<ExprAst>();
+            n->kind = ExprAst::Kind::LitBytea;
+            std::string raw = next().text;
+            std::string decoded;
+            if (!try_parse_bytea_hex(raw, decoded)) err("Invalid BYTEA literal: " + raw);
+            n->sval = std::move(decoded);
+            return n;
+        }
+        if ((check_kw("INET") || check_kw("CIDR")) && cur(1).kind == TokKind::StrLit) {
+            bool is_cidr = check_kw("CIDR");
+            next();
+            auto n = std::make_shared<ExprAst>();
+            n->kind = ExprAst::Kind::LitInet;
+            std::string raw = next().text;
+            n->inet_val = parse_inet_literal(raw, is_cidr);
+            n->sval = format_inet_literal(n->inet_val);
             return n;
         }
         if (match_kw("INTERVAL")) {
@@ -2552,6 +2642,10 @@ private:
                         for (;;) {
                             fn->args.push_back(parse_expr());
                             if (!match(TokKind::Comma)) break;
+                        }
+                        if (match_kw("ORDER")) {
+                            expect_kw("BY");
+                            fn->agg_order_by = parse_order_list();
                         }
                     }
                 }

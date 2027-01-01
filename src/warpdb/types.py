@@ -29,6 +29,8 @@ class WarpType(str, Enum):
     MAP = "map"
     UUID = "uuid"
     INTERVAL = "interval"
+    BYTEA = "bytea"
+    INET = "inet"
 
     @property
     def cpp_type(self) -> str:
@@ -98,6 +100,8 @@ _CPP_TYPES: Dict[WarpType, str] = {
     WarpType.DECIMAL128: "__int128",
     WarpType.UUID: "WarpUuid",
     WarpType.INTERVAL: "WarpInterval",
+    WarpType.BYTEA: "GSView",
+    WarpType.INET: "WarpInet",
     WarpType.LIST: "WarpNested",
     WarpType.STRUCT: "WarpNested",
     WarpType.MAP: "WarpNested",
@@ -119,6 +123,8 @@ _NP_DTYPES: Dict[WarpType, np.dtype] = {
     WarpType.DECIMAL128: np.dtype("V16"),
     WarpType.UUID: np.dtype("V16"),
     WarpType.INTERVAL: np.dtype([("months", "<i4"), ("days", "<i4"), ("micros", "<i8")]),
+    WarpType.BYTEA: np.dtype([("len", "<u4"), ("prefix", "<u4"), ("tail_or_off", "<u8")]),
+    WarpType.INET: np.dtype("V24"),
     WarpType.LIST: np.dtype("<i4"),
     WarpType.STRUCT: np.dtype("u1"),
     WarpType.MAP: np.dtype("<i4"),
@@ -153,8 +159,12 @@ def arrow_type_to_warp(arrow_type: pa.DataType) -> WarpType:
         or pa.types.is_dictionary(arrow_type)
     ):
         return WarpType.DICT_STRING
+    if pa.types.is_binary(arrow_type) or pa.types.is_large_binary(arrow_type):
+        return WarpType.BYTEA
     if pa.types.is_fixed_size_binary(arrow_type) and arrow_type.byte_width == 16:
         return WarpType.UUID
+    if pa.types.is_fixed_size_binary(arrow_type) and arrow_type.byte_width == 24:
+        return WarpType.INET
     if arrow_type == pa.month_day_nano_interval():
         return WarpType.INTERVAL
     if pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type):
@@ -194,6 +204,10 @@ def sql_type_to_warp(sql_type_name: str) -> WarpType:
         return WarpType.UUID
     if t == "INTERVAL":
         return WarpType.INTERVAL
+    if t in ("BYTEA", "BINARY", "VARBINARY", "BLOB"):
+        return WarpType.BYTEA
+    if t in ("INET", "CIDR"):
+        return WarpType.INET
     if t in ("VARCHAR", "TEXT", "STRING", "CHAR", "JSON", "JSONB"):
         return WarpType.GERMAN_STRING
     raise ValueError(f"Unsupported SQL type: {sql_type_name!r}")
@@ -246,6 +260,10 @@ def warp_to_arrow(wt: WarpType, decimal_precision: int = 18, decimal_scale: int 
         return pa.binary(16)
     if wt is WarpType.INTERVAL:
         return pa.month_day_nano_interval()
+    if wt is WarpType.BYTEA:
+        return pa.binary()
+    if wt is WarpType.INET:
+        return pa.binary(24)
     if wt in (WarpType.DICT_STRING, WarpType.GERMAN_STRING):
         return pa.string()
     raise ValueError(f"Unknown WarpType: {wt}")

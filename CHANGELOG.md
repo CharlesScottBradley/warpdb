@@ -2,6 +2,22 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.7.0] - 2027-01-01
+
+### Production PostgreSQL SQL & Type Surface (`BYTEA`, `INET`/`CIDR`, PG `C.UTF-8` Unicode Case Folding, `GROUPING()`, `FETCH ... WITH TIES`, Ordered `STRING_AGG`/`ARRAY_AGG`/`JSONB_AGG`, and Interval `RANGE` Windows)
+- **Additive Capability Discovery (`cpp/include/warpdb/warpdb_c.h`, `cpp/src/capi.cpp`):** Preserved `WARPDB_C_ABI_VERSION == 2u` untouched and added capability bits 8 through 13 (`WARPDB_CAP_UTF8_CASEFOLD`, `WARPDB_CAP_BYTEA_INET`, `WARPDB_CAP_GROUPING_TIES`, `WARPDB_CAP_REGEX_FULL`, `WARPDB_CAP_INTERVAL_RANGE_WIN`, `WARPDB_CAP_JSONB_AGG`; `warpdb_capabilities() == 0x3FFF`).
+- **Zero-Dependency PG `C.UTF-8` Unicode Case Folding (`cpp/include/warpdb/{utf8_case_table,utf8_ops}.hpp`, `cpp/src/{runtime_eval,codegen_core,codegen_expr}.cpp`):** Added a 3 KB range-compressed 1:1 Unicode case-folding table matching PostgreSQL `C.UTF-8` across all `1,114,112` codepoints (`0` multi-character expansions) for `LOWER()`, `UPPER()`, and `ILIKE`, guarded by an 8-byte SWAR `utf8_is_pure_ascii()` fast path so pure-ASCII strings retain zero overhead.
+- **First-Class `BYTEA` and `INET`/`CIDR` (`cpp/include/warpdb/types.hpp`, `cpp/src/{storage,v4_storage,capi,parser,planner,auto_param,runtime_*,codegen_*,csv_io,json_io,parquet_io,pgwire}.cpp`, `src/warpdb/{types,storage}.py`):**
+  - Added `WarpType::BYTEA = 18` backed by raw 16-byte `GermanString` + blob storage (never compressed with text codecs), `\x...` hex literals, `OCTET_LENGTH()` / `LENGTH(bytea)`, exact unsigned bytewise comparison, Arrow `"z"`/`"Z"` import/export, and typed JSON parameter support (`__warp_type__: "bytea"`).
+  - Added `WarpType::INET = 19` backed by 24-byte `WarpInet` `{family, prefix_len, is_cidr, addr[16]}` with exact PostgreSQL `network_cmp_internal` ordering, subnet containment operators (`<<`, `<<=`, `>>`, `>>=`), `FAMILY()`/`MASKLEN()`/`HOST()`, Arrow `"w:24"` import/export, `.warpdb` v4 persistence, and typed JSON parameter support (`__warp_type__: "inet"`/`"cidr"`).
+- **PostgreSQL SQL Surface (`cpp/include/warpdb/{ast,ir,codegen_internal}.hpp`, `cpp/src/{parser,planner,runtime_exec,runtime_eval,codegen_core,codegen_expr,codegen_agg}.cpp`):**
+  - Added `GROUPING(expr, ...)` bitmask folding inside `ROLLUP`, `CUBE`, `GROUPING SETS`, and plain `GROUP BY`.
+  - Added `FETCH FIRST|NEXT N ROW|ROWS ONLY|WITH TIES` (and `LIMIT N WITH TIES`) preserving peer rows past `OFFSET + LIMIT` across `eval` and compiled backends.
+  - Added case-insensitive regex operators `~*` and `!~*`, `REGEXP_LIKE(s, pat[, flags])`, and 3-argument `REGEXP_MATCHES(s, pat, flags)`.
+  - Added `JSONB_AGG` / `JSON_AGG` and in-aggregate `ORDER BY` sorting (with `DISTINCT` and `FILTER`) on `STRING_AGG`, `ARRAY_AGG`, and `JSONB_AGG`.
+  - Extended `RANGE BETWEEN ... PRECEDING AND ... FOLLOWING` window frames to support `INTERVAL` bounds over `DATE`, `TIMESTAMP`, and `TIMESTAMPTZ` using overflow-clamped `warp_date_add_iv` and `warp_ts_add_iv`.
+- **Verification (`tests/test_v2_7_sql_types.py`, `docs/milestones/V2_7_VERDICT.md`):** Verified `0` warnings under `-std=c++23 -O3 -Wall -Wextra -Werror` across `ftlc 0.6.1`, `clang++`, and `g++`, `0` external link dependencies via `otool -L` and `ldd`, full macOS pytest, Rust, Node, and `UBSan` (`0` findings), plus ARM64 Linux `ASan + UBSan` (`0` findings) and live Blackwell GB10 CUDA parity.
+
 ## [2.6.0] - 2026-12-31
 
 ### Optional FTLC 0.6.1 CUDA GPU Tier (`warpcc-cuda`), Arrow FixedSizeList (`+w:<dim>`), and Zero-IPC CTAS

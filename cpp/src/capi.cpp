@@ -286,8 +286,11 @@ std::string arrow_format_for(const warpdb::ResultColumn& col, bool large_str) {
         case warpdb::WarpType::DICT_STRING:
         case warpdb::WarpType::GERMAN_STRING:
             return large_str ? "U" : "u";
+        case warpdb::WarpType::BYTEA:
+            return large_str ? "Z" : "z";
         case warpdb::WarpType::UUID: return "w:16";
         case warpdb::WarpType::INTERVAL: return "tin";
+        case warpdb::WarpType::INET: return "w:24";
         case warpdb::WarpType::LIST: return "+l";
         case warpdb::WarpType::STRUCT: return "+s";
         case warpdb::WarpType::MAP: return "+m";
@@ -648,15 +651,15 @@ void import_arrow_column_recursive(
                 std::memcpy(rc.data.data(), raw_bytes + static_cast<size_t>(off) * 16, static_cast<size_t>(n) * 16);
             }
         }
-    } else if (fmt == "u" || fmt == "U") {
+    } else if (fmt == "u" || fmt == "U" || fmt == "z" || fmt == "Z") {
         require_buf(1);
-        if (n > 0 && ca->n_buffers < 3) throw std::runtime_error("Arrow string array missing data buffer");
-        rc.dtype = warpdb::WarpType::GERMAN_STRING;
+        if (n > 0 && ca->n_buffers < 3) throw std::runtime_error("Arrow string/binary array missing data buffer");
+        rc.dtype = (fmt == "z" || fmt == "Z") ? warpdb::WarpType::BYTEA : warpdb::WarpType::GERMAN_STRING;
         rc.data.resize(checked_alloc_bytes(n, sizeof(warpdb::GermanString), "Arrow STRING"));
         if (n > 0) {
             auto* dst = reinterpret_cast<warpdb::GermanString*>(rc.data.data());
             const char* bytes = static_cast<const char*>(ca->buffers[2]);
-            if (fmt == "u") {
+            if (fmt == "u" || fmt == "z") {
                 const auto* offs = static_cast<const int32_t*>(ca->buffers[1]) + off;
                 if (offs[0] < 0) throw std::runtime_error("Arrow string offsets invalid (negative)");
                 for (int64_t i = 0; i < n; ++i) {
@@ -693,6 +696,16 @@ void import_arrow_column_recursive(
                 rc.data.data(),
                 static_cast<const uint8_t*>(ca->buffers[1]) + checked_mul_i64(off, 16, "Arrow UUID offset"),
                 static_cast<size_t>(n) * 16);
+        }
+    } else if (fmt == "w:24") {
+        require_buf(1);
+        rc.dtype = warpdb::WarpType::INET;
+        rc.data.resize(checked_alloc_bytes(n, 24, "Arrow INET"));
+        if (n > 0) {
+            std::memcpy(
+                rc.data.data(),
+                static_cast<const uint8_t*>(ca->buffers[1]) + checked_mul_i64(off, 24, "Arrow INET offset"),
+                static_cast<size_t>(n) * 24);
         }
     } else if (fmt == "tin") {
         require_buf(1);
@@ -794,9 +807,11 @@ void export_arrow_column_recursive(
             c_apriv->children.push_back(std::move(ch_a));
             c_apriv->child_ptrs.push_back(ap);
         }
-    } else if (col.dtype == warpdb::WarpType::GERMAN_STRING || col.dtype == warpdb::WarpType::DICT_STRING) {
+    } else if (col.dtype == warpdb::WarpType::GERMAN_STRING ||
+               col.dtype == warpdb::WarpType::BYTEA ||
+               col.dtype == warpdb::WarpType::DICT_STRING) {
         uint64_t tot_bytes = 0;
-        if (col.dtype == warpdb::WarpType::GERMAN_STRING) {
+        if (warpdb::is_gs_backed(col.dtype)) {
             const auto* dgs = reinterpret_cast<const warpdb::GermanString*>(col.data.data());
             for (int64_t i = 0; i < n_rows; ++i) {
                 if (!col.nullable || col.valid.empty() || col.valid[static_cast<size_t>(i)] != 0) {
@@ -820,7 +835,7 @@ void export_arrow_column_recursive(
         else c_apriv->offsets32.resize(static_cast<size_t>(n_rows + 1));
 
         uint64_t cur = 0;
-        if (col.dtype == warpdb::WarpType::GERMAN_STRING) {
+        if (warpdb::is_gs_backed(col.dtype)) {
             const auto* dgs = reinterpret_cast<const warpdb::GermanString*>(col.data.data());
             const char* blob = col.blob.data();
             for (int64_t i = 0; i < n_rows; ++i) {
@@ -1229,6 +1244,31 @@ warpdb::ParamValue decode_json_param(const warpdb::JsonValue& v) {
             pv.sval = warpdb::format_interval_literal(iv);
             return pv;
         }
+        if (wt == "bytea") {
+            pv.dtype = warpdb::WarpType::BYTEA;
+            if (v.has("hex") && v.at("hex").is_string()) {
+                pv.sval = decode_hex_bytes(v.at("hex").sval);
+            } else if (v.has("v") && v.at("v").is_string()) {
+                std::string dec;
+                if (!warpdb::try_parse_bytea_hex(v.at("v").sval, dec)) {
+                    throw std::runtime_error("Invalid typed bytea parameter value");
+                }
+                pv.sval = std::move(dec);
+            } else {
+                throw std::runtime_error("Invalid typed bytea parameter value");
+            }
+            return pv;
+        }
+        if (wt == "inet" || wt == "cidr") {
+            pv.dtype = warpdb::WarpType::INET;
+            if (v.has("v") && v.at("v").is_string()) {
+                pv.inet_val = warpdb::parse_inet_literal(v.at("v").sval, wt == "cidr");
+                pv.sval = warpdb::format_inet_literal(pv.inet_val);
+            } else {
+                throw std::runtime_error("Invalid typed inet parameter value");
+            }
+            return pv;
+        }
         if (wt == "bytes" || wt == "binary") {
             pv.dtype = warpdb::WarpType::GERMAN_STRING;
             if (v.has("hex") && v.at("hex").is_string()) {
@@ -1261,7 +1301,13 @@ uint64_t warpdb_capabilities(void) {
            WARPDB_CAP_LATERAL |
            WARPDB_CAP_JSONB_EXT |
            WARPDB_CAP_ARRAY_EXT |
-           WARPDB_CAP_CUDA_JIT;
+           WARPDB_CAP_CUDA_JIT |
+           WARPDB_CAP_UTF8_CASEFOLD |
+           WARPDB_CAP_BYTEA_INET |
+           WARPDB_CAP_GROUPING_TIES |
+           WARPDB_CAP_REGEX_FULL |
+           WARPDB_CAP_INTERVAL_RANGE_WIN |
+           WARPDB_CAP_JSONB_AGG;
 }
 
 warpdb_session_t* warpdb_open(

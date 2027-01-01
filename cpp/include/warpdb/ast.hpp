@@ -28,8 +28,10 @@ struct OrderAst {
 
 struct FrameBoundAst {
     enum class Kind { UnboundedPreceding, Preceding, CurrentRow, Following, UnboundedFollowing };
-    Kind kind = Kind::UnboundedPreceding;
+    WarpInterval interval_offset{};
     int64_t offset = 0;
+    Kind kind = Kind::UnboundedPreceding;
+    bool is_interval = false;
 };
 
 struct WindowSpecAst {
@@ -37,8 +39,8 @@ struct WindowSpecAst {
     std::vector<OrderAst> order_by;
     bool has_frame = false;
     bool is_range = false;
-    FrameBoundAst start{FrameBoundAst::Kind::UnboundedPreceding, 0};
-    FrameBoundAst end{FrameBoundAst::Kind::CurrentRow, 0};
+    FrameBoundAst start{.kind = FrameBoundAst::Kind::UnboundedPreceding};
+    FrameBoundAst end{.kind = FrameBoundAst::Kind::CurrentRow};
 };
 
 struct ExprAst {
@@ -54,6 +56,8 @@ struct ExprAst {
         LitTime,
         LitUuid,
         LitInterval,
+        LitBytea,
+        LitInet,
         Param,
         Column,
         Star,
@@ -82,12 +86,14 @@ struct ExprAst {
     int64_t ival = 0;
     double dval = 0.0;
     WarpInterval iv_val{};
+    WarpInet inet_val{};
     std::string sval;       // string literal, op name, func name, interval unit, col name, cast target
     std::string table_name; // optional qualifier for Column / Star
     ExprAstPtr left;
     ExprAstPtr right;
     ExprAstPtr third;
     ExprAstPtr filter_expr; // AGG(...) FILTER (WHERE pred)
+    std::vector<OrderAst> agg_order_by; // STRING_AGG/ARRAY_AGG/JSONB_AGG(... ORDER BY ...)
     std::vector<ExprAstPtr> args;
     std::vector<std::string> field_names; // StructLit field names
     std::vector<std::pair<ExprAstPtr, ExprAstPtr>> whens;
@@ -147,6 +153,7 @@ struct SelectStmt {
     std::vector<ExprAstPtr> distinct_on;
     std::optional<int64_t> limit;
     int64_t offset = 0;
+    bool with_ties = false;
     bool distinct = false;
     bool has_from = false;
     bool group_by_all = false;
@@ -182,6 +189,7 @@ struct QueryStmt {
     std::vector<OrderAst> outer_order_by;
     std::optional<int64_t> outer_limit;
     int64_t outer_offset = 0;
+    bool outer_with_ties = false;
     std::optional<PivotAst> pivot;
     std::optional<UnpivotAst> unpivot;
     bool recursive = false;

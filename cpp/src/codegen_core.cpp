@@ -1,4 +1,5 @@
 #include "warpdb/codegen_internal.hpp"
+#include "warpdb/utf8_case_table.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -2124,6 +2125,179 @@ static inline uint32_t warp_format_interval_buf(const WarpInterval& iv, char out
 }
 )";
     }
+    if (needs_.uses_inet || !opts_.emit_jit_entry) {
+        out_ << R"(
+struct WarpInet {
+    uint8_t family;
+    uint8_t prefix_len;
+    uint8_t is_cidr;
+    uint8_t pad[5];
+    uint8_t addr[16];
+};
+static inline int warp_inet_bitncmp(const uint8_t* a, const uint8_t* b, int bits) {
+    int full = bits / 8;
+    for (int i = 0; i < full; ++i) {
+        if (a[i] != b[i]) return (a[i] < b[i]) ? -1 : 1;
+    }
+    int rem = bits & 7;
+    if (rem > 0) {
+        uint8_t m = static_cast<uint8_t>(0xFFU << (8 - rem));
+        uint8_t va = static_cast<uint8_t>(a[full] & m);
+        uint8_t vb = static_cast<uint8_t>(b[full] & m);
+        if (va != vb) return (va < vb) ? -1 : 1;
+    }
+    return 0;
+}
+static inline int warp_inet_cmp(const WarpInet& a, const WarpInet& b) {
+    if (a.family != b.family) return (a.family < b.family) ? -1 : 1;
+    int mb = (a.prefix_len < b.prefix_len) ? static_cast<int>(a.prefix_len) : static_cast<int>(b.prefix_len);
+    int c = warp_inet_bitncmp(a.addr, b.addr, mb);
+    if (c != 0) return c;
+    if (a.prefix_len != b.prefix_len) return (a.prefix_len < b.prefix_len) ? -1 : 1;
+    int nb = (a.family == 6) ? 16 : 4;
+    return warp_inet_bitncmp(a.addr, b.addr, nb * 8);
+}
+static inline bool warp_inet_eq(const WarpInet& a, const WarpInet& b) { return warp_inet_cmp(a, b) == 0; }
+static inline bool operator==(const WarpInet& a, const WarpInet& b) { return warp_inet_eq(a, b); }
+static inline bool operator!=(const WarpInet& a, const WarpInet& b) { return !warp_inet_eq(a, b); }
+static inline bool operator<(const WarpInet& a, const WarpInet& b) { return warp_inet_cmp(a, b) < 0; }
+static inline bool operator<=(const WarpInet& a, const WarpInet& b) { return warp_inet_cmp(a, b) <= 0; }
+static inline bool operator>(const WarpInet& a, const WarpInet& b) { return warp_inet_cmp(a, b) > 0; }
+static inline bool operator>=(const WarpInet& a, const WarpInet& b) { return warp_inet_cmp(a, b) >= 0; }
+static inline uint64_t warp_inet_hash(const WarpInet& a) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h ^= a.family; h *= 0x100000001b3ULL;
+    h ^= a.prefix_len; h *= 0x100000001b3ULL;
+    int nb = (a.family == 6) ? 16 : 4;
+    for (int i = 0; i < nb; ++i) { h ^= a.addr[i]; h *= 0x100000001b3ULL; }
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL;
+    return h ^ (h >> 33);
+}
+static inline uint8_t warp_inet_contained_by(const WarpInet& a, const WarpInet& b) {
+    return (a.family == b.family && a.prefix_len > b.prefix_len && warp_inet_bitncmp(a.addr, b.addr, static_cast<int>(b.prefix_len)) == 0) ? uint8_t(1) : uint8_t(0);
+}
+static inline uint8_t warp_inet_contained_by_eq(const WarpInet& a, const WarpInet& b) {
+    return (a.family == b.family && a.prefix_len >= b.prefix_len && warp_inet_bitncmp(a.addr, b.addr, static_cast<int>(b.prefix_len)) == 0) ? uint8_t(1) : uint8_t(0);
+}
+static inline uint8_t warp_inet_contains(const WarpInet& a, const WarpInet& b) { return warp_inet_contained_by(b, a); }
+static inline uint8_t warp_inet_contains_eq(const WarpInet& a, const WarpInet& b) { return warp_inet_contained_by_eq(b, a); }
+static inline bool warp_parse_ipv4_bytes(const char* s, size_t len, uint8_t out[4]) {
+    size_t pos = 0;
+    for (int p = 0; p < 4; ++p) {
+        if (p > 0) { if (pos >= len || s[pos] != '.') return false; ++pos; }
+        if (pos >= len || s[pos] < '0' || s[pos] > '9') return false;
+        uint32_t v = 0; int d = 0;
+        while (pos < len && s[pos] >= '0' && s[pos] <= '9') { v = v * 10U + static_cast<uint32_t>(s[pos] - '0'); if (v > 255U || ++d > 3) return false; ++pos; }
+        out[p] = static_cast<uint8_t>(v);
+    }
+    return pos == len;
+}
+static inline bool warp_parse_ipv6_bytes(const char* s, size_t len, uint8_t out[16]) {
+    for (int i = 0; i < 16; ++i) out[i] = 0;
+    if (len == 0) return false;
+    uint16_t hd[8]{}, tl[8]{}; int nh = 0, nt = 0; bool dc = false; size_t pos = 0;
+    if (len >= 2 && s[0] == ':' && s[1] == ':') { dc = true; pos = 2; if (pos == len) return true; }
+    while (pos < len) {
+        size_t st = pos; uint32_t val = 0; int hdig = 0; bool dot = false;
+        while (pos < len && s[pos] != ':') {
+            if (s[pos] == '.') { dot = true; break; }
+            char c = s[pos]; int d = (c >= '0' && c <= '9') ? (c - '0') : ((c >= 'a' && c <= 'f') ? (10 + c - 'a') : ((c >= 'A' && c <= 'F') ? (10 + c - 'A') : -1));
+            if (d < 0 || ++hdig > 4) return false;
+            val = (val << 4) | static_cast<uint32_t>(d); ++pos;
+        }
+        if (dot) {
+            uint8_t v4[4]{}; if (!warp_parse_ipv4_bytes(s + st, len - st, v4)) return false;
+            uint16_t g0 = static_cast<uint16_t>((uint16_t(v4[0]) << 8) | v4[1]);
+            uint16_t g1 = static_cast<uint16_t>((uint16_t(v4[2]) << 8) | v4[3]);
+            if (dc) { if (nh + nt + 2 > 8) return false; tl[nt++] = g0; tl[nt++] = g1; }
+            else { if (nh + 2 > 8) return false; hd[nh++] = g0; hd[nh++] = g1; }
+            pos = len; break;
+        }
+        if (hdig == 0) return false;
+        if (dc) { if (nh + nt >= 8) return false; tl[nt++] = static_cast<uint16_t>(val); }
+        else { if (nh >= 8) return false; hd[nh++] = static_cast<uint16_t>(val); }
+        if (pos == len) break;
+        if (s[pos] != ':') return false;
+        ++pos;
+        if (pos < len && s[pos] == ':') { if (dc) return false; dc = true; ++pos; if (pos == len) break; }
+        else if (pos == len) return false;
+    }
+    if (!dc && nh != 8) return false;
+    if (dc && nh + nt >= 8) return false;
+    for (int i = 0; i < nh; ++i) { out[i * 2] = static_cast<uint8_t>(hd[i] >> 8); out[i * 2 + 1] = static_cast<uint8_t>(hd[i] & 0xFFU); }
+    int toff = 8 - nt;
+    for (int i = 0; i < nt; ++i) { out[(toff + i) * 2] = static_cast<uint8_t>(tl[i] >> 8); out[(toff + i) * 2 + 1] = static_cast<uint8_t>(tl[i] & 0xFFU); }
+    return true;
+}
+static inline bool warp_try_parse_inet_bytes(const char* s, size_t len, WarpInet& out, bool force_cidr = false) {
+    while (len > 0 && (*s == ' ' || *s == '\t')) { ++s; --len; }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) --len;
+    if (len == 0) return false;
+    out = WarpInet{4, 32, force_cidr ? uint8_t(1) : uint8_t(0), {0,0,0,0,0}, {0}};
+    size_t sl = len;
+    for (size_t i = 0; i < len; ++i) { if (s[i] == '/') { sl = i; break; } }
+    bool is_v6 = false;
+    for (size_t i = 0; i < sl; ++i) { if (s[i] == ':') { is_v6 = true; break; } }
+    if (is_v6) { out.family = 6; out.prefix_len = 128; if (!warp_parse_ipv6_bytes(s, sl, out.addr)) return false; }
+    else { out.family = 4; out.prefix_len = 32; if (!warp_parse_ipv4_bytes(s, sl, out.addr)) return false; }
+    if (sl < len) {
+        size_t plen_l = len - sl - 1;
+        if (plen_l == 0 || plen_l > 3) return false;
+        uint32_t pl = 0;
+        for (size_t i = sl + 1; i < len; ++i) { if (s[i] < '0' || s[i] > '9') return false; pl = pl * 10U + static_cast<uint32_t>(s[i] - '0'); }
+        if (pl > (is_v6 ? 128U : 32U)) return false;
+        out.prefix_len = static_cast<uint8_t>(pl);
+    }
+    return true;
+}
+static inline WarpInet warp_parse_inet_bytes(const char* s, size_t len) {
+    WarpInet v{4, 32, 0, {0,0,0,0,0}, {0}};
+    (void)warp_try_parse_inet_bytes(s, len, v, false);
+    return v;
+}
+static inline uint32_t warp_format_inet_buf(const WarpInet& v, char out[64], bool host_only) {
+    uint32_t p = 0;
+    auto put_u8 = [&](uint32_t x) {
+        if (x >= 100U) out[p++] = static_cast<char>('0' + (x / 100U));
+        if (x >= 10U) out[p++] = static_cast<char>('0' + ((x / 10U) % 10U));
+        out[p++] = static_cast<char>('0' + (x % 10U));
+    };
+    if (v.family == 4) {
+        put_u8(v.addr[0]); out[p++] = '.'; put_u8(v.addr[1]); out[p++] = '.';
+        put_u8(v.addr[2]); out[p++] = '.'; put_u8(v.addr[3]);
+    } else {
+        static constexpr char kH[17] = "0123456789abcdef";
+        uint16_t g[8];
+        for (int i = 0; i < 8; ++i) g[i] = static_cast<uint16_t>((uint16_t(v.addr[i * 2]) << 8) | v.addr[i * 2 + 1]);
+        int bs = -1, bl = 0;
+        for (int i = 0; i < 8; ) {
+            if (g[i] != 0) { ++i; continue; }
+            int j = i; while (j < 8 && g[j] == 0) ++j;
+            if (j - i > bl && j - i >= 2) { bs = i; bl = j - i; }
+            i = j;
+        }
+        for (int i = 0; i < 8; ) {
+            if (i == bs) { out[p++] = ':'; out[p++] = ':'; i += bl; continue; }
+            if (p > 0U && out[p - 1] != ':') out[p++] = ':';
+            uint16_t w = g[i++];
+            bool started = false;
+            for (int sh = 12; sh >= 0; sh -= 4) {
+                uint32_t d = (w >> sh) & 0xFU;
+                if (d || started || sh == 0) { out[p++] = kH[d]; started = true; }
+            }
+        }
+    }
+    uint8_t maxp = (v.family == 6) ? 128 : 32;
+    if (!host_only && (v.is_cidr || v.prefix_len != maxp)) {
+        out[p++] = '/';
+        put_u8(v.prefix_len);
+    }
+    out[p] = '\0';
+    return p;
+}
+)";
+    }
     if (uses_gs_) {
         out_ << R"(
 struct DiskGS {
@@ -2385,6 +2559,69 @@ bhi = pos;
 }
 )";
         }
+        if (needs_.needs_utf8_casefold || !opts_.emit_jit_entry) {
+            out_ << R"(static inline bool warp_utf8_is_pure_ascii(const char* p, size_t n) {
+    size_t i = 0;
+    while (i + 8 <= n) { uint64_t w; warp_memcpy(&w, p + i, 8); if (w & 0x8080808080808080ULL) return false; i += 8; }
+    while (i < n) { if (static_cast<unsigned char>(p[i]) >= 0x80U) return false; ++i; }
+    return true;
+}
+)";
+            out_ << "struct WarpUtf8CaseRange { uint32_t s, e, st; int32_t d; };\n"
+                 << "static constexpr WarpUtf8CaseRange kWarpUtf8Lo[] = {";
+            for (size_t ri = 0; ri < sizeof(kUtf8LowerRanges) / sizeof(kUtf8LowerRanges[0]); ++ri) {
+                if (ri) out_ << ",";
+                const auto& r = kUtf8LowerRanges[ri];
+                out_ << "{" << r.start << "U," << r.end << "U," << r.step << "U," << r.delta << "}";
+            }
+            out_ << "};\nstatic constexpr WarpUtf8CaseRange kWarpUtf8Up[] = {";
+            for (size_t ri = 0; ri < sizeof(kUtf8UpperRanges) / sizeof(kUtf8UpperRanges[0]); ++ri) {
+                if (ri) out_ << ",";
+                const auto& r = kUtf8UpperRanges[ri];
+                out_ << "{" << r.start << "U," << r.end << "U," << r.step << "U," << r.delta << "}";
+            }
+            out_ << R"(};
+static inline uint32_t warp_utf8_case_lookup(const WarpUtf8CaseRange* t, uint32_t n, uint32_t cp) {
+    uint32_t lo = 0, hi = n;
+    while (lo < hi) { uint32_t m = lo + ((hi - lo) >> 1); if (t[m].e < cp) lo = m + 1U; else hi = m; }
+    if (lo < n && cp >= t[lo].s && cp <= t[lo].e && (t[lo].st == 1U || ((cp - t[lo].s) & 1U) == 0U)) {
+        return static_cast<uint32_t>(static_cast<int32_t>(cp) + t[lo].d);
+    }
+    return cp;
+}
+static inline uint32_t warp_utf8_tolower_cp(uint32_t cp) {
+    if (cp < 0x80U) return (cp >= 'A' && cp <= 'Z') ? (cp + 32U) : cp;
+    return warp_utf8_case_lookup(kWarpUtf8Lo, static_cast<uint32_t>(sizeof(kWarpUtf8Lo) / sizeof(kWarpUtf8Lo[0])), cp);
+}
+static inline uint32_t warp_utf8_toupper_cp(uint32_t cp) {
+    if (cp < 0x80U) return (cp >= 'a' && cp <= 'z') ? (cp - 32U) : cp;
+    return warp_utf8_case_lookup(kWarpUtf8Up, static_cast<uint32_t>(sizeof(kWarpUtf8Up) / sizeof(kWarpUtf8Up[0])), cp);
+}
+static inline uint32_t warp_utf8_decode_cp(const char* p, uint32_t n, uint32_t& pos, bool& valid) {
+    valid = false;
+    if (pos >= n) return 0U;
+    uint8_t b0 = static_cast<uint8_t>(p[pos]);
+    if (b0 < 0x80U) { ++pos; valid = true; return b0; }
+    if ((b0 & 0xE0U) == 0xC0U && pos + 2U <= n) {
+        uint8_t b1 = static_cast<uint8_t>(p[pos + 1U]);
+        if ((b1 & 0xC0U) == 0x80U) { uint32_t cp = ((uint32_t(b0 & 0x1FU) << 6) | uint32_t(b1 & 0x3FU)); if (cp >= 0x80U) { pos += 2U; valid = true; return cp; } }
+    } else if ((b0 & 0xF0U) == 0xE0U && pos + 3U <= n) {
+        uint8_t b1 = static_cast<uint8_t>(p[pos + 1U]), b2 = static_cast<uint8_t>(p[pos + 2U]);
+        if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U) { uint32_t cp = ((uint32_t(b0 & 0x0FU) << 12) | (uint32_t(b1 & 0x3FU) << 6) | uint32_t(b2 & 0x3FU)); if (cp >= 0x800U && (cp < 0xD800U || cp > 0xDFFFU)) { pos += 3U; valid = true; return cp; } }
+    } else if ((b0 & 0xF8U) == 0xF0U && pos + 4U <= n) {
+        uint8_t b1 = static_cast<uint8_t>(p[pos + 1U]), b2 = static_cast<uint8_t>(p[pos + 2U]), b3 = static_cast<uint8_t>(p[pos + 3U]);
+        if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U && (b3 & 0xC0U) == 0x80U) { uint32_t cp = ((uint32_t(b0 & 0x07U) << 18) | (uint32_t(b1 & 0x3FU) << 12) | (uint32_t(b2 & 0x3FU) << 6) | uint32_t(b3 & 0x3FU)); if (cp >= 0x10000U && cp <= 0x10FFFFU) { pos += 4U; valid = true; return cp; } }
+    }
+    ++pos; return b0;
+}
+static inline uint32_t warp_utf8_encode_cp(uint32_t cp, char* dst) {
+    if (cp < 0x80U) { dst[0] = static_cast<char>(cp); return 1U; }
+    if (cp < 0x800U) { dst[0] = static_cast<char>(0xC0U | (cp >> 6)); dst[1] = static_cast<char>(0x80U | (cp & 0x3FU)); return 2U; }
+    if (cp < 0x10000U) { dst[0] = static_cast<char>(0xE0U | (cp >> 12)); dst[1] = static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)); dst[2] = static_cast<char>(0x80U | (cp & 0x3FU)); return 3U; }
+    dst[0] = static_cast<char>(0xF0U | (cp >> 18)); dst[1] = static_cast<char>(0x80U | ((cp >> 12) & 0x3FU)); dst[2] = static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)); dst[3] = static_cast<char>(0x80U | (cp & 0x3FU)); return 4U;
+}
+)";
+        }
         if (needs_.needs_gs_like || !opts_.emit_jit_entry) {
             out_ << R"(static inline bool gs_starts_with(const GSView& g, const char* pfx, uint32_t plen, uint32_t pword, uint32_t pmask) {
 if (g.len < plen || ((g.prefix & pmask) != pword)) return false;
@@ -2453,12 +2690,35 @@ if (!p1) return false;
 const char* rem = p1 + l1;
 return warp_memmem(rem, static_cast<size_t>((s + g.len) - rem), s2, l2) != nullptr;
 }
-static inline bool gs_like(const GSView& g, const char* pat, uint32_t plen, bool ci) {
+)";
+            out_ << R"(static inline bool gs_like(const GSView& g, const char* pat, uint32_t plen, bool ci) {
 char tbuf[12];
 const char* s = gs_bytes(g, tbuf);
 uint32_t slen = g.len;
 uint32_t si = 0, pi = 0, star_pi = UINT32_MAX, star_si = 0;
-while (si < slen) {
+)";
+            if (needs_.needs_utf8_casefold || !opts_.emit_jit_entry) {
+                out_ << R"(if (ci && (!warp_utf8_is_pure_ascii(s, slen) || !warp_utf8_is_pure_ascii(pat, plen))) {
+    while (si < slen) {
+        if (pi < plen && pat[pi] == '%') { star_pi = pi++; star_si = si; }
+        else if (pi < plen && pat[pi] == '_') { si = warp_utf8_next(s, slen, si); ++pi; }
+        else if (pi < plen) {
+            uint32_t nsi = si, npi = pi; bool sv = false, pv = false;
+            uint32_t scp = warp_utf8_decode_cp(s, slen, nsi, sv);
+            uint32_t pcp = warp_utf8_decode_cp(pat, plen, npi, pv);
+            if ((sv && pv) ? (warp_utf8_tolower_cp(scp) == warp_utf8_tolower_cp(pcp)) : (scp == pcp)) { si = nsi; pi = npi; }
+            else if (star_pi != UINT32_MAX) { pi = star_pi + 1U; star_si = warp_utf8_next(s, slen, star_si); si = star_si; }
+            else return false;
+        }
+        else if (star_pi != UINT32_MAX) { pi = star_pi + 1U; star_si = warp_utf8_next(s, slen, star_si); si = star_si; }
+        else return false;
+    }
+    while (pi < plen && pat[pi] == '%') ++pi;
+    return pi == plen;
+}
+)";
+            }
+            out_ << R"(while (si < slen) {
     if (pi < plen && pat[pi] == '%') { star_pi = pi++; star_si = si; }
     else if (pi < plen && pat[pi] == '_') { si = warp_utf8_next(s, slen, si); ++pi; }
     else if (pi < plen && (ci ? warp_ascii_tolower(static_cast<unsigned char>(pat[pi])) == warp_ascii_tolower(static_cast<unsigned char>(s[si])) : pat[pi] == s[si])) { ++si; ++pi; }
@@ -2506,18 +2766,116 @@ return iv;
 }
 )";
             }
+            if (needs_.uses_inet || !opts_.emit_jit_entry) {
+                out_ << R"(static inline GSView gs_from_inet(const WarpInet& v, bool host_only = false) {
+char buf[64];
+uint32_t n = warp_format_inet_buf(v, buf, host_only);
+return gs_make_owned(buf, n);
+}
+static inline WarpInet warp_try_parse_inet(const GSView& g, bool& ok, bool force_cidr = false) {
+char tb[12]; const char* p = gs_bytes(g, tb);
+WarpInet iv{};
+ok = warp_try_parse_inet_bytes(p, g.len, iv, force_cidr);
+return iv;
+}
+)";
+            }
+            out_ << R"(static inline GSView gs_from_bytea_hex(const GSView& g) {
+static constexpr char kH[17] = "0123456789abcdef";
+char tb[12]; const char* s = gs_bytes(g, tb);
+uint32_t out_n = 2U + g.len * 2U;
+char loc[12];
+char* dst = (out_n <= 12U) ? loc : g_str_arena.alloc(out_n);
+dst[0] = '\\'; dst[1] = 'x';
+for (uint32_t i = 0; i < g.len; ++i) {
+    unsigned char b = static_cast<unsigned char>(s[i]);
+    dst[2U + i * 2U] = kH[(b >> 4) & 0xFU];
+    dst[2U + i * 2U + 1U] = kH[b & 0xFU];
+}
+return (out_n <= 12U) ? gs_make_owned(dst, out_n) : gs_lit(dst, out_n);
+}
+static inline GSView warp_try_parse_bytea_hex(const GSView& g, bool& ok) {
+char tb[12]; const char* s = gs_bytes(g, tb);
+if (g.len >= 2U && s[0] == '\\' && (s[1] == 'x' || s[1] == 'X')) {
+    uint32_t hl = g.len - 2U;
+    if ((hl & 1U) != 0U) { ok = false; return GSView{}; }
+    uint32_t out_n = hl >> 1;
+    char loc[12];
+    char* dst = (out_n <= 12U) ? loc : g_str_arena.alloc(out_n);
+    auto hv = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (uint32_t i = 0; i < out_n; ++i) {
+        int hi = hv(s[2U + i * 2U]), lo = hv(s[2U + i * 2U + 1U]);
+        if (hi < 0 || lo < 0) { ok = false; return GSView{}; }
+        dst[i] = static_cast<char>((hi << 4) | lo);
+    }
+    ok = true;
+    return (out_n <= 12U) ? gs_make_owned(dst, out_n) : gs_lit(dst, out_n);
+}
+ok = true;
+return g;
+}
+)";
         }
         if (needs_.needs_gs_basic || !opts_.emit_jit_entry) {
             out_ << R"(static inline GSView gs_lower(const GSView& g) {
 char tbuf[12]; const char* s = gs_bytes(g, tbuf);
-char* p = (g.len <= 12) ? nullptr : g_str_arena.alloc(g.len);
+)";
+            if (needs_.needs_utf8_casefold || !opts_.emit_jit_entry) {
+                out_ << R"(if (!warp_utf8_is_pure_ascii(s, g.len)) {
+    uint32_t cap = g.len * 3U / 2U + 8U;
+    char* out_b = g_str_arena.alloc(cap);
+    uint32_t out_n = 0, pos = 0;
+    while (pos < g.len) {
+        if (out_n + 4U > cap) {
+            uint32_t ncap = cap * 2U + 8U;
+            char* nb = g_str_arena.alloc(ncap);
+            warp_memcpy(nb, out_b, out_n);
+            out_b = nb; cap = ncap;
+        }
+        bool v = false; uint32_t st = pos;
+        uint32_t cp = warp_utf8_decode_cp(s, g.len, pos, v);
+        if (!v) { out_b[out_n++] = s[st]; continue; }
+        out_n += warp_utf8_encode_cp(warp_utf8_tolower_cp(cp), out_b + out_n);
+    }
+    return (out_n <= 12U) ? gs_make_owned(out_b, out_n) : gs_lit(out_b, out_n);
+}
+)";
+            }
+            out_ << R"(char* p = (g.len <= 12) ? nullptr : g_str_arena.alloc(g.len);
 char loc[12]; char* dst = p ? p : loc;
 for (uint32_t i = 0; i < g.len; ++i) dst[i] = warp_ascii_tolower(static_cast<unsigned char>(s[i]));
 return gs_lit(dst, g.len);
 }
 static inline GSView gs_upper(const GSView& g) {
 char tbuf[12]; const char* s = gs_bytes(g, tbuf);
-char* p = (g.len <= 12) ? nullptr : g_str_arena.alloc(g.len);
+)";
+            if (needs_.needs_utf8_casefold || !opts_.emit_jit_entry) {
+                out_ << R"(if (!warp_utf8_is_pure_ascii(s, g.len)) {
+    uint32_t cap = g.len * 3U / 2U + 8U;
+    char* out_b = g_str_arena.alloc(cap);
+    uint32_t out_n = 0, pos = 0;
+    while (pos < g.len) {
+        if (out_n + 4U > cap) {
+            uint32_t ncap = cap * 2U + 8U;
+            char* nb = g_str_arena.alloc(ncap);
+            warp_memcpy(nb, out_b, out_n);
+            out_b = nb; cap = ncap;
+        }
+        bool v = false; uint32_t st = pos;
+        uint32_t cp = warp_utf8_decode_cp(s, g.len, pos, v);
+        if (!v) { out_b[out_n++] = s[st]; continue; }
+        out_n += warp_utf8_encode_cp(warp_utf8_toupper_cp(cp), out_b + out_n);
+    }
+    return (out_n <= 12U) ? gs_make_owned(out_b, out_n) : gs_lit(out_b, out_n);
+}
+)";
+            }
+            out_ << R"(char* p = (g.len <= 12) ? nullptr : g_str_arena.alloc(g.len);
 char loc[12]; char* dst = p ? p : loc;
 for (uint32_t i = 0; i < g.len; ++i) dst[i] = warp_ascii_toupper(static_cast<unsigned char>(s[i]));
 return gs_lit(dst, g.len);
@@ -5498,7 +5856,7 @@ void Codegen::emit_output_row_struct() {
                 out_ << ind << "int32_t ra_" << oi << " = (a.c" << ci << " >= 0 && a.c" << ci << " < kDictLen_" << ci << ") ? kDictRank_" << ci << "[a.c" << ci << "] : a.c" << ci << ";\n";
                 out_ << ind << "int32_t rb_" << oi << " = (b.c" << ci << " >= 0 && b.c" << ci << " < kDictLen_" << ci << ") ? kDictRank_" << ci << "[b.c" << ci << "] : b.c" << ci << ";\n";
                 out_ << ind << "if (ra_" << oi << " != rb_" << oi << ") return ra_" << oi << " " << (o.desc ? ">" : "<") << " rb_" << oi << ";\n";
-            } else if (col.expr->dtype == WarpType::GERMAN_STRING) {
+            } else if (is_gs_backed(col.expr->dtype)) {
                 out_ << ind << "int cmp_" << oi << " = gs_cmp(a.c" << ci << ", b.c" << ci << ");\n";
                 out_ << ind << "if (cmp_" << oi << " != 0) return cmp_" << oi << " " << (o.desc ? "> 0" : "< 0") << ";\n";
             } else if (is_nested(col.expr->dtype)) {
@@ -5523,7 +5881,7 @@ bool Codegen::can_spill_external_sort() const {
     if (!p_.distinct_on_cols.empty()) return false;
     if (p_.limit.has_value() && (*p_.limit + p_.offset) <= 4096) return false;
     for (const auto& oc : p_.outputs) {
-        if (oc.expr->dtype == WarpType::GERMAN_STRING || is_nested(oc.expr->dtype)) return false;
+        if (is_gs_backed(oc.expr->dtype) || is_nested(oc.expr->dtype)) return false;
     }
     return true;
 }
@@ -5548,7 +5906,7 @@ void Codegen::emit_post_sort_limit() {
             out_ << "    rows.clear(); return;\n";
             return;
         }
-        if (p_.limit.has_value() && (*p_.limit + p_.offset) <= 4096 && p_.distinct_on_cols.empty()) {
+        if (p_.limit.has_value() && (*p_.limit + p_.offset) <= 4096 && p_.distinct_on_cols.empty() && !p_.with_ties) {
             int64_t k = *p_.limit + p_.offset;
             out_ << "    if (rows.size() > " << k << "ULL) {\n"
                  << "        OutputRowLess cmp{};\n"
@@ -5592,7 +5950,7 @@ void Codegen::emit_post_sort_limit() {
                 }
             }
             std::vector<OutputRow>().swap(rows);
-            size_t max_keep = )" << (p_.limit.has_value() ? std::to_string(*p_.limit + p_.offset) + "ULL" : "total_n") << R"(;
+            size_t max_keep = )" << ((p_.limit.has_value() && !p_.with_ties) ? std::to_string(*p_.limit + p_.offset) + "ULL" : "total_n") << R"(;
             if (sort_io_err) {
                 for (const auto& rp : run_paths) ::unlink(rp.c_str());
                 return;
@@ -5625,7 +5983,18 @@ void Codegen::emit_post_sort_limit() {
         out_ << "    if (rows.size() > " << p_.offset << "ULL) rows.erase(rows.begin(), rows.begin() + " << p_.offset << "); else rows.clear();\n";
     }
     if (p_.limit.has_value()) {
-        out_ << "    if (rows.size() > " << *p_.limit << "ULL) rows.resize(" << *p_.limit << "ULL);\n";
+        if (p_.with_ties && !p_.order_by.empty()) {
+            out_ << "    if (rows.size() > " << *p_.limit << "ULL) {\n"
+                 << "        size_t _keep = " << *p_.limit << "ULL;\n"
+                 << "        if (_keep > 0ULL) {\n"
+                 << "            OutputRowLess _tcmp{};\n"
+                 << "            while (_keep < rows.size() && !_tcmp(rows[" << (*p_.limit - 1) << "ULL], rows[_keep])) ++_keep;\n"
+                 << "        }\n"
+                 << "        rows.resize(_keep);\n"
+                 << "    }\n";
+        } else {
+            out_ << "    if (rows.size() > " << *p_.limit << "ULL) rows.resize(" << *p_.limit << "ULL);\n";
+        }
     }
 }
 
@@ -5915,7 +6284,7 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                      << "        warpdb_host_emit_col(ctx->out_handle, " << vi << ", _dgs.data(), _dgs.size() * sizeof(DiskGS), "
                      << (oc.expr->nullable ? "_vb.data(), _vb.size()" : "nullptr, 0")
                      << ", _blob.data(), _blob.size());\n";
-            } else if (oc.expr->dtype == WarpType::GERMAN_STRING) {
+            } else if (is_gs_backed(oc.expr->dtype)) {
                 out_ << "        WarpVec<DiskGS> _dgs(n_out); WarpVec<char> _blob;\n"
                      << "        for (size_t i = 0; i < n_out; ++i) {\n"
                      << "            const GSView& g = rows[i].c" << oi << ";\n"
@@ -6053,7 +6422,7 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                      << "            for (size_t i = 0; i < n_out; ++i) { uint32_t ln = lz_cells[" << vi << "][i].len; if (ln > 12U) _blen_" << vi << " += ln; }\n"
                      << "            _need = _align64(_need + _dlen_" << vi << ");\n"
                      << "            _need = _align64(_need + _blen_" << vi << ");\n";
-            } else if (oc.expr->dtype == WarpType::GERMAN_STRING) {
+            } else if (is_gs_backed(oc.expr->dtype)) {
                 out_ << "            size_t _dlen_" << vi << " = n_out * sizeof(DiskGS);\n"
                      << "            size_t _blen_" << vi << " = 0;\n"
                      << "            for (size_t i = 0; i < n_out; ++i) { uint32_t ln = rows[i].c" << oi << ".len; if (ln > 12U) _blen_" << vi << " += ln; }\n"
@@ -6112,7 +6481,7 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                      << "                        else { _dp[i].offset = _bpos; std::memcpy(_bp + _bpos, sp, ln); _bpos += ln; }\n"
                      << "                    }\n"
                      << "                    _cur = _align64(_cur + _blen_" << vi << ");\n";
-            } else if (oc.expr->dtype == WarpType::GERMAN_STRING) {
+            } else if (is_gs_backed(oc.expr->dtype)) {
                 out_ << "                    auto* _dp = reinterpret_cast<DiskGS*>(g_out_shm_base + _cur);\n"
                      << "                    _cur = _align64(_cur + _dlen_" << vi << ");\n"
                      << "                    _boff = _cur; _blen = _blen_" << vi << ";\n"
@@ -6171,7 +6540,7 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                  << "            write_bin_file(out_dir, \"out_" << vi << ".data.bin\", dgs.data(), n_out * sizeof(DiskGS));\n"
                  << "            write_bin_file(out_dir, \"out_" << vi << ".blob.bin\", blob.data(), blob.size());\n"
                  << "        }\n";
-        } else if (oc.expr->dtype == WarpType::GERMAN_STRING) {
+        } else if (is_gs_backed(oc.expr->dtype)) {
             out_ << "        {\n"
                  << "            std::vector<DiskGS> dgs(n_out); std::vector<char> blob;\n"
                  << "            for (size_t i = 0; i < n_out; ++i) {\n"
@@ -6265,6 +6634,10 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
             out_ << ind << "{ char _ub[37]; warp_format_uuid_buf(rows[i].c" << oi << ", _ub); warp_print_json_str(_ub, 36ULL); }\n";
         } else if (dt == WarpType::INTERVAL) {
             out_ << ind << "{ char _ib[96]; uint32_t _in = warp_format_interval_buf(rows[i].c" << oi << ", _ib); warp_print_json_str(_ib, _in); }\n";
+        } else if (dt == WarpType::INET) {
+            out_ << ind << "{ char _ib[64]; uint32_t _in = warp_format_inet_buf(rows[i].c" << oi << ", _ib, false); warp_print_json_str(_ib, _in); }\n";
+        } else if (dt == WarpType::BYTEA) {
+            out_ << ind << "{ GSView _hg = gs_from_bytea_hex(rows[i].c" << oi << "); char _tb[12]; const char* _hp = gs_bytes(_hg, _tb); warp_print_json_str(_hp, _hg.len); }\n";
         } else if (dt == WarpType::INT32 || dt == WarpType::DATE32) {
             out_ << ind << "std::printf(\"%d\", (int)rows[i].c" << oi << ");\n";
         } else if (is_nested(dt)) {
@@ -6324,6 +6697,10 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                 out_ << ind << "{ char _ub[37]; warp_format_uuid_buf(rows[i].c" << oi << ", _ub); cells[i][" << vi << "].assign(_ub, 36ULL); }\n";
             } else if (dt == WarpType::INTERVAL) {
                 out_ << ind << "{ char _ib[96]; uint32_t _in = warp_format_interval_buf(rows[i].c" << oi << ", _ib); cells[i][" << vi << "].assign(_ib, _in); }\n";
+            } else if (dt == WarpType::INET) {
+                out_ << ind << "{ char _ib[64]; uint32_t _in = warp_format_inet_buf(rows[i].c" << oi << ", _ib, false); cells[i][" << vi << "].assign(_ib, _in); }\n";
+            } else if (dt == WarpType::BYTEA) {
+                out_ << ind << "{ GSView _hg = gs_from_bytea_hex(rows[i].c" << oi << "); char _tb[12]; const char* _hp = gs_bytes(_hg, _tb); cells[i][" << vi << "].assign(_hp, _hg.len); }\n";
             } else if (dt == WarpType::INT32 || dt == WarpType::DATE32) {
                 out_ << ind << "{ char _b[32]; std::snprintf(_b, sizeof(_b), \"%d\", (int)rows[i].c" << oi << "); cells[i][" << vi << "] = _b; }\n";
             } else if (is_nested(dt)) {
@@ -6386,6 +6763,10 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
             out_ << ind << "{ char _ub[37]; warp_format_uuid_buf(rows[i].c" << oi << ", _ub); std::fwrite(_ub, 1, 36, stdout); }\n";
         } else if (dt == WarpType::INTERVAL) {
             out_ << ind << "{ char _ib[96]; uint32_t _in = warp_format_interval_buf(rows[i].c" << oi << ", _ib); warp_print_csv_str(_ib, _in); }\n";
+        } else if (dt == WarpType::INET) {
+            out_ << ind << "{ char _ib[64]; uint32_t _in = warp_format_inet_buf(rows[i].c" << oi << ", _ib, false); warp_print_csv_str(_ib, _in); }\n";
+        } else if (dt == WarpType::BYTEA) {
+            out_ << ind << "{ GSView _hg = gs_from_bytea_hex(rows[i].c" << oi << "); char _tb[12]; const char* _hp = gs_bytes(_hg, _tb); warp_print_csv_str(_hp, _hg.len); }\n";
         } else if (dt == WarpType::INT32 || dt == WarpType::DATE32) {
             out_ << ind << "std::printf(\"%d\", (int)rows[i].c" << oi << ");\n";
         } else if (is_nested(dt)) {
@@ -6445,7 +6826,7 @@ void Codegen::emit_main() {
     }
     for (const auto& kv : p_.params) {
         out_ << "    " << cpp_type_name(kv.second) << " param_" << kv.first << "{};\n";
-        if (kv.second == WarpType::GERMAN_STRING) {
+        if (is_gs_backed(kv.second)) {
             out_ << "    std::vector<char> param_buf_" << kv.first << ";\n";
         }
     }
@@ -6480,8 +6861,10 @@ void Codegen::emit_main() {
              << "        else if (std::strcmp(argv[a], \"--spill-dir\") == 0 && a + 1 < argc) g_spill_dir = argv[++a];\n";
     }
     for (const auto& kv : p_.params) {
-        if (kv.second == WarpType::GERMAN_STRING) {
+        if (is_gs_backed(kv.second)) {
             out_ << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) param_" << kv.first << " = gs_from_wire_param_buf(argv[++a], param_buf_" << kv.first << ");\n";
+        } else if (kv.second == WarpType::INET) {
+            out_ << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) param_" << kv.first << " = warp_parse_inet_cstr(argv[++a]);\n";
         } else if (is_float(kv.second)) {
             out_ << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(std::strtod(argv[++a], nullptr));\n";
         } else if (kv.second == WarpType::DECIMAL128) {
@@ -6514,7 +6897,7 @@ void Codegen::emit_main() {
         for (const auto& cm : p_.cols_used_per_slot[0]) {
             std::string pfx = "_g_s0_c" + std::to_string(cm.index);
             out_ << "    MmapBuf " << pfx << "_mb;\n";
-            if (cm.dtype == WarpType::GERMAN_STRING) {
+            if (is_gs_backed(cm.dtype)) {
                 out_ << "    MmapBuf " << pfx << "_bb;\n"
                      << "    std::vector<DiskGS> " << pfx << "_st_vec;\n"
                      << "    std::vector<char> " << pfx << "_st_blob;\n"
@@ -6635,6 +7018,10 @@ void Codegen::emit_main() {
                 out_ << "                WarpInterval _ivv{};\n"
                      << "                if (!_is_null) _ivv = warp_parse_interval_cstr(_cell.c_str());\n"
                      << "                " << pfx << "_st_vec.push_back(_ivv);\n";
+            } else if (cm.dtype == WarpType::INET) {
+                out_ << "                WarpInet _inv{};\n"
+                     << "                if (!_is_null) _inv = warp_parse_inet_bytes(_cell.c_str(), _cell.size());\n"
+                     << "                " << pfx << "_st_vec.push_back(_inv);\n";
             } else if (is_decimal(cm.dtype)) {
                 std::string phys_ct = phys_cpp_type(cm);
                 out_ << "                __int128 _iv = 0;\n"
@@ -6684,7 +7071,7 @@ void Codegen::emit_main() {
         for (const auto& cm : p_.cols_used_per_slot[0]) {
             std::string pfx = "_g_s0_c" + std::to_string(cm.index);
             out_ << "        " << pfx << " = " << pfx << "_st_vec.data();\n";
-            if (cm.dtype == WarpType::GERMAN_STRING) {
+            if (is_gs_backed(cm.dtype)) {
                 out_ << "        " << pfx << "_b = " << pfx << "_st_blob.data();\n";
             }
             if (cm.has_nulls && !cm.valid_file.empty()) {
@@ -6695,7 +7082,7 @@ void Codegen::emit_main() {
         for (const auto& cm : p_.cols_used_per_slot[0]) {
             std::string pfx = "_g_s0_c" + std::to_string(cm.index);
             out_ << "        std::snprintf(fpath, sizeof(fpath), \"%s/%s\", t_dirs[0], \"" << cpp_escape(cm.data_file) << "\"); " << pfx << "_mb.open_ro(fpath);\n";
-            if (cm.dtype == WarpType::GERMAN_STRING) {
+            if (is_gs_backed(cm.dtype)) {
                 out_ << "        " << pfx << " = static_cast<const DiskGS*>(" << pfx << "_mb.ptr);\n";
                 out_ << "        std::snprintf(fpath, sizeof(fpath), \"%s/%s\", t_dirs[0], \"" << cpp_escape(cm.blob_file) << "\"); " << pfx << "_bb.open_ro(fpath);\n";
                 out_ << "        " << pfx << "_b = static_cast<const char*>(" << pfx << "_bb.ptr);\n";
@@ -6728,7 +7115,7 @@ void Codegen::emit_main() {
                     continue;
                 }
                 out_ << "    MmapBuf " << pfx << "_mb; std::snprintf(fpath, sizeof(fpath), \"%s/%s\", t_dirs[" << s << "], \"" << cpp_escape(cm.data_file) << "\"); " << pfx << "_mb.open_ro(fpath);\n";
-                if (cm.dtype == WarpType::GERMAN_STRING) {
+                if (is_gs_backed(cm.dtype)) {
                     if (cm.phys_encoding == PhysEncoding::STR_LZ4) {
                         out_ << "    const uint8_t* __restrict " << pfx << "_raw = static_cast<const uint8_t*>(" << pfx << "_mb.ptr);\n";
                         if (!is_streaming_or_lazy_lz4(static_cast<int32_t>(s), cm.index)) {
@@ -6855,7 +7242,7 @@ void Codegen::emit_serve_loop_footer(std::ostringstream& os, const std::map<int3
     (void)uses_spill;
     os << "    if (!serve_mode) { run_once(); std::fflush(nullptr); _exit(warp_has_io_error() ? 3 : (WARP_CANCELLED() ? 130 : 0)); }\n";
     for (const auto& kv : params) {
-        if (kv.second == WarpType::GERMAN_STRING) {
+        if (is_gs_backed(kv.second)) {
             os << "    std::vector<char> _srv_pbuf_" << kv.first << ";\n";
         }
     }
@@ -6893,8 +7280,10 @@ void Codegen::emit_serve_loop_footer(std::ostringstream& os, const std::map<int3
     int pord = 0;
     for (const auto& kv : params) {
         int fidx = 3 + pord++;
-        if (kv.second == WarpType::GERMAN_STRING) {
+        if (is_gs_backed(kv.second)) {
             os << "        if (nf > " << fidx << ") " << param_prefix << kv.first << " = gs_from_wire_param_buf(fields[" << fidx << "], _srv_pbuf_" << kv.first << ");\n";
+        } else if (kv.second == WarpType::INET) {
+            os << "        if (nf > " << fidx << ") " << param_prefix << kv.first << " = warp_parse_inet_cstr(fields[" << fidx << "]);\n";
         } else if (is_float(kv.second)) {
             os << "        if (nf > " << fidx << ") " << param_prefix << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(std::strtod(fields[" << fidx << "], nullptr));\n";
         } else if (kv.second == WarpType::DECIMAL128) {
@@ -6915,7 +7304,7 @@ void Codegen::emit_serve_loop_footer(std::ostringstream& os, const std::map<int3
        << "        std::fflush(stdout);\n"
        << "        if (_req_buf.capacity() > 1048576ULL) { std::vector<char>().swap(_req_buf); _req_buf.reserve(4096); }\n";
     for (const auto& kv : params) {
-        if (kv.second == WarpType::GERMAN_STRING) {
+        if (is_gs_backed(kv.second)) {
             os << "        if (_srv_pbuf_" << kv.first << ".capacity() > 1048576ULL) { std::vector<char>().swap(_srv_pbuf_" << kv.first << "); }\n";
         }
     }
@@ -6929,7 +7318,7 @@ void Codegen::emit_nested_col_mmap(const ColumnMeta& cm, size_t slot, const std:
         out_ << "    MmapBuf " << pfx << "_mb; std::snprintf(fpath, sizeof(fpath), \"%s/%s\", " << dir << ", \"" << cpp_escape(cm.data_file) << "\"); " << pfx << "_mb.open_ro(fpath);\n";
         out_ << "    const int32_t* __restrict " << pfx << " = static_cast<const int32_t*>(" << pfx << "_mb.ptr);\n";
     } else if (cm.dtype == WarpType::STRUCT) {
-    } else if (cm.dtype == WarpType::GERMAN_STRING) {
+    } else if (is_gs_backed(cm.dtype)) {
         if (cm.phys_encoding == PhysEncoding::STR_LZ4) {
             const auto& stbl = (slot == 0) ? p_.probe_table : p_.joins[slot - 1].build_table;
             int64_t rgs = stbl ? stbl->row_group_size : kDefaultRowGroupSize;
@@ -6965,7 +7354,7 @@ void Codegen::emit_nested_col_host(const ColumnMeta& cm, size_t slot, const std:
     if (cm.dtype == WarpType::LIST || cm.dtype == WarpType::MAP) {
         out_ << "    const int32_t* __restrict " << pfx << " = static_cast<const int32_t*>(" << col_expr << ".data);\n";
     } else if (cm.dtype == WarpType::STRUCT) {
-    } else if (cm.dtype == WarpType::GERMAN_STRING) {
+    } else if (is_gs_backed(cm.dtype)) {
         if (cm.phys_encoding == PhysEncoding::STR_LZ4) {
             const auto& stbl = (slot == 0) ? p_.probe_table : p_.joins[slot - 1].build_table;
             int64_t rgs = stbl ? stbl->row_group_size : kDefaultRowGroupSize;
@@ -7042,8 +7431,10 @@ void Codegen::emit_jit_entry_fn() {
              << "        const WarpHostParam& _p = ctx->params[_pi];\n";
         for (const auto& kv : p_.params) {
             out_ << "        if (_p.id == " << kv.first << ") {\n";
-            if (kv.second == WarpType::GERMAN_STRING) {
+            if (is_gs_backed(kv.second)) {
                 out_ << "            param_" << kv.first << " = gs_lit(_p.sval ? _p.sval : \"\", static_cast<uint32_t>(_p.slen));\n";
+            } else if (kv.second == WarpType::INET) {
+                out_ << "            param_" << kv.first << " = warp_parse_inet_bytes(_p.sval ? _p.sval : \"\", _p.slen);\n";
             } else if (is_float(kv.second)) {
                 out_ << "            param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(_p.dval);\n";
             } else if (kv.second == WarpType::DECIMAL128) {
@@ -7075,7 +7466,7 @@ void Codegen::emit_jit_entry_fn() {
                 if (uses_nested_) emit_nested_col_loader(cm, pfx, "_load_s" + std::to_string(s) + "_c" + std::to_string(cm.index));
                 continue;
             }
-            if (cm.dtype == WarpType::GERMAN_STRING) {
+            if (is_gs_backed(cm.dtype)) {
                 if (cm.phys_encoding == PhysEncoding::STR_LZ4) {
                     out_ << "    const uint8_t* __restrict " << pfx << "_raw = static_cast<const uint8_t*>(" << col_ref << ".data);\n";
                     if (!is_streaming_or_lazy_lz4(static_cast<int32_t>(s), cm.index)) {
@@ -7169,7 +7560,7 @@ void Codegen::emit_nested_col_loader(const ColumnMeta& cm, const std::string& pf
         if (leaf.has_nulls && !leaf.valid_file.empty()) {
             out_ << ind << "if (" << lpfx << "_v[" << rvar << "] == 0) return wn_null();\n";
         }
-        if (leaf.dtype == WarpType::GERMAN_STRING) {
+        if (is_gs_backed(leaf.dtype)) {
             if (leaf.phys_encoding == PhysEncoding::STR_FSST) {
                 out_ << ind << "return wn_str(fsst_decode_single_raw(" << lpfx << "_raw, " << rvar << "));\n";
             } else {
@@ -7207,6 +7598,8 @@ void Codegen::emit_nested_col_loader(const ColumnMeta& cm, const std::string& pf
             out_ << ind << "{ char _ub[37]; warp_format_uuid_buf(" << lpfx << "[" << rvar << "], _ub); return wn_str(gs_make_owned(_ub, 36U)); }\n";
         } else if (leaf.dtype == WarpType::INTERVAL) {
             out_ << ind << "return wn_interval(" << lpfx << "[" << rvar << "]);\n";
+        } else if (leaf.dtype == WarpType::INET) {
+            out_ << ind << "return wn_str(gs_from_inet(" << lpfx << "[" << rvar << "]));\n";
         } else if (leaf.dtype == WarpType::DICT_STRING && !leaf.dict_values.empty()) {
             out_ << ind << "static const char* const _ld[] = {";
             for (size_t di = 0; di < leaf.dict_values.size(); ++di) {
@@ -7338,7 +7731,7 @@ void Codegen::emit_hoist_worker_ptrs(const std::string& ind, bool include_active
             }
             std::string pfx = "s" + std::to_string(s) + "_c" + std::to_string(cm.index);
             std::string gpfx = "_g_" + pfx;
-            if (cm.dtype == WarpType::GERMAN_STRING) {
+            if (is_gs_backed(cm.dtype)) {
                 if (cm.phys_encoding == PhysEncoding::STR_LZ4) {
                     out_ << ind << "[[maybe_unused]] const uint8_t* __restrict " << pfx << "_raw = " << gpfx << "_raw;\n";
                     if (!is_streaming_or_lazy_lz4(static_cast<int32_t>(s), cm.index)) {
@@ -7468,7 +7861,7 @@ bool read_tiny_col_raw(const TableMeta& tbl, const ColumnMeta& cm, std::vector<u
     if (!ok || data_out.size() < need_data) return false;
     data_out.resize(need_data);
     blob_out.clear();
-    if (cm.dtype == WarpType::GERMAN_STRING) {
+    if (is_gs_backed(cm.dtype)) {
         if (!cm.blob_file.empty()) {
             bool bok = false;
             if (tbl.is_inmem_shm && tbl.shm_fd >= 0) {
@@ -7506,7 +7899,7 @@ bool Codegen::can_bake_tiny_table(const TableMeta* tbl, const std::vector<Column
         if (is_nested(cm.dtype) || cm.has_nulls || !cm.valid_file.empty() || !cm.parent_valid_files.empty()) return false;
         if (cm.phys_encoding == PhysEncoding::STR_LZ4 || cm.phys_encoding == PhysEncoding::STR_FSST ||
             cm.phys_encoding == PhysEncoding::ALP_F64 || cm.phys_encoding == PhysEncoding::ALP_F32 ||
-            cm.dtype == WarpType::DECIMAL128 || cm.dtype == WarpType::UUID || cm.dtype == WarpType::INTERVAL) return false;
+            cm.dtype == WarpType::DECIMAL128 || cm.dtype == WarpType::UUID || cm.dtype == WarpType::INTERVAL || cm.dtype == WarpType::INET) return false;
         std::vector<uint8_t> d, b;
         if (!read_tiny_col_raw(*tbl, cm, d, b)) return false;
         total_bytes += d.size() + b.size();
@@ -7526,7 +7919,7 @@ bool Codegen::emit_baked_tiny_col(
     std::vector<uint8_t> d, b;
     if (!read_tiny_col_raw(tbl, cm, d, b)) return false;
     size_t n = static_cast<size_t>(tbl.num_rows);
-    if (cm.dtype == WarpType::GERMAN_STRING) {
+    if (is_gs_backed(cm.dtype)) {
         out << "    static constexpr char kBakedBlob_" << array_pfx << "[" << (b.size() + 1) << "] = {";
         for (size_t i = 0; i < b.size(); ++i) {
             if (i) out << ",";

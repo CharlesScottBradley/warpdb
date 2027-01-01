@@ -69,6 +69,8 @@ constexpr int32_t kOidTimestamptz = 1184;
 constexpr int32_t kOidNumeric = 1700;
 constexpr int32_t kOidUuid = 2950;
 constexpr int32_t kOidInterval = 1186;
+constexpr int32_t kOidBytea = 17;
+constexpr int32_t kOidInet = 869;
 
 constexpr int32_t kPgEpochDateOffsetDays = 10957;                  // 2000-01-01 - 1970-01-01
 constexpr int64_t kPgEpochTimestampOffsetUs = 946684800000000LL;   // 2000-01-01 00:00:00 UTC in us
@@ -88,6 +90,8 @@ int32_t warp_type_to_pg_oid(WarpType dt) {
         case WarpType::DECIMAL128: return kOidNumeric;
         case WarpType::UUID: return kOidUuid;
         case WarpType::INTERVAL: return kOidInterval;
+        case WarpType::BYTEA: return kOidBytea;
+        case WarpType::INET: return kOidInet;
         case WarpType::DICT_STRING:
         case WarpType::GERMAN_STRING:
         case WarpType::LIST:
@@ -542,6 +546,8 @@ std::string warp_type_to_pg_typename(WarpType dt, int32_t prec = 0, int32_t scal
             return "numeric";
         case WarpType::UUID: return "uuid";
         case WarpType::INTERVAL: return "interval";
+        case WarpType::BYTEA: return "bytea";
+        case WarpType::INET: return "inet";
         case WarpType::DICT_STRING:
         case WarpType::GERMAN_STRING: return "text";
         case WarpType::LIST: return "json";

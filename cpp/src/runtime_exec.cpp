@@ -547,6 +547,13 @@ std::string format_param_str_for_plans(
         if (pv.dtype == WarpType::INTERVAL) return format_interval_literal(interval_from_raw128(pv.i128val));
         return format_interval_literal(parse_interval_literal(pv.sval));
     }
+    if (expected_t == WarpType::BYTEA) {
+        return pv.sval;
+    }
+    if (expected_t == WarpType::INET) {
+        if (pv.dtype == WarpType::INET) return format_inet_literal(pv.inet_val);
+        return format_inet_literal(parse_inet_literal(pv.sval));
+    }
     if (expected_t == WarpType::BOOL) return (pv.ival != 0) ? "1" : "0";
     if (is_float(expected_t)) {
         char buf[64];
@@ -762,6 +769,19 @@ ExprAstPtr result_cell_to_lit(const ResultColumn& col, int64_t row) {
             n->kind = ExprAst::Kind::LitInterval;
             n->iv_val = reinterpret_cast<const WarpInterval*>(col.data.data())[row];
             n->sval = "";
+            return n;
+        }
+        case WarpType::INET: {
+            n->kind = ExprAst::Kind::LitInet;
+            n->inet_val = reinterpret_cast<const WarpInet*>(col.data.data())[row];
+            n->sval = format_inet_literal(n->inet_val);
+            return n;
+        }
+        case WarpType::BYTEA: {
+            n->kind = ExprAst::Kind::LitBytea;
+            GermanString g{};
+            std::memcpy(&g, col.data.data() + static_cast<size_t>(row) * sizeof(GermanString), sizeof(GermanString));
+            n->sval = gs_decode(g, col.blob.data());
             return n;
         }
         case WarpType::DICT_STRING: {
@@ -1520,7 +1540,7 @@ ExprAstPtr qualify_inner_cols(const ExprAstPtr& e, const ScopeNames& inner, cons
 bool is_agg_func_name(const std::string& fn) {
     return fn == "COUNT" || fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX" ||
            fn == "STRING_AGG" || fn == "GROUP_CONCAT" ||
-           fn == "ARRAY_AGG" || fn == "LIST" ||
+           fn == "ARRAY_AGG" || fn == "LIST" || fn == "JSONB_AGG" || fn == "JSON_AGG" ||
            fn == "STDDEV" || fn == "STDDEV_SAMP" || fn == "STDDEV_POP" ||
            fn == "VAR_SAMP" || fn == "VAR_POP" || fn == "VARIANCE" ||
            fn == "MEDIAN" || fn == "QUANTILE" || fn == "QUANTILE_CONT" || fn == "PERCENTILE_CONT" ||
@@ -4924,6 +4944,25 @@ static std::string row_key_string(const ResultTable& rt, int64_t r) {
                 append_field(false, std::string_view(reinterpret_cast<const char*>(&nv), 16));
                 break;
             }
+            case WarpType::INET: {
+                WarpInet iv{};
+                std::memcpy(&iv, col.data.data() + static_cast<size_t>(r) * 24, 24);
+                // Canonical bytes matching inet_eq (family, prefix_len, addr[0..nb))
+                uint8_t canon[18]{};
+                canon[0] = iv.family;
+                canon[1] = iv.prefix_len;
+                int nb = (iv.family == 6) ? 16 : 4;
+                std::memcpy(canon + 2, iv.addr, static_cast<size_t>(nb));
+                append_field(false, std::string_view(reinterpret_cast<const char*>(canon), static_cast<size_t>(2 + nb)));
+                break;
+            }
+            case WarpType::BYTEA: {
+                GermanString g{};
+                std::memcpy(&g, col.data.data() + static_cast<size_t>(r) * sizeof(GermanString), sizeof(GermanString));
+                std::string raw = gs_decode(g, col.blob.data());
+                append_field(false, raw);
+                break;
+            }
             case WarpType::DICT_STRING: {
                 int32_t cd = reinterpret_cast<const int32_t*>(col.data.data())[r];
                 std::string_view sv = (cd >= 0 && static_cast<size_t>(cd) < col.dict_values.size())
@@ -5036,6 +5075,25 @@ static ExprAstPtr nullify_omitted_group_expr(
     const std::set<std::string>& active_sigs,
     const std::unordered_map<std::string, std::string>& alias_to_sig) {
     if (!e) return nullptr;
+    if (e->kind == ExprAst::Kind::FuncCall && !e->window.has_value() && to_upper(e->sval) == "GROUPING") {
+        if (e->args.empty() || e->args.size() > 62) {
+            throw std::runtime_error("GROUPING() requires between 1 and 62 arguments");
+        }
+        int64_t mask = 0;
+        for (const auto& ga : e->args) {
+            std::string gsig = ast_sig(ga);
+            bool active = !gsig.empty() && active_sigs.contains(gsig);
+            if (!active && ga && ga->kind == ExprAst::Kind::Column && ga->table_name.empty()) {
+                auto it = alias_to_sig.find(to_lower(ga->sval));
+                if (it != alias_to_sig.end()) active = active_sigs.contains(it->second);
+            }
+            mask = (mask << 1) | (active ? 0LL : 1LL);
+        }
+        auto lit = std::make_shared<ExprAst>();
+        lit->kind = ExprAst::Kind::LitInt;
+        lit->ival = mask;
+        return lit;
+    }
     if (e->kind == ExprAst::Kind::FuncCall && !e->window.has_value() && is_agg_func_name(e->sval)) {
         return e;
     }
@@ -5106,6 +5164,7 @@ static SelectStmtPtr lower_qualify_branch(const SelectStmtPtr& s) {
     outer->order_by_all_desc = s->order_by_all_desc;
     outer->limit = s->limit;
     outer->offset = s->offset;
+    outer->with_ties = s->with_ties;
     return outer;
 }
 
@@ -5133,6 +5192,7 @@ static QueryStmtPtr lower_grouping_sets_branch(const SelectStmtPtr& s) {
         bs->order_by_all = false;
         bs->limit.reset();
         bs->offset = 0;
+        bs->with_ties = false;
         for (auto& it : bs->items) {
             if (it.alias.empty() && it.expr && it.expr->kind == ExprAst::Kind::Column) it.alias = it.expr->sval;
             it.expr = nullify_omitted_group_expr(it.expr, all_sigs, active_sigs, alias_to_sig);
@@ -5146,6 +5206,7 @@ static QueryStmtPtr lower_grouping_sets_branch(const SelectStmtPtr& s) {
     out_q->outer_order_by = s->order_by;
     out_q->outer_limit = s->limit;
     out_q->outer_offset = s->offset;
+    out_q->outer_with_ties = s->with_ties;
     return out_q;
 }
 
@@ -5252,6 +5313,7 @@ QueryStmt normalize_query_ast(const QueryStmt& in) {
             out.outer_order_by = std::move(gs_q->outer_order_by);
             out.outer_limit = gs_q->outer_limit;
             out.outer_offset = gs_q->outer_offset;
+            out.outer_with_ties = gs_q->outer_with_ties;
         } else {
             ExprAstPtr saved_qualify = s->qualify_expr;
             bool saved_distinct = s->distinct;
@@ -5559,9 +5621,11 @@ ExecResult Session::execute_query_stmt(
         sel->order_by = qstmt.outer_order_by;
         sel->limit = qstmt.outer_limit;
         sel->offset = qstmt.outer_offset;
+        sel->with_ties = qstmt.outer_with_ties;
         qstmt.outer_order_by.clear();
         qstmt.outer_limit.reset();
         qstmt.outer_offset = 0;
+        qstmt.outer_with_ties = false;
         qstmt.branches = {sel};
         return execute_query_stmt(qstmt, opts, local_t);
     }
@@ -6124,6 +6188,7 @@ ExecResult Session::execute_query_stmt(
                     wrap.order_by = cq.outer_order_by;
                     wrap.limit = cq.outer_limit;
                     wrap.offset = cq.outer_offset;
+                    wrap.with_ties = cq.outer_with_ties;
                     auto fr = execute_select_stmt(wrap, sub_opts, fin_tables);
                     cte_compile_ms += fr.stats.compile_ms;
                     cte_exec_ms += fr.stats.exec_ms;
@@ -6197,6 +6262,7 @@ ExecResult Session::execute_query_stmt(
             wrap.order_by = qstmt.outer_order_by;
             wrap.limit = qstmt.outer_limit;
             wrap.offset = qstmt.outer_offset;
+            wrap.with_ties = qstmt.outer_with_ties;
             auto fr = execute_select_stmt(wrap, bopts, local_tables);
             fr.stats.compile_ms += sum_compile;
             fr.stats.exec_ms += sum_exec;

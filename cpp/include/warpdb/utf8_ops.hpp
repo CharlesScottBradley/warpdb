@@ -4,7 +4,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <string_view>
+
+#include "warpdb/utf8_case_table.hpp"
 
 namespace warpdb {
 
@@ -154,23 +157,165 @@ inline int32_t utf8_strpos(std::string_view hay, std::string_view needle) {
     return utf8_char_count(hay.data(), hit) + 1;
 }
 
-// UTF-8 codepoint-aware SQL LIKE / ASCII-casefold ILIKE matcher ('_' matches 1 UTF-8 codepoint).
+// Decode one UTF-8 codepoint at `pos` and advance `pos`.
+// Returns decoded codepoint and sets `valid = true`; on malformed byte advances by 1 and sets `valid = false`.
+inline uint32_t utf8_decode_cp(const char* p, size_t n, size_t& pos, bool& valid) {
+    valid = false;
+    if (pos >= n) return 0U;
+    unsigned char b0 = static_cast<unsigned char>(p[pos]);
+    if (b0 < 0x80U) {
+        ++pos;
+        valid = true;
+        return b0;
+    }
+    if ((b0 & 0xE0U) == 0xC0U && pos + 2ULL <= n) {
+        unsigned char b1 = static_cast<unsigned char>(p[pos + 1]);
+        if ((b1 & 0xC0U) == 0x80U) {
+            uint32_t cp = (static_cast<uint32_t>(b0 & 0x1FU) << 6) | static_cast<uint32_t>(b1 & 0x3FU);
+            if (cp >= 0x80U) { pos += 2ULL; valid = true; return cp; }
+        }
+    } else if ((b0 & 0xF0U) == 0xE0U && pos + 3ULL <= n) {
+        unsigned char b1 = static_cast<unsigned char>(p[pos + 1]);
+        unsigned char b2 = static_cast<unsigned char>(p[pos + 2]);
+        if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U) {
+            uint32_t cp = (static_cast<uint32_t>(b0 & 0x0FU) << 12) |
+                          (static_cast<uint32_t>(b1 & 0x3FU) << 6) |
+                          static_cast<uint32_t>(b2 & 0x3FU);
+            if (cp >= 0x800U && (cp < 0xD800U || cp > 0xDFFFU)) { pos += 3ULL; valid = true; return cp; }
+        }
+    } else if ((b0 & 0xF8U) == 0xF0U && pos + 4ULL <= n) {
+        unsigned char b1 = static_cast<unsigned char>(p[pos + 1]);
+        unsigned char b2 = static_cast<unsigned char>(p[pos + 2]);
+        unsigned char b3 = static_cast<unsigned char>(p[pos + 3]);
+        if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U && (b3 & 0xC0U) == 0x80U) {
+            uint32_t cp = (static_cast<uint32_t>(b0 & 0x07U) << 18) |
+                          (static_cast<uint32_t>(b1 & 0x3FU) << 12) |
+                          (static_cast<uint32_t>(b2 & 0x3FU) << 6) |
+                          static_cast<uint32_t>(b3 & 0x3FU);
+            if (cp >= 0x10000U && cp <= 0x10FFFFU) { pos += 4ULL; valid = true; return cp; }
+        }
+    }
+    ++pos;
+    return b0;
+}
+
+inline size_t utf8_encode_cp(uint32_t cp, char* dst) {
+    if (cp < 0x80U) {
+        dst[0] = static_cast<char>(cp);
+        return 1ULL;
+    }
+    if (cp < 0x800U) {
+        dst[0] = static_cast<char>(0xC0U | (cp >> 6));
+        dst[1] = static_cast<char>(0x80U | (cp & 0x3FU));
+        return 2ULL;
+    }
+    if (cp < 0x10000U) {
+        dst[0] = static_cast<char>(0xE0U | (cp >> 12));
+        dst[1] = static_cast<char>(0x80U | ((cp >> 6) & 0x3FU));
+        dst[2] = static_cast<char>(0x80U | (cp & 0x3FU));
+        return 3ULL;
+    }
+    dst[0] = static_cast<char>(0xF0U | (cp >> 18));
+    dst[1] = static_cast<char>(0x80U | ((cp >> 12) & 0x3FU));
+    dst[2] = static_cast<char>(0x80U | ((cp >> 6) & 0x3FU));
+    dst[3] = static_cast<char>(0x80U | (cp & 0x3FU));
+    return 4ULL;
+}
+
+inline std::string utf8_tolower_str(std::string_view s) {
+    if (utf8_is_pure_ascii(s.data(), s.size())) {
+        std::string out(s);
+        for (char& c : out) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+        }
+        return out;
+    }
+    std::string out;
+    out.reserve(s.size() + 8ULL);
+    size_t pos = 0;
+    while (pos < s.size()) {
+        bool valid = false;
+        size_t start = pos;
+        uint32_t cp = utf8_decode_cp(s.data(), s.size(), pos, valid);
+        if (!valid) {
+            out.push_back(s[start]);
+            continue;
+        }
+        uint32_t lo = utf8_tolower_cp(cp);
+        char buf[4];
+        size_t bn = utf8_encode_cp(lo, buf);
+        out.append(buf, bn);
+    }
+    return out;
+}
+
+inline std::string utf8_toupper_str(std::string_view s) {
+    if (utf8_is_pure_ascii(s.data(), s.size())) {
+        std::string out(s);
+        for (char& c : out) {
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 32);
+        }
+        return out;
+    }
+    std::string out;
+    out.reserve(s.size() + 8ULL);
+    size_t pos = 0;
+    while (pos < s.size()) {
+        bool valid = false;
+        size_t start = pos;
+        uint32_t cp = utf8_decode_cp(s.data(), s.size(), pos, valid);
+        if (!valid) {
+            out.push_back(s[start]);
+            continue;
+        }
+        uint32_t up = utf8_toupper_cp(cp);
+        char buf[4];
+        size_t bn = utf8_encode_cp(up, buf);
+        out.append(buf, bn);
+    }
+    return out;
+}
+
+// UTF-8 codepoint-aware SQL LIKE / PG C.UTF-8 Unicode ILIKE matcher ('_' matches 1 UTF-8 codepoint).
 inline bool utf8_like_match(std::string_view s, std::string_view p, bool ci) {
     const char* sp = s.data();
     const size_t slen = s.size();
     const char* pp = p.data();
     const size_t plen = p.size();
+    const bool ascii_fast = !ci || (utf8_is_pure_ascii(sp, slen) && utf8_is_pure_ascii(pp, plen));
     size_t si = 0, pi = 0;
     size_t star_p = std::string_view::npos;
     size_t star_s = 0;
-    auto eq_byte = [ci](char a, char b) {
-        if (!ci) return a == b;
-        unsigned char ua = static_cast<unsigned char>(a);
-        unsigned char ub = static_cast<unsigned char>(b);
-        if (ua >= 'A' && ua <= 'Z') ua = static_cast<unsigned char>(ua + 32U);
-        if (ub >= 'A' && ub <= 'Z') ub = static_cast<unsigned char>(ub + 32U);
-        return ua == ub;
-    };
+    if (ascii_fast) {
+        auto eq_byte = [ci](char a, char b) {
+            if (!ci) return a == b;
+            unsigned char ua = static_cast<unsigned char>(a);
+            unsigned char ub = static_cast<unsigned char>(b);
+            if (ua >= 'A' && ua <= 'Z') ua = static_cast<unsigned char>(ua + 32U);
+            if (ub >= 'A' && ub <= 'Z') ub = static_cast<unsigned char>(ub + 32U);
+            return ua == ub;
+        };
+        while (si < slen) {
+            if (pi < plen && pp[pi] == '%') {
+                star_p = pi++;
+                star_s = si;
+            } else if (pi < plen && pp[pi] == '_') {
+                si = utf8_next_cp(sp, slen, si);
+                ++pi;
+            } else if (pi < plen && eq_byte(sp[si], pp[pi])) {
+                ++si;
+                ++pi;
+            } else if (star_p != std::string_view::npos) {
+                pi = star_p + 1ULL;
+                star_s = utf8_next_cp(sp, slen, star_s);
+                si = star_s;
+            } else {
+                return false;
+            }
+        }
+        while (pi < plen && pp[pi] == '%') ++pi;
+        return pi == plen;
+    }
     while (si < slen) {
         if (pi < plen && pp[pi] == '%') {
             star_p = pi++;
@@ -178,9 +323,22 @@ inline bool utf8_like_match(std::string_view s, std::string_view p, bool ci) {
         } else if (pi < plen && pp[pi] == '_') {
             si = utf8_next_cp(sp, slen, si);
             ++pi;
-        } else if (pi < plen && eq_byte(sp[si], pp[pi])) {
-            ++si;
-            ++pi;
+        } else if (pi < plen) {
+            size_t nsi = si, npi = pi;
+            bool sv = false, pv = false;
+            uint32_t scp = utf8_decode_cp(sp, slen, nsi, sv);
+            uint32_t pcp = utf8_decode_cp(pp, plen, npi, pv);
+            bool eq = (sv && pv) ? (utf8_tolower_cp(scp) == utf8_tolower_cp(pcp)) : (scp == pcp);
+            if (eq) {
+                si = nsi;
+                pi = npi;
+            } else if (star_p != std::string_view::npos) {
+                pi = star_p + 1ULL;
+                star_s = utf8_next_cp(sp, slen, star_s);
+                si = star_s;
+            } else {
+                return false;
+            }
         } else if (star_p != std::string_view::npos) {
             pi = star_p + 1ULL;
             star_s = utf8_next_cp(sp, slen, star_s);

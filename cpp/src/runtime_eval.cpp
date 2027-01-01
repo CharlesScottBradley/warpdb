@@ -273,6 +273,8 @@ std::string ev_as_str(const EvalVal& v, const std::vector<std::string>* dict_val
     if (v.dtype == WarpType::DECIMAL128) return format_decimal_i128(v.i128, v.dec_scale);
     if (v.dtype == WarpType::UUID) return format_uuid_literal(uuid_from_raw128(v.i128));
     if (v.dtype == WarpType::INTERVAL) return format_interval_literal(interval_from_raw128(v.i128));
+    if (v.dtype == WarpType::BYTEA) return v.str;
+    if (v.dtype == WarpType::INET) return format_inet_literal(v.inet_val);
     char buf[64];
     int n = std::snprintf(buf, sizeof(buf), "%.15g", ev_as_double(v));
     return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string();
@@ -578,6 +580,13 @@ int compare_eval_vals(const EvalVal& a, const EvalVal& b, const std::vector<std:
     if (a.dtype == WarpType::INTERVAL && b.dtype == WarpType::INTERVAL) {
         return interval_cmp(interval_from_raw128(a.i128), interval_from_raw128(b.i128));
     }
+    if (a.dtype == WarpType::INET && b.dtype == WarpType::INET) {
+        return inet_cmp(a.inet_val, b.inet_val);
+    }
+    if (a.dtype == WarpType::BYTEA && b.dtype == WarpType::BYTEA) {
+        int c = a.str.compare(b.str);
+        return (c < 0) ? -1 : ((c > 0) ? 1 : 0);
+    }
     if (a.dtype == WarpType::GERMAN_STRING || b.dtype == WarpType::GERMAN_STRING) {
         std::string sa = ev_as_str(a, da);
         std::string sb = ev_as_str(b, db);
@@ -638,6 +647,20 @@ EvalVal coerce_eval_val(const EvalVal& v, WarpType target, int32_t prec, int32_t
         WarpInterval iv{};
         if (!try_parse_interval_literal(ev_as_str(v, src_dict), iv)) { out.is_null = true; return out; }
         out.i128 = interval_to_raw128(iv);
+        return out;
+    }
+    if (target == WarpType::BYTEA) {
+        if (v.dtype == WarpType::BYTEA) { out.str = v.str; return out; }
+        std::string dec;
+        if (!try_parse_bytea_hex(ev_as_str(v, src_dict), dec)) { out.is_null = true; return out; }
+        out.str = std::move(dec);
+        return out;
+    }
+    if (target == WarpType::INET) {
+        if (v.dtype == WarpType::INET) { out.inet_val = v.inet_val; return out; }
+        WarpInet iv{};
+        if (!try_parse_inet_literal(ev_as_str(v, src_dict), iv)) { out.is_null = true; return out; }
+        out.inet_val = iv;
         return out;
     }
     if (target == WarpType::BOOL) {
@@ -758,6 +781,17 @@ std::string eval_val_key_bytes(const EvalVal& v, const std::vector<std::string>*
             k.append(reinterpret_cast<const char*>(&nv), 16);
             break;
         }
+        case WarpType::BYTEA: {
+            k.append(v.str.data(), v.str.size());
+            break;
+        }
+        case WarpType::INET: {
+            k.push_back(static_cast<char>(v.inet_val.family));
+            k.push_back(static_cast<char>(v.inet_val.prefix_len));
+            int nb = (v.inet_val.family == 6) ? 16 : 4;
+            k.append(reinterpret_cast<const char*>(v.inet_val.addr), static_cast<size_t>(nb));
+            break;
+        }
         default:
             k.append(reinterpret_cast<const char*>(&v.i64), 8);
             break;
@@ -819,6 +853,14 @@ struct EvalContext {
             case WarpType::INTERVAL:
                 std::memcpy(&v.i128, rc.data.data() + static_cast<size_t>(row) * 16, 16);
                 break;
+            case WarpType::INET:
+                std::memcpy(&v.inet_val, rc.data.data() + static_cast<size_t>(row) * 24, 24);
+                break;
+            case WarpType::BYTEA: {
+                const auto& g = reinterpret_cast<const GermanString*>(rc.data.data())[row];
+                v.str = gs_decode(g, rc.blob.data());
+                break;
+            }
             case WarpType::FLOAT32:
                 v.f64 = static_cast<double>(reinterpret_cast<const float*>(rc.data.data())[row]);
                 break;
@@ -865,6 +907,10 @@ struct EvalContext {
                     case WarpType::UUID:
                     case WarpType::INTERVAL:
                         out.i128 = e->i128val; break;
+                    case WarpType::INET:
+                        out.inet_val = e->inet_val; break;
+                    case WarpType::BYTEA:
+                        out.str = e->sval; break;
                     case WarpType::FLOAT32:
                         out.f64 = static_cast<double>(static_cast<float>(e->dval)); break;
                     case WarpType::FLOAT64:
@@ -916,6 +962,15 @@ struct EvalContext {
                     case WarpType::INTERVAL: {
                         if (pv.dtype == WarpType::INTERVAL) out.i128 = pv.i128val;
                         else out.i128 = interval_to_raw128(parse_interval_literal(pv.sval));
+                        break;
+                    }
+                    case WarpType::INET: {
+                        if (pv.dtype == WarpType::INET) out.inet_val = pv.inet_val;
+                        else out.inet_val = parse_inet_literal(pv.sval);
+                        break;
+                    }
+                    case WarpType::BYTEA: {
+                        out.str = pv.sval;
                         break;
                     }
                     case WarpType::FLOAT32:
@@ -1031,6 +1086,20 @@ struct EvalContext {
                         WarpInterval iv{};
                         if (!try_parse_interval_literal(sv, iv)) { out.is_null = true; return out; }
                         out.i128 = interval_to_raw128(iv);
+                        return out;
+                    }
+                    if (e->dtype == WarpType::BYTEA) {
+                        if (a.dtype == WarpType::BYTEA) { out.str = a.str; return out; }
+                        std::string dec;
+                        if (!try_parse_bytea_hex(sv, dec)) { out.is_null = true; return out; }
+                        out.str = std::move(dec);
+                        return out;
+                    }
+                    if (e->dtype == WarpType::INET) {
+                        if (a.dtype == WarpType::INET) { out.inet_val = a.inet_val; return out; }
+                        WarpInet iv{};
+                        if (!try_parse_inet_literal(sv, iv)) { out.is_null = true; return out; }
+                        out.inet_val = iv;
                         return out;
                     }
                     if (is_decimal(e->dtype)) {
@@ -1317,8 +1386,12 @@ struct EvalContext {
                     out.str = std::move(tp);
                     return out;
                 }
-                if (e->op == "LOWER") { out.str = to_lower(s0); return out; }
-                if (e->op == "UPPER") { out.str = to_upper(s0); return out; }
+                if (e->op == "LOWER") { out.str = utf8_tolower_str(s0); return out; }
+                if (e->op == "UPPER") { out.str = utf8_toupper_str(s0); return out; }
+                if (e->op == "OCTET_LENGTH") { out.i64 = static_cast<int64_t>(s0.size()); return out; }
+                if (e->op == "FAMILY") { out.i64 = static_cast<int64_t>(a0.inet_val.family); return out; }
+                if (e->op == "MASKLEN") { out.i64 = static_cast<int64_t>(a0.inet_val.prefix_len); return out; }
+                if (e->op == "HOST") { out.str = format_inet_host(a0.inet_val); return out; }
                 if (e->op == "TRIM" || e->op == "LTRIM" || e->op == "RTRIM") {
                     bool dl = (e->op != "RTRIM"), dr = (e->op != "LTRIM");
                     size_t lo = 0, hi = s0.size();
@@ -1508,6 +1581,19 @@ struct EvalContext {
                     return out;
                 }
                 if (l.is_null || r.is_null) { out.is_null = true; return out; }
+                if (e->op == "<<" || e->op == "<<=" || e->op == ">>" || e->op == ">>=") {
+                    if (l.dtype == WarpType::INET && r.dtype == WarpType::INET) {
+                        bool res = false;
+                        if (e->op == "<<") res = inet_contained_by(l.inet_val, r.inet_val);
+                        else if (e->op == "<<=") res = inet_contained_by_eq(l.inet_val, r.inet_val);
+                        else if (e->op == ">>") res = inet_contains(l.inet_val, r.inet_val);
+                        else res = inet_contains_eq(l.inet_val, r.inet_val);
+                        out.i64 = res ? 1 : 0;
+                        return out;
+                    }
+                    out.is_null = true;
+                    return out;
+                }
                 if (e->op == "=" || e->op == "!=" || e->op == "<" || e->op == "<=" || e->op == ">" || e->op == ">=") {
                     if (is_float(l.dtype) || is_float(r.dtype)) {
                         double la = ev_as_double(l), rb = ev_as_double(r);
@@ -1797,6 +1883,16 @@ void append_eval_cell(ResultColumn& rc, const EvalVal& v) {
             rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&x), reinterpret_cast<const uint8_t*>(&x) + 16);
             break;
         }
+        case WarpType::INET: {
+            WarpInet iv = v.inet_val;
+            rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&iv), reinterpret_cast<const uint8_t*>(&iv) + 24);
+            break;
+        }
+        case WarpType::BYTEA: {
+            GermanString g = gs_encode(v.str, rc.blob);
+            rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&g), reinterpret_cast<const uint8_t*>(&g) + sizeof(GermanString));
+            break;
+        }
         case WarpType::FLOAT32: {
             float x = static_cast<float>(v.f64);
             rc.data.insert(rc.data.end(), reinterpret_cast<const uint8_t*>(&x), reinterpret_cast<const uint8_t*>(&x) + 4);
@@ -1864,6 +1960,8 @@ static ExprAstPtr subst_params_for_scalar_ast(
                 case WarpType::TIME: cast->sval = "TIME"; return cast;
                 case WarpType::UUID: cast->sval = "UUID"; return cast;
                 case WarpType::INTERVAL: cast->sval = "INTERVAL"; return cast;
+                case WarpType::BYTEA: cast->sval = "BYTEA"; return cast;
+                case WarpType::INET: cast->sval = "INET"; return cast;
                 case WarpType::GERMAN_STRING:
                 case WarpType::DICT_STRING: cast->sval = "VARCHAR"; return cast;
                 case WarpType::DECIMAL64:
@@ -1898,6 +1996,10 @@ static ExprAstPtr subst_params_for_scalar_ast(
                 lit->kind = ExprAst::Kind::LitUuid; lit->sval = format_uuid_literal(uuid_from_raw128(pv.i128val)); return lit;
             case WarpType::INTERVAL:
                 lit->kind = ExprAst::Kind::LitInterval; lit->iv_val = interval_from_raw128(pv.i128val); lit->sval = ""; return lit;
+            case WarpType::BYTEA:
+                lit->kind = ExprAst::Kind::LitBytea; lit->sval = pv.sval; return lit;
+            case WarpType::INET:
+                lit->kind = ExprAst::Kind::LitInet; lit->inet_val = pv.inet_val; lit->sval = format_inet_literal(pv.inet_val); return lit;
             case WarpType::DECIMAL64:
             case WarpType::DECIMAL128: {
                 std::string ds = pv.sval.empty()
@@ -2245,7 +2347,7 @@ std::optional<ExecResult> Session::try_execute_tiny_eval(
         return std::nullopt;
     }
 
-    if (plan.has_windows || plan.has_unnest || !plan.joins.empty() || !plan.udfs_used.empty()) {
+    if (plan.has_windows || plan.has_unnest || !plan.joins.empty() || !plan.udfs_used.empty() || plan.with_ties) {
         return std::nullopt;
     }
     if (!can_eval_expr(plan.probe_filter) || !can_eval_expr(plan.post_join_filter) || !can_eval_expr(plan.having)) {

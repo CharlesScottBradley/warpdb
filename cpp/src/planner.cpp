@@ -216,7 +216,7 @@ bool is_agg_name_planner(
     const std::unordered_map<std::string, std::shared_ptr<UdfSpec>>* udfs = nullptr) {
     if (fn == "COUNT" || fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX" ||
         fn == "STRING_AGG" || fn == "GROUP_CONCAT" ||
-        fn == "ARRAY_AGG" || fn == "LIST" ||
+        fn == "ARRAY_AGG" || fn == "LIST" || fn == "JSONB_AGG" || fn == "JSON_AGG" ||
         fn == "STDDEV" || fn == "STDDEV_SAMP" || fn == "STDDEV_POP" ||
         fn == "VAR_SAMP" || fn == "VAR_POP" || fn == "VARIANCE" ||
         fn == "MEDIAN" || fn == "QUANTILE" || fn == "QUANTILE_CONT" || fn == "PERCENTILE_CONT" ||
@@ -859,6 +859,21 @@ struct Binder {
                 e->sval = a->sval; // non-empty for classic single-unit DAY/MONTH/YEAR/etc.
                 return e;
             }
+            case ExprAst::Kind::LitBytea: {
+                auto e = std::make_shared<ExprIR>();
+                e->kind = ExprIR::Kind::Lit;
+                e->dtype = WarpType::BYTEA;
+                e->sval = a->sval;
+                return e;
+            }
+            case ExprAst::Kind::LitInet: {
+                auto e = std::make_shared<ExprIR>();
+                e->kind = ExprIR::Kind::Lit;
+                e->dtype = WarpType::INET;
+                e->inet_val = a->inet_val;
+                e->sval = a->sval;
+                return e;
+            }
             case ExprAst::Kind::Param: {
                 auto e = std::make_shared<ExprIR>();
                 e->kind = ExprIR::Kind::Param;
@@ -1023,6 +1038,31 @@ struct Binder {
                         WarpUuid u = parse_uuid_literal(a->left->sval);
                         e->i128val = uuid_to_raw128(u);
                         e->sval = format_uuid_literal(u);
+                        return e;
+                    } catch (...) {
+                        if (is_try) return make_null_of();
+                        throw;
+                    }
+                }
+                if (target == WarpType::BYTEA && a->left->kind == ExprAst::Kind::LitString) {
+                    std::string dec;
+                    if (!try_parse_bytea_hex(a->left->sval, dec)) {
+                        if (is_try) return make_null_of();
+                        throw std::runtime_error("Invalid BYTEA literal: " + a->left->sval);
+                    }
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::Lit;
+                    e->dtype = WarpType::BYTEA;
+                    e->sval = std::move(dec);
+                    return e;
+                }
+                if (target == WarpType::INET && a->left->kind == ExprAst::Kind::LitString) {
+                    try {
+                        auto e = std::make_shared<ExprIR>();
+                        e->kind = ExprIR::Kind::Lit;
+                        e->dtype = WarpType::INET;
+                        e->inet_val = parse_inet_literal(a->left->sval, to_upper(a->sval) == "CIDR");
+                        e->sval = format_inet_literal(e->inet_val);
                         return e;
                     } catch (...) {
                         if (is_try) return make_null_of();
@@ -1561,6 +1601,23 @@ struct Binder {
                     }
                     }
                 }
+                if (a->sval == "<<" || a->sval == "<<=" || a->sval == ">>" || a->sval == ">>=") {
+                    auto lhs = bind(a->left, allow_agg, allow_win);
+                    auto rhs = bind(a->right, allow_agg, allow_win);
+                    specialize_unbound_param(lhs, WarpType::INET);
+                    specialize_unbound_param(rhs, WarpType::INET);
+                    if (lhs->dtype != WarpType::INET || rhs->dtype != WarpType::INET) {
+                        throw std::runtime_error("Operator '" + a->sval + "' requires INET/CIDR operands");
+                    }
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::Binary;
+                    e->op = a->sval;
+                    e->left = lhs;
+                    e->right = rhs;
+                    e->dtype = WarpType::BOOL;
+                    e->nullable = lhs->nullable || rhs->nullable;
+                    return e;
+                }
                 if (a->sval == "@>" || a->sval == "<@" || a->sval == "&&") {
                     auto lhs = bind(a->left, allow_agg, allow_win);
                     auto rhs = bind(a->right, allow_agg, allow_win);
@@ -2060,14 +2117,39 @@ struct Binder {
                              ws.frame_start.kind == FrameBoundAst::Kind::Following ||
                              ws.frame_end.kind == FrameBoundAst::Kind::Preceding ||
                              ws.frame_end.kind == FrameBoundAst::Kind::Following)) {
-                            throw std::runtime_error("Numeric offset bounds are not supported for RANGE window frames");
+                            if (ws.order_by.size() != 1) {
+                                throw std::runtime_error("RANGE with offset mode requires exactly one ORDER BY column");
+                            }
+                            WarpType odt = ws.order_by[0].expr->dtype;
+                            auto check_range_bound = [&](const FrameBoundAst& fb) {
+                                if (fb.kind != FrameBoundAst::Kind::Preceding && fb.kind != FrameBoundAst::Kind::Following) return;
+                                if (fb.is_interval) {
+                                    if (odt != WarpType::DATE32 && odt != WarpType::TIMESTAMP && odt != WarpType::TIMESTAMPTZ) {
+                                        throw std::runtime_error("INTERVAL RANGE frame bound requires DATE or TIMESTAMP ORDER BY");
+                                    }
+                                    if (interval_cmp_value(fb.interval_offset) < 0) {
+                                        throw std::runtime_error("Window RANGE frame offset must not be negative");
+                                    }
+                                } else {
+                                    if (odt != WarpType::INT32 && odt != WarpType::INT64 &&
+                                        odt != WarpType::FLOAT32 && odt != WarpType::FLOAT64 &&
+                                        odt != WarpType::DATE32 && !is_decimal(odt)) {
+                                        throw std::runtime_error("Numeric RANGE frame bound requires numeric or DATE ORDER BY");
+                                    }
+                                    if (fb.offset < 0) {
+                                        throw std::runtime_error("Window RANGE frame offset must not be negative");
+                                    }
+                                }
+                            };
+                            check_range_bound(ws.frame_start);
+                            check_range_bound(ws.frame_end);
                         }
                     } else if (!ws.order_by.empty()) {
-                        ws.frame_start = {FrameBoundAst::Kind::UnboundedPreceding, 0};
-                        ws.frame_end = {FrameBoundAst::Kind::CurrentRow, 0};
+                        ws.frame_start = FrameBoundAst{.kind = FrameBoundAst::Kind::UnboundedPreceding};
+                        ws.frame_end = FrameBoundAst{.kind = FrameBoundAst::Kind::CurrentRow};
                     } else {
-                        ws.frame_start = {FrameBoundAst::Kind::UnboundedPreceding, 0};
-                        ws.frame_end = {FrameBoundAst::Kind::UnboundedFollowing, 0};
+                        ws.frame_start = FrameBoundAst{.kind = FrameBoundAst::Kind::UnboundedPreceding};
+                        ws.frame_end = FrameBoundAst{.kind = FrameBoundAst::Kind::UnboundedFollowing};
                     }
 
                     int32_t widx = static_cast<int32_t>(windows->size());
@@ -2130,7 +2212,9 @@ struct Binder {
                         spec.distinct = (a->distinct && fn != "MIN" && fn != "MAX");
                         spec.arg = bind(a->args[0], false, false);
                         if ((fn == "SUM" || fn == "AVG") &&
-                            (spec.arg->dtype == WarpType::INTERVAL || spec.arg->dtype == WarpType::UUID || is_nested(spec.arg->dtype))) {
+                            (spec.arg->dtype == WarpType::INTERVAL || spec.arg->dtype == WarpType::UUID ||
+                             spec.arg->dtype == WarpType::BYTEA || spec.arg->dtype == WarpType::INET ||
+                             is_nested(spec.arg->dtype))) {
                             throw std::runtime_error(fn + "() is not supported for type " +
                                                      std::string(warp_type_name(spec.arg->dtype)));
                         }
@@ -2156,8 +2240,29 @@ struct Binder {
                         spec.func = "ARRAY_AGG";
                         spec.distinct = a->distinct;
                         spec.arg = bind(a->args[0], false, false);
+                        for (const auto& oe : a->agg_order_by) {
+                            WindowOrderKey wok;
+                            wok.expr = bind(oe.expr, false, false);
+                            wok.desc = oe.desc;
+                            wok.nulls_first = oe.nulls_specified ? oe.nulls_first : oe.desc;
+                            spec.order_by.push_back(std::move(wok));
+                        }
                         spec.dtype = WarpType::LIST;
                         spec.nested_type = TypeDesc::list_of(infer_expr_type_desc(spec.arg));
+                        spec.nullable = true;
+                    } else if (fn == "JSONB_AGG" || fn == "JSON_AGG") {
+                        if (a->args.size() != 1) throw std::runtime_error(fn + " requires 1 argument");
+                        spec.func = "JSONB_AGG";
+                        spec.distinct = a->distinct;
+                        spec.arg = bind(a->args[0], false, false);
+                        for (const auto& oe : a->agg_order_by) {
+                            WindowOrderKey wok;
+                            wok.expr = bind(oe.expr, false, false);
+                            wok.desc = oe.desc;
+                            wok.nulls_first = oe.nulls_specified ? oe.nulls_first : oe.desc;
+                            spec.order_by.push_back(std::move(wok));
+                        }
+                        spec.dtype = WarpType::GERMAN_STRING;
                         spec.nullable = true;
                     } else if (fn == "STRING_AGG" || fn == "GROUP_CONCAT") {
                         if (a->args.empty()) throw std::runtime_error(fn + " requires at least 1 argument");
@@ -2166,6 +2271,13 @@ struct Binder {
                         spec.arg = bind(a->args[0], false, false);
                         if (a->args.size() >= 2) spec.arg2 = bind(a->args[1], false, false);
                         else spec.arg2 = make_lit_str(",");
+                        for (const auto& oe : a->agg_order_by) {
+                            WindowOrderKey wok;
+                            wok.expr = bind(oe.expr, false, false);
+                            wok.desc = oe.desc;
+                            wok.nulls_first = oe.nulls_specified ? oe.nulls_first : oe.desc;
+                            spec.order_by.push_back(std::move(wok));
+                        }
                         spec.dtype = WarpType::GERMAN_STRING;
                         spec.nullable = true;
                     } else if (fn == "STDDEV" || fn == "STDDEV_SAMP" || fn == "STDDEV_POP" ||
@@ -2557,8 +2669,21 @@ struct Binder {
                     e->nullable = s->nullable || sub->nullable;
                     return e;
                 }
-                if (fn == "REGEXP_MATCHES") {
-                    if (a->args.size() != 2) throw std::runtime_error("REGEXP_MATCHES requires 2 arguments");
+                if (fn == "GROUPING") {
+                    if (a->args.empty() || a->args.size() > 62) {
+                        throw std::runtime_error("GROUPING() requires between 1 and 62 arguments");
+                    }
+                    // When not expanded via GROUPING SETS, every argument in a plain GROUP BY is active -> bitmask 0.
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::Lit;
+                    e->dtype = WarpType::INT64;
+                    e->ival = 0;
+                    return e;
+                }
+                if (fn == "REGEXP_MATCHES" || fn == "REGEXP_LIKE") {
+                    if (a->args.size() < 2 || a->args.size() > 3) {
+                        throw std::runtime_error(fn + " requires 2 or 3 arguments");
+                    }
                     auto s = bind(a->args[0], allow_agg, allow_win);
                     auto pat = bind(a->args[1], allow_agg, allow_win);
                     specialize_unbound_param(s, WarpType::GERMAN_STRING);
@@ -2567,8 +2692,15 @@ struct Binder {
                     e->kind = ExprIR::Kind::StringFunc;
                     e->op = "REGEXP_MATCHES";
                     e->args = {s, pat};
+                    bool any_n = s->nullable || pat->nullable;
+                    if (a->args.size() == 3) {
+                        auto fl = bind(a->args[2], allow_agg, allow_win);
+                        specialize_unbound_param(fl, WarpType::GERMAN_STRING);
+                        any_n = any_n || fl->nullable;
+                        e->args.push_back(fl);
+                    }
                     e->dtype = WarpType::BOOL;
-                    e->nullable = s->nullable || pat->nullable;
+                    e->nullable = any_n;
                     return e;
                 }
                 if (fn == "REGEXP_REPLACE") {
@@ -2899,13 +3031,40 @@ struct Binder {
                     e->args = {m, k};
                     return e;
                 }
+                if (fn == "OCTET_LENGTH") {
+                    if (a->args.size() != 1) throw std::runtime_error("OCTET_LENGTH requires 1 argument");
+                    auto arg = bind(a->args[0], allow_agg, allow_win);
+                    specialize_unbound_param(arg, WarpType::GERMAN_STRING);
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::StringFunc;
+                    e->op = "OCTET_LENGTH";
+                    e->args = {arg};
+                    e->dtype = WarpType::INT32;
+                    e->nullable = arg->nullable;
+                    return e;
+                }
+                if (fn == "FAMILY" || fn == "MASKLEN" || fn == "HOST") {
+                    if (a->args.size() != 1) throw std::runtime_error(fn + " requires 1 argument");
+                    auto arg = bind(a->args[0], allow_agg, allow_win);
+                    specialize_unbound_param(arg, WarpType::INET);
+                    if (arg->dtype != WarpType::INET) {
+                        throw std::runtime_error(fn + "() requires an INET/CIDR argument");
+                    }
+                    auto e = std::make_shared<ExprIR>();
+                    e->kind = ExprIR::Kind::StringFunc;
+                    e->op = fn;
+                    e->args = {arg};
+                    e->dtype = (fn == "HOST") ? WarpType::GERMAN_STRING : WarpType::INT32;
+                    e->nullable = arg->nullable;
+                    return e;
+                }
                 if (fn == "LENGTH" || fn == "CHAR_LENGTH" || fn == "CHARACTER_LENGTH" || fn == "STRLEN") {
                     if (a->args.size() != 1) throw std::runtime_error(fn + " requires 1 argument");
                     auto arg = bind(a->args[0], allow_agg, allow_win);
                     specialize_unbound_param(arg, WarpType::GERMAN_STRING);
                     auto e = std::make_shared<ExprIR>();
                     e->kind = ExprIR::Kind::StringFunc;
-                    e->op = "LENGTH";
+                    e->op = (arg->dtype == WarpType::BYTEA) ? "OCTET_LENGTH" : "LENGTH";
                     e->args = {arg};
                     e->dtype = WarpType::INT32;
                     e->nullable = arg->nullable;
@@ -5146,6 +5305,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         ag.arg = fold_ir_constants(ag.arg);
         ag.arg2 = fold_ir_constants(ag.arg2);
         ag.filter = fold_ir_constants(ag.filter);
+        for (auto& ob : ag.order_by) ob.expr = fold_ir_constants(ob.expr);
     }
     for (auto& oc : plan.outputs) {
         oc.expr = fold_ir_constants(oc.expr);
@@ -5239,6 +5399,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     }
     plan.limit = stmt.limit;
     plan.offset = stmt.offset;
+    plan.with_ties = stmt.with_ties;
 
     // Functional Dependency Group-Key Pruning:
     // If a GROUP BY contains a certified is_unique integer key (directly or via INNER equi-join onto an is_unique build key),
@@ -5538,6 +5699,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
         collect_cols_and_udfs(ag.arg, cols_per_slot, udfs_map);
         collect_cols_and_udfs(ag.arg2, cols_per_slot, udfs_map);
         collect_cols_and_udfs(ag.filter, cols_per_slot, udfs_map);
+        for (const auto& ob : ag.order_by) collect_cols_and_udfs(ob.expr, cols_per_slot, udfs_map);
         if (ag.udaf) udfs_map[ag.udaf->name] = ag.udaf;
         for (const auto& ua : ag.udaf_args) collect_cols_and_udfs(ua, cols_per_slot, udfs_map);
     }
@@ -5622,6 +5784,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
                     collect_slots(ag.arg, payload_slots);
                     collect_slots(ag.arg2, payload_slots);
                     collect_slots(ag.filter, payload_slots);
+                    for (const auto& ob : ag.order_by) collect_slots(ob.expr, payload_slots);
                     for (const auto& ua : ag.udaf_args) collect_slots(ua, payload_slots);
                 }
                 for (const auto& oc : plan.outputs) collect_slots(oc.expr, payload_slots);

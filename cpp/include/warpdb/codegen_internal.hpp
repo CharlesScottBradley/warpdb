@@ -81,9 +81,10 @@ inline std::string cpp_i64_lit(int64_t v) {
 }
 
 inline std::string cpp_zero_val(WarpType dt) {
-    if (dt == WarpType::GERMAN_STRING) return "GSView{}";
+    if (is_gs_backed(dt)) return "GSView{}";
     if (dt == WarpType::UUID) return "WarpUuid{}";
     if (dt == WarpType::INTERVAL) return "WarpInterval{}";
+    if (dt == WarpType::INET) return "WarpInet{}";
     if (is_nested(dt)) return "WarpNested{}";
     return std::string(cpp_type_name(dt)) + "(0)";
 }
@@ -129,11 +130,23 @@ inline std::string cpp_lit(const ExprIR& e) {
             return "WarpInterval{int32_t(" + std::to_string(iv.months) + "), int32_t(" +
                    std::to_string(iv.days) + "), " + cpp_i64_lit(iv.micros) + "}";
         }
+        case WarpType::INET: {
+            const WarpInet& v = e.inet_val;
+            std::string s = "WarpInet{" + std::to_string(v.family) + "," + std::to_string(v.prefix_len) + "," +
+                            std::to_string(v.is_cidr) + ",{0,0,0,0,0},{";
+            for (int k = 0; k < 16; ++k) {
+                if (k > 0) s += ",";
+                s += std::to_string(v.addr[k]);
+            }
+            s += "}}";
+            return s;
+        }
         case WarpType::FLOAT32:
             return "static_cast<float>(" + cpp_double_lit(e.dval) + ")";
         case WarpType::FLOAT64:
             return cpp_double_lit(e.dval);
         case WarpType::GERMAN_STRING:
+        case WarpType::BYTEA:
             return "gs_lit(\"" + cpp_escape(e.sval) + "\", " + std::to_string(e.sval.size()) + "U)";
         case WarpType::LIST:
         case WarpType::STRUCT:
@@ -156,10 +169,12 @@ inline std::string init_min_val(WarpType dt) {
         case WarpType::DECIMAL128: return "((static_cast<__int128>(0x7FFFFFFFFFFFFFFFLL) << 64) | static_cast<__int128>(0xFFFFFFFFFFFFFFFFULL))";
         case WarpType::UUID: return "WarpUuid{{255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255}}";
         case WarpType::INTERVAL: return "WarpInterval{INT32_MAX, INT32_MAX, INT64_MAX}";
+        case WarpType::INET: return "WarpInet{6,128,0,{0,0,0,0,0},{255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255}}";
         case WarpType::FLOAT32: return "__builtin_huge_valf()";
         case WarpType::FLOAT64: return "__builtin_huge_val()";
         case WarpType::BOOL: return "uint8_t(1)";
-        case WarpType::GERMAN_STRING: return "GSView{}";
+        case WarpType::GERMAN_STRING:
+        case WarpType::BYTEA: return "GSView{}";
         case WarpType::LIST:
         case WarpType::STRUCT:
         case WarpType::MAP: return "WarpNested{}";
@@ -180,10 +195,12 @@ inline std::string init_max_val(WarpType dt) {
         case WarpType::DECIMAL128: return "(-((static_cast<__int128>(0x7FFFFFFFFFFFFFFFLL) << 64) | static_cast<__int128>(0xFFFFFFFFFFFFFFFFULL)) - 1)";
         case WarpType::UUID: return "WarpUuid{{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}}";
         case WarpType::INTERVAL: return "WarpInterval{INT32_MIN, INT32_MIN, INT64_MIN}";
+        case WarpType::INET: return "WarpInet{0,0,0,{0,0,0,0,0},{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}}";
         case WarpType::FLOAT32: return "(-__builtin_huge_valf())";
         case WarpType::FLOAT64: return "(-__builtin_huge_val())";
         case WarpType::BOOL: return "uint8_t(0)";
-        case WarpType::GERMAN_STRING: return "GSView{}";
+        case WarpType::GERMAN_STRING:
+        case WarpType::BYTEA: return "GSView{}";
         case WarpType::LIST:
         case WarpType::STRUCT:
         case WarpType::MAP: return "WarpNested{}";
@@ -254,7 +271,7 @@ inline bool any_plan_expr(const QueryPlan& p, const Pred& pred) {
 }
 
 inline bool col_meta_uses_gs_recursive(const ColumnMeta& cm) {
-    if (cm.dtype == WarpType::GERMAN_STRING) return true;
+    if (is_gs_backed(cm.dtype)) return true;
     for (const auto& ch : cm.children) if (col_meta_uses_gs_recursive(ch)) return true;
     return false;
 }
@@ -446,8 +463,9 @@ inline bool plan_uses_nested_types(const QueryPlan& p) {
         if (is_nested(std::get<1>(gk)->dtype) || expr_needs_warp_nested(p, std::get<1>(gk))) return true;
     }
     for (const auto& ag : p.aggregates) {
-        if (ag.func == "ARRAY_AGG" || is_nested(ag.dtype)) return true;
+        if (ag.func == "ARRAY_AGG" || ag.func == "JSONB_AGG" || is_nested(ag.dtype)) return true;
         if (expr_needs_warp_nested(p, ag.arg) || expr_needs_warp_nested(p, ag.arg2) || expr_needs_warp_nested(p, ag.filter)) return true;
+        for (const auto& ok : ag.order_by) if (expr_needs_warp_nested(p, ok.expr)) return true;
     }
     for (const auto& ws : p.windows) {
         if (expr_needs_warp_nested(p, ws.arg) || expr_needs_warp_nested(p, ws.default_expr)) return true;
@@ -467,24 +485,24 @@ inline bool plan_uses_german_strings(const QueryPlan& p) {
         for (const auto& cm : sc) if (col_meta_uses_gs_recursive(cm)) return true;
     }
     for (const auto& j : p.joins) {
-        for (WarpType kt : j.key_types) if (kt == WarpType::GERMAN_STRING) return true;
+        for (WarpType kt : j.key_types) if (is_gs_backed(kt)) return true;
     }
     for (const auto& ag : p.aggregates) {
-        if (ag.func == "STRING_AGG" || (ag.func == "CPP_UDAF" && ag.dtype == WarpType::GERMAN_STRING)) return true;
+        if (ag.func == "STRING_AGG" || ag.func == "JSONB_AGG" || (ag.func == "CPP_UDAF" && is_gs_backed(ag.dtype))) return true;
     }
     for (const auto& u : p.udfs_used) {
         if (!u) continue;
-        if (u->ret_type == WarpType::GERMAN_STRING) return true;
-        for (const auto& a : u->args) if (a.second == WarpType::GERMAN_STRING) return true;
+        if (is_gs_backed(u->ret_type)) return true;
+        for (const auto& a : u->args) if (is_gs_backed(a.second)) return true;
     }
     return any_plan_expr(p, [](const ExprIRPtr& e) {
-        if (e->dtype == WarpType::GERMAN_STRING || e->kind == ExprIR::Kind::StringFunc) return true;
+        if (is_gs_backed(e->dtype) || e->kind == ExprIR::Kind::StringFunc) return true;
         if (e->kind == ExprIR::Kind::Cast && e->left && is_string(e->left->dtype)) return true;
         if (e->kind == ExprIR::Kind::Binary && e->left && e->right &&
             e->left->dtype == WarpType::DICT_STRING && e->right->dtype == WarpType::DICT_STRING &&
             !e->left->dict_values.empty() && !e->right->dict_values.empty() &&
             e->left->dict_values != e->right->dict_values) return true;
-        return e->kind == ExprIR::Kind::Like && e->left && e->left->dtype == WarpType::GERMAN_STRING;
+        return e->kind == ExprIR::Kind::Like && e->left && is_gs_backed(e->left->dtype);
     });
 }
 
@@ -604,7 +622,8 @@ inline bool expr_can_use_re_plugin(const ExprIRPtr& e, bool use_re_plugin) {
     const auto& pat = e->args[1];
     if (!pat || pat->kind != ExprIR::Kind::Lit || pat->is_null || pat->dtype != WarpType::GERMAN_STRING) return false;
     if (!re_plugin_pattern_compatible(pat->sval)) return false;
-    if (e->op == "REGEXP_MATCHES" || e->op == "REGEXP_COUNT") return true;
+    if (e->op == "REGEXP_MATCHES") return e->args.size() == 2;
+    if (e->op == "REGEXP_COUNT") return true;
     if (e->op == "REGEXP_EXTRACT") {
         if (e->args.size() == 2) return true;
         const auto& g = e->args[2];
@@ -660,6 +679,8 @@ struct CodegenNeeds {
     bool uses_vec_ops = false;
     bool uses_uuid = false;
     bool uses_interval = false;
+    bool uses_inet = false;
+    bool needs_utf8_casefold = false;
     bool needs_udfs = false;
     bool needs_math = false;
     bool needs_tombstone = false;
@@ -699,6 +720,8 @@ struct CodegenNeeds {
         uses_vec_ops |= o.uses_vec_ops;
         uses_uuid |= o.uses_uuid;
         uses_interval |= o.uses_interval;
+        uses_inet |= o.uses_inet;
+        needs_utf8_casefold |= o.needs_utf8_casefold;
         needs_udfs |= o.needs_udfs;
         needs_math |= o.needs_math;
         needs_tombstone |= o.needs_tombstone;
@@ -750,6 +773,8 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
     auto mark_col_types = [&](auto&& self, const ColumnMeta& cm) -> void {
         if (cm.dtype == WarpType::UUID) n.uses_uuid = true;
         if (cm.dtype == WarpType::INTERVAL) n.uses_interval = true;
+        if (cm.dtype == WarpType::INET) n.uses_inet = true;
+        if (cm.dtype == WarpType::BYTEA) n.uses_gs = true;
         if (is_decimal(cm.dtype)) n.needs_dec128_helpers = true;
         for (const auto& ch : cm.children) self(self, ch);
     };
@@ -772,6 +797,8 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
         if (is_decimal(kv.second)) n.needs_dec128_helpers = true;
         if (kv.second == WarpType::UUID) n.uses_uuid = true;
         if (kv.second == WarpType::INTERVAL) n.uses_interval = true;
+        if (kv.second == WarpType::INET) { n.uses_inet = true; n.uses_gs = true; }
+        if (kv.second == WarpType::BYTEA) n.uses_gs = true;
     }
     if (p.probe_table && !p.probe_table->tombstone_file.empty() && !p.probe_table->is_virtual) n.needs_tombstone = true;
     for (const auto& j : p.joins) {
@@ -802,7 +829,8 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
                 if (is_decimal(ag.arg->dtype)) n.needs_dec128_helpers = true;
             }
         }
-        if (ag.distinct || ag.func == "COUNT_DISTINCT" || ag.func == "QUANTILE" || ag.func == "STRING_AGG" || ag.func == "ARRAY_AGG") {
+        if (ag.distinct || ag.func == "COUNT_DISTINCT" || ag.func == "QUANTILE" || ag.func == "STRING_AGG" ||
+            ag.func == "ARRAY_AGG" || ag.func == "JSONB_AGG" || !ag.order_by.empty()) {
             n.needs_sort = true;
             n.needs_unique = true;
         }
@@ -838,6 +866,12 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
             if (ws.arg && is_decimal(ws.arg->dtype)) n.needs_dec128_helpers = true;
             if (ws.arg && ws.arg->dtype == WarpType::UUID) n.uses_uuid = true;
             if (ws.arg && ws.arg->dtype == WarpType::INTERVAL) n.uses_interval = true;
+            if (ws.arg && ws.arg->dtype == WarpType::INET) n.uses_inet = true;
+            if (ws.arg && ws.arg->dtype == WarpType::BYTEA) n.uses_gs = true;
+            if (ws.frame_start.is_interval || ws.frame_end.is_interval) {
+                n.uses_interval = true;
+                n.needs_date_civil = true;
+            }
         }
     }
     if (has_lazy_lz4) { n.needs_sort = true; }
@@ -865,11 +899,40 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
         if (is_decimal(oc.expr->dtype)) n.needs_dec128_helpers = true;
         if (oc.expr->dtype == WarpType::UUID) n.uses_uuid = true;
         if (oc.expr->dtype == WarpType::INTERVAL) n.uses_interval = true;
+        if (oc.expr->dtype == WarpType::INET) n.uses_inet = true;
+        if (oc.expr->dtype == WarpType::BYTEA) n.uses_gs = true;
+    }
+    for (const auto& a : p.aggregates) {
+        if (a.func == "JSONB_AGG") { n.uses_nested = true; n.uses_gs = true; n.needs_gs_arena = true; }
+        for (const auto& ok : a.order_by) {
+            if (!ok.expr) continue;
+            if (is_float(ok.expr->dtype)) n.needs_float_helpers = true;
+            if (is_decimal(ok.expr->dtype)) n.needs_dec128_helpers = true;
+            if (ok.expr->dtype == WarpType::UUID) n.uses_uuid = true;
+            if (ok.expr->dtype == WarpType::INTERVAL) n.uses_interval = true;
+            if (ok.expr->dtype == WarpType::INET) n.uses_inet = true;
+            if (is_gs_backed(ok.expr->dtype)) n.uses_gs = true;
+            if (is_nested(ok.expr->dtype)) n.uses_nested = true;
+        }
     }
     for_each_plan_expr(p, [&](const ExprIRPtr& e) {
         if (is_decimal(e->dtype)) n.needs_dec128_helpers = true;
         if (e->dtype == WarpType::UUID) n.uses_uuid = true;
         if (e->dtype == WarpType::INTERVAL) n.uses_interval = true;
+        if (e->dtype == WarpType::INET) n.uses_inet = true;
+        if (e->dtype == WarpType::BYTEA) n.uses_gs = true;
+        if (e->kind == ExprIR::Kind::StringFunc && (e->op == "LOWER" || e->op == "UPPER")) {
+            n.needs_utf8_casefold = true;
+            n.needs_gs_arena = true;
+        }
+        if (e->kind == ExprIR::Kind::Like && e->case_insensitive) {
+            n.needs_utf8_casefold = true;
+        }
+        if (e->kind == ExprIR::Kind::StringFunc && e->op == "HOST") {
+            n.uses_inet = true;
+            n.uses_gs = true;
+            n.needs_gs_arena = true;
+        }
         if (e->kind == ExprIR::Kind::NestedFunc &&
             (e->op == "VEC_DOT" || e->op == "VEC_L2" || e->op == "VEC_COSINE")) {
             n.uses_vec_ops = true;
@@ -1180,7 +1243,8 @@ public:
     bool agg_needs_finalize() const {
         for (const auto& a : p_.aggregates) {
             if (a.distinct || a.func == "COUNT_DISTINCT" || a.func == "STRING_AGG" ||
-                a.func == "QUANTILE" || a.func == "ARRAY_AGG") {
+                a.func == "QUANTILE" || a.func == "ARRAY_AGG" || a.func == "JSONB_AGG" ||
+                !a.order_by.empty()) {
                 return true;
             }
         }
@@ -1290,39 +1354,44 @@ public:
     void emit_headers_and_runtime();
     void emit_udfs_and_dicts(bool emit_udfs = true);
     static std::string eq_expr(const std::string& a, const std::string& b, WarpType dt) {
-        if (dt == WarpType::GERMAN_STRING) return "gs_eq(" + a + ", " + b + ")";
+        if (is_gs_backed(dt)) return "gs_eq(" + a + ", " + b + ")";
         if (dt == WarpType::UUID) return "warp_uuid_eq(" + a + ", " + b + ")";
         if (dt == WarpType::INTERVAL) return "warp_interval_eq(" + a + ", " + b + ")";
+        if (dt == WarpType::INET) return "warp_inet_eq(" + a + ", " + b + ")";
         if (is_nested(dt)) return "wn_eq(" + a + ", " + b + ")";
         if (dt == WarpType::FLOAT32) return "warp_f32_eq(" + a + ", " + b + ")";
         if (dt == WarpType::FLOAT64) return "warp_f64_eq(" + a + ", " + b + ")";
         return "(" + a + " == " + b + ")";
     }
     static std::string lt_expr(const std::string& a, const std::string& b, WarpType dt) {
-        if (dt == WarpType::GERMAN_STRING) return "(gs_cmp(" + a + ", " + b + ") < 0)";
+        if (is_gs_backed(dt)) return "(gs_cmp(" + a + ", " + b + ") < 0)";
         if (dt == WarpType::UUID) return "(warp_uuid_cmp(" + a + ", " + b + ") < 0)";
         if (dt == WarpType::INTERVAL) return "(warp_interval_cmp(" + a + ", " + b + ") < 0)";
+        if (dt == WarpType::INET) return "(warp_inet_cmp(" + a + ", " + b + ") < 0)";
         if (is_nested(dt)) return "wn_lt(" + a + ", " + b + ")";
         if (dt == WarpType::FLOAT32) return "warp_f32_lt(" + a + ", " + b + ")";
         if (dt == WarpType::FLOAT64) return "warp_f64_lt(" + a + ", " + b + ")";
         return "(" + a + " < " + b + ")";
     }
     static std::string gt_expr(const std::string& a, const std::string& b, WarpType dt) {
-        if (dt == WarpType::GERMAN_STRING) return "(gs_cmp(" + a + ", " + b + ") > 0)";
+        if (is_gs_backed(dt)) return "(gs_cmp(" + a + ", " + b + ") > 0)";
         if (dt == WarpType::UUID) return "(warp_uuid_cmp(" + a + ", " + b + ") > 0)";
         if (dt == WarpType::INTERVAL) return "(warp_interval_cmp(" + a + ", " + b + ") > 0)";
+        if (dt == WarpType::INET) return "(warp_inet_cmp(" + a + ", " + b + ") > 0)";
         if (is_nested(dt)) return "wn_lt(" + b + ", " + a + ")";
         if (dt == WarpType::FLOAT32) return "warp_f32_lt(" + b + ", " + a + ")";
         if (dt == WarpType::FLOAT64) return "warp_f64_lt(" + b + ", " + a + ")";
         return "(" + a + " > " + b + ")";
     }
     static void emit_hash_field(std::ostringstream& os, const std::string& expr, WarpType dt, const std::string& tag) {
-        if (dt == WarpType::GERMAN_STRING) {
+        if (is_gs_backed(dt)) {
             os << "    h = warp_mix64(h ^ gs_hash(" << expr << "));\n";
         } else if (dt == WarpType::UUID) {
             os << "    h = warp_mix64(h ^ warp_uuid_hash(" << expr << "));\n";
         } else if (dt == WarpType::INTERVAL) {
             os << "    h = warp_mix64(h ^ warp_interval_hash(" << expr << "));\n";
+        } else if (dt == WarpType::INET) {
+            os << "    h = warp_mix64(h ^ warp_inet_hash(" << expr << "));\n";
         } else if (is_nested(dt)) {
             os << "    h = warp_mix64(h ^ wn_hash(" << expr << "));\n";
         } else if (dt == WarpType::DECIMAL128) {

@@ -316,9 +316,10 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         const auto& st = msp.stages[si];
         codegen_detail::Codegen st_cg(st.plan, bake_table_paths, bake_static_rgs, cg_opts);
         all_needs.merge_from(st_cg.needs());
-        if (st.scalar_type == WarpType::GERMAN_STRING) all_needs.uses_gs = true;
+        if (is_gs_backed(st.scalar_type)) all_needs.uses_gs = true;
         if (st.scalar_type == WarpType::UUID) all_needs.uses_uuid = true;
         if (st.scalar_type == WarpType::INTERVAL) all_needs.uses_interval = true;
+        if (st.scalar_type == WarpType::INET) all_needs.uses_inet = true;
         if (st.plan.memory_limit_bytes > 0) all_needs.uses_spill = true;
         for (const auto& u : st.plan.udfs_used) all_udfs[u->cpp_fn_name] = u;
         for (size_t s = 0; s < st.slot_inputs.size() && s < st.plan.cols_used_per_slot.size(); ++s) {
@@ -333,9 +334,10 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         }
     }
     for (const auto& kv : msp.params) {
-        if (kv.second == WarpType::GERMAN_STRING) all_needs.uses_gs = true;
+        if (is_gs_backed(kv.second)) all_needs.uses_gs = true;
         if (kv.second == WarpType::UUID) all_needs.uses_uuid = true;
         if (kv.second == WarpType::INTERVAL) all_needs.uses_interval = true;
+        if (kv.second == WarpType::INET) { all_needs.uses_inet = true; all_needs.uses_gs = true; }
         if (is_decimal(kv.second)) all_needs.needs_dec128_helpers = true;
     }
     bool any_gs = all_needs.uses_gs;
@@ -532,6 +534,10 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
                     out << "            prm.param_" << kv.first << " = warp_uuid_from_u64pair(_p.i128_lo, _p.i128_hi);\n";
                 } else if (kv.second == WarpType::INTERVAL) {
                     out << "            prm.param_" << kv.first << " = warp_interval_from_u64pair(_p.i128_lo, _p.i128_hi);\n";
+                } else if (kv.second == WarpType::INET) {
+                    out << "            prm.param_" << kv.first << " = warp_parse_inet_bytes(_p.sval ? _p.sval : \"\", _p.slen);\n";
+                } else if (kv.second == WarpType::BYTEA) {
+                    out << "            prm.param_" << kv.first << " = gs_lit(_p.sval ? _p.sval : \"\", static_cast<uint32_t>(_p.slen));\n";
                 } else {
                     out << "            prm.param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(_p.ival);\n";
                 }
@@ -608,6 +614,10 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
             out << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) prm.param_" << kv.first << " = warp_parse_uuid_cstr(argv[++a]);\n";
         } else if (kv.second == WarpType::INTERVAL) {
             out << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) prm.param_" << kv.first << " = warp_parse_interval_cstr(argv[++a]);\n";
+        } else if (kv.second == WarpType::INET) {
+            out << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) { const char* _s = argv[++a]; prm.param_" << kv.first << " = warp_parse_inet_bytes(_s, warp_strlen(_s)); }\n";
+        } else if (kv.second == WarpType::BYTEA) {
+            out << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) { const char* _s = argv[++a]; prm.param_" << kv.first << " = gs_lit(_s, static_cast<uint32_t>(warp_strlen(_s))); }\n";
         } else {
             out << "        else if (std::strcmp(argv[a], \"--p" << kv.first << "\") == 0 && a + 1 < argc) prm.param_" << kv.first << " = static_cast<" << cpp_type_name(kv.second) << ">(std::strtoll(argv[++a], nullptr, 10));\n";
         }

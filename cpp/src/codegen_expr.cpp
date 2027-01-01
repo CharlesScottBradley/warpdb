@@ -449,7 +449,7 @@ std::string Codegen::emit_col_load_expr(int32_t slot, int32_t col_index, const s
         if (cm->dtype == WarpType::FLOAT64) return cpp_double_lit(cm->phys_base_d);
         return std::string(cpp_type_name(cm->dtype)) + "(" + cpp_i64_lit(cm->phys_base) + ")";
     }
-    if (cm->dtype == WarpType::GERMAN_STRING) {
+    if (is_gs_backed(cm->dtype)) {
         if (cm->phys_encoding == PhysEncoding::STR_FSST) {
             return "fsst_decode_arena(" + cname + "_fv, " + idx + ")";
         }
@@ -682,7 +682,7 @@ bool Codegen::slot_is_outer_nullable(int32_t slot) const {
 }
 
 bool Codegen::is_branchless_safe(const ExprIRPtr& e) const {
-    if (!e || e->nullable || e->dtype == WarpType::GERMAN_STRING) return false;
+    if (!e || e->nullable || is_gs_backed(e->dtype) || e->dtype == WarpType::INET) return false;
     switch (e->kind) {
         case ExprIR::Kind::Lit:
         case ExprIR::Kind::Param:
@@ -754,6 +754,8 @@ std::string Codegen::as_gs(const ExprIRPtr& child, const std::string& cv) const 
     if (child->kind == ExprIR::Kind::Lit && child->is_null) return "GSView{}";
     if (is_nested(child->dtype)) return "wn_to_json_gs(" + cv + ")";
     if (child->dtype == WarpType::GERMAN_STRING) return cv;
+    if (child->dtype == WarpType::BYTEA) return "gs_from_bytea_hex(" + cv + ")";
+    if (child->dtype == WarpType::INET) return "gs_from_inet(" + cv + ")";
     if (child->dtype == WarpType::DICT_STRING) {
         int32_t did = dict_id_for(child);
         if (did >= 0) {
@@ -912,7 +914,7 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + vv + " = " + okv + " ? " + load_val() + " : " + zero_v + ";");
                 return {vv, okv};
             }
-            if (cse && vc == "true" && e->dtype != WarpType::GERMAN_STRING && !is_nested(e->dtype)) {
+            if (cse && vc == "true" && !is_gs_backed(e->dtype) && !is_nested(e->dtype)) {
                 std::string ck = "C:" + std::to_string(e->table_slot) + "." + std::to_string(e->col_index) + "@" + idx;
                 auto it = cse->find(ck);
                 if (it != cse->end()) return it->second;
@@ -1087,6 +1089,10 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                     stmts.push_back("WarpUuid " + rv + " = (" + aok + ") ? warp_try_parse_uuid(" + gv + ", " + rok + ") : WarpUuid{};");
                 } else if (e->dtype == WarpType::INTERVAL) {
                     stmts.push_back("WarpInterval " + rv + " = (" + aok + ") ? warp_try_parse_interval(" + gv + ", " + rok + ") : WarpInterval{};");
+                } else if (e->dtype == WarpType::BYTEA) {
+                    stmts.push_back("GSView " + rv + " = (" + aok + ") ? warp_try_parse_bytea_hex(" + gv + ", " + rok + ") : GSView{};");
+                } else if (e->dtype == WarpType::INET) {
+                    stmts.push_back("WarpInet " + rv + " = (" + aok + ") ? warp_try_parse_inet(" + gv + ", " + rok + ") : WarpInet{};");
                 } else {
                     stmts.push_back(std::string(cpp_type_name(e->dtype)) + " " + rv + "{};");
                 }
@@ -1094,6 +1100,8 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
             }
             if (e->dtype == WarpType::UUID && e->left->dtype == WarpType::UUID) return {av, aok};
             if (e->dtype == WarpType::INTERVAL && e->left->dtype == WarpType::INTERVAL) return {av, aok};
+            if (e->dtype == WarpType::BYTEA && e->left->dtype == WarpType::BYTEA) return {av, aok};
+            if (e->dtype == WarpType::INET && e->left->dtype == WarpType::INET) return {av, aok};
             if (e->dtype == WarpType::BOOL) return {"uint8_t((" + av + ") != 0)", aok};
             if (e->dtype == WarpType::GERMAN_STRING) {
                 return {as_gs(e->left, av), aok};
@@ -1387,17 +1395,24 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
             }
             if (e->op == "REGEXP_MATCHES") {
                 auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
-                if (expr_can_use_re_plugin(e, opts_.use_re_plugin)) {
+                bool has_flags = (e->args.size() >= 3);
+                bool lit_icase = false;
+                if (has_flags && e->args[2]->kind == ExprIR::Kind::Lit && !e->args[2]->is_null &&
+                    e->args[2]->sval.contains('i')) {
+                    lit_icase = true;
+                }
+                if (!has_flags && expr_can_use_re_plugin(e, opts_.use_re_plugin)) {
                     std::string rv = fresh("rem");
                     std::string gs = as_gs(e->args[0], sv);
                     std::string re_lit = re_plugin_literal_expr(e->args[1]->sval);
                     stmts.push_back("uint8_t " + rv + " = 0; if (" + sok + ") { GSView _g" + rv + " = " + gs + "; char _b" + rv + "[12]; const char* _p" + rv + " = gs_bytes(_g" + rv + ", _b" + rv + "); " + rv + " = " + re_lit + ".search(std::string_view(_p" + rv + ", _g" + rv + ".len)) ? uint8_t(1) : uint8_t(0); }");
                     return {rv, sok};
                 }
-                if (e->args[1]->kind == ExprIR::Kind::Lit && !e->args[1]->is_null && e->args[1]->dtype == WarpType::GERMAN_STRING) {
+                if (e->args[1]->kind == ExprIR::Kind::Lit && !e->args[1]->is_null && e->args[1]->dtype == WarpType::GERMAN_STRING &&
+                    (!has_flags || (e->args[2]->kind == ExprIR::Kind::Lit && !e->args[2]->is_null))) {
                     std::string rx = fresh("rx");
                     std::string pat = e->args[1]->sval;
-                    bool icase = false;
+                    bool icase = lit_icase;
                     if (pat.starts_with("(?i)")) { icase = true; pat = pat.substr(4); }
                     stmts.push_back("static const WarpCachedRx " + rx + " = warp_make_regex(\"" + cpp_escape(pat) + "\", " + std::to_string(pat.size()) + "U, " + (icase ? "true" : "false") + ");");
                     return {"warp_regex_matches_rx(" + as_gs(e->args[0], sv) + ", " + rx + ")", sok};
@@ -1489,6 +1504,25 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
                 std::string ok = (sok == "true" && pok == "true" && rok == "true") ? "true" : ("((" + sok + ") && (" + pok + ") && (" + rok + "))");
                 return {"warp_regex_replace(" + as_gs(e->args[0], sv) + ", " + as_gs(e->args[1], pv) + ", " + as_gs(e->args[2], rv) + ", " + (gflag ? "true" : "false") + ")", ok};
+            }
+            if (e->op == "OCTET_LENGTH") {
+                auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                if (e->args[0]->dtype == WarpType::BYTEA) {
+                    return {"static_cast<int32_t>((" + av + ").len)", aok};
+                }
+                return {"static_cast<int32_t>((" + as_gs(e->args[0], av) + ").len)", aok};
+            }
+            if (e->op == "FAMILY") {
+                auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                return {"static_cast<int32_t>((" + av + ").family)", aok};
+            }
+            if (e->op == "MASKLEN") {
+                auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                return {"static_cast<int32_t>((" + av + ").prefix_len)", aok};
+            }
+            if (e->op == "HOST") {
+                auto [av, aok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
+                return {"gs_from_inet(" + av + ", true)", aok};
             }
             if (e->op == "LENGTH") {
                 if (e->args[0]->kind == ExprIR::Kind::ColRef) {
@@ -1691,7 +1725,23 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
             }
             std::string both_ok = (lok == "true" && rok == "true") ? "true" :
                                   ((lok == "false" || rok == "false") ? "false" : "((" + lok + ") && (" + rok + "))");
+            if (e->op == "<<" || e->op == "<<=" || e->op == ">>" || e->op == ">>=") {
+                std::string fn = (e->op == "<<") ? "warp_inet_contained_by"
+                               : ((e->op == "<<=") ? "warp_inet_contained_by_eq"
+                               : ((e->op == ">>") ? "warp_inet_contains" : "warp_inet_contains_eq"));
+                return {fn + "(" + lv + ", " + rv + ")", both_ok};
+            }
             if (e->op == "=" || e->op == "!=" || e->op == "<" || e->op == "<=" || e->op == ">" || e->op == ">=") {
+                if (e->left->dtype == WarpType::INET && e->right->dtype == WarpType::INET) {
+                    if (e->op == "=") return {"warp_inet_eq(" + lv + ", " + rv + ")", both_ok};
+                    if (e->op == "!=") return {"(!warp_inet_eq(" + lv + ", " + rv + "))", both_ok};
+                    return {"(warp_inet_cmp(" + lv + ", " + rv + ") " + e->op + " 0)", both_ok};
+                }
+                if (e->left->dtype == WarpType::BYTEA && e->right->dtype == WarpType::BYTEA) {
+                    if (e->op == "=") return {"gs_eq(" + lv + ", " + rv + ")", both_ok};
+                    if (e->op == "!=") return {"(!gs_eq(" + lv + ", " + rv + "))", both_ok};
+                    return {"(gs_cmp(" + lv + ", " + rv + ") " + e->op + " 0)", both_ok};
+                }
                 if (is_nested(e->left->dtype) || is_nested(e->right->dtype)) {
                     if (e->op == "=") return {"wn_eq(" + lv + ", " + rv + ")", both_ok};
                     if (e->op == "!=") return {"(!wn_eq(" + lv + ", " + rv + "))", both_ok};
@@ -1886,6 +1936,10 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                     checks.push_back("warp_uuid_eq(" + vv + ", " + rhs_s + ")");
                 } else if (e->left->dtype == WarpType::INTERVAL) {
                     checks.push_back("warp_interval_eq(" + vv + ", " + rhs_s + ")");
+                } else if (e->left->dtype == WarpType::INET) {
+                    checks.push_back("warp_inet_eq(" + vv + ", " + rhs_s + ")");
+                } else if (e->left->dtype == WarpType::BYTEA) {
+                    checks.push_back("gs_eq(" + vv + ", " + rhs_s + ")");
                 } else if (is_float(e->left->dtype) || is_float(lit->dtype)) {
                     checks.push_back("(" + to_double_expr(e->left, vv) + " == " + to_double_expr(lit, rhs_s) + ")");
                 } else if (is_decimal(e->left->dtype) || is_decimal(lit->dtype)) {
@@ -2092,8 +2146,10 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                     std::string cv;
                     if (arg->kind == ExprIR::Kind::Lit && arg->is_null) cv = z;
                     else if (e->dtype == WarpType::GERMAN_STRING) cv = as_gs(arg, av);
+                    else if (e->dtype == WarpType::BYTEA) cv = (arg->dtype == WarpType::BYTEA) ? av : z;
                     else if (e->dtype == WarpType::UUID) cv = (arg->dtype == WarpType::UUID) ? av : z;
                     else if (e->dtype == WarpType::INTERVAL) cv = (arg->dtype == WarpType::INTERVAL) ? av : z;
+                    else if (e->dtype == WarpType::INET) cv = (arg->dtype == WarpType::INET) ? av : z;
                     else if (is_nested(e->dtype)) cv = av;
                     else if (is_decimal(e->dtype)) cv = rescale_to_dec(arg, av, e->dtype, e->decimal_scale);
                     else if (is_float(e->dtype) && is_decimal(arg->dtype)) cv = "static_cast<" + ct + ">(" + to_double_expr(arg, av) + ")";
@@ -2116,8 +2172,10 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 std::string conv;
                 if (arg->kind == ExprIR::Kind::Lit && arg->is_null) conv = z;
                 else if (e->dtype == WarpType::GERMAN_STRING) conv = as_gs(arg, av);
+                else if (e->dtype == WarpType::BYTEA) conv = (arg->dtype == WarpType::BYTEA) ? av : z;
                 else if (e->dtype == WarpType::UUID) conv = (arg->dtype == WarpType::UUID) ? av : z;
                 else if (e->dtype == WarpType::INTERVAL) conv = (arg->dtype == WarpType::INTERVAL) ? av : z;
+                else if (e->dtype == WarpType::INET) conv = (arg->dtype == WarpType::INET) ? av : z;
                 else if (is_nested(e->dtype)) conv = av;
                 else if (is_decimal(e->dtype)) conv = rescale_to_dec(arg, av, e->dtype, e->decimal_scale);
                 else if (is_float(e->dtype) && is_decimal(arg->dtype)) conv = "static_cast<" + ct + ">(" + to_double_expr(arg, av) + ")";
@@ -2142,8 +2200,10 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 std::string conv;
                 if (wt.second->kind == ExprIR::Kind::Lit && wt.second->is_null) conv = z;
                 else if (e->dtype == WarpType::GERMAN_STRING) conv = as_gs(wt.second, tv);
+                else if (e->dtype == WarpType::BYTEA) conv = (wt.second->dtype == WarpType::BYTEA) ? tv : z;
                 else if (e->dtype == WarpType::UUID) conv = (wt.second->dtype == WarpType::UUID) ? tv : z;
                 else if (e->dtype == WarpType::INTERVAL) conv = (wt.second->dtype == WarpType::INTERVAL) ? tv : z;
+                else if (e->dtype == WarpType::INET) conv = (wt.second->dtype == WarpType::INET) ? tv : z;
                 else if (is_nested(e->dtype)) conv = tv;
                 else if (is_decimal(e->dtype)) conv = rescale_to_dec(wt.second, tv, e->dtype, e->decimal_scale);
                 else if (is_float(e->dtype) && is_decimal(wt.second->dtype)) conv = "static_cast<" + ct + ">(" + to_double_expr(wt.second, tv) + ")";
@@ -2160,8 +2220,10 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
             std::string econv;
             if (e->left->kind == ExprIR::Kind::Lit && e->left->is_null) econv = z;
             else if (e->dtype == WarpType::GERMAN_STRING) econv = as_gs(e->left, ev);
+            else if (e->dtype == WarpType::BYTEA) econv = (e->left->dtype == WarpType::BYTEA) ? ev : z;
             else if (e->dtype == WarpType::UUID) econv = (e->left->dtype == WarpType::UUID) ? ev : z;
             else if (e->dtype == WarpType::INTERVAL) econv = (e->left->dtype == WarpType::INTERVAL) ? ev : z;
+            else if (e->dtype == WarpType::INET) econv = (e->left->dtype == WarpType::INET) ? ev : z;
             else if (is_nested(e->dtype)) econv = ev;
             else if (is_decimal(e->dtype)) econv = rescale_to_dec(e->left, ev, e->dtype, e->decimal_scale);
             else if (is_float(e->dtype) && is_decimal(e->left->dtype)) econv = "static_cast<" + ct + ">(" + to_double_expr(e->left, ev) + ")";
@@ -2868,9 +2930,10 @@ std::string Codegen::emit_wrap_to_wn(const std::string& val, const std::string& 
     else if (dt == WarpType::FLOAT32 || dt == WarpType::FLOAT64) inner = "wn_f64(static_cast<double>(" + val + "))";
     else if (dt == WarpType::DECIMAL128) inner = "wn_i128(" + val + ", " + std::to_string(dec_scale) + ")";
     else if (dt == WarpType::DECIMAL64) inner = "wn_i128(static_cast<__int128>(" + val + "), " + std::to_string(dec_scale) + ")";
-    else if (dt == WarpType::GERMAN_STRING) inner = "wn_str(" + val + ")";
+    else if (dt == WarpType::GERMAN_STRING || dt == WarpType::BYTEA) inner = "wn_str(" + val + ")";
     else if (dt == WarpType::UUID) inner = "wn_str(gs_from_uuid(" + val + "))";
     else if (dt == WarpType::INTERVAL) inner = "wn_interval(" + val + ")";
+    else if (dt == WarpType::INET) inner = "wn_str(gs_from_inet(" + val + "))";
     else if (dt == WarpType::DATE32) inner = "wn_date(static_cast<int32_t>(" + val + "))";
     else if (is_timestamp(dt)) inner = "wn_ts(static_cast<int64_t>(" + val + "))";
     else if (dt == WarpType::TIME) inner = "wn_time(static_cast<int64_t>(" + val + "))";

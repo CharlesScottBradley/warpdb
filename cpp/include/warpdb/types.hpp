@@ -31,7 +31,310 @@ enum class WarpType : int32_t {
     MAP = 15,
     UUID = 16,
     INTERVAL = 17,
+    BYTEA = 18,
+    INET = 19,
 };
+
+struct WarpInet {
+    uint8_t family = 4;      // 4 (IPv4) or 6 (IPv6)
+    uint8_t prefix_len = 32; // 0..32 (IPv4) or 0..128 (IPv6)
+    uint8_t is_cidr = 0;     // 0 = inet, 1 = cidr
+    uint8_t pad[5] = {0, 0, 0, 0, 0};
+    uint8_t addr[16] = {0};  // big-endian: IPv4 uses addr[0..3], addr[4..15] == 0
+};
+static_assert(sizeof(WarpInet) == 24, "WarpInet must be 24 bytes");
+
+inline int inet_bitncmp(const uint8_t* a, const uint8_t* b, int bits) {
+    int full = bits / 8;
+    for (int i = 0; i < full; ++i) {
+        if (a[i] != b[i]) return (a[i] < b[i]) ? -1 : 1;
+    }
+    int rem = bits & 7;
+    if (rem > 0) {
+        uint8_t mask = static_cast<uint8_t>(0xFFU << (8 - rem));
+        uint8_t va = static_cast<uint8_t>(a[full] & mask);
+        uint8_t vb = static_cast<uint8_t>(b[full] & mask);
+        if (va != vb) return (va < vb) ? -1 : 1;
+    }
+    return 0;
+}
+
+// Exact PostgreSQL network_cmp_internal ordering.
+inline int inet_cmp(const WarpInet& a, const WarpInet& b) {
+    if (a.family != b.family) return (a.family < b.family) ? -1 : 1;
+    int min_bits = (a.prefix_len < b.prefix_len) ? static_cast<int>(a.prefix_len) : static_cast<int>(b.prefix_len);
+    int c = inet_bitncmp(a.addr, b.addr, min_bits);
+    if (c != 0) return c;
+    if (a.prefix_len != b.prefix_len) return (a.prefix_len < b.prefix_len) ? -1 : 1;
+    int nbytes = (a.family == 6) ? 16 : 4;
+    return inet_bitncmp(a.addr, b.addr, nbytes * 8);
+}
+
+inline bool inet_eq(const WarpInet& a, const WarpInet& b) {
+    return inet_cmp(a, b) == 0;
+}
+
+inline uint64_t inet_hash(const WarpInet& a) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h ^= a.family; h *= 0x100000001b3ULL;
+    h ^= a.prefix_len; h *= 0x100000001b3ULL;
+    int nbytes = (a.family == 6) ? 16 : 4;
+    for (int i = 0; i < nbytes; ++i) {
+        h ^= a.addr[i];
+        h *= 0x100000001b3ULL;
+    }
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL;
+    return h ^ (h >> 33);
+}
+
+inline bool inet_contained_by(const WarpInet& a, const WarpInet& b) {
+    if (a.family != b.family || a.prefix_len <= b.prefix_len) return false;
+    return inet_bitncmp(a.addr, b.addr, static_cast<int>(b.prefix_len)) == 0;
+}
+
+inline bool inet_contained_by_eq(const WarpInet& a, const WarpInet& b) {
+    if (a.family != b.family || a.prefix_len < b.prefix_len) return false;
+    return inet_bitncmp(a.addr, b.addr, static_cast<int>(b.prefix_len)) == 0;
+}
+
+inline bool inet_contains(const WarpInet& a, const WarpInet& b) {
+    return inet_contained_by(b, a);
+}
+
+inline bool inet_contains_eq(const WarpInet& a, const WarpInet& b) {
+    return inet_contained_by_eq(b, a);
+}
+
+inline bool try_parse_ipv4(std::string_view s, uint8_t out[4]) {
+    size_t pos = 0;
+    for (int part = 0; part < 4; ++part) {
+        if (part > 0) {
+            if (pos >= s.size() || s[pos] != '.') return false;
+            ++pos;
+        }
+        if (pos >= s.size() || !std::isdigit(static_cast<unsigned char>(s[pos]))) return false;
+        uint32_t val = 0;
+        int digs = 0;
+        while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+            val = val * 10U + static_cast<uint32_t>(s[pos] - '0');
+            if (val > 255U) return false;
+            ++pos;
+            ++digs;
+            if (digs > 3) return false;
+        }
+        out[part] = static_cast<uint8_t>(val);
+    }
+    return pos == s.size();
+}
+
+inline bool try_parse_ipv6(std::string_view s, uint8_t out[16]) {
+    for (int i = 0; i < 16; ++i) out[i] = 0;
+    if (s.empty()) return false;
+    uint16_t head[8]{}, tail[8]{};
+    int nh = 0, nt = 0;
+    bool seen_dc = false;
+    size_t pos = 0;
+    if (s.size() >= 2 && s[0] == ':' && s[1] == ':') {
+        seen_dc = true;
+        pos = 2;
+        if (pos == s.size()) return true;
+    }
+    while (pos < s.size()) {
+        size_t start = pos;
+        uint32_t val = 0;
+        int hdigs = 0;
+        bool has_dot = false;
+        while (pos < s.size() && s[pos] != ':') {
+            if (s[pos] == '.') { has_dot = true; break; }
+            char ch = s[pos];
+            int d = -1;
+            if (ch >= '0' && ch <= '9') d = ch - '0';
+            else if (ch >= 'a' && ch <= 'f') d = 10 + (ch - 'a');
+            else if (ch >= 'A' && ch <= 'F') d = 10 + (ch - 'A');
+            else return false;
+            val = (val << 4) | static_cast<uint32_t>(d);
+            ++hdigs;
+            if (hdigs > 4) return false;
+            ++pos;
+        }
+        if (has_dot) {
+            uint8_t v4[4]{};
+            if (!try_parse_ipv4(s.substr(start), v4)) return false;
+            uint16_t g0 = static_cast<uint16_t>((static_cast<uint16_t>(v4[0]) << 8) | v4[1]);
+            uint16_t g1 = static_cast<uint16_t>((static_cast<uint16_t>(v4[2]) << 8) | v4[3]);
+            if (seen_dc) {
+                if (nh + nt + 2 > 8) return false;
+                tail[nt++] = g0;
+                tail[nt++] = g1;
+            } else {
+                if (nh + 2 > 8) return false;
+                head[nh++] = g0;
+                head[nh++] = g1;
+            }
+            pos = s.size();
+            break;
+        }
+        if (hdigs == 0) return false;
+        if (seen_dc) {
+            if (nh + nt >= 8) return false;
+            tail[nt++] = static_cast<uint16_t>(val);
+        } else {
+            if (nh >= 8) return false;
+            head[nh++] = static_cast<uint16_t>(val);
+        }
+        if (pos == s.size()) break;
+        if (s[pos] != ':') return false;
+        ++pos;
+        if (pos < s.size() && s[pos] == ':') {
+            if (seen_dc) return false;
+            seen_dc = true;
+            ++pos;
+            if (pos == s.size()) break;
+        } else if (pos == s.size()) {
+            return false; // trailing single ':'
+        }
+    }
+    if (!seen_dc && nh != 8) return false;
+    if (seen_dc && nh + nt >= 8) return false;
+    for (int i = 0; i < nh; ++i) {
+        out[i * 2] = static_cast<uint8_t>(head[i] >> 8);
+        out[i * 2 + 1] = static_cast<uint8_t>(head[i] & 0xFFU);
+    }
+    int tail_off = 8 - nt;
+    for (int i = 0; i < nt; ++i) {
+        out[(tail_off + i) * 2] = static_cast<uint8_t>(tail[i] >> 8);
+        out[(tail_off + i) * 2 + 1] = static_cast<uint8_t>(tail[i] & 0xFFU);
+    }
+    return true;
+}
+
+inline bool try_parse_inet_literal(std::string_view s, WarpInet& out, bool force_cidr = false) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    if (s.empty()) return false;
+    out = WarpInet{};
+    out.is_cidr = force_cidr ? 1 : 0;
+    size_t slash = s.find('/');
+    std::string_view addr_sv = (slash == std::string_view::npos) ? s : s.substr(0, slash);
+    bool is_v6 = addr_sv.contains(':');
+    if (is_v6) {
+        out.family = 6;
+        if (!try_parse_ipv6(addr_sv, out.addr)) return false;
+        out.prefix_len = 128;
+    } else {
+        out.family = 4;
+        if (!try_parse_ipv4(addr_sv, out.addr)) return false;
+        out.prefix_len = 32;
+    }
+    if (slash != std::string_view::npos) {
+        std::string_view psv = s.substr(slash + 1);
+        if (psv.empty() || psv.size() > 3) return false;
+        uint32_t plen = 0;
+        for (char ch : psv) {
+            if (!std::isdigit(static_cast<unsigned char>(ch))) return false;
+            plen = plen * 10U + static_cast<uint32_t>(ch - '0');
+        }
+        uint32_t maxp = (out.family == 6) ? 128U : 32U;
+        if (plen > maxp) return false;
+        out.prefix_len = static_cast<uint8_t>(plen);
+    }
+    if (force_cidr) {
+        int maxb = (out.family == 6) ? 128 : 32;
+        for (int bit = out.prefix_len; bit < maxb; ++bit) {
+            if (out.addr[bit / 8] & (1U << (7 - (bit & 7)))) return false;
+        }
+    }
+    return true;
+}
+
+inline WarpInet parse_inet_literal(std::string_view s, bool force_cidr = false) {
+    WarpInet v{};
+    if (!try_parse_inet_literal(s, v, force_cidr)) {
+        throw std::runtime_error("Invalid INET/CIDR literal: " + std::string(s));
+    }
+    return v;
+}
+
+inline std::string format_inet_host(const WarpInet& v) {
+    char buf[64];
+    if (v.family == 4) {
+        std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u", v.addr[0], v.addr[1], v.addr[2], v.addr[3]);
+        return std::string(buf);
+    }
+    uint16_t g[8];
+    for (int i = 0; i < 8; ++i) {
+        g[i] = static_cast<uint16_t>((static_cast<uint16_t>(v.addr[i * 2]) << 8) | v.addr[i * 2 + 1]);
+    }
+    int best_s = -1, best_len = 0;
+    for (int i = 0; i < 8; ) {
+        if (g[i] != 0) { ++i; continue; }
+        int j = i;
+        while (j < 8 && g[j] == 0) ++j;
+        if (j - i > best_len && j - i >= 2) { best_s = i; best_len = j - i; }
+        i = j;
+    }
+    std::string out;
+    for (int i = 0; i < 8; ) {
+        if (i == best_s) {
+            out += "::";
+            i += best_len;
+            continue;
+        }
+        if (!out.empty() && out.back() != ':') out.push_back(':');
+        std::snprintf(buf, sizeof(buf), "%x", g[i]);
+        out += buf;
+        ++i;
+    }
+    return out;
+}
+
+inline std::string format_inet_literal(const WarpInet& v) {
+    std::string out = format_inet_host(v);
+    uint8_t maxp = (v.family == 6) ? 128 : 32;
+    if (v.is_cidr || v.prefix_len != maxp) {
+        out.push_back('/');
+        out += std::to_string(static_cast<int>(v.prefix_len));
+    }
+    return out;
+}
+
+inline bool try_parse_bytea_hex(std::string_view s, std::string& out) {
+    out.clear();
+    if (s.size() >= 2 && s[0] == '\\' && (s[1] == 'x' || s[1] == 'X')) {
+        s.remove_prefix(2);
+        if ((s.size() & 1ULL) != 0ULL) return false;
+        out.reserve(s.size() / 2ULL);
+        for (size_t i = 0; i < s.size(); i += 2ULL) {
+            auto hv = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+                if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+                return -1;
+            };
+            int hi = hv(s[i]), lo = hv(s[i + 1]);
+            if (hi < 0 || lo < 0) return false;
+            out.push_back(static_cast<char>((hi << 4) | lo));
+        }
+        return true;
+    }
+    // Raw escape/plain bytea fallback
+    out.assign(s.data(), s.size());
+    return true;
+}
+
+inline std::string format_bytea_hex(std::string_view bytes) {
+    static constexpr char kHex[17] = "0123456789abcdef";
+    std::string out;
+    out.reserve(2ULL + bytes.size() * 2ULL);
+    out.push_back('\\');
+    out.push_back('x');
+    for (unsigned char b : bytes) {
+        out.push_back(kHex[(b >> 4) & 0x0FU]);
+        out.push_back(kHex[b & 0x0FU]);
+    }
+    return out;
+}
 
 struct WarpInterval {
     int32_t months = 0;
@@ -708,6 +1011,8 @@ inline const char* warp_type_name(WarpType t) {
         case WarpType::MAP: return "map";
         case WarpType::UUID: return "uuid";
         case WarpType::INTERVAL: return "interval";
+        case WarpType::BYTEA: return "bytea";
+        case WarpType::INET: return "inet";
     }
     return "int64";
 }
@@ -732,6 +1037,8 @@ inline WarpType parse_warp_type(std::string_view name) {
     if (lo == "map") return WarpType::MAP;
     if (lo == "uuid") return WarpType::UUID;
     if (lo == "interval") return WarpType::INTERVAL;
+    if (lo == "bytea" || lo == "blob" || lo == "binary") return WarpType::BYTEA;
+    if (lo == "inet" || lo == "cidr") return WarpType::INET;
     throw std::runtime_error("Unsupported WarpType: " + std::string(name));
 }
 
@@ -750,6 +1057,8 @@ inline WarpType sql_type_to_warp(std::string_view name) {
     if (u == "TIME" || u == "TIME64") return WarpType::TIME;
     if (u == "UUID") return WarpType::UUID;
     if (u == "INTERVAL") return WarpType::INTERVAL;
+    if (u == "BYTEA" || u == "BLOB" || u == "BINARY" || u == "VARBINARY") return WarpType::BYTEA;
+    if (u == "INET" || u == "CIDR") return WarpType::INET;
     if (u == "VARCHAR" || u == "TEXT" || u == "STRING" || u == "CHAR" || u == "JSON" || u == "JSONB") return WarpType::GERMAN_STRING;
     if (u == "LIST" || u == "ARRAY" || (u.size() >= 2 && u.substr(u.size() - 2) == "[]") || u.rfind("LIST", 0) == 0 || u.rfind("ARRAY", 0) == 0) return WarpType::LIST;
     if (u == "STRUCT" || u.rfind("STRUCT", 0) == 0) return WarpType::STRUCT;
@@ -767,6 +1076,7 @@ inline const char* cpp_type_name(WarpType t) {
         case WarpType::DATE32: return "int32_t";
         case WarpType::DICT_STRING: return "int32_t";
         case WarpType::GERMAN_STRING: return "GSView";
+        case WarpType::BYTEA: return "GSView";
         case WarpType::TIMESTAMP: return "int64_t";
         case WarpType::TIMESTAMPTZ: return "int64_t";
         case WarpType::TIME: return "int64_t";
@@ -774,6 +1084,7 @@ inline const char* cpp_type_name(WarpType t) {
         case WarpType::DECIMAL128: return "__int128";
         case WarpType::UUID: return "WarpUuid";
         case WarpType::INTERVAL: return "WarpInterval";
+        case WarpType::INET: return "WarpInet";
         case WarpType::LIST:
         case WarpType::STRUCT:
         case WarpType::MAP: return "WarpNested";
@@ -791,6 +1102,7 @@ inline size_t warp_type_itemsize(WarpType t) {
         case WarpType::DATE32: return 4;
         case WarpType::DICT_STRING: return 4;
         case WarpType::GERMAN_STRING: return 16;
+        case WarpType::BYTEA: return 16;
         case WarpType::TIMESTAMP: return 8;
         case WarpType::TIMESTAMPTZ: return 8;
         case WarpType::TIME: return 8;
@@ -798,11 +1110,16 @@ inline size_t warp_type_itemsize(WarpType t) {
         case WarpType::DECIMAL128: return 16;
         case WarpType::UUID: return 16;
         case WarpType::INTERVAL: return 16;
+        case WarpType::INET: return 24;
         case WarpType::LIST: return 4;
         case WarpType::STRUCT: return 0;
         case WarpType::MAP: return 4;
     }
     return 8;
+}
+
+inline bool is_gs_backed(WarpType t) {
+    return t == WarpType::GERMAN_STRING || t == WarpType::BYTEA;
 }
 
 inline bool is_nested(WarpType t) {

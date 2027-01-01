@@ -466,7 +466,7 @@ bool deserialize_result_from_wal(const uint8_t* data, size_t len, ResultTable& o
         if (!br.read_str(c.name)) return false;
         uint32_t dt = 0, nul = 0;
         if (!br.read_u32(dt)) return false;
-        if (dt > static_cast<uint32_t>(WarpType::INTERVAL)) return false;
+        if (dt > static_cast<uint32_t>(WarpType::INET)) return false;
         c.dtype = static_cast<WarpType>(dt);
         if (is_nested(c.dtype)) return false;
         if (!br.read_i32(c.decimal_precision)) return false;
@@ -488,7 +488,7 @@ bool deserialize_result_from_wal(const uint8_t* data, size_t len, ResultTable& o
         if (!br.read_u64(bsz) || bsz > static_cast<uint64_t>(br.n - br.off)) return false;
         c.blob.resize(static_cast<size_t>(bsz));
         if (!br.read_bytes(c.blob.data(), static_cast<size_t>(bsz))) return false;
-        if (c.dtype == WarpType::GERMAN_STRING && out.num_rows > 0) {
+        if (is_gs_backed(c.dtype) && out.num_rows > 0) {
             const auto* gs = reinterpret_cast<const GermanString*>(c.data.data());
             for (int64_t ri = 0; ri < out.num_rows; ++ri) {
                 if (c.nullable && static_cast<size_t>(ri) < c.valid.size() && c.valid[static_cast<size_t>(ri)] == 0) continue;
@@ -925,7 +925,7 @@ ResultTable align_result_to_schema(const ResultTable& src, const std::vector<V4C
             dst.data.assign(n * item_sz, 0);
             if (sc.has_default && !sc.default_is_null) {
                 for (size_t i = 0; i < n; ++i) {
-                    if (dst.dtype == WarpType::GERMAN_STRING) {
+                    if (is_gs_backed(dst.dtype)) {
                         GermanString g = gs_encode(sc.default_str, dst.blob);
                         std::memcpy(dst.data.data() + i * sizeof(GermanString), &g, sizeof(GermanString));
                     } else if (dst.dtype == WarpType::INT32 || dst.dtype == WarpType::DATE32) {
@@ -947,6 +947,10 @@ ResultTable align_result_to_schema(const ResultTable& src, const std::vector<V4C
                         WarpInterval iv{};
                         (void)try_parse_interval_literal(sc.default_str, iv);
                         std::memcpy(dst.data.data() + i * 16, &iv, 16);
+                    } else if (dst.dtype == WarpType::INET) {
+                        WarpInet iv{};
+                        (void)try_parse_inet_literal(sc.default_str, iv);
+                        std::memcpy(dst.data.data() + i * 24, &iv, 24);
                     } else if (dst.dtype == WarpType::FLOAT32) {
                         float v = static_cast<float>(sc.default_f64);
                         std::memcpy(dst.data.data() + i * 4, &v, 4);
@@ -1074,7 +1078,7 @@ void append_result_into(ResultTable& dst, const ResultTable& src) {
                 dc.valid.insert(dc.valid.end(), add_n, 1);
             }
         }
-        if (dc.dtype == WarpType::GERMAN_STRING) {
+        if (is_gs_backed(dc.dtype)) {
             uint64_t base_off = static_cast<uint64_t>(dc.blob.size());
             dc.blob.insert(dc.blob.end(), sc.blob.begin(), sc.blob.end());
             size_t old_sz = dc.data.size();
@@ -1245,7 +1249,7 @@ ResultTable filter_result_rows_by_mask(const ResultTable& src, const std::vector
             if (!keep_mask[i]) continue;
             bool is_null = sc.nullable && i < sc.valid.size() && sc.valid[i] == 0;
             if (sc.nullable) dc.valid.push_back(is_null ? 0 : 1);
-            if (sc.dtype == WarpType::GERMAN_STRING) {
+            if (is_gs_backed(sc.dtype)) {
                 if (is_null) {
                     GermanString z{};
                     dc.data.insert(dc.data.end(), reinterpret_cast<const uint8_t*>(&z),
@@ -1617,7 +1621,7 @@ ResultTable read_segment_as_result_impl(
         }
 
         if (cm.phys_encoding == PhysEncoding::RAW) {
-            if (cm.dtype == WarpType::GERMAN_STRING) {
+            if (is_gs_backed(cm.dtype)) {
                 if (raw_data.size() < static_cast<size_t>(n) * sizeof(GermanString)) {
                     throw std::runtime_error("Truncated segment GERMAN_STRING data file: " + cm.data_file);
                 }
@@ -2612,7 +2616,8 @@ std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::str
                         cmp = (kc.data[a] < kc.data[b]) ? -1 : (kc.data[a] > kc.data[b] ? 1 : 0);
                         break;
                     }
-                    case WarpType::GERMAN_STRING: {
+                    case WarpType::GERMAN_STRING:
+                    case WarpType::BYTEA: {
                         GermanString ga, gb;
                         std::memcpy(&ga, kc.data.data() + a * sizeof(GermanString), sizeof(GermanString));
                         std::memcpy(&gb, kc.data.data() + b * sizeof(GermanString), sizeof(GermanString));
@@ -2634,6 +2639,13 @@ std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::str
                         std::memcpy(&ia, kc.data.data() + a * 16, 16);
                         std::memcpy(&ib, kc.data.data() + b * 16, 16);
                         cmp = interval_cmp(ia, ib);
+                        break;
+                    }
+                    case WarpType::INET: {
+                        WarpInet ia, ib;
+                        std::memcpy(&ia, kc.data.data() + a * 24, 24);
+                        std::memcpy(&ib, kc.data.data() + b * 24, 24);
+                        cmp = inet_cmp(ia, ib);
                         break;
                     }
                     default: break;
@@ -2658,7 +2670,7 @@ std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::str
                 }
                 size_t item_sz = warp_type_itemsize(sc.dtype);
                 dc.data.resize(n * item_sz);
-                if (sc.dtype == WarpType::GERMAN_STRING) {
+                if (is_gs_backed(sc.dtype)) {
                     const auto* sgs = reinterpret_cast<const GermanString*>(sc.data.data());
                     auto* dgs = reinterpret_cast<GermanString*>(dc.data.data());
                     char tmp[12];
@@ -2934,7 +2946,7 @@ bool read_result_col_i64(const ResultColumn& rc, size_t r, WarpType target_dtype
 
 bool read_result_col_str(const ResultColumn& rc, size_t r, char tmp[12], std::string_view& out_sv) {
     if (rc.nullable && r < rc.valid.size() && rc.valid[r] == 0) return false;
-    if (rc.dtype == WarpType::GERMAN_STRING) {
+    if (is_gs_backed(rc.dtype)) {
         GermanString g{};
         std::memcpy(&g, rc.data.data() + r * sizeof(GermanString), sizeof(GermanString));
         out_sv = gs_sv(g, rc.blob, tmp);
@@ -2974,7 +2986,7 @@ struct MappedSegKeyCol {
             return false;
         }
         if (col.phys_encoding == PhysEncoding::CONSTANT) {
-            if (col.dtype == WarpType::GERMAN_STRING || col.dtype == WarpType::UUID) return false;
+            if (is_gs_backed(col.dtype) || col.dtype == WarpType::UUID || col.dtype == WarpType::INET) return false;
             return true;
         }
         if (col.phys_encoding == PhysEncoding::STR_LZ4 || col.phys_encoding == PhysEncoding::STR_FSST) {
@@ -3003,7 +3015,7 @@ struct MappedSegKeyCol {
                 break;
             case PhysEncoding::RAW:
                 if (col.dtype == WarpType::UUID) elem_bytes = 16;
-                else if (col.dtype == WarpType::GERMAN_STRING) elem_bytes = sizeof(GermanString);
+                else if (is_gs_backed(col.dtype)) elem_bytes = sizeof(GermanString);
                 else if (col.dtype == WarpType::INT32 || col.dtype == WarpType::DATE32 ||
                          col.dtype == WarpType::DICT_STRING) elem_bytes = 4;
                 else if (col.dtype == WarpType::INT64 || col.dtype == WarpType::TIMESTAMP ||
@@ -3017,7 +3029,7 @@ struct MappedSegKeyCol {
         data_map = ScopedMmap(seg_tm.path + "/" + col.data_file);
         if (!data_map.ok) return false;
         if (nrows > 0 && (!data_map.ptr || data_map.size / elem_bytes < nrows)) return false;
-        if (col.phys_encoding == PhysEncoding::RAW && col.dtype == WarpType::GERMAN_STRING && !col.blob_file.empty()) {
+        if (col.phys_encoding == PhysEncoding::RAW && is_gs_backed(col.dtype) && !col.blob_file.empty()) {
             blob_map = ScopedMmap(seg_tm.path + "/" + col.blob_file);
             if (!blob_map.ok) return false;
         }

@@ -1043,6 +1043,14 @@ void write_result_to_json(const ResultTable& rt, const std::string& out_path, bo
                 case WarpType::INTERVAL:
                     line += json_escape(format_interval_literal(reinterpret_cast<const WarpInterval*>(col.data.data())[r]));
                     break;
+                case WarpType::INET:
+                    line += json_escape(format_inet_literal(reinterpret_cast<const WarpInet*>(col.data.data())[r]));
+                    break;
+                case WarpType::BYTEA: {
+                    const auto& g = reinterpret_cast<const GermanString*>(col.data.data())[r];
+                    line += json_escape(format_bytea_hex(gs_decode(g, col.blob.data())));
+                    break;
+                }
                 case WarpType::DICT_STRING: {
                     int32_t code = reinterpret_cast<const int32_t*>(col.data.data())[r];
                     std::string sv = (code >= 0 && static_cast<size_t>(code) < col.dict_values.size()) ? col.dict_values[static_cast<size_t>(code)] : "";

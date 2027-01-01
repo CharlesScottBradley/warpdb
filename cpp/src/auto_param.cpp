@@ -177,6 +177,19 @@ bool try_fold_literal(const ExprAstPtr& e, ParamValue& out) {
             out.sval = format_interval_literal(e->iv_val);
             return true;
         }
+        case ExprAst::Kind::LitBytea: {
+            out = ParamValue{};
+            out.dtype = WarpType::BYTEA;
+            out.sval = e->sval;
+            return true;
+        }
+        case ExprAst::Kind::LitInet: {
+            out = ParamValue{};
+            out.dtype = WarpType::INET;
+            out.inet_val = e->inet_val;
+            out.sval = format_inet_literal(e->inet_val);
+            return true;
+        }
         case ExprAst::Kind::Unary: {
             if (e->sval != "NEG" && e->sval != "-") return false;
             ParamValue sub;
@@ -251,6 +264,23 @@ bool try_fold_literal(const ExprAstPtr& e, ParamValue& out) {
                 out.dtype = WarpType::INTERVAL;
                 out.i128val = interval_to_raw128(wiv);
                 out.sval = format_interval_literal(wiv);
+                return true;
+            }
+            if (target == WarpType::BYTEA && e->left && e->left->kind == ExprAst::Kind::LitString) {
+                std::string raw;
+                if (!try_parse_bytea_hex(e->left->sval, raw)) return false;
+                out = ParamValue{};
+                out.dtype = WarpType::BYTEA;
+                out.sval = std::move(raw);
+                return true;
+            }
+            if (target == WarpType::INET && e->left && e->left->kind == ExprAst::Kind::LitString) {
+                WarpInet iv{};
+                if (!try_parse_inet_literal(e->left->sval, iv, to_upper(e->sval) == "CIDR")) return false;
+                out = ParamValue{};
+                out.dtype = WarpType::INET;
+                out.inet_val = iv;
+                out.sval = format_inet_literal(iv);
                 return true;
             }
             if (is_decimal(target) && e->left) {
@@ -608,6 +638,8 @@ struct Rewriter {
             case ExprAst::Kind::LitTime:
             case ExprAst::Kind::LitUuid:
             case ExprAst::Kind::LitInterval:
+            case ExprAst::Kind::LitBytea:
+            case ExprAst::Kind::LitInet:
             case ExprAst::Kind::Param:
             case ExprAst::Kind::Column:
             case ExprAst::Kind::Star:

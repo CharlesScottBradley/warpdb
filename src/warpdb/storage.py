@@ -105,6 +105,27 @@ class TableHandle:
                 arrays.append(pa.array(vals, type=pa.string()))
                 continue
 
+            if c.dtype is WarpType.BYTEA:
+                raw_gs = np.fromfile(self.data_path(c), dtype=c.dtype.np_dtype, count=self.num_rows)
+                blob = (self.path / c.blob_file).read_bytes() if c.blob_file else b""
+                bvals: List[Optional[bytes]] = []
+                for idx in range(self.num_rows):
+                    if mask is not None and mask[idx]:
+                        bvals.append(None)
+                        continue
+                    ln = int(raw_gs["len"][idx])
+                    if ln == 0:
+                        bvals.append(b"")
+                    elif ln <= 12:
+                        pfx = int(raw_gs["prefix"][idx]).to_bytes(4, "big")
+                        tail = int(raw_gs["tail_or_off"][idx]).to_bytes(8, "little")
+                        bvals.append((pfx + tail)[:ln])
+                    else:
+                        off = int(raw_gs["tail_or_off"][idx])
+                        bvals.append(blob[off : off + ln])
+                arrays.append(pa.array(bvals, type=pa.binary()))
+                continue
+
             if enc == "CONSTANT":
                 if c.dtype.is_float:
                     raw = np.full(self.num_rows, c.phys_base_d, dtype=c.dtype.np_dtype)
@@ -193,6 +214,22 @@ class TableHandle:
                 arrays.append(
                     pa.Array.from_buffers(
                         pa.binary(16),
+                        self.num_rows,
+                        [null_buf, pa.py_buffer(raw_b.tobytes())],
+                        null_count=null_cnt,
+                    )
+                )
+            elif c.dtype is WarpType.INET:
+                raw_b = np.fromfile(self.data_path(c), dtype=np.uint8, count=self.num_rows * 24)
+                null_buf = None
+                null_cnt = 0
+                if valid is not None:
+                    null_cnt = int(self.num_rows - int(np.count_nonzero(valid)))
+                    if null_cnt > 0:
+                        null_buf = pa.py_buffer(np.packbits(valid.astype(np.uint8), bitorder="little").tobytes())
+                arrays.append(
+                    pa.Array.from_buffers(
+                        pa.binary(24),
                         self.num_rows,
                         [null_buf, pa.py_buffer(raw_b.tobytes())],
                         null_count=null_cnt,
@@ -667,6 +704,57 @@ def write_arrow_table(
                 hi = min(num_rows, lo + row_group_size)
                 nc = int((hi - lo) - int(np.count_nonzero(valid_np[lo:hi]))) if valid_np is not None else 0
                 zones.append([None, None, nc])
+        elif wt is WarpType.BYTEA:
+            blob_file = f"col_{idx}.blob"
+            gs_arr = np.zeros(num_rows, dtype=wt.np_dtype)
+            blob_parts: List[bytes] = []
+            blob_off = 0
+            py_vals = arr.to_pylist()
+            for ri, item in enumerate(py_vals):
+                if item is None:
+                    continue
+                b = bytes(item)
+                ln = len(b)
+                gs_arr["len"][ri] = ln
+                if ln == 0:
+                    continue
+                pfx_b = (b[:4] + b"\x00\x00\x00\x00")[:4]
+                gs_arr["prefix"][ri] = int.from_bytes(pfx_b, "big")
+                if ln <= 12:
+                    tail_b = (b[4:12] + b"\x00" * 8)[:8]
+                    gs_arr["tail_or_off"][ri] = int.from_bytes(tail_b, "little")
+                else:
+                    gs_arr["tail_or_off"][ri] = blob_off
+                    blob_parts.append(b)
+                    blob_off += ln
+            _write_aligned_array(dest_dir / data_file, gs_arr)
+            (dest_dir / blob_file).write_bytes(b"".join(blob_parts))
+            n_rg = (num_rows + row_group_size - 1) // row_group_size if num_rows > 0 else 0
+            for g in range(n_rg):
+                lo = g * row_group_size
+                hi = min(num_rows, lo + row_group_size)
+                nc = int((hi - lo) - int(np.count_nonzero(valid_np[lo:hi]))) if valid_np is not None else 0
+                zones.append([None, None, nc])
+        elif wt is WarpType.INET:
+            if not (pa.types.is_fixed_size_binary(arr.type) and arr.type.byte_width == 24):
+                arr = arr.cast(pa.binary(24))
+            if num_rows == 0:
+                raw_b = np.empty(0, dtype=np.uint8)
+                zones = []
+            else:
+                buf = arr.buffers()[1]
+                raw_b = np.frombuffer(buf, dtype=np.uint8, offset=arr.offset * 24, count=num_rows * 24)
+                if valid_np is not None:
+                    raw_2d = np.array(raw_b.reshape(num_rows, 24), copy=True)
+                    raw_2d[valid_np == 0] = 0
+                    raw_b = raw_2d.reshape(-1)
+                n_rg = (num_rows + row_group_size - 1) // row_group_size
+                for g in range(n_rg):
+                    lo = g * row_group_size
+                    hi = min(num_rows, lo + row_group_size)
+                    nc = int((hi - lo) - int(np.count_nonzero(valid_np[lo:hi]))) if valid_np is not None else 0
+                    zones.append([None, None, nc])
+            _write_aligned_array(dest_dir / data_file, raw_b)
         elif wt is WarpType.UUID:
             if not (pa.types.is_fixed_size_binary(arr.type) and arr.type.byte_width == 16):
                 arr = arr.cast(pa.binary(16))

@@ -96,6 +96,7 @@ struct ExprIR {
     __int128 i128val = 0;
     int64_t ival = 0;
     double dval = 0.0;
+    WarpInet inet_val{};
     std::string sval;
     std::string col_name;
     std::vector<std::string> dict_values;
@@ -125,11 +126,18 @@ struct ExprIR {
     bool case_insensitive = false;
 };
 
+struct WindowOrderKey {
+    ExprIRPtr expr;
+    bool desc = false;
+    bool nulls_first = false;
+};
+
 struct AggSpec {
-    std::string func; // COUNT_STAR, COUNT, SUM, AVG, MIN, MAX, COUNT_DISTINCT, STRING_AGG, STDDEV_SAMP, STDDEV_POP, VAR_SAMP, VAR_POP, MEDIAN, QUANTILE, ARG_MAX, ARG_MIN, FIRST, LAST, CPP_UDAF
+    std::string func; // COUNT_STAR, COUNT, SUM, AVG, MIN, MAX, COUNT_DISTINCT, STRING_AGG, ARRAY_AGG, JSONB_AGG, STDDEV_SAMP, STDDEV_POP, VAR_SAMP, VAR_POP, MEDIAN, QUANTILE, ARG_MAX, ARG_MIN, FIRST, LAST, CPP_UDAF
     ExprIRPtr arg;
     ExprIRPtr arg2;   // separator for STRING_AGG, ordering expr for ARG_MAX/ARG_MIN
     ExprIRPtr filter; // optional FILTER (WHERE pred)
+    std::vector<WindowOrderKey> order_by; // optional ORDER BY inside STRING_AGG / ARRAY_AGG / JSONB_AGG
     std::vector<ExprIRPtr> udaf_args;
     std::shared_ptr<UdfSpec> udaf;
     double quantile_p = 0.5;
@@ -142,12 +150,6 @@ struct AggSpec {
     bool quantile_desc = false;
 };
 
-struct WindowOrderKey {
-    ExprIRPtr expr;
-    bool desc = false;
-    bool nulls_first = false;
-};
-
 struct WindowSpec {
     std::string func; // ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, SUM, COUNT, COUNT_STAR, AVG, MIN, MAX
     ExprIRPtr arg;
@@ -155,8 +157,8 @@ struct WindowSpec {
     ExprIRPtr default_expr;
     std::vector<ExprIRPtr> partition_by;
     std::vector<WindowOrderKey> order_by;
-    FrameBoundAst frame_start{FrameBoundAst::Kind::UnboundedPreceding, 0};
-    FrameBoundAst frame_end{FrameBoundAst::Kind::CurrentRow, 0};
+    FrameBoundAst frame_start{.kind = FrameBoundAst::Kind::UnboundedPreceding};
+    FrameBoundAst frame_end{.kind = FrameBoundAst::Kind::CurrentRow};
     WarpType dtype = WarpType::INT64;
     int32_t decimal_precision = 0;
     int32_t decimal_scale = 0;
@@ -218,6 +220,7 @@ struct ParamValue {
     __int128 i128val = 0;
     int64_t ival = 0;
     double dval = 0.0;
+    WarpInet inet_val{};
     std::string sval;
     WarpType dtype = WarpType::INT64;
     int32_t decimal_precision = 0;
@@ -272,6 +275,7 @@ struct QueryPlan {
     bool is_aggregate = false;
     bool has_windows = false;
     bool distinct = false;
+    bool with_ties = false;
     bool use_radix_agg = false;
     bool use_sorted_streaming_agg = false;
     bool has_unnest = false;

@@ -99,6 +99,27 @@ V4ColSchema col_def_to_v4(const ColumnDefAst& cd, const std::map<int32_t, ParamV
                 sc.default_f64 = 0.0;
                 sc.default_str = format_interval_literal(iv);
                 return sc;
+            } else if (sc.dtype == WarpType::BYTEA) {
+                std::string raw;
+                if (dv.dtype == WarpType::BYTEA) raw = dv.str;
+                else if (is_string(dv.dtype)) {
+                    if (!try_parse_bytea_hex(dv.str, raw)) throw std::runtime_error("Invalid DEFAULT value for BYTEA column '" + sc.name + "'");
+                } else {
+                    throw std::runtime_error("Invalid DEFAULT value for BYTEA column '" + sc.name + "'");
+                }
+                sc.default_i64 = 0;
+                sc.default_f64 = 0.0;
+                sc.default_str = std::move(raw);
+                return sc;
+            } else if (sc.dtype == WarpType::INET) {
+                if (dv.dtype != WarpType::INET && !is_string(dv.dtype)) {
+                    throw std::runtime_error("Invalid DEFAULT value for INET column '" + sc.name + "'");
+                }
+                WarpInet iv = (dv.dtype == WarpType::INET) ? dv.inet_val : parse_inet_literal(dv.str);
+                sc.default_i64 = 0;
+                sc.default_f64 = 0.0;
+                sc.default_str = format_inet_literal(iv);
+                return sc;
             } else {
                 sc.default_i64 = ev_as_int64(dv);
             }

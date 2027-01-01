@@ -490,7 +490,7 @@ static ColumnMeta parse_column_meta_json(const JsonValue& cj, int depth = 0) {
                 zm.null_count = zmj.arr[2].as_int();
                 if (!zmj.arr[0].is_null() && !zmj.arr[1].is_null()) {
                     zm.has_bounds = true;
-                    if (cm.dtype == WarpType::GERMAN_STRING) {
+                    if (is_gs_backed(cm.dtype)) {
                         zm.min_prefix = static_cast<uint32_t>(zmj.arr[0].as_int());
                         zm.max_prefix = static_cast<uint32_t>(zmj.arr[1].as_int());
                     } else if (is_float(cm.dtype)) {
@@ -880,7 +880,7 @@ static void write_column_recursive(
     std::string full_data_path = dest_dir + "/" + cm.data_file;
 
     bool wrote_compressed = false;
-    if (rc.dtype == WarpType::GERMAN_STRING) {
+    if (is_gs_backed(rc.dtype)) {
         const auto* gs_ptr = reinterpret_cast<const GermanString*>(rc.data.data());
         uint64_t total_len = 0;
         for (int64_t i = 0; i < n_rows; ++i) {
@@ -888,7 +888,7 @@ static void write_column_recursive(
             total_len += gs_ptr[i].len;
         }
         double avg_len = (n_rows > 0) ? (static_cast<double>(total_len) / static_cast<double>(n_rows)) : 0.0;
-        if (compress && n_rows >= 4096 && avg_len >= 8.0) {
+        if (rc.dtype == WarpType::GERMAN_STRING && compress && n_rows >= 4096 && avg_len >= 8.0) {
             std::vector<int64_t> offs(static_cast<size_t>(n_rows) + 1);
             std::vector<char> chars;
             chars.reserve(static_cast<size_t>(total_len));
@@ -1016,6 +1016,8 @@ static void write_column_recursive(
                 cm.zone_maps = compute_numeric_zones(rc.data.data(), vptr, n_rows, row_group_size, false, cm.is_sorted, cm.is_unique);
                 break;
             case WarpType::GERMAN_STRING:
+            case WarpType::BYTEA:
+            case WarpType::INET:
             case WarpType::LIST:
             case WarpType::STRUCT:
             case WarpType::MAP:
@@ -1146,7 +1148,7 @@ static void write_column_recursive(
         meta_json << "[";
         if (!z.has_bounds) {
             meta_json << "null,null";
-        } else if (cm.dtype == WarpType::GERMAN_STRING) {
+        } else if (is_gs_backed(cm.dtype)) {
             meta_json << z.min_prefix << "," << z.max_prefix;
         } else if (z.is_float) {
             char b1[64], b2[64];
@@ -1292,6 +1294,19 @@ static std::string format_scalar_cell_nested(const ResultColumn& col, int64_t ro
             WarpInterval iv{};
             std::memcpy(&iv, col.data.data() + static_cast<size_t>(row_idx) * 16, 16);
             std::string s = format_interval_literal(iv);
+            return json_mode ? json_escape(s) : ("'" + s + "'");
+        }
+        case WarpType::INET: {
+            WarpInet v{};
+            std::memcpy(&v, col.data.data() + static_cast<size_t>(row_idx) * 24, 24);
+            std::string s = format_inet_literal(v);
+            return json_mode ? json_escape(s) : ("'" + s + "'");
+        }
+        case WarpType::BYTEA: {
+            GermanString g{};
+            std::memcpy(&g, col.data.data() + static_cast<size_t>(row_idx) * sizeof(GermanString), sizeof(GermanString));
+            std::string raw = gs_decode(g, col.blob.data());
+            std::string s = format_bytea_hex(raw);
             return json_mode ? json_escape(s) : ("'" + s + "'");
         }
         case WarpType::DICT_STRING: {
@@ -1466,6 +1481,19 @@ std::string format_cell_value(
             std::string s = format_interval_literal(iv);
             return json_mode ? json_escape(s) : s;
         }
+        case WarpType::INET: {
+            WarpInet v{};
+            std::memcpy(&v, col.data.data() + static_cast<size_t>(row_idx) * 24, 24);
+            std::string s = format_inet_literal(v);
+            return json_mode ? json_escape(s) : s;
+        }
+        case WarpType::BYTEA: {
+            GermanString g{};
+            std::memcpy(&g, col.data.data() + static_cast<size_t>(row_idx) * sizeof(GermanString), sizeof(GermanString));
+            std::string raw = gs_decode(g, col.blob.data());
+            std::string s = format_bytea_hex(raw);
+            return json_mode ? json_escape(s) : s;
+        }
         case WarpType::DICT_STRING: {
             int32_t code = 0;
             std::memcpy(&code, col.data.data() + static_cast<size_t>(row_idx) * 4, 4);
@@ -1628,7 +1656,9 @@ static void append_null_to_result_col(ResultColumn& rc, const TypeDesc& td) {
         case WarpType::DECIMAL128: append_pod_bytes<__int128>(rc.data, 0); break;
         case WarpType::UUID: append_pod_bytes<WarpUuid>(rc.data, WarpUuid{}); break;
         case WarpType::INTERVAL: append_pod_bytes<WarpInterval>(rc.data, WarpInterval{}); break;
-        case WarpType::GERMAN_STRING: append_pod_bytes<GermanString>(rc.data, GermanString{}); break;
+        case WarpType::INET: append_pod_bytes<WarpInet>(rc.data, WarpInet{}); break;
+        case WarpType::GERMAN_STRING:
+        case WarpType::BYTEA: append_pod_bytes<GermanString>(rc.data, GermanString{}); break;
         case WarpType::LIST:
         case WarpType::MAP: {
             int32_t cur = 0;
@@ -1774,7 +1804,19 @@ static void append_wire_value_to_result_col(NestedWireReader& r, ResultColumn& r
             append_pod_bytes<WarpInterval>(rc.data, iv);
             break;
         }
-        case WarpType::GERMAN_STRING: {
+        case WarpType::INET: {
+            WarpInet iv{};
+            if (tag == 4) {
+                auto sv = r.read_str();
+                (void)try_parse_inet_literal(sv, iv);
+            } else {
+                r.skip_value_body(tag, depth + 1);
+            }
+            append_pod_bytes<WarpInet>(rc.data, iv);
+            break;
+        }
+        case WarpType::GERMAN_STRING:
+        case WarpType::BYTEA: {
             std::string tmp;
             std::string_view sv;
             if (tag == 4) sv = r.read_str();
@@ -1901,7 +1943,7 @@ bool slice_disk_column(
     if (dfd < 0) return false;
 
     if (cm.phys_encoding == PhysEncoding::RAW) {
-        if (cm.dtype == WarpType::GERMAN_STRING) {
+        if (is_gs_backed(cm.dtype)) {
             std::vector<GermanString> raw_gs(static_cast<size_t>(count));
             bool ok = pread_exact(dfd, raw_gs.data(), static_cast<size_t>(count) * sizeof(GermanString),
                                   start_row * static_cast<int64_t>(sizeof(GermanString)));
@@ -2247,7 +2289,7 @@ bool slice_shm_column(
     uint64_t need_end = end_row * static_cast<uint64_t>(item_sz);
     if (need_end > d_len || d_off > shm_len || need_end > shm_len - d_off) return false;
 
-    if (cm.dtype == WarpType::GERMAN_STRING) {
+    if (is_gs_backed(cm.dtype)) {
         if (b_off > shm_len || b_len > shm_len - b_off) return false;
         const auto* gs = reinterpret_cast<const GermanString*>(shm_base + d_off);
         const char* blob = reinterpret_cast<const char*>(shm_base + b_off);

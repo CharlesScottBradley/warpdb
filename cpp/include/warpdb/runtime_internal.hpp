@@ -126,6 +126,7 @@ struct EvalVal {
     __int128 i128 = 0;
     int64_t i64 = 0;
     double f64 = 0.0;
+    WarpInet inet_val{};
     std::string str;
     WarpType dtype = WarpType::INT64;
     int32_t dec_prec = 0;

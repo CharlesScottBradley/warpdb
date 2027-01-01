@@ -1467,6 +1467,8 @@ void append_zero_placeholder(ResultColumn& rc, WarpType wt) {
     else if (wt == WarpType::DECIMAL128) append_pod(rc.data, __int128(0));
     else if (wt == WarpType::UUID) append_pod(rc.data, WarpUuid{});
     else if (wt == WarpType::INTERVAL) append_pod(rc.data, WarpInterval{});
+    else if (wt == WarpType::INET) append_pod(rc.data, WarpInet{});
+    else if (wt == WarpType::BYTEA) append_pod(rc.data, GermanString{});
     else if (warp_type_itemsize(wt) == 4) append_pod(rc.data, int32_t(0));
     else append_pod(rc.data, int64_t(0));
 }
@@ -2319,6 +2321,8 @@ void assemble_pq_node(
             else if (dst.dtype == WarpType::DECIMAL128) append_pod(dst.data, __int128(0));
             else if (dst.dtype == WarpType::UUID) append_pod(dst.data, WarpUuid{});
             else if (dst.dtype == WarpType::INTERVAL) append_pod(dst.data, WarpInterval{});
+            else if (dst.dtype == WarpType::INET) append_pod(dst.data, WarpInet{});
+            else if (dst.dtype == WarpType::BYTEA) append_pod(dst.data, GermanString{});
             else if (isz == 4) append_pod(dst.data, int32_t(0));
             else append_pod(dst.data, int64_t(0));
         } else {
@@ -2453,10 +2457,12 @@ void build_write_schema_rec(
         case WarpType::DECIMAL128: se.phys_type = 7; se.type_length = 16; se.converted_type = 5; break;
         case WarpType::UUID: se.phys_type = 7; se.type_length = 16; break;
         case WarpType::INTERVAL: se.phys_type = 6; se.converted_type = 0; break;
+        case WarpType::INET: se.phys_type = 6; se.converted_type = 0; break;
         case WarpType::FLOAT32: se.phys_type = 4; break;
         case WarpType::FLOAT64: se.phys_type = 5; break;
         case WarpType::DICT_STRING:
         case WarpType::GERMAN_STRING: se.phys_type = 6; se.converted_type = 0; break;
+        case WarpType::BYTEA: se.phys_type = 6; se.converted_type = -1; break;
         case WarpType::LIST:
         case WarpType::STRUCT:
         case WarpType::MAP: break;
@@ -2576,6 +2582,17 @@ void emit_dremel_value_rec(
         acc.plain_vals.insert(acc.plain_vals.end(), col.data.begin() + row * 16, col.data.begin() + (row + 1) * 16);
     } else if (col.dtype == WarpType::INTERVAL) {
         std::string sv = format_interval_literal(reinterpret_cast<const WarpInterval*>(col.data.data())[row]);
+        uint32_t sl = static_cast<uint32_t>(sv.size());
+        append_pod(acc.plain_vals, sl);
+        acc.plain_vals.insert(acc.plain_vals.end(), reinterpret_cast<const uint8_t*>(sv.data()), reinterpret_cast<const uint8_t*>(sv.data()) + sl);
+    } else if (col.dtype == WarpType::INET) {
+        std::string sv = format_inet_literal(reinterpret_cast<const WarpInet*>(col.data.data())[row]);
+        uint32_t sl = static_cast<uint32_t>(sv.size());
+        append_pod(acc.plain_vals, sl);
+        acc.plain_vals.insert(acc.plain_vals.end(), reinterpret_cast<const uint8_t*>(sv.data()), reinterpret_cast<const uint8_t*>(sv.data()) + sl);
+    } else if (col.dtype == WarpType::BYTEA) {
+        const auto& g = reinterpret_cast<const GermanString*>(col.data.data())[row];
+        std::string sv = gs_decode(g, col.blob.data());
         uint32_t sl = static_cast<uint32_t>(sv.size());
         append_pod(acc.plain_vals, sl);
         acc.plain_vals.insert(acc.plain_vals.end(), reinterpret_cast<const uint8_t*>(sv.data()), reinterpret_cast<const uint8_t*>(sv.data()) + sl);

@@ -242,6 +242,8 @@ std::string readable_sql_type(const ResultColumn& rc) {
         case WarpType::GERMAN_STRING: return "VARCHAR";
         case WarpType::UUID: return "UUID";
         case WarpType::INTERVAL: return "INTERVAL";
+        case WarpType::BYTEA: return "BYTEA";
+        case WarpType::INET: return "INET";
         case WarpType::LIST: return "LIST";
         case WarpType::STRUCT: return "STRUCT";
         case WarpType::MAP: return "MAP";
@@ -392,6 +394,21 @@ ResultTable summarize_result_table(const ResultTable& src) {
                 }
                 case WarpType::INTERVAL: {
                     std::string sv = format_interval_literal(reinterpret_cast<const WarpInterval*>(col.data.data())[r]);
+                    uniq_s.insert(sv);
+                    if (!has_mm) { min_s = max_s = sv; has_mm = true; }
+                    else { if (sv < min_s) min_s = sv; if (sv > max_s) max_s = sv; }
+                    break;
+                }
+                case WarpType::INET: {
+                    std::string sv = format_inet_literal(reinterpret_cast<const WarpInet*>(col.data.data())[r]);
+                    uniq_s.insert(sv);
+                    if (!has_mm) { min_s = max_s = sv; has_mm = true; }
+                    else { if (sv < min_s) min_s = sv; if (sv > max_s) max_s = sv; }
+                    break;
+                }
+                case WarpType::BYTEA: {
+                    const auto* gs = reinterpret_cast<const GermanString*>(col.data.data());
+                    std::string sv = format_bytea_hex(gs_decode(gs[r], col.blob.data()));
                     uniq_s.insert(sv);
                     if (!has_mm) { min_s = max_s = sv; has_mm = true; }
                     else { if (sv < min_s) min_s = sv; if (sv > max_s) max_s = sv; }
@@ -560,6 +577,18 @@ void push_eval_val_to_dml_col(ResultColumn& rc, const EvalVal& v, size_t row_idx
         case WarpType::INTERVAL: {
             WarpInterval iv = (v.dtype == WarpType::INTERVAL) ? interval_from_raw128(v.i128) : parse_interval_literal(ev_as_str(v));
             append_pod(iv);
+            break;
+        }
+        case WarpType::INET: {
+            WarpInet iv = (v.dtype == WarpType::INET) ? v.inet_val : parse_inet_literal(ev_as_str(v));
+            append_pod(iv);
+            break;
+        }
+        case WarpType::BYTEA: {
+            std::string raw;
+            if (v.dtype == WarpType::BYTEA) raw = v.str;
+            else if (!try_parse_bytea_hex(ev_as_str(v), raw)) throw std::runtime_error("Invalid BYTEA value");
+            append_pod(gs_encode(raw, rc.blob));
             break;
         }
         case WarpType::LIST:
