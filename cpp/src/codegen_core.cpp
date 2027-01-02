@@ -422,6 +422,24 @@ template <class T> struct WarpAtomic {
         return __atomic_compare_exchange_n(&v, &exp, des, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
     }
 };
+template <class T> struct WarpAtomicBuf {
+    WarpAtomic<T>* p = nullptr;
+    size_t n = 0;
+    WarpAtomicBuf() = default;
+    explicit WarpAtomicBuf(size_t sz) { resize(sz); }
+    ~WarpAtomicBuf() { if (p) warp_free(p); }
+    WarpAtomicBuf(const WarpAtomicBuf&) = delete;
+    WarpAtomicBuf& operator=(const WarpAtomicBuf&) = delete;
+    void resize(size_t sz) {
+        if (p) { warp_free(p); p = nullptr; n = 0; }
+        if (sz) { p = static_cast<WarpAtomic<T>*>(warp_calloc(sz, sizeof(WarpAtomic<T>))); n = sz; }
+    }
+    WarpAtomic<T>* data() noexcept { return p; }
+    WarpAtomic<T>* begin() noexcept { return p; }
+    WarpAtomic<T>* end() noexcept { return p + n; }
+    WarpAtomic<T>& operator[](size_t i) noexcept { return p[i]; }
+    size_t size() const noexcept { return n; }
+};
 )";
         }
         if (needs_.needs_vec) {
@@ -702,6 +720,24 @@ static inline bool warp_is_sorted(const T* first, const T* last, Cmp cmp) {
         out_ << R"(
 template <class T> using WarpVec = std::vector<T>;
 template <class T> using WarpAtomic = std::atomic<T>;
+template <class T> struct WarpAtomicBuf {
+    std::atomic<T>* p = nullptr;
+    size_t n = 0;
+    WarpAtomicBuf() = default;
+    explicit WarpAtomicBuf(size_t sz) { resize(sz); }
+    ~WarpAtomicBuf() { delete[] p; }
+    WarpAtomicBuf(const WarpAtomicBuf&) = delete;
+    WarpAtomicBuf& operator=(const WarpAtomicBuf&) = delete;
+    void resize(size_t sz) {
+        delete[] p; p = nullptr; n = 0;
+        if (sz) { p = new std::atomic<T>[sz]{}; n = sz; }
+    }
+    std::atomic<T>* data() noexcept { return p; }
+    std::atomic<T>* begin() noexcept { return p; }
+    std::atomic<T>* end() noexcept { return p + n; }
+    std::atomic<T>& operator[](size_t i) noexcept { return p[i]; }
+    size_t size() const noexcept { return n; }
+};
 template <class T> static inline T warp_min(const T& a, const T& b) { return (b < a) ? b : a; }
 template <class T> static inline T warp_max(const T& a, const T& b) { return (a < b) ? b : a; }
 #define warp_move std::move

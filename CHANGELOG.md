@@ -2,6 +2,13 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.9.2] - 2027-01-02
+
+### C++23 Spill-Mode `WarpAtomicBuf<T>` Fix
+- **Spill-Mode Atomic Buffer Codegen (`cpp/src/{codegen_core,codegen_agg,codegen_join}.cpp`):**
+  - Replaced `WarpVec<WarpAtomic<T>>` with a dedicated non-copyable RAII `WarpAtomicBuf<T>` across shared dense `GROUP BY` accumulators (`span >= 16384`) and `FULL`/`RIGHT` outer-join match trackers (`r_matched_`). Previously, when `memory_limit > 0` switched codegen from zero-header mode to standard-library headers (`WarpVec = std::vector`, `WarpAtomic = std::atomic`), `std::vector<std::atomic<T>>::resize()` triggered a C++23 `static_assert` failure on TPC-H SF10 Q15 and constrained-RAM outer joins.
+- **Verification (`tests/test_v2_9_1_pre1_0_redteam.py`):** Added regression coverage for both `span >= 16384` dense aggregation and `RIGHT OUTER JOIN` under `memory_limit > 0` in `warpcc-jit` mode.
+
 ## [2.9.1] - 2027-01-01
 
 ### Pre-1.0 Adversarial Red-Team Hardening across Spill, IVF-PQ, CUDA/PTX IPC, SQL/Types, and Cloud Lakehouse I/O

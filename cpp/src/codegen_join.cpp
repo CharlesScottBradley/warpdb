@@ -1538,7 +1538,7 @@ void Codegen::emit_join_builds() {
         bool track_outer = (js.join_type == "FULL" || js.join_type == "RIGHT");
         bool has_bfilt = (js.build_filter != nullptr || !js.build_semi_checks.empty() || slot_has_tombstones(slot));
         if (track_outer) {
-            out_ << "    WarpVec<WarpAtomic<uint8_t>> r_matched_" << jid << "(static_cast<size_t>(" << rc_var << "));\n";
+            out_ << "    WarpAtomicBuf<uint8_t> r_matched_" << jid << "(static_cast<size_t>(" << rc_var << "));\n";
             out_ << "    for (auto& m : r_matched_" << jid << ") m.store(" << (has_bfilt ? "1" : "0") << ", WARP_MO_RELAXED);\n";
         }
         out_ << "    " << (uses_spill_ ? "" : "static ") << "JoinBuildTable_" << jid << " jht_" << jid << ";\n";

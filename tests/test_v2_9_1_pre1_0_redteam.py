@@ -365,3 +365,36 @@ def test_iceberg_local_symlink_and_schema_mismatch_rejected(tmp_path: Path) -> N
             con.sql(f"COPY (SELECT a, b FROM t_ok) TO '{evil_dir}' (FORMAT ICEBERG)")
     finally:
         con.close()
+
+
+def test_warp_atomic_buf_under_memory_limit_dense_agg_and_right_join(tmp_path: Path) -> None:
+    """v2.9.2: WarpAtomicBuf compiles cleanly in non-zero-header spill mode (span >= 16384 and RIGHT JOIN)."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    n = 25000
+    pq_dense = tmp_path / "big_dense.parquet"
+    pq.write_table(
+        pa.table({
+            "k": pa.array(list(range(1, n + 1)) * 2, type=pa.int32()),
+            "v": pa.array([1.25] * (2 * n), type=pa.float64()),
+        }),
+        pq_dense,
+    )
+    con = warpdb.connect(db_dir=tmp_path / "atomic_buf_db")
+    try:
+        con.sql("SET memory_limit = '256MB'")
+        con.sql(f"CREATE TABLE big_dense AS SELECT * FROM read_parquet('{pq_dense}')")
+        rows = con.sql(
+            "SELECT COUNT(*), SUM(s) FROM (SELECT k, SUM(v * 2.0) AS s FROM big_dense GROUP BY k) sub"
+        ).fetchall()
+        assert rows[0][0] == n
+        assert abs(float(rows[0][1]) - n * 5.0) < 1e-3
+
+        # RIGHT OUTER JOIN under memory_limit > 0 -> exercises r_matched_ WarpAtomicBuf<uint8_t>
+        con.sql("CREATE TABLE rj_l (id INT); INSERT INTO rj_l VALUES (1), (2), (3)")
+        con.sql("CREATE TABLE rj_r (id INT); INSERT INTO rj_r VALUES (2), (3), (4)")
+        rj = sorted(con.sql("SELECT l.id, r.id FROM rj_l l RIGHT JOIN rj_r r ON l.id = r.id").fetchall(), key=lambda x: x[1])
+        assert rj == [(2, 2), (3, 3), (None, 4)]
+    finally:
+        con.close()

@@ -1939,8 +1939,8 @@ void Codegen::emit_dense_array_group_agg() {
         out_ << "    constexpr size_t kSeenWords = (kDenseSpan + 63ULL) / 64ULL;\n";
         if (opts_.emit_jit_entry) {
             out_ << "    bool sh_oom = false;\n"
-                 << "    WarpVec<WarpAtomic<int64_t>> sh_sum_fb;\n"
-                 << "    WarpVec<WarpAtomic<uint64_t>> sh_seen_fb;\n"
+                 << "    WarpAtomicBuf<int64_t> sh_sum_fb;\n"
+                 << "    WarpAtomicBuf<uint64_t> sh_seen_fb;\n"
                  << "    WarpAtomic<int64_t>* __restrict sh_sum = static_cast<WarpAtomic<int64_t>*>(warpdb_host_scratch_calloc(ctx->out_handle, 0U, kDenseSpan * sizeof(WarpAtomic<int64_t>), 64ULL));\n"
                  << "    if (!sh_sum) [[unlikely]] {\n"
                  << "        if (ctx->memory_limit_bytes > 0) { warp_report_io_error(\"warpdb: memory_limit exceeded\"); sh_oom = true; }\n"
@@ -1953,8 +1953,8 @@ void Codegen::emit_dense_array_group_agg() {
                  << "    }\n";
         } else {
             out_ << "    constexpr bool sh_oom = false;\n"
-                 << "    WarpVec<WarpAtomic<int64_t>> sh_sum(kDenseSpan);\n"
-                 << "    WarpVec<WarpAtomic<uint64_t>> sh_seen(kSeenWords);\n";
+                 << "    WarpAtomicBuf<int64_t> sh_sum(kDenseSpan);\n"
+                 << "    WarpAtomicBuf<uint64_t> sh_seen(kSeenWords);\n";
         }
         out_ << "    WarpAtomic<size_t> next_rg{0};\n"
              << "    auto worker = [&](unsigned tid) {\n"
