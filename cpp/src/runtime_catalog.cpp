@@ -11,6 +11,9 @@
 #include <mutex>
 #include <sys/file.h>
 #include <sys/mman.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
 namespace warpdb {
 
@@ -165,17 +168,28 @@ V4DiskFingerprint stat_v4_disk_fingerprint(const std::string& v4_root_dir) {
 }
 
 [[maybe_unused]] int create_packed_shm_fd(size_t total_bytes, void** out_base) {
-    uint64_t seq = g_shm_table_seq.fetch_add(1, std::memory_order_relaxed);
-    unsigned pid_low = static_cast<unsigned>(::getpid()) & 0xFFFFFU;
-    char sname[32];
-    std::snprintf(sname, sizeof(sname), "/w%x_%llx", pid_low, static_cast<unsigned long long>(seq));
-    ::shm_unlink(sname);
-    int fd = ::shm_open(sname, O_CREAT | O_RDWR | O_EXCL, 0600);
-    if (fd < 0) {
-        throw std::runtime_error(std::string("shm_open failed for ") + sname + ": " + std::strerror(errno));
+    int fd = -1;
+#if defined(__linux__) && defined(SYS_memfd_create)
+    {
+        /* Prefer anonymous kernel RAM via memfd_create so large Arrow/SHM tables
+         * never SIGBUS on Linux containers with small /dev/shm tmpfs limits. */
+        constexpr unsigned int kMfdCloexec = 0x0001U;
+        fd = static_cast<int>(::syscall(SYS_memfd_create, "warpdb_shm", kMfdCloexec));
     }
-    ::fcntl(fd, F_SETFD, FD_CLOEXEC); // closed on exec unless explicitly inherited for a specific worker/child
-    ::shm_unlink(sname); // unlink immediately so kernel reclaims RAM automatically on fd close
+#endif
+    if (fd < 0) {
+        uint64_t seq = g_shm_table_seq.fetch_add(1, std::memory_order_relaxed);
+        unsigned pid_low = static_cast<unsigned>(::getpid()) & 0xFFFFFU;
+        char sname[32];
+        std::snprintf(sname, sizeof(sname), "/w%x_%llx", pid_low, static_cast<unsigned long long>(seq));
+        ::shm_unlink(sname);
+        fd = ::shm_open(sname, O_CREAT | O_RDWR | O_EXCL, 0600);
+        if (fd < 0) {
+            throw std::runtime_error(std::string("shm_open failed for ") + sname + ": " + std::strerror(errno));
+        }
+        ::fcntl(fd, F_SETFD, FD_CLOEXEC); // closed on exec unless explicitly inherited for a specific worker/child
+        ::shm_unlink(sname); // unlink immediately so kernel reclaims RAM automatically on fd close
+    }
     size_t alloc_b = align64(total_bytes);
     if (::ftruncate(fd, static_cast<off_t>(alloc_b)) != 0) {
         int e = errno;

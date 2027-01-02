@@ -2,6 +2,12 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.9.3] - 2027-01-02
+
+### Linux `memfd_create` In-Memory SHM Table Backing (Container `/dev/shm` `SIGBUS` Fix)
+- **Anonymous Kernel Memory Backing (`cpp/src/runtime_catalog.cpp`):**
+  - Updated `create_packed_shm_fd()` on Linux to prefer `syscall(SYS_memfd_create, "warpdb_shm", MFD_CLOEXEC)` with clean fallback to `shm_open()` on unsupported kernels. Previously, Linux `shm_open()` backed Arrow/SHM tables in `/dev/shm` `tmpfs` (64 MiB default in Docker, or capped at `--shm-size`), causing `SIGBUS` when ingesting multi-gigabyte tables such as 60M-row TPC-H SF10 `lineitem` inside Linux containers.
+
 ## [2.9.2] - 2027-01-02
 
 ### C++23 Spill-Mode `WarpAtomicBuf<T>` Fix
