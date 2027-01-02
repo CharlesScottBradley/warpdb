@@ -191,10 +191,10 @@ def test_ivfpq_single_table_dispatch_multi_index_drop_and_vacuum(tmp_path: Path)
         assert len(rows2) == 5
         assert "ivfpq" in r2.stats.backend
 
-        # Corrupting the .bin file with bad pq_ksub / overflow must fail closed (never crash)
+        # Corrupting the IVF-PQ index file with bad pq_ksub / overflow must fail closed (never crash)
         tdir = tmp_path / "ivfpq_rt_db" / "vdisk"
-        bins = list(tdir.glob("*.bin"))
-        assert len(bins) >= 1
+        bins = [p for p in tdir.glob("*.bin") if "idx" in p.name or "ivfpq" in p.name]
+        assert len(bins) >= 1, f"Expected index .bin file in {list(tdir.iterdir())}"
         # Write crafted overflow header (indexed_rows = 2^40, nlist = 1000000)
         bad_hdr = struct.pack(
             "<8sIIIIQQQQQQQQ",
