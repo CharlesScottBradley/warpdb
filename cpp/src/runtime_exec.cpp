@@ -4429,12 +4429,15 @@ std::optional<ExecResult> Session::try_execute_ivfpq_ann(
         if (to_lower(ix.index_type) == "ivfpq" &&
             to_lower(ix.col_name) == to_lower(vcm.name) &&
             parse_ann_metric(ix.metric) == req_metric &&
-            ix.dim == static_cast<int32_t>(qvec.size())) {
+            ix.dim == static_cast<int32_t>(qvec.size()) &&
+            ix.built_epoch == tbl.epoch) {
             chosen = &ix;
             break;
         }
     }
     if (!chosen) return std::nullopt;
+    if (tbl.needs_v4_materialize() || tbl.wal_rows > 0 || tbl.wal_deletes > 0) return std::nullopt;
+    if (vcm.has_nulls && ob.nulls_first) return std::nullopt;
 
     std::string idx_path = (!chosen->file_name.empty() && chosen->file_name[0] == '/')
         ? chosen->file_name
@@ -4454,6 +4457,7 @@ std::optional<ExecResult> Session::try_execute_ivfpq_ann(
 
     const auto* v_offs = static_cast<const int32_t*>(hc.data);
     const auto* v_ch0 = static_cast<const float*>(hc.children[0].data);
+    const int64_t flat_len = static_cast<int64_t>(hc.children[0].data_bytes / sizeof(float));
     const auto* v_valid = hc.valid ? static_cast<const uint8_t*>(hc.valid) : nullptr;
     const auto* tomb = need_tomb ? static_cast<const uint64_t*>(ht.tombstone) : nullptr;
 
@@ -4520,16 +4524,22 @@ std::optional<ExecResult> Session::try_execute_ivfpq_ann(
         if (!seen_rids.insert(r).second) return;
         if (tomb && ((tomb[static_cast<size_t>(r >> 6)] >> (r & 63)) & 1ULL) != 0ULL) return;
         if (v_valid && v_valid[r] == 0u) return;
-        if (v_offs[r + 1] - v_offs[r] != dim) return;
+        int32_t o0 = v_offs[r], o1 = v_offs[r + 1];
+        if (o0 < 0 || o1 < o0 || static_cast<int64_t>(o1) > flat_len || (o1 - o0) != dim) return;
         double s = exact_score(r);
-        if (!std::isnan(s)) reranked.push_back({s, r});
+        reranked.push_back({s, r});
     };
 
     for (const auto& c : cands) push_if_valid(static_cast<int64_t>(c.row_id));
     for (int64_t r = chosen->indexed_base_rows; r < ht.num_rows; ++r) push_if_valid(r);
+    if (vcm.has_nulls && reranked.size() < static_cast<size_t>(top_k)) {
+        return std::nullopt;
+    }
 
     std::sort(reranked.begin(), reranked.end(), [&](const RerankItem& a, const RerankItem& b) {
-        if (a.sc != b.sc) return ob.desc ? (a.sc > b.sc) : (a.sc < b.sc);
+        bool an = std::isnan(a.sc), bn = std::isnan(b.sc);
+        if (an != bn) return ob.desc ? an : bn;
+        if (!an && a.sc != b.sc) return ob.desc ? (a.sc > b.sc) : (a.sc < b.sc);
         return a.rid < b.rid;
     });
 
@@ -4701,6 +4711,15 @@ ExecResult Session::execute_multistage_plan(
 
     const auto& final_st_pre = msp.stages.back();
     const bool single_direct_pre = (msp.stages.size() == 1 && !final_st_pre.is_scalar && !final_st_pre.is_exists);
+    if (single_direct_pre && ann_nprobe_ > 0 && final_st_pre.plan.probe_table &&
+        !final_st_pre.plan.probe_table->indexes.empty()) {
+        std::vector<DiskTableRef> ann_tables;
+        ann_tables.push_back({final_st_pre.plan.probe_table, 0});
+        if (auto ar = try_execute_ivfpq_ann(
+                final_st_pre.plan, ann_tables, opts, ppc_ms)) {
+            return *ar;
+        }
+    }
     if (single_direct_pre && gpu_mode_ != GpuMode::Off) {
         std::vector<DiskTableRef> cuda_tables;
         cuda_tables.reserve(1 + final_st_pre.plan.joins.size());
@@ -5500,6 +5519,7 @@ static QueryStmtPtr lower_grouping_sets_branch(const SelectStmtPtr& s) {
         bs->distinct = false;
         bs->distinct_on.clear();
         bs->group_by = gs;
+        if (gs.empty()) bs->force_global_agg = true;
         bs->order_by.clear();
         bs->order_by_all = false;
         bs->limit.reset();
@@ -5635,6 +5655,7 @@ QueryStmt normalize_query_ast(const QueryStmt& in) {
             auto saved_order = s->order_by;
             auto saved_limit = s->limit;
             int64_t saved_offset = s->offset;
+            bool saved_with_ties = s->with_ties;
 
             auto base = std::make_shared<SelectStmt>(*s);
             base->qualify_expr.reset();
@@ -5644,6 +5665,7 @@ QueryStmt normalize_query_ast(const QueryStmt& in) {
             base->order_by_all = false;
             base->limit.reset();
             base->offset = 0;
+            base->with_ties = false;
 
             auto gs_q = lower_grouping_sets_branch(base);
             auto wrap = wrap_query_as_select_rt(std::move(gs_q), "__gs_sub");
@@ -5655,6 +5677,7 @@ QueryStmt normalize_query_ast(const QueryStmt& in) {
             wrap->order_by_all_desc = saved_order_all_desc;
             wrap->limit = saved_limit;
             wrap->offset = saved_offset;
+            wrap->with_ties = saved_with_ties;
             if (wrap->qualify_expr) wrap = lower_qualify_branch(wrap);
             out.branches[0] = std::move(wrap);
         }
@@ -5670,6 +5693,7 @@ QueryStmt normalize_query_ast(const QueryStmt& in) {
                 auto saved_order = br->order_by;
                 auto saved_limit = br->limit;
                 int64_t saved_offset = br->offset;
+                bool saved_with_ties = br->with_ties;
 
                 auto base = std::make_shared<SelectStmt>(*br);
                 base->qualify_expr.reset();
@@ -5679,6 +5703,7 @@ QueryStmt normalize_query_ast(const QueryStmt& in) {
                 base->order_by_all = false;
                 base->limit.reset();
                 base->offset = 0;
+                base->with_ties = false;
 
                 auto gs_q = lower_grouping_sets_branch(base);
                 auto wrap = wrap_query_as_select_rt(std::move(gs_q), "__gs_sub");
@@ -5690,6 +5715,7 @@ QueryStmt normalize_query_ast(const QueryStmt& in) {
                 wrap->order_by_all_desc = saved_order_all_desc;
                 wrap->limit = saved_limit;
                 wrap->offset = saved_offset;
+                wrap->with_ties = saved_with_ties;
                 if (wrap->qualify_expr) wrap = lower_qualify_branch(wrap);
                 br = std::move(wrap);
             } else if (br->qualify_expr) {
@@ -6033,7 +6059,13 @@ ExecResult Session::execute_query_stmt(
     }
 
     // Tiered Execution: Sub-millisecond Tiny-Table In-Process Evaluator before multi-stage codegen
-    if (gpu_mode_ != GpuMode::On && jit_threshold_ > 0 && !opts.emit_facts && opts.use_cache && opts.use_worker != 1 && opts.backend.empty() &&
+    bool any_ann_index = false;
+    if (ann_nprobe_ > 0) {
+        for (const auto& kv : scope_tables) {
+            if (kv.second && !kv.second->indexes.empty()) { any_ann_index = true; break; }
+        }
+    }
+    if (!any_ann_index && gpu_mode_ != GpuMode::On && jit_threshold_ > 0 && !opts.emit_facts && opts.use_cache && opts.use_worker != 1 && opts.backend.empty() &&
         qstmt.ctes.empty() && qstmt.branches.size() == 1 &&
         qstmt.outer_order_by.empty() && !qstmt.outer_limit.has_value() && qstmt.outer_offset == 0) {
         const auto& b0 = *qstmt.branches[0];

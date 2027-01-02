@@ -259,7 +259,7 @@ bool parse_strict_hex_size(std::string_view s, size_t& out) {
     return true;
 }
 
-std::string redact_url_for_error(std::string_view url) {
+std::string redact_url_for_error_impl(std::string_view url) {
     // Strip query parameters and userinfo so credentials/tokens never leak in error strings
     size_t qm = url.find('?');
     std::string_view base = (qm == std::string_view::npos) ? url : url.substr(0, qm);
@@ -969,6 +969,10 @@ std::string hmac_sha256_hex(std::string_view key, std::string_view msg) {
     return to_hex_lower(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
 }
 
+std::string redact_url_for_error(std::string_view url) {
+    return redact_url_for_error_impl(url);
+}
+
 std::vector<std::pair<std::string, std::string>> aws_sigv4_sign_headers(
     std::string_view method,
     std::string_view host_header,
@@ -981,7 +985,8 @@ std::vector<std::pair<std::string, std::string>> aws_sigv4_sign_headers(
     std::string_view session_token,
     std::string_view range_header,
     std::string_view amz_date_override,
-    std::string_view payload_sha256_override) {
+    std::string_view payload_sha256_override,
+    const std::vector<std::pair<std::string, std::string>>& extra_signed_headers) {
     std::string amz_date;
     if (!amz_date_override.empty()) {
         amz_date = std::string(amz_date_override);
@@ -1008,6 +1013,14 @@ std::vector<std::pair<std::string, std::string>> aws_sigv4_sign_headers(
     signed_kv.emplace_back("x-amz-content-sha256", payload_hash);
     signed_kv.emplace_back("x-amz-date", amz_date);
     if (!session_token.empty()) signed_kv.emplace_back("x-amz-security-token", std::string(session_token));
+    for (const auto& kv : extra_signed_headers) {
+        std::string lk = to_lower(kv.first);
+        if (lk == "host" || lk == "range" || lk == "x-amz-content-sha256" ||
+            lk == "x-amz-date" || lk == "x-amz-security-token" || lk == "authorization") {
+            continue;
+        }
+        signed_kv.emplace_back(std::move(lk), kv.second);
+    }
     std::sort(signed_kv.begin(), signed_kv.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
 
@@ -1064,6 +1077,7 @@ std::string http_context_fingerprint(const HttpSessionContext& ctx) {
     append_len_prefixed(raw, ctx.cache_scope);
     append_len_prefixed(raw, ctx.verify_ssl ? "1" : "0");
     append_len_prefixed(raw, ctx.block_private_ips ? "1" : "0");
+    append_len_prefixed(raw, ctx.allow_local_io ? "1" : "0");
     append_len_prefixed(raw, ctx.ca_bundle);
     std::vector<const HttpSecret*> sorted;
     sorted.reserve(ctx.secrets.size());
@@ -1103,20 +1117,29 @@ ResolvedRemoteTarget resolve_remote_target(
     ResolvedRemoteTarget tgt;
     std::string low = to_lower(raw_url);
 
-    // Pick best matching secret (longest matching scope, or matching type)
-    auto find_secret = [&](const std::string& want_type) -> const HttpSecret* {
+    // Pick best matching secret (longest delimiter-bounded scope match, or matching type)
+    auto scope_matches_url = [&](std::string_view url_low, const std::string& raw_scope) -> bool {
+        std::string sc = to_lower(raw_scope);
+        if (sc.empty() || url_low.size() < sc.size()) return false;
+        if (url_low.substr(0, sc.size()) != sc) return false;
+        if (url_low.size() == sc.size()) return true;
+        if (sc.back() == '/') return true;
+        char next_ch = url_low[sc.size()];
+        return next_ch == '/' || next_ch == '?' || next_ch == '#';
+    };
+    auto find_secret = [&](const std::string& want_type, bool require_scope = false) -> const HttpSecret* {
         const HttpSecret* best = nullptr;
         size_t best_scope = 0;
         for (const auto& s : ctx.secrets) {
             std::string st = to_lower(s.type);
             if (!want_type.empty() && st != want_type && !(want_type == "r2" && st == "s3")) continue;
             if (!s.scope.empty()) {
-                if (low.rfind(to_lower(s.scope), 0) != 0) continue;
+                if (!scope_matches_url(low, s.scope)) continue;
                 if (s.scope.size() >= best_scope) {
                     best = &s;
                     best_scope = s.scope.size();
                 }
-            } else if (!best) {
+            } else if (!require_scope && !best) {
                 best = &s;
             }
         }
@@ -1130,7 +1153,7 @@ ResolvedRemoteTarget resolve_remote_target(
         }
         if (const HttpSecret* sec = find_secret("http")) {
             if (!sec->secret.empty()) tgt.bearer_token = sec->secret;
-        } else if (const HttpSecret* rsec = find_secret("iceberg_rest")) {
+        } else if (const HttpSecret* rsec = find_secret("iceberg_rest", /*require_scope=*/true)) {
             if (!rsec->secret.empty()) tgt.bearer_token = rsec->secret;
         }
         return tgt;
@@ -2016,10 +2039,15 @@ HttpResponse execute_http_generic_once(
     }
     if (tgt.use_sigv4) {
         std::string p_sha = sha256_hex(body);
+        std::vector<std::pair<std::string, std::string>> extra_amz;
+        for (const auto& kv : headers) {
+            std::string lk = to_lower(kv.first);
+            if (lk.rfind("x-amz-", 0) == 0) extra_amz.push_back(kv);
+        }
         auto sh = aws_sigv4_sign_headers(method, tgt.host_header, tgt.path, tgt.query,
                                          tgt.s3_region, tgt.s3_service,
                                          tgt.access_key, tgt.secret_key, tgt.session_token,
-                                         range_hdr, "", p_sha);
+                                         range_hdr, "", p_sha, extra_amz);
         for (const auto& kv : sh) {
             reject_http_header_name(kv.first, "HTTP header");
             reject_http_ctl(kv.second, "HTTP header value");
@@ -2294,10 +2322,14 @@ HttpResponse execute_http_generic_once(
     std::string body_tmp;
     struct TmpUnlink { std::string p; ~TmpUnlink() { if (!p.empty()) ::unlink(p.c_str()); } } body_guard;
     if (!body.empty() || method == "PUT" || method == "POST") {
-        char tmpl[] = "/tmp/warp_http_body_XXXXXX";
-        int bfd = ::mkstemp(tmpl);
+        std::string tdir = ctx.temp_dir.empty() ? std::string("/tmp") : ctx.temp_dir;
+        while (tdir.size() > 1 && tdir.back() == '/') tdir.pop_back();
+        std::string tmpl_str = tdir + "/warp_http_body_XXXXXX";
+        std::vector<char> tmpl(tmpl_str.begin(), tmpl_str.end());
+        tmpl.push_back('\0');
+        int bfd = ::mkstemp(tmpl.data());
         if (bfd < 0) throw std::runtime_error("Failed to create temp file for HTTPS body upload");
-        body_tmp = tmpl;
+        body_tmp = tmpl.data();
         body_guard.p = body_tmp;
         size_t off = 0;
         while (off < body.size()) {
@@ -2348,6 +2380,12 @@ HttpResponse execute_http_generic_once(
     if (::socketpair(AF_UNIX, sp_type, 0, p_in) != 0) throw std::runtime_error("socketpair(in) failed for curl");
     ::fcntl(p_in[0], F_SETFD, FD_CLOEXEC);
     ::fcntl(p_in[1], F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+    {
+        int one = 1;
+        ::setsockopt(p_in[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
 #if defined(__linux__)
     if (::pipe2(p_out, O_CLOEXEC) != 0) { ::close(p_in[0]); ::close(p_in[1]); throw std::runtime_error("pipe2(out) failed for curl"); }
 #else
@@ -2364,13 +2402,20 @@ HttpResponse execute_http_generic_once(
     if (p_out[0] != 0 && p_out[0] != 1) posix_spawn_file_actions_addclose(&actions, p_out[0]);
     if (p_out[1] != 1) posix_spawn_file_actions_addclose(&actions, p_out[1]);
 
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+#endif
+
     std::vector<char*> argv;
     argv.reserve(cmd.size() + 1);
     for (auto& a : cmd) argv.push_back(a.data());
     argv.push_back(nullptr);
 
     pid_t pid = -1;
-    int rc = ::posix_spawnp(&pid, cmd[0].c_str(), &actions, nullptr, argv.data(), environ);
+    int rc = ::posix_spawnp(&pid, cmd[0].c_str(), &actions, &attr, argv.data(), environ);
+    posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     ::close(p_in[0]);
     ::close(p_out[1]);
@@ -2439,10 +2484,11 @@ HttpResponse http_request(
     ResolvedRemoteTarget cur = resolve_remote_target(url, ctx);
     std::string cur_method = method;
     std::string_view cur_body = body;
+    std::vector<std::pair<std::string, std::string>> cur_headers = extra_headers;
     int max_hops = follow_redirects ? 5 : 1;
 
     for (int hop = 0; hop < max_hops; ++hop) {
-        HttpResponse rep = execute_http_generic_once(cur, cur_method, extra_headers, cur_body, ctx);
+        HttpResponse rep = execute_http_generic_once(cur, cur_method, cur_headers, cur_body, ctx);
         if (ctx.stats) {
             ctx.stats->requests += 1;
             ctx.stats->bytes_read += static_cast<int64_t>(rep.body.size());
@@ -2490,6 +2536,12 @@ HttpResponse http_request(
             }
             if (next_t.host != cur.host || next_t.port != cur.port || next_t.scheme != cur.scheme) {
                 next_t.bearer_token.clear();
+                cur_headers.erase(
+                    std::remove_if(cur_headers.begin(), cur_headers.end(), [](const auto& kv) {
+                        std::string lk = to_lower(kv.first);
+                        return lk == "authorization" || lk == "proxy-authorization" || lk == "cookie";
+                    }),
+                    cur_headers.end());
             }
             if (rep.status == 303 && cur_method != "GET" && cur_method != "HEAD") {
                 cur_method = "GET";
@@ -2536,7 +2588,7 @@ void http_put_file(
         if (u0 == std::string::npos || u1 == std::string::npos) {
             throw std::runtime_error("S3 multipart init missing <UploadId>");
         }
-        std::string upload_id = ibody.substr(u0 + 10, u1 - (u0 + 10));
+        std::string upload_id = uri_encode_aws(ibody.substr(u0 + 10, u1 - (u0 + 10)), true);
         std::vector<std::pair<int, std::string>> etags;
         std::vector<char> pbuf(kPartSize);
         int part_num = 1;

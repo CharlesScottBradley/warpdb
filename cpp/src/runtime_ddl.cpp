@@ -5,11 +5,117 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 namespace warpdb {
 
 using namespace runtime_detail;
+
+namespace {
+
+void persist_table_indexes(const TableMeta& tbl) {
+    if (tbl.is_inmem_shm) return;
+    if (!tbl.v4_root_dir.empty()) {
+        v4_persist_indexes(tbl.v4_root_dir, tbl.indexes);
+        return;
+    }
+    if (tbl.path.empty()) return;
+    std::string mpath = tbl.path + "/table.meta.json";
+    if (::access(mpath.c_str(), R_OK) != 0) return;
+
+    std::string lpath = tbl.path + "/.warpdb.lock";
+    int lfd = ::open(lpath.c_str(), O_CREAT | O_RDWR, 0644);
+    struct LockGuard {
+        int fd;
+        ~LockGuard() {
+            if (fd >= 0) {
+                (void)::flock(fd, LOCK_UN);
+                ::close(fd);
+            }
+        }
+    } lg{lfd};
+    if (lfd >= 0) (void)::flock(lfd, LOCK_EX);
+
+    std::string mtxt = read_file_text(mpath);
+    int depth = 0;
+    bool in_str = false;
+    size_t top_idx_pos = std::string::npos;
+    size_t top_arr_end = std::string::npos;
+    for (size_t pi = 0; pi < mtxt.size(); ++pi) {
+        char c = mtxt[pi];
+        if (in_str) {
+            if (c == '\\' && pi + 1 < mtxt.size()) { ++pi; continue; }
+            if (c == '"') in_str = false;
+            continue;
+        }
+        if (c == '"') {
+            if (depth == 1 && mtxt.compare(pi, 9, "\"indexes\"") == 0) {
+                size_t q = pi + 9;
+                while (q < mtxt.size() && (mtxt[q] == ' ' || mtxt[q] == '\t' || mtxt[q] == '\n' || mtxt[q] == '\r')) ++q;
+                if (q < mtxt.size() && mtxt[q] == ':') {
+                    top_idx_pos = pi;
+                    size_t b = mtxt.find('[', q);
+                    if (b != std::string::npos) {
+                        int bd = 0;
+                        bool bs = false;
+                        for (size_t bi = b; bi < mtxt.size(); ++bi) {
+                            char bc = mtxt[bi];
+                            if (bs) {
+                                if (bc == '\\' && bi + 1 < mtxt.size()) { ++bi; continue; }
+                                if (bc == '"') bs = false;
+                                continue;
+                            }
+                            if (bc == '"') bs = true;
+                            else if (bc == '[') ++bd;
+                            else if (bc == ']') { if (--bd == 0) { top_arr_end = bi; break; } }
+                        }
+                    }
+                    break;
+                }
+            }
+            in_str = true;
+        } else if (c == '{' || c == '[') {
+            ++depth;
+        } else if (c == '}' || c == ']') {
+            --depth;
+        }
+    }
+    if (top_idx_pos != std::string::npos && top_arr_end != std::string::npos) {
+        size_t comma = mtxt.rfind(',', top_idx_pos);
+        if (comma != std::string::npos) mtxt.erase(comma, (top_arr_end - comma) + 1);
+    }
+    size_t close_b = mtxt.rfind('}');
+    if (close_b != std::string::npos) {
+        if (!tbl.indexes.empty()) {
+            std::ostringstream ios;
+            ios << ",\n  \"indexes\": [\n";
+            for (size_t k = 0; k < tbl.indexes.size(); ++k) {
+                const auto& ix = tbl.indexes[k];
+                ios << "    {\"name\": " << json_escape(ix.name)
+                    << ", \"col_name\": " << json_escape(ix.col_name)
+                    << ", \"col_id\": " << ix.col_id
+                    << ", \"index_type\": " << json_escape(ix.index_type)
+                    << ", \"metric\": " << json_escape(ix.metric)
+                    << ", \"file_name\": " << json_escape(ix.file_name)
+                    << ", \"built_epoch\": " << ix.built_epoch
+                    << ", \"indexed_base_rows\": " << ix.indexed_base_rows
+                    << ", \"nlist\": " << ix.nlist
+                    << ", \"pq_m\": " << ix.pq_m
+                    << ", \"dim\": " << ix.dim << "}";
+                if (k + 1 < tbl.indexes.size()) ios << ",";
+                ios << "\n";
+            }
+            ios << "  ]\n";
+            mtxt.insert(close_b, ios.str());
+        }
+        atomic_write_text_durable(mpath, mtxt, false);
+    }
+}
+
+}  // namespace
 
 namespace runtime_detail {
 
@@ -197,8 +303,12 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
         } else if (k == "gpu_memory_limit") {
             set_gpu_memory_limit_bytes(parse_memory_limit_str(v));
         } else if (k == "ann_nprobe") {
-            int32_t np = static_cast<int32_t>(std::strtoll(v.c_str(), nullptr, 10));
-            set_ann_nprobe(np);
+            char* endp = nullptr;
+            long long np = std::strtoll(v.c_str(), &endp, 10);
+            if (!endp || *endp != '\0' || np < 0 || np > 65536) {
+                throw std::runtime_error("ann_nprobe must be an integer in [0, 65536]");
+            }
+            set_ann_nprobe(static_cast<int32_t>(np));
         } else if (k == "http_verify_ssl") {
             http_verify_ssl_ = (vl == "true" || vl == "1" || vl == "on");
         } else if (k == "http_ca_bundle") {
@@ -358,7 +468,12 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
             out.table = std::move(rt);
         } else if (pn == "ann_nprobe") {
             if (!arg.empty()) {
-                set_ann_nprobe(static_cast<int32_t>(std::strtoll(arg.c_str(), nullptr, 10)));
+                char* endp = nullptr;
+                long long np = std::strtoll(arg.c_str(), &endp, 10);
+                if (!endp || *endp != '\0' || np < 0 || np > 65536) {
+                    throw std::runtime_error("ann_nprobe must be an integer in [0, 65536]");
+                }
+                set_ann_nprobe(static_cast<int32_t>(np));
             }
             ResultTable rt; rt.num_rows = 1;
             ResultColumn rc; rc.name = "ann_nprobe"; rc.dtype = WarpType::INT64;
@@ -827,7 +942,15 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
             tables_.erase(lname);
         } else {
             tables_.erase(lname);
-            if (old_tm->is_inmem_shm) unlink_table_shm(*old_tm);
+            if (old_tm->is_inmem_shm) {
+                for (const auto& ix : old_tm->indexes) {
+                    if (!ix.file_name.empty()) {
+                        std::string fpath = (ix.file_name[0] == '/') ? ix.file_name : (old_tm->path + "/" + ix.file_name);
+                        std::remove(fpath.c_str());
+                    }
+                }
+                unlink_table_shm(*old_tm);
+            }
             else if (safe_dir_inside_db(db_dir_, p)) remove_dir_quiet(p);
         }
         out = ExecResult{};
@@ -942,47 +1065,7 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
 
         // Replace any existing index on same column + metric or append cleanly
         tm->indexes.push_back(im);
-
-        // Persist index metadata into disk table.meta.json for non-shm tables so it survives restart
-        if (!tm->is_inmem_shm && !tm->path.empty() && tm->v4_root_dir.empty()) {
-            std::string mpath = tm->path + "/table.meta.json";
-            if (::access(mpath.c_str(), R_OK) == 0) {
-                std::string mtxt = read_file_text(mpath);
-                // Strip any previous "indexes" block or insert cleanly before closing '}'
-                size_t pos_idx = mtxt.rfind("\"indexes\"");
-                if (pos_idx != std::string::npos) {
-                    size_t comma = mtxt.rfind(',', pos_idx);
-                    size_t arr_end = mtxt.find(']', pos_idx);
-                    if (comma != std::string::npos && arr_end != std::string::npos) {
-                        mtxt.erase(comma, (arr_end - comma) + 1);
-                    }
-                }
-                size_t close_b = mtxt.rfind('}');
-                if (close_b != std::string::npos) {
-                    std::ostringstream ios;
-                    ios << ",\n  \"indexes\": [\n";
-                    for (size_t k = 0; k < tm->indexes.size(); ++k) {
-                        const auto& ix = tm->indexes[k];
-                        ios << "    {\"name\": " << json_escape(ix.name)
-                            << ", \"col_name\": " << json_escape(ix.col_name)
-                            << ", \"col_id\": " << ix.col_id
-                            << ", \"index_type\": " << json_escape(ix.index_type)
-                            << ", \"metric\": " << json_escape(ix.metric)
-                            << ", \"file_name\": " << json_escape(ix.file_name)
-                            << ", \"built_epoch\": " << ix.built_epoch
-                            << ", \"indexed_base_rows\": " << ix.indexed_base_rows
-                            << ", \"nlist\": " << ix.nlist
-                            << ", \"pq_m\": " << ix.pq_m
-                            << ", \"dim\": " << ix.dim << "}";
-                        if (k + 1 < tm->indexes.size()) ios << ",";
-                        ios << "\n";
-                    }
-                    ios << "  ]\n";
-                    mtxt.insert(close_b, ios.str());
-                    atomic_write_text_durable(mpath, mtxt, false);
-                }
-            }
-        }
+        persist_table_indexes(*tm);
 
         out = ExecResult{};
         out.table = make_status_table(
@@ -1002,6 +1085,7 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
         for (auto& kv : tables_) {
             if (!tbl_filter.empty() && kv.first != tbl_filter) continue;
             auto& idxs = kv.second->indexes;
+            bool tbl_changed = false;
             for (auto it = idxs.begin(); it != idxs.end(); ) {
                 if (to_lower(it->name) == idx_lower) {
                     std::string fpath = (!it->file_name.empty() && it->file_name[0] == '/')
@@ -1010,24 +1094,13 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
                     std::remove(fpath.c_str());
                     it = idxs.erase(it);
                     removed = true;
+                    tbl_changed = true;
                 } else {
                     ++it;
                 }
             }
-            if (removed && !kv.second->is_inmem_shm && !kv.second->path.empty() && kv.second->v4_root_dir.empty()) {
-                std::string mpath = kv.second->path + "/table.meta.json";
-                if (::access(mpath.c_str(), R_OK) == 0) {
-                    std::string mtxt = read_file_text(mpath);
-                    size_t pos_idx = mtxt.rfind("\"indexes\"");
-                    if (pos_idx != std::string::npos) {
-                        size_t comma = mtxt.rfind(',', pos_idx);
-                        size_t arr_end = mtxt.find(']', pos_idx);
-                        if (comma != std::string::npos && arr_end != std::string::npos) {
-                            mtxt.erase(comma, (arr_end - comma) + 1);
-                            atomic_write_text_durable(mpath, mtxt, false);
-                        }
-                    }
-                }
+            if (tbl_changed && !kv.second->is_inmem_shm) {
+                persist_table_indexes(*kv.second);
             }
         }
         if (!removed && !di.if_exists) {

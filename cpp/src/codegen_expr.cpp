@@ -2952,7 +2952,10 @@ std::string Codegen::emit_unwrap_from_wn(const std::string& wvar, WarpType dt) c
     if (dt == WarpType::FLOAT32) return "static_cast<float>(wn_as_f64(" + wvar + "))";
     if (dt == WarpType::FLOAT64) return "wn_as_f64(" + wvar + ")";
     if (dt == WarpType::DECIMAL128) return "wn_as_i128(" + wvar + ")";
-    if (dt == WarpType::GERMAN_STRING) return "wn_as_gs(" + wvar + ")";
+    if (dt == WarpType::GERMAN_STRING || dt == WarpType::BYTEA) return "wn_as_gs(" + wvar + ")";
+    if (dt == WarpType::INET) {
+        return "([](const WarpNested& _in){ WarpInet _r{}; bool _ok = false; GSView _g = wn_as_gs(_in); _r = warp_try_parse_inet(_g, _ok); return _r; }(" + wvar + "))";
+    }
     if (dt == WarpType::UUID) {
         return "([](const WarpNested& _u){ WarpUuid _r{}; bool _ok = false; GSView _g = wn_as_gs(_u); _r = warp_try_parse_uuid(_g, _ok); return _r; }(" + wvar + "))";
     }

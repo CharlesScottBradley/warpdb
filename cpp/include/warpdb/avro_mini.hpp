@@ -543,6 +543,9 @@ inline bool avro_val_matches_schema(const AvroVal& v, const AvroSchema& sc) {
         case AvroSchema::Kind::Null: return v.kind == AvroVal::Kind::Null;
         case AvroSchema::Kind::Boolean: return v.kind == AvroVal::Kind::Bool;
         case AvroSchema::Kind::Int:
+            return v.kind == AvroVal::Kind::Int64 &&
+                   v.ival >= static_cast<int64_t>(std::numeric_limits<int32_t>::min()) &&
+                   v.ival <= static_cast<int64_t>(std::numeric_limits<int32_t>::max());
         case AvroSchema::Kind::Long: return v.kind == AvroVal::Kind::Int64;
         case AvroSchema::Kind::Float:
         case AvroSchema::Kind::Double: return v.kind == AvroVal::Kind::Double || v.kind == AvroVal::Kind::Int64;
@@ -570,9 +573,15 @@ inline void encode_datum(BinWriter& w, const AvroSchema& sc, const AvroVal& v, i
         case AvroSchema::Kind::Boolean:
             w.write_u8(v.bval ? 1U : 0U);
             return;
-        case AvroSchema::Kind::Int:
-            w.write_long(static_cast<int32_t>(v.as_i64()));
+        case AvroSchema::Kind::Int: {
+            int64_t iv = v.as_i64();
+            if (iv < static_cast<int64_t>(std::numeric_limits<int32_t>::min()) ||
+                iv > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+                throw std::runtime_error("Avro int value out of 32-bit range");
+            }
+            w.write_long(static_cast<int32_t>(iv));
             return;
+        }
         case AvroSchema::Kind::Long:
             w.write_long(v.as_i64());
             return;
@@ -647,6 +656,15 @@ inline void encode_datum(BinWriter& w, const AvroSchema& sc, const AvroVal& v, i
                 if (fv) {
                     encode_datum(w, *f.schema, *fv, depth + 1);
                 } else {
+                    bool nullable = (f.schema->kind == AvroSchema::Kind::Null);
+                    if (f.schema->kind == AvroSchema::Kind::Union) {
+                        for (const auto& br : f.schema->branches) {
+                            if (br && br->kind == AvroSchema::Kind::Null) { nullable = true; break; }
+                        }
+                    }
+                    if (!nullable) {
+                        throw std::runtime_error("Avro required record field missing: " + f.name);
+                    }
                     AvroVal null_v = AvroVal::make_null();
                     encode_datum(w, *f.schema, null_v, depth + 1);
                 }

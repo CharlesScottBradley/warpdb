@@ -108,6 +108,9 @@ int64_t v4_update_rowids(
     bool allow_wal = true,
     uint64_t expected_wal_frames = UINT64_MAX);
 
+// Persist updated ANN index metadata into a v4 manifest.json under exclusive DirFileLock.
+void v4_persist_indexes(const std::string& dir_path, const std::vector<TableIndexMeta>& indexes);
+
 // Zero-copy mmap PK-to-rowid lookup on a .warpdb v4 table: scans segment key column(s) + live WAL
 // frames directly without materializing the base table or compiling a query. Returns true when handled
 // natively, or false when the caller should fall back to general query evaluation.

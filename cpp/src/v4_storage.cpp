@@ -2443,11 +2443,31 @@ std::shared_ptr<TableMeta> v4_alter_drop_column(const std::string& dir_path, con
         auto it = std::find_if(m.schema.begin(), m.schema.end(), [&](const V4ColSchema& c) { return to_lower(c.name) == lo; });
         if (it == m.schema.end()) throw std::runtime_error("Column '" + col_name + "' not found");
         if (m.schema.size() <= 1) throw std::runtime_error("Cannot drop the last column of table '" + m.name + "'");
+        std::vector<std::string> dropped_idx_files;
+        for (auto ix = m.indexes.begin(); ix != m.indexes.end(); ) {
+            if (to_lower(ix->col_name) == lo) {
+                if (!ix->file_name.empty()) {
+                    dropped_idx_files.push_back(ix->file_name[0] == '/' ? ix->file_name : (dir_path + "/" + ix->file_name));
+                }
+                ix = m.indexes.erase(ix);
+            } else {
+                ++ix;
+            }
+        }
         m.schema.erase(it);
         ++m.epoch;
         atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
+        for (const auto& f : dropped_idx_files) std::remove(f.c_str());
     }
     return open_v4_table_meta(dir_path);
+}
+
+void v4_persist_indexes(const std::string& dir_path, const std::vector<TableIndexMeta>& indexes) {
+    v4_ensure_upgraded(dir_path);
+    DirFileLock lk(dir_path, /*shared=*/false);
+    V4Manifest m = parse_manifest_file(dir_path);
+    m.indexes = indexes;
+    atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
 }
 
 std::shared_ptr<TableMeta> v4_alter_rename_column(const std::string& dir_path, const std::string& old_name, const std::string& new_name) {
@@ -2751,12 +2771,21 @@ std::shared_ptr<TableMeta> v4_vacuum(const std::string& dir_path, const std::str
             sref.deleted_count = 0;
             m.segments.push_back(std::move(sref));
         }
+        // Clear rowid-bound ANN indexes on compaction (rowids are renumbered across segments)
+        std::vector<std::string> old_idx_files;
+        for (const auto& ix : m.indexes) {
+            if (!ix.file_name.empty()) {
+                old_idx_files.push_back(ix.file_name[0] == '/' ? ix.file_name : (dir_path + "/" + ix.file_name));
+            }
+        }
+        m.indexes.clear();
         ++m.epoch;
         atomic_write_text_durable(dir_path + "/manifest.json", serialize_manifest_json(m), true);
         truncate_wal_durable(dir_path);
 
-        // Clean up unreferenced old segments ONLY AFTER manifest commit succeeds
+        // Clean up unreferenced old segments & stale index files ONLY AFTER manifest commit succeeds
         std::error_code ec;
+        for (const auto& f : old_idx_files) std::remove(f.c_str());
         for (const auto& s : old_segs) {
             std::filesystem::remove_all(dir_path + "/" + s.rel_dir, ec);
         }

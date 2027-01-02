@@ -35,13 +35,16 @@ struct HttpSessionContext {
     std::vector<HttpSecret> secrets;
     std::string ca_bundle;
     std::string cache_scope;
+    std::string temp_dir;
     HttpStats* stats = nullptr;
     bool verify_ssl = true;
     bool enable_cache = true;
     bool block_private_ips = false;
+    bool allow_local_io = true;
 };
 
 bool is_remote_url(std::string_view path);
+std::string redact_url_for_error(std::string_view url);
 
 // Pure-C++23 FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256 (zero external crypto dependencies)
 std::string sha256_hex(std::string_view data);
@@ -61,7 +64,8 @@ std::vector<std::pair<std::string, std::string>> aws_sigv4_sign_headers(
     std::string_view session_token,
     std::string_view range_header,
     std::string_view amz_date_override = "",
-    std::string_view payload_sha256_override = "");
+    std::string_view payload_sha256_override = "",
+    const std::vector<std::pair<std::string, std::string>>& extra_signed_headers = {});
 
 void http_clear_global_cache();
 void http_clear_cache_scope(std::string_view cache_scope);

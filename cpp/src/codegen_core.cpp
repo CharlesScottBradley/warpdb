@@ -2270,21 +2270,27 @@ static inline uint32_t warp_format_inet_buf(const WarpInet& v, char out[64], boo
         static constexpr char kH[17] = "0123456789abcdef";
         uint16_t g[8];
         for (int i = 0; i < 8; ++i) g[i] = static_cast<uint16_t>((uint16_t(v.addr[i * 2]) << 8) | v.addr[i * 2 + 1]);
-        int bs = -1, bl = 0;
-        for (int i = 0; i < 8; ) {
-            if (g[i] != 0) { ++i; continue; }
-            int j = i; while (j < 8 && g[j] == 0) ++j;
-            if (j - i > bl && j - i >= 2) { bs = i; bl = j - i; }
-            i = j;
-        }
-        for (int i = 0; i < 8; ) {
-            if (i == bs) { out[p++] = ':'; out[p++] = ':'; i += bl; continue; }
-            if (p > 0U && out[p - 1] != ':') out[p++] = ':';
-            uint16_t w = g[i++];
-            bool started = false;
-            for (int sh = 12; sh >= 0; sh -= 4) {
-                uint32_t d = (w >> sh) & 0xFU;
-                if (d || started || sh == 0) { out[p++] = kH[d]; started = true; }
+        if (g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0xFFFFU) {
+            out[p++] = ':'; out[p++] = ':'; out[p++] = 'f'; out[p++] = 'f'; out[p++] = 'f'; out[p++] = 'f'; out[p++] = ':';
+            put_u8(v.addr[12]); out[p++] = '.'; put_u8(v.addr[13]); out[p++] = '.';
+            put_u8(v.addr[14]); out[p++] = '.'; put_u8(v.addr[15]);
+        } else {
+            int bs = -1, bl = 0;
+            for (int i = 0; i < 8; ) {
+                if (g[i] != 0) { ++i; continue; }
+                int j = i; while (j < 8 && g[j] == 0) ++j;
+                if (j - i > bl && j - i >= 2) { bs = i; bl = j - i; }
+                i = j;
+            }
+            for (int i = 0; i < 8; ) {
+                if (i == bs) { out[p++] = ':'; out[p++] = ':'; i += bl; continue; }
+                if (p > 0U && out[p - 1] != ':') out[p++] = ':';
+                uint16_t w = g[i++];
+                bool started = false;
+                for (int sh = 12; sh >= 0; sh -= 4) {
+                    uint32_t d = (w >> sh) & 0xFU;
+                    if (d || started || sh == 0) { out[p++] = kH[d]; started = true; }
+                }
             }
         }
     }
@@ -3447,6 +3453,7 @@ static inline WarpCachedRx warp_make_regex(const char* pp, size_t plen, bool ica
         out.valid = true;
     } catch (const std::regex_error&) {
         out.valid = false;
+        warp_report_io_error("warpdb: invalid regular expression");
     }
     return out;
 }
@@ -5826,7 +5833,7 @@ static inline bool warp_spill_read_gs(WarpSpillReader& r, GSView& g, GSArena* ar
     char* dst = (arena ? *arena : warp_str_arena()).alloc(slen);
     if (!r.read_raw(dst, slen)) return false;
     g.len = slen;
-    warp_memcpy(&g.prefix, dst, 4);
+    g.prefix = gs_pack4(dst, slen);
     g.ptr = dst;
     return true;
 }
@@ -6261,7 +6268,12 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
         int fd = -1;
         WarpSpillReader rd;
         bool io_err = false;
-        void open_fd(int f, size_t bsz) { fd = f; rd = WarpSpillReader(f, bsz); io_err = false; }
+        RunReader() = default;
+        RunReader(const RunReader&) = delete;
+        RunReader& operator=(const RunReader&) = delete;
+        RunReader(RunReader&& o) noexcept : fd(o.fd), rd(o.rd), io_err(o.io_err) { o.fd = -1; }
+        ~RunReader() { if (fd >= 0) { ::close(fd); fd = -1; } }
+        void open_fd(int f, size_t bsz) { if (fd >= 0) ::close(fd); fd = f; rd = WarpSpillReader(f, bsz); io_err = false; }
         bool next_row(OutputRow& out) {
             int hm = rd.has_more();
             if (hm <= 0) { if (hm < 0) io_err = true; return false; }
@@ -6278,7 +6290,12 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
         size_t pos = 0;
         size_t len = 0;
         bool io_err = false;
-        void open_fd(int f, size_t bsz) { fd = f; buf.resize(bsz); pos = 0; len = 0; io_err = false; }
+        RunReader() = default;
+        RunReader(const RunReader&) = delete;
+        RunReader& operator=(const RunReader&) = delete;
+        RunReader(RunReader&& o) noexcept : fd(o.fd), buf(std::move(o.buf)), pos(o.pos), len(o.len), io_err(o.io_err) { o.fd = -1; }
+        ~RunReader() { if (fd >= 0) { ::close(fd); fd = -1; } }
+        void open_fd(int f, size_t bsz) { if (fd >= 0) ::close(fd); fd = f; buf.resize(bsz); pos = 0; len = 0; io_err = false; }
         bool refill() {
             size_t got = 0;
             if (!warp_spill_read_some_checked(fd, buf.data(), buf.size() * sizeof(OutputRow), got)) {
@@ -6387,11 +6404,11 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                 sort_io_err = true;
             }
             for (size_t r = 0; r < batch; ++r) {
-                if (readers[r].fd >= 0) ::close(readers[r].fd);
+                if (readers[r].fd >= 0) { ::close(readers[r].fd); readers[r].fd = -1; }
                 ::unlink(run_paths[base + r].c_str());
             }
         }
-        if (sort_io_err) {
+        if (sort_io_err || WARP_CANCELLED()) {
             for (const auto& rp : next_runs) ::unlink(rp.c_str());
             break;
         }
@@ -6450,7 +6467,7 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
             }
         }
         for (size_t r = 0; r < nr; ++r) {
-            if (readers[r].fd >= 0) ::close(readers[r].fd);
+            if (readers[r].fd >= 0) { ::close(readers[r].fd); readers[r].fd = -1; }
         }
     }
     for (const auto& rp : run_paths) ::unlink(rp.c_str());

@@ -5232,7 +5232,7 @@ QueryPlan SQLPlanner::plan_select(const SelectStmt& stmt, const std::map<int32_t
     }
 
     // Detect aggregate and window queries
-    bool has_agg = !eff_group_by.empty() || ast_contains_agg(stmt.having_expr, &udfs_);
+    bool has_agg = stmt.force_global_agg || !eff_group_by.empty() || ast_contains_agg(stmt.having_expr, &udfs_);
     bool has_win = false;
     for (const auto& it : expanded_items) {
         if (ast_contains_agg(it.expr, &udfs_)) has_agg = true;

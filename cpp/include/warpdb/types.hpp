@@ -266,6 +266,11 @@ inline std::string format_inet_host(const WarpInet& v) {
     for (int i = 0; i < 8; ++i) {
         g[i] = static_cast<uint16_t>((static_cast<uint16_t>(v.addr[i * 2]) << 8) | v.addr[i * 2 + 1]);
     }
+    if (g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0xFFFF) {
+        std::snprintf(buf, sizeof(buf), "::ffff:%u.%u.%u.%u",
+                      v.addr[12], v.addr[13], v.addr[14], v.addr[15]);
+        return std::string(buf);
+    }
     int best_s = -1, best_len = 0;
     for (int i = 0; i < 8; ) {
         if (g[i] != 0) { ++i; continue; }

@@ -14,9 +14,11 @@
 #if !(defined(__FTLC__) && defined(__linux__))
 #include <dlfcn.h>
 #endif
+#include <fcntl.h>
 #include <fstream>
 #include <limits>
 #include <numeric>
+#include <poll.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -903,8 +905,10 @@ std::optional<CudaPlanSpec> CudaPlanner::try_plan(
             std::vector<float> qvec;
             if (match_vec_score_expr(sc_expr, vmetric, vmode, col_arg, qvec) &&
                 col_arg && col_arg->table_slot == 0) {
+                const auto& vcm_check = plan.probe_table->columns[static_cast<size_t>(col_arg->col_index)];
                 int64_t dim = static_cast<int64_t>(qvec.size());
-                if (forced || (probe_rows * dim >= 100000LL * 64LL)) {
+                if (!(vcm_check.has_nulls && ob.nulls_first) &&
+                    (forced || (probe_rows * dim >= 100000LL * 64LL))) {
                     CudaPlanSpec spec;
                     spec.kind = CudaOpKind::VecTopK;
                     spec.probe_has_tombstone = !plan.probe_table->tombstone_file.empty();
@@ -963,7 +967,8 @@ std::optional<CudaPlanSpec> CudaPlanner::try_plan(
             if (ob.col_index >= 0 && static_cast<size_t>(ob.col_index) < plan.outputs.size()) {
                 const auto& oe_sort = plan.outputs[static_cast<size_t>(ob.col_index)].expr;
                 if (oe_sort && oe_sort->kind == ExprIR::Kind::ColRef && oe_sort->table_slot == 0 &&
-                    is_gpu_scalar_type(oe_sort->dtype) && oe_sort->dtype != WarpType::DECIMAL128) {
+                    is_gpu_scalar_type(oe_sort->dtype) && oe_sort->dtype != WarpType::DECIMAL128 &&
+                    oe_sort->dtype != WarpType::DICT_STRING) {
                     CudaPlanSpec spec;
                     spec.kind = CudaOpKind::OrderByTopK;
                     spec.probe_has_tombstone = !plan.probe_table->tombstone_file.empty();
@@ -1093,7 +1098,26 @@ struct WarpPtxZygoteRespHdr {
 };
 static_assert(sizeof(WarpPtxZygoteRespHdr) == 16, "RespHdr must be 16 bytes");
 
-bool ptx_sock_write_all(int fd, const void* buf, size_t len) {
+enum class PtxSockStatus { Ok, CompileErr, TransportErr };
+
+bool ptx_sock_wait_ready(int fd, short events, std::chrono::steady_clock::time_point deadline) {
+    for (;;) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        int rem_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        if (rem_ms <= 0) rem_ms = 1;
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = events;
+        int rc = ::poll(&pfd, 1, rem_ms);
+        if (rc > 0) return (pfd.revents & (events | POLLERR | POLLHUP)) != 0;
+        if (rc < 0 && errno == EINTR) continue;
+        return false;
+    }
+}
+
+bool ptx_sock_write_all(int fd, const void* buf, size_t len, std::chrono::steady_clock::time_point deadline) {
     const auto* p = static_cast<const uint8_t*>(buf);
     size_t off = 0;
     while (off < len) {
@@ -1104,30 +1128,40 @@ bool ptx_sock_write_all(int fd, const void* buf, size_t len) {
                            0
 #endif
         );
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (!ptx_sock_wait_ready(fd, POLLOUT, deadline)) return false;
+                continue;
+            }
             return false;
         }
+        if (n == 0) return false;
         off += static_cast<size_t>(n);
     }
     return true;
 }
 
-bool ptx_sock_read_all(int fd, void* buf, size_t len) {
+bool ptx_sock_read_all(int fd, void* buf, size_t len, std::chrono::steady_clock::time_point deadline) {
     auto* p = static_cast<uint8_t*>(buf);
     size_t off = 0;
     while (off < len) {
         ssize_t n = ::recv(fd, p + off, len - off, 0);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (!ptx_sock_wait_ready(fd, POLLIN, deadline)) return false;
+                continue;
+            }
             return false;
         }
+        if (n == 0) return false;
         off += static_cast<size_t>(n);
     }
     return true;
 }
 
-bool compile_ptx_via_socket(
+PtxSockStatus compile_ptx_via_socket(
     const std::string& sock_path,
     const std::string& cu_src,
     uint32_t sm_arch,
@@ -1135,24 +1169,56 @@ bool compile_ptx_via_socket(
     std::string& out_err) {
     out_ptx.clear();
     out_err.clear();
-    if (sock_path.empty() || sock_path.size() >= sizeof(sockaddr_un::sun_path)) return false;
+    if (sock_path.empty() || sock_path.size() >= sizeof(sockaddr_un::sun_path)) {
+        out_err = "invalid PTX zygote socket path";
+        return PtxSockStatus::TransportErr;
+    }
 
-    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return false;
+    int stype = SOCK_STREAM;
+#ifdef SOCK_CLOEXEC
+    stype |= SOCK_CLOEXEC;
+#endif
+    int fd = ::socket(AF_UNIX, stype, 0);
+    if (fd < 0) {
+        out_err = "socket(AF_UNIX) failed";
+        return PtxSockStatus::TransportErr;
+    }
     struct FdGuard { int f; ~FdGuard() { if (f >= 0) ::close(f); } } fg{fd};
+    (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
 
-    struct timeval tv{};
-    tv.tv_sec = 15;
-    tv.tv_usec = 0;
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    int fl = ::fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(25);
 
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     std::memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
     if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        return false;
+        if (errno != EINPROGRESS) {
+            out_err = "connect to PTX zygote failed";
+            return PtxSockStatus::TransportErr;
+        }
+        if (!ptx_sock_wait_ready(fd, POLLOUT, deadline)) {
+            out_err = "connect to PTX zygote timed out";
+            return PtxSockStatus::TransportErr;
+        }
+        int so_err = 0;
+        socklen_t so_len = sizeof(so_err);
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+            out_err = "async connect to PTX zygote failed";
+            return PtxSockStatus::TransportErr;
+        }
     }
+
+#if defined(__linux__) && defined(SO_PEERCRED)
+    struct ucred cred{};
+    socklen_t cred_len = sizeof(cred);
+    if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
+        cred.uid != ::geteuid()) {
+        out_err = "PTX zygote peer UID mismatch";
+        return PtxSockStatus::TransportErr;
+    }
+#endif
 
     uint64_t h = 14695981039346656037ULL;
     for (unsigned char c : cu_src) {
@@ -1168,32 +1234,42 @@ bool compile_ptx_via_socket(
     req.src_hash = h;
     req.reserved = 0ULL;
 
-    if (!ptx_sock_write_all(fd, &req, sizeof(req)) ||
-        !ptx_sock_write_all(fd, cu_src.data(), cu_src.size())) {
-        return false;
+    if (!ptx_sock_write_all(fd, &req, sizeof(req), deadline) ||
+        !ptx_sock_write_all(fd, cu_src.data(), cu_src.size(), deadline)) {
+        out_err = "write to PTX zygote failed or timed out";
+        return PtxSockStatus::TransportErr;
     }
 
     WarpPtxZygoteRespHdr resp{};
-    if (!ptx_sock_read_all(fd, &resp, sizeof(resp)) || resp.magic != 0x574A4954u) {
-        return false;
+    if (!ptx_sock_read_all(fd, &resp, sizeof(resp), deadline) || resp.magic != 0x574A4954u) {
+        out_err = "read header from PTX zygote failed or timed out";
+        return PtxSockStatus::TransportErr;
     }
-    if (resp.blob_len > (32u << 20) || resp.err_len > (1u << 20)) return false;
+    if (resp.blob_len > (32u << 20) || resp.err_len > (1u << 20)) {
+        out_err = "PTX zygote response size out of bounds";
+        return PtxSockStatus::TransportErr;
+    }
 
     if (resp.blob_len > 0) {
         out_ptx.resize(resp.blob_len);
-        if (!ptx_sock_read_all(fd, out_ptx.data(), resp.blob_len)) {
+        if (!ptx_sock_read_all(fd, out_ptx.data(), resp.blob_len, deadline)) {
             out_ptx.clear();
-            return false;
+            out_err = "truncated PTX blob from zygote";
+            return PtxSockStatus::TransportErr;
         }
     }
     if (resp.err_len > 0) {
         out_err.resize(resp.err_len);
-        if (!ptx_sock_read_all(fd, out_err.data(), resp.err_len)) {
-            out_err.clear();
-            return false;
+        if (!ptx_sock_read_all(fd, out_err.data(), resp.err_len, deadline)) {
+            out_err = "truncated error log from zygote";
+            return PtxSockStatus::TransportErr;
         }
     }
-    return resp.status == 0u && !out_ptx.empty();
+    if (resp.status != 0u || out_ptx.empty()) {
+        if (out_err.empty()) out_err = "zygote PTX compilation failed";
+        return PtxSockStatus::CompileErr;
+    }
+    return PtxSockStatus::Ok;
 }
 
 // ============================================================================
@@ -1607,18 +1683,23 @@ struct CudaJitBackend::Impl {
         if (!l2_hit) {
             std::string sock_ptx;
             std::string sock_err;
-            bool got_ptx = false;
-            if (!ptx_socket_path.empty()) {
-                got_ptx = compile_ptx_via_socket(
-                    ptx_socket_path, cg.cu_src, static_cast<uint32_t>(dev_info.sm_arch),
-                    sock_ptx, sock_err);
-            }
             const char* ptx_ptr = nullptr;
             size_t ptx_len = 0;
             char* local_ptx = nullptr;
-            if (got_ptx) {
-                ptx_ptr = sock_ptx.data();
-                ptx_len = sock_ptx.size();
+            if (!ptx_socket_path.empty()) {
+                // When a pre-fork CPU-only PTX zygote socket is configured (e.g. inside
+                // PostgreSQL backends), NEVER fork a local compiler after cu_ctx exists.
+                PtxSockStatus st = compile_ptx_via_socket(
+                    ptx_socket_path, cg.cu_src, static_cast<uint32_t>(dev_info.sm_arch),
+                    sock_ptx, sock_err);
+                if (st == PtxSockStatus::Ok) {
+                    ptx_ptr = sock_ptx.data();
+                    ptx_len = sock_ptx.size();
+                } else if (st == PtxSockStatus::CompileErr) {
+                    throw std::runtime_error("CUDA PTX compile error (zygote): " + sock_err);
+                } else {
+                    throw std::runtime_error("CUDA PTX zygote transport unavailable: " + sock_err);
+                }
             } else {
                 ensure_local_ptx_compiler_locked();
                 char* diag = nullptr;
@@ -2090,6 +2171,12 @@ struct CudaJitBackend::Impl {
             if (r < 0 || r >= n_rows) continue;
             double exact_sc = recompute_exact_vec_score(vt.metric, vt.score_mode, v_ch0 + v_offs[r], vt.query_vec, vt.dim);
             if (!std::isnan(exact_sc)) cands.push_back({exact_sc, r, i});
+        }
+        // If vector column can contain NULLs and non-NULL winners < top_k, fall back to CPU
+        // so NULL-score rows are returned in exact SQL NULLS LAST order.
+        if (plan.probe_table->columns[static_cast<size_t>(vcb.col_index)].has_nulls &&
+            static_cast<int32_t>(cands.size()) < top_k) {
+            return std::nullopt;
         }
         std::sort(cands.begin(), cands.end(), [&](const Cand& a, const Cand& b) {
             if (a.sc != b.sc) return vt.desc ? (a.sc > b.sc) : (a.sc < b.sc);

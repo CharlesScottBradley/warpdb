@@ -603,7 +603,15 @@ void Codegen::emit_agg_structs() {
                     }
                     out_ << "                return false;\n            });\n";
                     if (a.distinct) {
-                        out_ << "            a" << ai << "_oitems.erase(warp_unique(a" << ai << "_oitems.begin(), a" << ai << "_oitems.end(), [](const OrdItem_" << ai << "& _x, const OrdItem_" << ai << "& _y){ return gs_eq(_x.val, _y.val); }), a" << ai << "_oitems.end());\n";
+                        out_ << "            { WarpVec<OrdItem_" << ai << "> _ded; _ded.reserve(a" << ai << "_oitems.size());\n"
+                             << "              size_t _dc = 16; while (_dc < a" << ai << "_oitems.size() * 2 + 8) _dc <<= 1;\n"
+                             << "              WarpVec<uint64_t> _dh(_dc, 0); WarpVec<size_t> _di(_dc, 0); size_t _dm = _dc - 1;\n"
+                             << "              for (auto& _it : a" << ai << "_oitems) {\n"
+                             << "                  uint64_t _h = gs_hash(_it.val); if (!_h) _h = 1; size_t _sl = _h & _dm; bool _f = false;\n"
+                             << "                  while (_dh[_sl]) { if (_dh[_sl] == _h && gs_eq(_ded[_di[_sl]].val, _it.val)) { _f = true; break; } _sl = (_sl + 1) & _dm; }\n"
+                             << "                  if (!_f) { _dh[_sl] = _h; _di[_sl] = _ded.size(); _ded.push_back(warp_move(_it)); }\n"
+                             << "              }\n"
+                             << "              a" << ai << "_oitems.swap(_ded); }\n";
                     }
                     out_ << "            size_t tot = (a" << ai << "_oitems.size() - 1) * a" << ai << "_sep.len;\n"
                          << "            for (const auto& pt : a" << ai << "_oitems) tot += pt.val.len;\n"
@@ -666,7 +674,15 @@ void Codegen::emit_agg_structs() {
                     }
                     out_ << "                return false;\n            });\n";
                     if (a.distinct) {
-                        out_ << "            a" << ai << "_oitems.erase(warp_unique(a" << ai << "_oitems.begin(), a" << ai << "_oitems.end(), [](const OrdItem_" << ai << "& _x, const OrdItem_" << ai << "& _y){ return wn_eq(_x.val, _y.val); }), a" << ai << "_oitems.end());\n";
+                        out_ << "            { WarpVec<OrdItem_" << ai << "> _ded; _ded.reserve(a" << ai << "_oitems.size());\n"
+                             << "              size_t _dc = 16; while (_dc < a" << ai << "_oitems.size() * 2 + 8) _dc <<= 1;\n"
+                             << "              WarpVec<uint64_t> _dh(_dc, 0); WarpVec<size_t> _di(_dc, 0); size_t _dm = _dc - 1;\n"
+                             << "              for (auto& _it : a" << ai << "_oitems) {\n"
+                             << "                  uint64_t _h = wn_hash(_it.val); if (!_h) _h = 1; size_t _sl = _h & _dm; bool _f = false;\n"
+                             << "                  while (_dh[_sl]) { if (_dh[_sl] == _h && wn_eq(_ded[_di[_sl]].val, _it.val)) { _f = true; break; } _sl = (_sl + 1) & _dm; }\n"
+                             << "                  if (!_f) { _dh[_sl] = _h; _di[_sl] = _ded.size(); _ded.push_back(warp_move(_it)); }\n"
+                             << "              }\n"
+                             << "              a" << ai << "_oitems.swap(_ded); }\n";
                     }
                     out_ << "            WarpNested _arr{}; _arr.tag = 5; _arr.elems.reserve(a" << ai << "_oitems.size());\n"
                          << "            for (const auto& _oi : a" << ai << "_oitems) _arr.elems.push_back(_oi.val);\n";
@@ -2537,7 +2553,8 @@ bool Codegen::radix_item_has_varlen() const {
 
 bool Codegen::can_spill_radix() const {
     if (p_.memory_limit_bytes == 0 || use_radix_rle() || p_.group_keys.empty() ||
-        p_.dense_agg_range.has_value() || p_.use_sorted_streaming_agg) {
+        p_.dense_agg_range.has_value() || p_.use_sorted_streaming_agg ||
+        has_full_or_right_join()) {
         return false;
     }
     return true;
@@ -2802,7 +2819,20 @@ void Codegen::emit_radix_group_agg() {
         body.push_back("my_p[gh >> 58].push_back(warp_move(ri));");
         if (spill) {
             if (varlen_ri) {
-                body.push_back("{ size_t _sp = static_cast<size_t>(gh >> 58); my_buf_bytes += sizeof(RadixItem) + 64ULL; if (my_p[_sp].size() >= sp_thresh || my_buf_bytes >= sp_byte_thresh) flush_all_my_p(); }");
+                std::string sz_expr = "sizeof(RadixItem) + 32ULL";
+                for (size_t gi = 0; gi < p_.group_keys.size(); ++gi) {
+                    if (is_gs_backed(std::get<1>(p_.group_keys[gi])->dtype))
+                        sz_expr += " + static_cast<size_t>(my_p[_sp].back().key.k" + std::to_string(gi) + ".len)";
+                }
+                for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
+                    const auto& a = p_.aggregates[ai];
+                    if (a.arg && is_gs_backed(a.arg->dtype) &&
+                        (a.func == "MIN" || a.func == "MAX" || a.func == "FIRST" ||
+                         a.func == "LAST" || a.func == "STRING_AGG")) {
+                        sz_expr += " + static_cast<size_t>(my_p[_sp].back().v" + std::to_string(ai) + ".len)";
+                    }
+                }
+                body.push_back("{ size_t _sp = static_cast<size_t>(gh >> 58); my_buf_bytes += (" + sz_expr + "); if (my_p[_sp].size() >= sp_thresh || my_buf_bytes >= sp_byte_thresh) flush_all_my_p(); }");
             } else {
                 body.push_back("{ size_t _sp = static_cast<size_t>(gh >> 58); if (my_p[_sp].size() >= sp_thresh) { "
                                "::pthread_mutex_lock(&sp_mtx[_sp]); "
@@ -3482,9 +3512,12 @@ void Codegen::emit_window_pipeline() {
                 };
                 auto emit_bound_expr = [&](const FrameBoundAst& fb, bool add_off, const std::string& bvar) {
                     if (otemp) {
+                        int64_t clamped_d = fb.offset;
+                        if (clamped_d > INT32_MAX) clamped_d = INT32_MAX;
+                        if (clamped_d < INT32_MIN) clamped_d = INT32_MIN;
                         WarpInterval iv = fb.is_interval
                             ? fb.interval_offset
-                            : WarpInterval{0, static_cast<int32_t>(fb.offset), 0};
+                            : WarpInterval{0, static_cast<int32_t>(clamped_d), 0};
                         std::string iv_lit = "WarpInterval{" + std::to_string(iv.months) + ", " +
                                              std::to_string(iv.days) + ", " + cpp_i64_lit(iv.micros) + "}";
                         std::string clamp_v = add_off ? "INT64_MAX" : "INT64_MIN";

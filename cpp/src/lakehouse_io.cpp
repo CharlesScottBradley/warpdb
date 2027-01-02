@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -257,11 +258,35 @@ std::string resolve_iceberg_uri(const std::string& root, const std::string& p) {
     return validate_contained_local_path(root, cand);
 }
 
+void enforce_local_io_allowed(const std::string& uri, const HttpSessionContext* http_ctx) {
+    if (!is_remote_url(uri) && http_ctx && !http_ctx->allow_local_io) {
+        throw std::runtime_error(
+            "insufficient_privilege: local filesystem I/O is disabled for lakehouse URI '" +
+            redact_url_for_error(uri) + "'");
+    }
+}
+
+void ensure_local_subdir_no_symlink(const std::string& root_dir, const std::string& sub) {
+    struct stat st{};
+    if (::lstat(root_dir.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) {
+        throw std::runtime_error("Lakehouse target directory cannot be a symlink");
+    }
+    if (!sub.empty()) {
+        std::string child = trim_slash(root_dir) + "/" + sub;
+        if (::lstat(child.c_str(), &st) == 0) {
+            if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+                throw std::runtime_error("Lakehouse subdirectory '" + sub + "' cannot be a symlink or non-directory");
+            }
+        }
+    }
+}
+
 bool fetch_bytes_optional(
     const std::string& uri,
     const HttpSessionContext* http_ctx,
     std::vector<uint8_t>& out) {
     out.clear();
+    enforce_local_io_allowed(uri, http_ctx);
     if (is_remote_url(uri)) {
         try {
             HttpSessionContext def_ctx;
@@ -1046,8 +1071,10 @@ std::shared_ptr<TableMeta> import_iceberg_to_warpdb(
         HttpSessionContext def_ctx;
         auto loaded = iceberg_rest_load_table(rest_cat, rest_ns, rest_tbl, http_ctx ? *http_ctx : def_ctx);
         if (!loaded.table_location.empty()) {
+            enforce_local_io_allowed(loaded.table_location, http_ctx);
             root = trim_slash(loaded.table_location);
         } else if (!loaded.metadata_location.empty()) {
+            enforce_local_io_allowed(loaded.metadata_location, http_ctx);
             root = trim_slash(loaded.metadata_location);
             size_t pos_m = root.rfind("/metadata/");
             if (pos_m != std::string::npos) root = root.substr(0, pos_m);
@@ -1055,10 +1082,12 @@ std::shared_ptr<TableMeta> import_iceberg_to_warpdb(
         if (!loaded.metadata_json.empty()) {
             mbytes.assign(loaded.metadata_json.begin(), loaded.metadata_json.end());
         } else if (!loaded.metadata_location.empty()) {
+            enforce_local_io_allowed(loaded.metadata_location, http_ctx);
             mbytes = fetch_bytes_required(loaded.metadata_location, http_ctx);
         } else {
             throw std::runtime_error("Iceberg REST catalog load_table returned neither metadata nor metadata-location");
         }
+        enforce_local_io_allowed(root, http_ctx);
     } else {
         if (root.size() >= 14 && root.substr(root.size() - 14) == ".metadata.json") {
             size_t pos_m = root.rfind("/metadata/");
@@ -1438,6 +1467,7 @@ void put_iceberg_bytes(
     const std::string& content_type,
     bool if_none_match,
     const HttpSessionContext* http_ctx) {
+    enforce_local_io_allowed(uri, http_ctx);
     if (is_remote_url(uri)) {
         HttpSessionContext def_ctx;
         std::vector<std::pair<std::string, std::string>> hdrs;
@@ -1448,7 +1478,9 @@ void put_iceberg_bytes(
             std::string_view(static_cast<const char*>(data), nbytes),
             http_ctx ? *http_ctx : def_ctx, false);
         if (rep.status < 200 || rep.status >= 300) {
-            throw std::runtime_error("Iceberg remote PUT failed (HTTP " + std::to_string(rep.status) + ") for: " + uri);
+            throw std::runtime_error(
+                "Iceberg remote PUT failed (HTTP " + std::to_string(rep.status) + ") for: " +
+                redact_url_for_error(uri));
         }
         return;
     }
@@ -1617,7 +1649,9 @@ int64_t export_iceberg_append(
         if (root.empty() || root.rfind("rest+", 0) == 0) {
             throw std::runtime_error("Iceberg REST catalog did not provide a valid table location");
         }
+        enforce_local_io_allowed(root, http_ctx);
     } else {
+        enforce_local_io_allowed(root, http_ctx);
         try {
             std::string meta_uri = find_iceberg_metadata_uri(table_uri, http_ctx);
             std::vector<uint8_t> mb = fetch_bytes_required(meta_uri, http_ctx);
@@ -1628,11 +1662,64 @@ int64_t export_iceberg_append(
             if (fn.size() > 15 && fn[0] == 'v' && fn.ends_with(".metadata.json")) {
                 int64_t v = 0;
                 if (str_to_i64(fn.substr(1, fn.size() - 15), v)) prev_ver = v;
+            } else if (fn.ends_with(".metadata.json")) {
+                size_t dash = fn.find('-');
+                int64_t v = 0;
+                if (dash != std::string::npos && str_to_i64(fn.substr(0, dash), v)) prev_ver = v;
             }
-        } catch (...) {
+        } catch (const std::exception& ex) {
+            std::string_view msg(ex.what());
+            bool not_found =
+                msg.contains("Iceberg metadata directory not found:") ||
+                msg.contains("Could not locate Apache Iceberg metadata.json under:");
+            if (!not_found) throw;
             have_existing = false;
             prev_ver = 0;
         }
+    }
+
+    if (have_existing) {
+        // Reject appending into partitioned tables (v1.0 writer writes unpartitioned data files)
+        if (existing_meta.has("partition-specs") && existing_meta.at("partition-specs").is_array()) {
+            int64_t def_spec = existing_meta.has("default-spec-id") ? existing_meta.at("default-spec-id").as_int() : 0;
+            for (const auto& ps : existing_meta.at("partition-specs").arr) {
+                if (ps.is_object() && ps.has("spec-id") && ps.at("spec-id").as_int() == def_spec &&
+                    ps.has("fields") && ps.at("fields").is_array() && !ps.at("fields").arr.empty()) {
+                    throw std::runtime_error(
+                        "Iceberg append writer does not support partitioned tables (non-empty partition-spec)");
+                }
+            }
+        }
+        // Verify schema column count & names match current schema before appending
+        if (existing_meta.has("schemas") && existing_meta.at("schemas").is_array()) {
+            int64_t cur_sid = existing_meta.has("current-schema-id") ? existing_meta.at("current-schema-id").as_int() : 0;
+            for (const auto& sc : existing_meta.at("schemas").arr) {
+                if (sc.is_object() && sc.has("schema-id") && sc.at("schema-id").as_int() == cur_sid &&
+                    sc.has("fields") && sc.at("fields").is_array()) {
+                    const auto& flds = sc.at("fields").arr;
+                    if (flds.size() != rt.columns.size()) {
+                        throw std::runtime_error(
+                            "Iceberg append schema mismatch: existing table has " + std::to_string(flds.size()) +
+                            " columns, query produced " + std::to_string(rt.columns.size()));
+                    }
+                    for (size_t i = 0; i < flds.size(); ++i) {
+                        if (flds[i].is_object() && flds[i].has("name") && flds[i].at("name").is_string() &&
+                            to_lower(flds[i].at("name").sval) != to_lower(rt.columns[i].name)) {
+                            throw std::runtime_error(
+                                "Iceberg append schema mismatch at column " + std::to_string(i + 1) +
+                                ": expected '" + flds[i].at("name").sval + "', got '" + rt.columns[i].name + "'");
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!is_remote_url(root)) {
+        std::string lroot = strip_file_scheme(root);
+        ensure_local_subdir_no_symlink(lroot, "data");
+        ensure_local_subdir_no_symlink(lroot, "metadata");
     }
 
     // 1. Write Parquet data file (local or temp + remote upload)

@@ -156,6 +156,7 @@ struct SelectStmt {
     bool with_ties = false;
     bool distinct = false;
     bool has_from = false;
+    bool force_global_agg = false;
     bool group_by_all = false;
     bool order_by_all = false;
     bool order_by_all_desc = false;

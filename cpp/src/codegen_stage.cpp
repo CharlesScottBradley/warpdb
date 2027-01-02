@@ -676,7 +676,7 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         out << "        if (g_mem_limit == 0) g_mem_limit = " << msp.memory_limit_bytes << "ULL;\n"
             << "        g_spill_bytes.store(0, std::memory_order_relaxed);\n"
             << "        g_spill_files.store(0, std::memory_order_relaxed);\n"
-            << "        g_spill_io_error.store(0, std::memory_order_relaxed);\n";
+            << "        __atomic_store_n(&g_warp_runtime_error, 0, __ATOMIC_RELAXED);\n";
     }
     for (size_t si = 0; si < msp.stages.size(); ++si) {
         bool is_final = (si + 1 == msp.stages.size());

@@ -1633,22 +1633,27 @@ private:
         out_ << "        wu64 _bk = (wu64)(wi64)(" << emit_col_load(bkb, "_b") << ");\n"
              << "        wu64 _pos = warp_hash64(_bk) & jht_mask;\n"
              << "        int _ins = 0;\n"
-             << "        for (int _p = 0; _p < 256; ++_p) {\n"
-             << "            wu64 _cur = jht_row_p1[_pos];\n"
+             << "        for (int _p = 0; _p < 512; ++_p) {\n"
+             << "            wu64 _cur = atomicAdd(&jht_row_p1[_pos], 0ULL);\n"
              << "            if (_cur == 0ULL) {\n"
-             << "                if (atomicCAS(&jht_row_p1[_pos], 0ULL, (wu64)(_b + 1LL)) == 0ULL) {\n"
-             << "                    jht_keys[_pos] = _bk;\n"
+             << "                wu64 _prev = atomicCAS(&jht_row_p1[_pos], 0ULL, ~0ULL);\n"
+             << "                if (_prev == 0ULL) {\n"
+             << "                    atomicExch(&jht_keys[_pos], _bk);\n"
+             << "                    atomicExch(&jht_row_p1[_pos], (wu64)(_b + 1LL));\n"
              << "                    _ins = 1;\n"
              << "                    break;\n"
              << "                }\n"
-             << "            }";
+             << "                _cur = _prev;\n"
+             << "            }\n"
+             << "            if (_cur == ~0ULL) {\n"
+             << "                continue;\n"
+             << "            }\n";
         if (track_dups) {
-            out_ << " else if (jht_keys[_pos] == _bk) {\n"
+            out_ << "            if (atomicAdd(&jht_keys[_pos], 0ULL) == _bk) {\n"
                  << "                atomicOr(jht_has_dup, 1u);\n"
-                 << "            }";
+                 << "            }\n";
         }
-        out_ << "\n"
-             << "            _pos = (_pos + 1ULL) & jht_mask;\n"
+        out_ << "            _pos = (_pos + 1ULL) & jht_mask;\n"
              << "        }\n"
              << "        if (!_ins) { atomicExch(jht_overflow, 1u); return; }\n"
              << "    }\n"

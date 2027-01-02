@@ -495,9 +495,11 @@ HttpSessionContext Session::make_http_ctx(HttpStats* stats_out) const {
     for (const auto& kv : secrets_) ctx.secrets.push_back(kv.second);
     ctx.ca_bundle = http_ca_bundle_;
     ctx.cache_scope = session_http_scope_;
+    ctx.temp_dir = temp_directory_;
     ctx.verify_ssl = http_verify_ssl_;
     ctx.enable_cache = http_cache_;
     ctx.block_private_ips = !allow_local_io_;
+    ctx.allow_local_io = allow_local_io_;
     ctx.stats = stats_out;
     return ctx;
 }

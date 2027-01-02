@@ -2,6 +2,27 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.9.1] - 2027-01-01
+
+### Pre-1.0 Adversarial Red-Team Hardening across Spill, IVF-PQ, CUDA/PTX IPC, SQL/Types, and Cloud Lakehouse I/O
+- **Spill Engine & Multi-Stage Codegen (`cpp/src/{codegen_core,codegen_agg,codegen_stage}.cpp`):**
+  - Fixed big-endian byte-order `GSView::prefix` packing (`gs_pack4()`) in `warp_spill_read_gs()` so spilled strings longer than 12 bytes preserve exact lexicographical sort order and equality.
+  - Replaced undeclared `g_spill_io_error` in multi-stage spill codegen with atomic `g_warp_runtime_error`, added `RunReader::~RunReader()` RAII file-descriptor closing plus cancellation short-circuiting in `warp_merge_ext_runs()`, gated `can_spill_radix()` against `FULL`/`RIGHT` outer joins, and accounted for actual `GSView::len` bytes in varlen radix spill flushes.
+- **IVF-PQ ANN Index & Metadata Persistence (`cpp/include/warpdb/v4_storage.hpp`, `cpp/src/{ivfpq_index,v4_storage,runtime_ddl,runtime_exec}.cpp`):**
+  - Hardened `IvfPqMmapView::open()` with checked `__builtin_mul_overflow` / `__builtin_add_overflow` layout validation, `indexed_rows <= UINT32_MAX` bounds, and `pq_ksub < 256` code-value verification; added explicit `dim`, `pq_m`, and finiteness checks in `build_ivfpq_index_file()`.
+  - Wired `try_execute_ivfpq_ann()` into `execute_multistage_plan()`, prevented `try_execute_tiny_eval()` from bypassing active ANN indexes, gated ANN dispatch on exact table epoch and zero pending WAL mutations, handled `NULLS FIRST` and partial-NULL top-K tail fallback cleanly, bounds-checked flat vector offsets, and preserved PostgreSQL `NaN > +Inf` ordering.
+  - Extracted shared lock-protected `persist_table_indexes()` using depth-aware top-level JSON key lookup (safe when a table has a column named `"indexes"` and preserving remaining indexes on `DROP INDEX`), added `v4_persist_indexes()`, invalidated stale indexes on `VACUUM` and `ALTER TABLE DROP COLUMN`, cleaned SHM `.bin` files on `DROP TABLE`, and bounded `ann_nprobe` to `[0, 65536]`.
+- **CUDA Backend & Shared PTX Zygote IPC (`cpp/src/{codegen_cuda,cuda_backend}.cpp`):**
+  - Eliminated the `warp_gpu_join_build` concurrent `jht_keys` visibility race using a SIMT-safe `atomicCAS(0 -> ~0ULL)` / `atomicExch` publish state machine.
+  - Excluded `DICT_STRING` from GPU `OrderByTopK`, added `VecTopK` `NULLS FIRST` and partial-NULL CPU fallback guards, and upgraded `compile_ptx_via_socket()` to non-blocking `poll()` with a 25-second monotonic deadline, `SOCK_CLOEXEC`, Linux `SO_PEERCRED` UID verification, and tri-state status returning directly to fail-closed CPU fallback without post-CUDA-context local compiler forks.
+- **SQL Semantics & Types (`cpp/include/warpdb/{ast,types}.hpp`, `cpp/src/{planner,codegen_core,codegen_expr,codegen_agg,runtime_exec}.cpp`):**
+  - Fixed aggregate-less `ROLLUP` / `GROUPING SETS` `()` grand-total duplication (`force_global_agg`), preserved `FETCH ... WITH TIES` across `GROUPING SETS` wrappers, replaced adjacent-only dedup in ordered `DISTINCT` `STRING_AGG`/`ARRAY_AGG`/`JSONB_AGG` with an open-addressed hash set, propagated invalid `std::regex_error` to runtime errors instead of silent `false`, added `BYTEA`/`INET` cases to `emit_unwrap_from_wn()`, formatted IPv4-mapped IPv6 `::ffff:a.b.c.d` cleanly in `format_inet_host()`, and clamped `RANGE` `DATE` offsets before narrowing.
+- **Cloud Lakehouse I/O, HTTP Client & Avro Writer (`cpp/include/warpdb/{http_io,avro_mini}.hpp`, `cpp/src/{http_io,lakehouse_io,runtime_catalog}.cpp`):**
+  - Propagated `Session::allow_local_io_` into `HttpSessionContext` (and its cache fingerprint) so Iceberg REST catalogs cannot redirect reads or writes to local paths when `allow_local_io = false`.
+  - Hardened `http_request()` to strip `Authorization`, `Proxy-Authorization`, and `Cookie` on cross-origin redirects, switched secret scope matching to delimiter-bounded prefix checks, restricted `iceberg_rest` secrets on plain HTTP URLs to explicitly scoped secrets, percent-encoded S3 multipart `upload_id`, signed caller `x-amz-*` headers in SigV4, respected `temp_directory_` and `POSIX_SPAWN_CLOEXEC_DEFAULT` in the curl fallback, and redacted presigned URLs in `put_iceberg_bytes()` errors.
+  - Hardened `export_iceberg_append()` to propagate transient HTTP/network/parse failures instead of resetting existing tables, recognize both `v<N>.metadata.json` and `<N>-<uuid>.metadata.json`, reject partitioned-table appends and schema mismatches, block local symlinked `data/` and `metadata/` subdirectories, and enforce 32-bit `Int` range plus required record-field checks in `avro_mini.hpp`.
+- **Verification (`tests/test_v2_9_1_pre1_0_redteam.py`, `docs/milestones/V2_9_1_VERDICT.md`):** Verified `0` warnings under `-std=c++23 -O3 -Wall -Wextra -Werror`, `0` external link dependencies via `otool -L` and `ldd`, full macOS pytest, Rust, Node, and `UBSan` (`0` findings), plus ARM64 Linux `ASan + UBSan` (`0` findings) and live NVIDIA Blackwell GB10 CUDA parity.
+
 ## [2.9.0] - 2027-01-01
 
 ### Complete Out-of-Core Disk Spill and Zero-Dependency Cloud Lakehouse I/O (`gs://`, S3/R2/GCS Writes, Writable Iceberg v2, Iceberg REST Catalog)

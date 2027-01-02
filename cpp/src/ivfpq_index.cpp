@@ -242,19 +242,33 @@ bool IvfPqMmapView::open(const std::string& path) {
         return false;
     }
 
+    if (h.indexed_rows > static_cast<uint64_t>(UINT32_MAX)) {
+        ::munmap(p, fsz);
+        return false;
+    }
+    auto checked_align64 = [](uint64_t v, uint64_t& out) -> bool {
+        if (v > UINT64_MAX - 63ULL) return false;
+        out = (v + 63ULL) & ~63ULL;
+        return true;
+    };
     uint32_t dsub = h.dim / h.pq_m;
-    uint64_t off_cent = align64(sizeof(IvfPqFileHeader));
-    uint64_t sz_cent = static_cast<uint64_t>(h.nlist) * h.dim * sizeof(float);
-    uint64_t off_cb = align64(off_cent + sz_cent);
-    uint64_t sz_cb = static_cast<uint64_t>(h.pq_m) * h.pq_ksub * dsub * sizeof(float);
-    uint64_t off_lo = align64(off_cb + sz_cb);
-    uint64_t sz_lo = static_cast<uint64_t>(h.nlist + 1u) * sizeof(uint64_t);
-    uint64_t off_rid = align64(off_lo + sz_lo);
-    uint64_t sz_rid = h.indexed_rows * sizeof(uint32_t);
-    uint64_t off_cod = align64(off_rid + sz_rid);
-    uint64_t sz_cod = h.indexed_rows * h.pq_m;
-    uint64_t expected_total = align64(off_cod + sz_cod);
-    if (expected_total != fsz) {
+    uint64_t off_cent = 0, sz_cent = 0, off_cb = 0, sz_cb = 0, off_lo = 0, sz_lo = 0;
+    uint64_t off_rid = 0, sz_rid = 0, off_cod = 0, sz_cod = 0, tmp = 0, expected_total = 0;
+    bool ovf = !checked_align64(sizeof(IvfPqFileHeader), off_cent) ||
+               __builtin_mul_overflow(static_cast<uint64_t>(h.nlist), static_cast<uint64_t>(h.dim), &tmp) ||
+               __builtin_mul_overflow(tmp, static_cast<uint64_t>(sizeof(float)), &sz_cent) ||
+               __builtin_add_overflow(off_cent, sz_cent, &tmp) || !checked_align64(tmp, off_cb) ||
+               __builtin_mul_overflow(static_cast<uint64_t>(h.pq_m), static_cast<uint64_t>(h.pq_ksub), &tmp) ||
+               __builtin_mul_overflow(tmp, static_cast<uint64_t>(dsub), &tmp) ||
+               __builtin_mul_overflow(tmp, static_cast<uint64_t>(sizeof(float)), &sz_cb) ||
+               __builtin_add_overflow(off_cb, sz_cb, &tmp) || !checked_align64(tmp, off_lo) ||
+               __builtin_mul_overflow(static_cast<uint64_t>(h.nlist) + 1ULL, static_cast<uint64_t>(sizeof(uint64_t)), &sz_lo) ||
+               __builtin_add_overflow(off_lo, sz_lo, &tmp) || !checked_align64(tmp, off_rid) ||
+               __builtin_mul_overflow(h.indexed_rows, static_cast<uint64_t>(sizeof(uint32_t)), &sz_rid) ||
+               __builtin_add_overflow(off_rid, sz_rid, &tmp) || !checked_align64(tmp, off_cod) ||
+               __builtin_mul_overflow(h.indexed_rows, static_cast<uint64_t>(h.pq_m), &sz_cod) ||
+               __builtin_add_overflow(off_cod, sz_cod, &tmp) || !checked_align64(tmp, expected_total);
+    if (ovf || expected_total != fsz) {
         ::munmap(p, fsz);
         return false;
     }
@@ -269,6 +283,15 @@ bool IvfPqMmapView::open(const std::string& path) {
         if (lo[l] > lo[l + 1u]) {
             ::munmap(p, fsz);
             return false;
+        }
+    }
+    const uint8_t* codes = bp + off_cod;
+    if (h.pq_ksub < 256u) {
+        for (uint64_t ci = 0; ci < sz_cod; ++ci) {
+            if (codes[ci] >= h.pq_ksub) {
+                ::munmap(p, fsz);
+                return false;
+            }
         }
     }
 
@@ -296,6 +319,9 @@ IvfPqBuildResult build_ivfpq_index_file(
     if (n_rows <= 0 || !list_offsets || !flat_vecs) {
         throw std::runtime_error("Cannot build IVF-PQ index on empty or missing vector column");
     }
+    if (static_cast<uint64_t>(n_rows) > static_cast<uint64_t>(UINT32_MAX)) {
+        throw std::runtime_error("IVF-PQ index supports at most 2^32 - 1 rows");
+    }
 
     // Discover vector dimension from first non-null, non-tombstoned row and validate live rows
     uint32_t dim = 0;
@@ -308,6 +334,22 @@ IvfPqBuildResult build_ivfpq_index_file(
         int32_t s1 = list_offsets[r + 1];
         if (s0 < 0 || s1 < s0 || static_cast<int64_t>(s1) > flat_len) {
             throw std::runtime_error("Corrupt vector column offsets during IVF-PQ index build");
+        }
+        uint32_t rdim = static_cast<uint32_t>(s1 - s0);
+        if (rdim == 0u || rdim > 16384u) {
+            throw std::runtime_error("IVF-PQ index requires vector dimension in [1, 16384]");
+        }
+        if (dim == 0u) {
+            dim = rdim;
+            if (params.pq_m > 0 && (dim % static_cast<uint32_t>(params.pq_m)) != 0u) {
+                throw std::runtime_error("IVF-PQ m (" + std::to_string(params.pq_m) +
+                                         ") must evenly divide vector dimension (" + std::to_string(dim) + ")");
+            }
+        }
+        for (int32_t di = s0; di < s1; ++di) {
+            if (!std::isfinite(flat_vecs[di])) {
+                throw std::runtime_error("IVF-PQ index does not support NaN or Inf vector elements");
+            }
         }
         uint32_t rd = static_cast<uint32_t>(s1 - s0);
         if (rd == 0u) continue;
