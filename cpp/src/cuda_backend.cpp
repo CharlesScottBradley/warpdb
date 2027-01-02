@@ -3124,7 +3124,7 @@ std::optional<std::vector<IvfPqCandidate>> CudaJitBackend::search_ivfpq_gpu(
     // Shared memory budget: LUT = pq_m * pq_ksub * 4 bytes (must fit comfortably in <= 32 KiB)
     const size_t lut_elems = static_cast<size_t>(pq_m) * static_cast<size_t>(pq_ksub);
     if (lut_elems == 0 || lut_elems > 8192) return std::nullopt;
-    const int32_t per_blk_k = std::min<int32_t>(rerank_k, 128);
+    const int32_t per_blk_k = std::min<int32_t>(rerank_k, 256);
 
     std::vector<uint32_t> probe_lists;
     std::vector<float> luts;
@@ -3136,7 +3136,8 @@ std::optional<std::vector<IvfPqCandidate>> CudaJitBackend::search_ivfpq_gpu(
         impl_->ensure_initialized_locked();
         Impl::CtxGuard cg(impl_->cu, impl_->cu_ctx);
 
-        // Compile/reuse a compact parameterized CUDA kernel for this (pq_m, pq_ksub, per_blk_k)
+        // Compile/reuse a compact parameterized CUDA kernel for this (pq_m, pq_ksub)
+        // Uses parallel threshold-filtered shared compaction to eliminate serial O(256*K) tile reduction.
         std::ostringstream ks;
         ks << "typedef unsigned char wu8;\n"
            << "typedef unsigned int wu32;\n"
@@ -3161,54 +3162,66 @@ std::optional<std::vector<IvfPqCandidate>> CudaJitBackend::search_ivfpq_gpu(
            << "    const wu64 beg = list_offsets[lid];\n"
            << "    const wu64 end = list_offsets[lid + 1u];\n"
            << "    __shared__ float s_lut[" << lut_elems << "];\n"
-           << "    __shared__ float b_d[128];\n"
-           << "    __shared__ wu32  b_r[128];\n"
+           << "    __shared__ float b_d[256];\n"
+           << "    __shared__ wu32  b_r[256];\n"
            << "    __shared__ float s_d[256];\n"
            << "    __shared__ wu32  s_r[256];\n"
+           << "    __shared__ float s_thresh;\n"
+           << "    __shared__ wu32  s_cnt;\n"
+           << "    __shared__ wi32  s_wi;\n"
            << "    const float* g_lut = all_luts + (wu64)pi * " << lut_elems << "ULL;\n"
            << "    for (wu32 i = tid; i < " << lut_elems << "u; i += 256u) s_lut[i] = g_lut[i];\n"
            << "    if ((wi32)tid < per_blk_k) { b_d[tid] = 3.402823466e+38f; b_r[tid] = 0xffffffffu; }\n"
+           << "    if (tid == 0u) { s_thresh = 3.402823466e+38f; s_cnt = 0u; s_wi = 0; }\n"
            << "    __syncthreads();\n"
            << "    for (wu64 base = beg; base < end; base += 256ULL) {\n"
            << "        if (cancel_flag != 0 && *cancel_flag != 0u) break;\n"
            << "        wu64 pos = base + (wu64)tid;\n"
-           << "        float dist = 3.402823466e+38f;\n"
-           << "        wu32 rid = 0xffffffffu;\n"
            << "        if (pos < end) {\n"
            << "            wu32 cand_r = list_rowids[pos];\n"
            << "            int dead = (tombstone != 0 && (wi64)cand_r < tombstone_rows && ((tombstone[cand_r >> 6] >> (cand_r & 63)) & 1ULL) != 0ULL) ? 1 : 0;\n"
            << "            if (!dead) {\n"
            << "                const wu8* cp = list_codes + pos * " << pq_m << "ULL;\n"
-           << "                float acc = 0.0f;\n"
-           << "                for (wu32 m = 0u; m < " << pq_m << "u; ++m) {\n"
-           << "                    acc += s_lut[m * " << pq_ksub << "u + (wu32)cp[m]];\n"
+           << "                float acc = 0.0f;\n";
+        if ((pq_m & 3u) == 0u) {
+            ks << "                for (wu32 m = 0u; m < " << pq_m << "u; m += 4u) {\n"
+               << "                    wu32 b0 = m * " << pq_ksub << "u;\n"
+               << "                    acc += (s_lut[b0 + (wu32)cp[m]] + s_lut[b0 + " << pq_ksub << "u + (wu32)cp[m + 1u]])\n"
+               << "                         + (s_lut[b0 + " << (2u * pq_ksub) << "u + (wu32)cp[m + 2u]] + s_lut[b0 + " << (3u * pq_ksub) << "u + (wu32)cp[m + 3u]]);\n"
+               << "                }\n";
+        } else {
+            ks << "                for (wu32 m = 0u; m < " << pq_m << "u; ++m) {\n"
+               << "                    acc += s_lut[m * " << pq_ksub << "u + (wu32)cp[m]];\n"
+               << "                }\n";
+        }
+        ks << "                if (acc < s_thresh) {\n"
+           << "                    wu32 slot = atomicAdd(&s_cnt, 1u);\n"
+           << "                    s_d[slot] = acc;\n"
+           << "                    s_r[slot] = cand_r;\n"
            << "                }\n"
-           << "                dist = acc;\n"
-           << "                rid = cand_r;\n"
            << "            }\n"
            << "        }\n"
-           << "        s_d[tid] = dist;\n"
-           << "        s_r[tid] = rid;\n"
            << "        __syncthreads();\n"
-           << "        if (tid == 0u) {\n"
-           << "            wi32 wi = 0;\n"
-           << "            for (wi32 k = 1; k < per_blk_k; ++k) {\n"
-           << "                if (b_r[k] == 0xffffffffu) { wi = k; break; }\n"
-           << "                if (b_d[k] > b_d[wi]) wi = k;\n"
-           << "            }\n"
-           << "            for (int i = 0; i < 256; ++i) {\n"
-           << "                if (s_r[i] == 0xffffffffu) continue;\n"
-           << "                if (b_r[wi] == 0xffffffffu || s_d[i] < b_d[wi]) {\n"
-           << "                    b_d[wi] = s_d[i]; b_r[wi] = s_r[i];\n"
-           << "                    wi = 0;\n"
-           << "                    for (wi32 k = 1; k < per_blk_k; ++k) {\n"
-           << "                        if (b_r[k] == 0xffffffffu) { wi = k; break; }\n"
-           << "                        if (b_d[k] > b_d[wi]) wi = k;\n"
+           << "        wu32 cnt = s_cnt;\n"
+           << "        if (cnt > 0u) {\n"
+           << "            if (tid == 0u) {\n"
+           << "                wi32 wi = s_wi;\n"
+           << "                for (wu32 i = 0u; i < cnt; ++i) {\n"
+           << "                    if (b_r[wi] == 0xffffffffu || s_d[i] < b_d[wi]) {\n"
+           << "                        b_d[wi] = s_d[i]; b_r[wi] = s_r[i];\n"
+           << "                        wi = 0;\n"
+           << "                        for (wi32 k = 1; k < per_blk_k; ++k) {\n"
+           << "                            if (b_r[k] == 0xffffffffu) { wi = k; break; }\n"
+           << "                            if (b_d[k] > b_d[wi]) wi = k;\n"
+           << "                        }\n"
            << "                    }\n"
            << "                }\n"
+           << "                s_wi = wi;\n"
+           << "                s_thresh = (b_r[wi] == 0xffffffffu) ? 3.402823466e+38f : b_d[wi];\n"
+           << "                s_cnt = 0u;\n"
            << "            }\n"
+           << "            __syncthreads();\n"
            << "        }\n"
-           << "        __syncthreads();\n"
            << "    }\n"
            << "    if ((wi32)tid < per_blk_k) {\n"
            << "        wu64 oi = (wu64)pi * (wu64)per_blk_k + (wu64)tid;\n"

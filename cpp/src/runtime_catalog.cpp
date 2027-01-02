@@ -1327,6 +1327,10 @@ void Session::set_ann_nprobe(int32_t nprobe) {
     ann_nprobe_ = nprobe;
 }
 
+void Session::set_ann_rerank_k(int32_t rerank_k) {
+    ann_rerank_k_ = std::clamp<int32_t>(rerank_k, 0, 65536);
+}
+
 CudaDeviceSummary Session::gpu_device_summary() {
     int64_t cur_pid = static_cast<int64_t>(::getpid());
     if (!cuda_probed_ || cuda_probe_pid_ != cur_pid) {

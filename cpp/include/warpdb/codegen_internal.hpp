@@ -747,8 +747,8 @@ struct CodegenNeeds {
         needs_scaled_param_bounds |= o.needs_scaled_param_bounds;
     }
 
-    bool needs_std_containers() const {
-        return needs_udfs || uses_nested || uses_regex || uses_re_plugin || uses_spill;
+    bool needs_std_containers(bool emit_jit_entry = false) const {
+        return needs_udfs || uses_nested || (!emit_jit_entry && uses_regex) || uses_re_plugin || uses_spill;
     }
 };
 
@@ -1162,7 +1162,7 @@ public:
                lazy_out_col_.empty() && !uses_nested_;
     }
     const CodegenNeeds& needs() const { return needs_; }
-    bool emit_zero_hdr() const { return opts_.emit_jit_entry && !needs_.needs_std_containers(); }
+    bool emit_zero_hdr() const { return opts_.emit_jit_entry && !needs_.needs_std_containers(true); }
     std::string generate();
     std::string generate_preamble_only(const CodegenNeeds& cn);
     static void collect_stage_scalar_ids(const QueryPlan& p, std::set<int32_t>& ids) {

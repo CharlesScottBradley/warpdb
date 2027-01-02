@@ -2,6 +2,19 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.10.0] - 2027-01-02
+
+### Zero-Dependency Linear-Time Regex Engine and High-Recall Parallel SIMD/GPU IVF-PQ
+- **Linear-Time Thompson Bitset NFA and Slot-Tracked PikeVM Regex Engine (`cpp/include/warpdb/warp_regex.hpp`, `cpp/src/warp_regex.cpp`, `cpp/include/warpdb/host_ctx.hpp`, `cpp/src/{jit_backend,codegen_core,codegen_expr,codegen_stage}.cpp`):**
+  - Implemented a zero-dependency Thompson Bitset NFA and leftmost-first slot-tracked PikeVM inside `libwarpdb` with literal-prefix prefiltering, UTF-8 codepoint stepping for `.` and negated character classes, case-insensitive ASCII matching, `$1`..`$9` / `$&` / `$$` replacement expansion, and transparent `std::regex` fallback for backreferences or lookarounds.
+  - Exposed six additive `WarpHostCtx` ABI v2 C callbacks (`warpdb_host_regex_{acquire,acquire_dyn,match,count,extract,replace}`) so WJIT regex queries remain in zero-header mode without `<regex>`, `<string>`, or per-query `std::unordered_map` allocations, using lock-free atomic static handle acquisition.
+  - Added `REGEXP_REPLACE` `'i'` flag support alongside `'g'` and exported additive capability bit `WARPDB_CAP_FAST_REGEX = (1ULL << 20)` (`warpdb_capabilities() == 0x1FFFFF`).
+- **High-Recall Parallel SIMD and GPU IVF-PQ (`cpp/src/{ivfpq_index,runtime_exec,runtime_catalog,runtime_ddl,cuda_backend}.cpp`, `cpp/include/warpdb/{warpdb_c.h,runtime.hpp}`):**
+  - Upgraded `choose_pq_m()` to auto-select `pq_m = 32` for `dim >= 64` divisible by `32` while preserving 100% compatibility with the `WIVF0001` v1 on-disk format and 32 KiB GPU shared memory LUT budget.
+  - Vectorized `l2_sq()`, `dot_f32()`, and exact FP32 rerank scoring with 4-way unrolling, parallelized deterministic Lloyd k-means training and residual computation across up to 16 threads, and parallelized multi-list CPU ADC scanning for large probed candidate sets.
+  - Lifted default exact FP32 rerank pool to `clamp(max(top_k * 64, 1024), top_k, 4096)` and added `SET`/`PRAGMA ann_rerank_k` plus additive C ABI functions `warpdb_set_ann_rerank_k()` and `warpdb_get_ann_rerank_k()`.
+  - Upgraded `warp_gpu_ivfpq_scan` to 4-way unrolled ADC distance accumulation with parallel threshold-filtered shared compaction (`atomicAdd`) and `per_blk_k` up to 256 per probed list.
+
 ## [2.9.3] - 2027-01-02
 
 ### Linux `memfd_create` In-Memory SHM Table Backing (Container `/dev/shm` `SIGBUS` Fix)

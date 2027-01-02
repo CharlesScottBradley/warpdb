@@ -65,6 +65,7 @@ typedef struct warpdb_result warpdb_result_t;
 #define WARPDB_CAP_SPILL_V2           (1ULL << 17)
 #define WARPDB_CAP_CLOUD_WRITE        (1ULL << 18)
 #define WARPDB_CAP_ICEBERG_REST       (1ULL << 19)
+#define WARPDB_CAP_FAST_REGEX         (1ULL << 20)
 
 uint32_t warpdb_abi_version(void);
 uint64_t warpdb_capabilities(void);
@@ -127,6 +128,10 @@ int32_t warpdb_set_warpcc_ptx_socket(warpdb_session_t* sess, const char* sock_pa
 
 // Configure default IVF-PQ ANN probe list count (default 16; <= 0 forces exact scan).
 int32_t warpdb_set_ann_nprobe(warpdb_session_t* sess, int32_t nprobe);
+
+// Configure IVF-PQ exact FP32 rerank candidate pool size (0 = adaptive auto default).
+int32_t warpdb_set_ann_rerank_k(warpdb_session_t* sess, int32_t rerank_k);
+int32_t warpdb_get_ann_rerank_k(warpdb_session_t* sess);
 
 const char* warpdb_default_backend(warpdb_session_t* sess);
 

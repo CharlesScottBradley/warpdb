@@ -171,6 +171,8 @@ public:
     void set_warpcc_ptx_socket(const std::string& sock_path);
     void set_ann_nprobe(int32_t nprobe);
     int32_t ann_nprobe() const { return ann_nprobe_; }
+    void set_ann_rerank_k(int32_t rerank_k);
+    int32_t ann_rerank_k() const { return ann_rerank_k_; }
     CudaDeviceSummary gpu_device_summary();
     std::string effective_spill_dir();
     int64_t export_parquet_query(
@@ -286,6 +288,7 @@ private:
     std::unordered_map<std::string, std::pair<int, int>> tx_read_locks_;
     int32_t threads_ = 0;
     int32_t ann_nprobe_ = 16;
+    int32_t ann_rerank_k_ = 0;
     bool http_verify_ssl_ = true;
     bool http_cache_ = true;
     bool persistent_workers_ = true;

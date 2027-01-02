@@ -141,6 +141,12 @@ void* warpdb_host_calloc(size_t, size_t);
 void* warpdb_host_realloc(void*, size_t);
 void* warpdb_host_aligned_alloc(size_t, size_t);
 int   warpdb_host_posix_memalign(void**, size_t, size_t);
+const void* warpdb_host_regex_acquire(const char*, size_t, int32_t, void*);
+const void* warpdb_host_regex_acquire_dyn(const char*, size_t, void*);
+uint8_t     warpdb_host_regex_match(const void*, const char*, size_t);
+int64_t     warpdb_host_regex_count(const void*, const char*, size_t);
+int32_t     warpdb_host_regex_extract(const void*, const char*, size_t, int32_t, const char**, size_t*);
+int32_t     warpdb_host_regex_replace(const void*, const char*, size_t, const char*, size_t, int32_t, const char**, size_t*);
 }
 )";
     static const char* const kWithShims = R"(extern "C" {
@@ -213,6 +219,12 @@ void* warpdb_host_calloc(size_t, size_t);
 void* warpdb_host_realloc(void*, size_t);
 void* warpdb_host_aligned_alloc(size_t, size_t);
 int   warpdb_host_posix_memalign(void**, size_t, size_t);
+const void* warpdb_host_regex_acquire(const char*, size_t, int32_t, void*);
+const void* warpdb_host_regex_acquire_dyn(const char*, size_t, void*);
+uint8_t     warpdb_host_regex_match(const void*, const char*, size_t);
+int64_t     warpdb_host_regex_count(const void*, const char*, size_t);
+int32_t     warpdb_host_regex_extract(const void*, const char*, size_t, int32_t, const char**, size_t*);
+int32_t     warpdb_host_regex_replace(const void*, const char*, size_t, const char*, size_t, int32_t, const char**, size_t*);
 void* malloc(size_t n) noexcept { return warpdb_host_malloc(n); }
 void  free(void* p) noexcept { warpdb_host_free(p); }
 void* calloc(size_t nm, size_t sz) noexcept { return warpdb_host_calloc(nm, sz); }

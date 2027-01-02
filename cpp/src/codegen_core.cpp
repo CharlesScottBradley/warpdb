@@ -230,7 +230,7 @@ struct WarpMoAcqRel {};
 )";
         if (uses_spill_) out_ << "#include <fcntl.h>\n#include <pthread.h>\n#include <unistd.h>\n";
         if (needs_.needs_current_date) out_ << "#include <time.h>\n";
-        if (uses_re_plugin_ || uses_spill_ || uses_nested_ || uses_regex_) out_ << "#include <string>\n";
+        if (uses_re_plugin_ || uses_spill_ || uses_nested_) out_ << "#include <string>\n";
         if (uses_re_plugin_) out_ << "#include <string_view>\n";
         out_ << R"(
 #define WARP_MO_RELAXED std::memory_order_relaxed
@@ -798,7 +798,6 @@ struct WarpCallState {
     WarpAtomic<int32_t> spill_files{0};
     int32_t runtime_error = 0;
     GSArena* str_arenas = nullptr;
-    void* regex_caches = nullptr;
 };
 static thread_local WarpCallState* g_cur_call_state = nullptr;
 static thread_local uint32_t g_cur_worker_tid = 0U;
@@ -3475,8 +3474,80 @@ static inline int64_t warp_strptime(const GSView& s, const GSView& fmt) {
 )";
     }
     if (uses_regex_) {
-        out_ << "#include <regex>\n#include <string>\n#include <unordered_map>\n";
-        out_ << R"(struct WarpCachedRx {
+        if (opts_.emit_jit_entry) {
+            out_ << R"RX(struct WarpCachedRx {
+    const void* ptr = nullptr;
+};
+static inline WarpCachedRx warp_acquire_static_regex(const void** slot, const char* pp, size_t plen, bool icase) {
+    const void* p = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (!p) [[unlikely]] {
+        p = warpdb_host_regex_acquire(pp, plen, icase ? 1 : 0, g_cur_call_state ? g_cur_call_state->out_handle : nullptr);
+        if (p) __atomic_store_n(slot, p, __ATOMIC_RELEASE);
+    }
+    return WarpCachedRx{p};
+}
+static inline WarpCachedRx warp_cached_regex(const char* pp, uint32_t plen) {
+    WarpCachedRx out{};
+    out.ptr = warpdb_host_regex_acquire_dyn(pp, plen, g_cur_call_state ? g_cur_call_state->out_handle : nullptr);
+    return out;
+}
+static inline uint8_t warp_regex_matches_rx(const GSView& s, const WarpCachedRx& rx) {
+    if (!rx.ptr) [[unlikely]] { warp_report_io_error("warpdb: invalid regular expression"); return 0; }
+    char ts[12];
+    const char* sp = gs_bytes(s, ts);
+    return warpdb_host_regex_match(rx.ptr, sp, s.len);
+}
+static inline uint8_t warp_regex_matches(const GSView& s, const GSView& pat) {
+    char tp[12];
+    const char* pp = gs_bytes(pat, tp);
+    return warp_regex_matches_rx(s, warp_cached_regex(pp, pat.len));
+}
+static inline GSView warp_regex_replace_rx(const GSView& s, const WarpCachedRx& rx, const GSView& repl, bool global_flag) {
+    if (!rx.ptr) [[unlikely]] { warp_report_io_error("warpdb: invalid regular expression"); return s; }
+    char ts[12], tr[12];
+    const char* sp = gs_bytes(s, ts);
+    const char* rp = gs_bytes(repl, tr);
+    const char* op = nullptr;
+    size_t olen = 0;
+    int32_t rc = warpdb_host_regex_replace(rx.ptr, sp, s.len, rp, repl.len, global_flag ? 1 : 0, &op, &olen);
+    if (rc <= 0) return s;
+    return gs_make_owned(op, static_cast<uint32_t>(olen));
+}
+static inline GSView warp_regex_replace(const GSView& s, const GSView& pat, const GSView& repl, bool global_flag) {
+    char tp[12];
+    const char* pp = gs_bytes(pat, tp);
+    return warp_regex_replace_rx(s, warp_cached_regex(pp, pat.len), repl, global_flag);
+}
+static inline GSView warp_regex_extract_rx(const GSView& s, const WarpCachedRx& rx, int64_t group_idx) {
+    if (!rx.ptr) [[unlikely]] { warp_report_io_error("warpdb: invalid regular expression"); return GSView{}; }
+    if (group_idx < 0 || group_idx > 1000000LL) return GSView{};
+    char ts[12];
+    const char* sp = gs_bytes(s, ts);
+    const char* op = nullptr;
+    size_t olen = 0;
+    if (!warpdb_host_regex_extract(rx.ptr, sp, s.len, static_cast<int32_t>(group_idx), &op, &olen)) return GSView{};
+    return gs_make_owned(op, static_cast<uint32_t>(olen));
+}
+static inline GSView warp_regex_extract(const GSView& s, const GSView& pat, int64_t group_idx) {
+    char tp[12];
+    const char* pp = gs_bytes(pat, tp);
+    return warp_regex_extract_rx(s, warp_cached_regex(pp, pat.len), group_idx);
+}
+static inline int64_t warp_regex_count_rx(const GSView& s, const WarpCachedRx& rx) {
+    if (!rx.ptr) [[unlikely]] { warp_report_io_error("warpdb: invalid regular expression"); return 0; }
+    char ts[12];
+    const char* sp = gs_bytes(s, ts);
+    return warpdb_host_regex_count(rx.ptr, sp, s.len);
+}
+static inline int64_t warp_regex_count(const GSView& s, const GSView& pat) {
+    char tp[12];
+    const char* pp = gs_bytes(pat, tp);
+    return warp_regex_count_rx(s, warp_cached_regex(pp, pat.len));
+}
+)RX";
+        } else {
+            out_ << "#include <regex>\n#include <string>\n#include <unordered_map>\n";
+            out_ << R"(struct WarpCachedRx {
     bool valid = false;
     std::regex rx;
 };
@@ -3493,17 +3564,10 @@ static inline WarpCachedRx warp_make_regex(const char* pp, size_t plen, bool ica
     }
     return out;
 }
+static thread_local std::unordered_map<std::string, WarpCachedRx> g_tl_regex_cache;
+static inline std::unordered_map<std::string, WarpCachedRx>& warp_regex_cache() { return g_tl_regex_cache; }
 )";
-        if (opts_.emit_jit_entry) {
-            out_ << R"(static inline std::unordered_map<std::string, WarpCachedRx>& warp_regex_cache() {
-    return static_cast<std::unordered_map<std::string, WarpCachedRx>*>(g_cur_call_state->regex_caches)[g_cur_worker_tid & 255U];
-}
-)";
-        } else {
-            out_ << "static thread_local std::unordered_map<std::string, WarpCachedRx> g_tl_regex_cache;\n"
-                 << "static inline std::unordered_map<std::string, WarpCachedRx>& warp_regex_cache() { return g_tl_regex_cache; }\n";
-        }
-        out_ << R"RX(static inline const WarpCachedRx& warp_cached_regex(const char* pp, uint32_t plen) {
+            out_ << R"RX(static inline const WarpCachedRx& warp_cached_regex(const char* pp, uint32_t plen) {
     auto& tl_cache = warp_regex_cache();
     std::string key(pp, plen);
     auto it = tl_cache.find(key);
@@ -3588,6 +3652,7 @@ static inline int64_t warp_regex_count(const GSView& s, const GSView& pat) {
     return warp_regex_count_rx(s, warp_cached_regex(pp, pat.len));
 }
 )RX";
+        }
     }
     if (uses_json_) {
         out_ << R"(
@@ -7742,10 +7807,6 @@ void Codegen::emit_jit_entry_fn() {
     if (needs_.needs_gs_arena) {
         out_ << "    WarpVec<GSArena> _call_str_arenas(256);\n"
              << "    _call_state.str_arenas = _call_str_arenas.data();\n";
-    }
-    if (uses_regex_) {
-        out_ << "    struct _RxArrGuard { std::unordered_map<std::string, WarpCachedRx>* p; ~_RxArrGuard() { delete[] p; } } _call_regex_caches{new std::unordered_map<std::string, WarpCachedRx>[256]};\n"
-             << "    _call_state.regex_caches = _call_regex_caches.p;\n";
     }
     if (uses_spill_) {
         out_ << "    _call_state.mem_limit = ctx->memory_limit_bytes ? ctx->memory_limit_bytes : " << p_.memory_limit_bytes << "ULL;\n"

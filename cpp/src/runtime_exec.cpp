@@ -4462,7 +4462,11 @@ std::optional<ExecResult> Session::try_execute_ivfpq_ann(
     const auto* tomb = need_tomb ? static_cast<const uint64_t*>(ht.tombstone) : nullptr;
 
     const int32_t top_k = static_cast<int32_t>(*plan.limit + plan.offset);
-    const int32_t rerank_k = std::max<int32_t>(8 * top_k, 128);
+    const int32_t auto_rerank_k = std::clamp<int32_t>(std::max<int32_t>(top_k * 64, 1024), top_k, 4096);
+    int32_t rerank_k = (ann_rerank_k_ > 0) ? std::max<int32_t>(ann_rerank_k_, top_k) : auto_rerank_k;
+    if (ivf.indexed_rows() > 0 && static_cast<uint64_t>(rerank_k) > ivf.indexed_rows()) {
+        rerank_k = static_cast<int32_t>(ivf.indexed_rows());
+    }
     const int32_t dim = static_cast<int32_t>(qvec.size());
 
     std::vector<IvfPqCandidate> cands;
@@ -4487,25 +4491,57 @@ std::optional<ExecResult> Session::try_execute_ivfpq_ann(
     }
 
     // Exact FP32 rerank of IVF-PQ candidates + exact delta scan of any unindexed rows >= indexed_base_rows
+    const float* qp = qvec.data();
     auto exact_score = [&](int64_t r) -> double {
-        const float* vp = v_ch0 + v_offs[r];
+        const float* __restrict vp = v_ch0 + v_offs[r];
         if (inner->op == "VEC_DOT") {
-            double acc = 0.0;
-            for (int32_t d = 0; d < dim; ++d) acc += static_cast<double>(vp[d]) * static_cast<double>(qvec[static_cast<size_t>(d)]);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            int32_t d = 0;
+            for (; d + 4 <= dim; d += 4) {
+                s0 += vp[d + 0] * qp[d + 0];
+                s1 += vp[d + 1] * qp[d + 1];
+                s2 += vp[d + 2] * qp[d + 2];
+                s3 += vp[d + 3] * qp[d + 3];
+            }
+            double acc = static_cast<double>(s0) + static_cast<double>(s1) +
+                         static_cast<double>(s2) + static_cast<double>(s3);
+            for (; d < dim; ++d) acc += static_cast<double>(vp[d]) * static_cast<double>(qp[d]);
             return (smode == VecScoreMode::NegDot) ? (-acc) : acc;
         }
         if (inner->op == "VEC_L2") {
-            double acc = 0.0;
-            for (int32_t d = 0; d < dim; ++d) {
-                double df = static_cast<double>(vp[d]) - static_cast<double>(qvec[static_cast<size_t>(d)]);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            int32_t d = 0;
+            for (; d + 4 <= dim; d += 4) {
+                float d0 = vp[d + 0] - qp[d + 0];
+                float d1 = vp[d + 1] - qp[d + 1];
+                float d2 = vp[d + 2] - qp[d + 2];
+                float d3 = vp[d + 3] - qp[d + 3];
+                s0 += d0 * d0;
+                s1 += d1 * d1;
+                s2 += d2 * d2;
+                s3 += d3 * d3;
+            }
+            double acc = static_cast<double>(s0) + static_cast<double>(s1) +
+                         static_cast<double>(s2) + static_cast<double>(s3);
+            for (; d < dim; ++d) {
+                double df = static_cast<double>(vp[d]) - static_cast<double>(qp[d]);
                 acc += df * df;
             }
             return std::sqrt(acc);
         }
-        double dot = 0.0, aa = 0.0, bb = 0.0;
-        for (int32_t d = 0; d < dim; ++d) {
+        float d0 = 0.0f, d1 = 0.0f, a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+        int32_t d = 0;
+        for (; d + 2 <= dim; d += 2) {
+            float x0 = vp[d], y0 = qp[d], x1 = vp[d + 1], y1 = qp[d + 1];
+            d0 += x0 * y0; a0 += x0 * x0; b0 += y0 * y0;
+            d1 += x1 * y1; a1 += x1 * x1; b1 += y1 * y1;
+        }
+        double dot = static_cast<double>(d0) + static_cast<double>(d1);
+        double aa = static_cast<double>(a0) + static_cast<double>(a1);
+        double bb = static_cast<double>(b0) + static_cast<double>(b1);
+        for (; d < dim; ++d) {
             double x = static_cast<double>(vp[d]);
-            double y = static_cast<double>(qvec[static_cast<size_t>(d)]);
+            double y = static_cast<double>(qp[d]);
             dot += x * y; aa += x * x; bb += y * y;
         }
         double denom = std::sqrt(aa * bb);

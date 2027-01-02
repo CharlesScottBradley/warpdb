@@ -345,7 +345,6 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         all_needs.needs_gs_basic = true;
     }
     bool any_gs = all_needs.uses_gs;
-    bool any_regex = all_needs.uses_regex;
     bool any_spill = all_needs.uses_spill;
 
     std::ostringstream out;
@@ -474,10 +473,6 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         if (all_needs.needs_gs_arena) {
             out << "    WarpVec<GSArena> _call_str_arenas(256);\n"
                 << "    _call_state.str_arenas = _call_str_arenas.data();\n";
-        }
-        if (any_regex) {
-            out << "    struct _RxArrGuard { std::unordered_map<std::string, WarpCachedRx>* p; ~_RxArrGuard() { delete[] p; } } _call_regex_caches{new std::unordered_map<std::string, WarpCachedRx>[256]};\n"
-                << "    _call_state.regex_caches = _call_regex_caches.p;\n";
         }
         if (any_spill) {
             out << "    _call_state.mem_limit = ctx->memory_limit_bytes ? ctx->memory_limit_bytes : " << msp.memory_limit_bytes << "ULL;\n"

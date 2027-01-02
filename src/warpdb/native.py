@@ -149,6 +149,12 @@ def _bind_lib_signatures(lib: ctypes.CDLL) -> None:
     if hasattr(lib, "warpdb_set_ann_nprobe"):
         lib.warpdb_set_ann_nprobe.argtypes = [ctypes.c_void_p, ctypes.c_int32]
         lib.warpdb_set_ann_nprobe.restype = ctypes.c_int32
+    if hasattr(lib, "warpdb_set_ann_rerank_k"):
+        lib.warpdb_set_ann_rerank_k.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+        lib.warpdb_set_ann_rerank_k.restype = ctypes.c_int32
+    if hasattr(lib, "warpdb_get_ann_rerank_k"):
+        lib.warpdb_get_ann_rerank_k.argtypes = [ctypes.c_void_p]
+        lib.warpdb_get_ann_rerank_k.restype = ctypes.c_int32
 
     lib.warpdb_open.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_int32]
     lib.warpdb_open.restype = ctypes.c_void_p

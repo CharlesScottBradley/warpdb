@@ -36,18 +36,38 @@ struct SplitMix64 {
     }
 };
 
-inline float l2_sq(const float* a, const float* b, uint32_t d) {
-    float s = 0.0f;
-    for (uint32_t i = 0; i < d; ++i) {
+inline float l2_sq(const float* __restrict a, const float* __restrict b, uint32_t d) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    uint32_t i = 0;
+    for (; i + 4u <= d; i += 4u) {
+        float d0 = a[i + 0u] - b[i + 0u];
+        float d1 = a[i + 1u] - b[i + 1u];
+        float d2 = a[i + 2u] - b[i + 2u];
+        float d3 = a[i + 3u] - b[i + 3u];
+        s0 += d0 * d0;
+        s1 += d1 * d1;
+        s2 += d2 * d2;
+        s3 += d3 * d3;
+    }
+    float s = (s0 + s1) + (s2 + s3);
+    for (; i < d; ++i) {
         float diff = a[i] - b[i];
         s += diff * diff;
     }
     return s;
 }
 
-inline float dot_f32(const float* a, const float* b, uint32_t d) {
-    float s = 0.0f;
-    for (uint32_t i = 0; i < d; ++i) s += a[i] * b[i];
+inline float dot_f32(const float* __restrict a, const float* __restrict b, uint32_t d) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    uint32_t i = 0;
+    for (; i + 4u <= d; i += 4u) {
+        s0 += a[i + 0u] * b[i + 0u];
+        s1 += a[i + 1u] * b[i + 1u];
+        s2 += a[i + 2u] * b[i + 2u];
+        s3 += a[i + 3u] * b[i + 3u];
+    }
+    float s = (s0 + s1) + (s2 + s3);
+    for (; i < d; ++i) s += a[i] * b[i];
     return s;
 }
 
@@ -64,6 +84,9 @@ uint32_t choose_pq_m(uint32_t dim, int32_t requested_m) {
     if (requested_m > 0 && (dim % static_cast<uint32_t>(requested_m)) == 0) {
         return static_cast<uint32_t>(requested_m);
     }
+    if (requested_m == 0 && dim >= 64u && (dim % 32u) == 0u) {
+        return 32u;
+    }
     uint32_t target = (requested_m > 0) ? static_cast<uint32_t>(requested_m) : std::min<uint32_t>(dim, 16u);
     if (target > 64u) target = 64u;
     for (uint32_t m = target; m >= 1u; --m) {
@@ -72,7 +95,7 @@ uint32_t choose_pq_m(uint32_t dim, int32_t requested_m) {
     return 1u;
 }
 
-// Deterministic k-means++ initialization + Lloyd iterations in L2 space
+// Deterministic k-means++ initialization + parallel Lloyd iterations in L2 space
 void run_kmeans_l2(
     const float* samples,
     size_t n_samples,
@@ -81,9 +104,15 @@ void run_kmeans_l2(
     int32_t max_iters,
     uint64_t seed,
     bool unit_normalize,
-    std::vector<float>& centroids_out) {
+    std::vector<float>& centroids_out,
+    unsigned int max_threads = 1u) {
     centroids_out.assign(static_cast<size_t>(k) * dim, 0.0f);
     if (n_samples == 0 || k == 0 || dim == 0) return;
+
+    const uint64_t work_per_iter = static_cast<uint64_t>(n_samples) * static_cast<uint64_t>(k) * static_cast<uint64_t>(dim);
+    unsigned int nthreads = (max_threads > 1u && work_per_iter >= 2000000ULL && n_samples >= 512u)
+                                ? std::min<unsigned int>(max_threads, 16u)
+                                : 1u;
 
     SplitMix64 rng(seed);
     std::vector<float> min_d2(n_samples, std::numeric_limits<float>::infinity());
@@ -92,13 +121,35 @@ void run_kmeans_l2(
     size_t first = static_cast<size_t>(rng.next() % n_samples);
     std::memcpy(centroids_out.data(), samples + first * dim, dim * sizeof(float));
 
+    const bool par_init = (nthreads > 1u && n_samples >= 8192u && static_cast<uint64_t>(n_samples) * dim >= 262144ULL);
     for (uint32_t c = 1; c < k; ++c) {
         const float* prev_c = centroids_out.data() + static_cast<size_t>(c - 1) * dim;
         double total = 0.0;
-        for (size_t i = 0; i < n_samples; ++i) {
-            float d2 = l2_sq(samples + i * dim, prev_c, dim);
-            if (d2 < min_d2[i]) min_d2[i] = d2;
-            total += static_cast<double>(min_d2[i]);
+        if (par_init) {
+            std::vector<double> partial_tot(nthreads, 0.0);
+            std::vector<std::thread> workers;
+            workers.reserve(nthreads);
+            for (unsigned int tid = 0; tid < nthreads; ++tid) {
+                workers.emplace_back([&, tid]() {
+                    size_t lo = (n_samples * tid) / nthreads;
+                    size_t hi = (n_samples * (tid + 1u)) / nthreads;
+                    double lt = 0.0;
+                    for (size_t i = lo; i < hi; ++i) {
+                        float d2 = l2_sq(samples + i * dim, prev_c, dim);
+                        if (d2 < min_d2[i]) min_d2[i] = d2;
+                        lt += static_cast<double>(min_d2[i]);
+                    }
+                    partial_tot[tid] = lt;
+                });
+            }
+            for (auto& w : workers) w.join();
+            for (unsigned int tid = 0; tid < nthreads; ++tid) total += partial_tot[tid];
+        } else {
+            for (size_t i = 0; i < n_samples; ++i) {
+                float d2 = l2_sq(samples + i * dim, prev_c, dim);
+                if (d2 < min_d2[i]) min_d2[i] = d2;
+                total += static_cast<double>(min_d2[i]);
+            }
         }
         size_t chosen = static_cast<size_t>(c % n_samples);
         if (total > 0.0) {
@@ -120,29 +171,83 @@ void run_kmeans_l2(
     std::vector<double> sums(static_cast<size_t>(k) * dim, 0.0);
     std::vector<uint64_t> counts(k, 0);
 
+    std::vector<std::vector<double>> t_sums;
+    std::vector<std::vector<uint64_t>> t_counts;
+    std::vector<size_t> t_changed;
+    if (nthreads > 1u) {
+        t_sums.resize(nthreads, std::vector<double>(static_cast<size_t>(k) * dim, 0.0));
+        t_counts.resize(nthreads, std::vector<uint64_t>(k, 0));
+        t_changed.assign(nthreads, 0);
+    }
+
     for (int32_t it = 0; it < max_iters; ++it) {
         std::fill(sums.begin(), sums.end(), 0.0);
         std::fill(counts.begin(), counts.end(), 0);
         size_t changed = 0;
 
-        for (size_t i = 0; i < n_samples; ++i) {
-            const float* x = samples + i * dim;
-            uint32_t best_c = 0;
-            float best_d = std::numeric_limits<float>::infinity();
-            for (uint32_t c = 0; c < k; ++c) {
-                float d = l2_sq(x, centroids_out.data() + static_cast<size_t>(c) * dim, dim);
-                if (d < best_d) {
-                    best_d = d;
-                    best_c = c;
+        if (nthreads > 1u) {
+            std::vector<std::thread> workers;
+            workers.reserve(nthreads);
+            for (unsigned int tid = 0; tid < nthreads; ++tid) {
+                workers.emplace_back([&, tid]() {
+                    auto& ls = t_sums[tid];
+                    auto& lc = t_counts[tid];
+                    std::fill(ls.begin(), ls.end(), 0.0);
+                    std::fill(lc.begin(), lc.end(), 0);
+                    size_t lchg = 0;
+                    size_t lo = (n_samples * tid) / nthreads;
+                    size_t hi = (n_samples * (tid + 1u)) / nthreads;
+                    for (size_t i = lo; i < hi; ++i) {
+                        const float* x = samples + i * dim;
+                        uint32_t best_c = 0;
+                        float best_d = std::numeric_limits<float>::infinity();
+                        for (uint32_t c = 0; c < k; ++c) {
+                            float d = l2_sq(x, centroids_out.data() + static_cast<size_t>(c) * dim, dim);
+                            if (d < best_d) {
+                                best_d = d;
+                                best_c = c;
+                            }
+                        }
+                        if (assign[i] != best_c) {
+                            assign[i] = best_c;
+                            ++lchg;
+                        }
+                        lc[best_c]++;
+                        double* sptr = ls.data() + static_cast<size_t>(best_c) * dim;
+                        for (uint32_t d = 0; d < dim; ++d) sptr[d] += static_cast<double>(x[d]);
+                    }
+                    t_changed[tid] = lchg;
+                });
+            }
+            for (auto& w : workers) w.join();
+            // Reduce in deterministic tid order so centroids are bit-reproducible
+            for (unsigned int tid = 0; tid < nthreads; ++tid) {
+                changed += t_changed[tid];
+                const auto& ls = t_sums[tid];
+                const auto& lc = t_counts[tid];
+                for (uint32_t c = 0; c < k; ++c) counts[c] += lc[c];
+                for (size_t j = 0; j < sums.size(); ++j) sums[j] += ls[j];
+            }
+        } else {
+            for (size_t i = 0; i < n_samples; ++i) {
+                const float* x = samples + i * dim;
+                uint32_t best_c = 0;
+                float best_d = std::numeric_limits<float>::infinity();
+                for (uint32_t c = 0; c < k; ++c) {
+                    float d = l2_sq(x, centroids_out.data() + static_cast<size_t>(c) * dim, dim);
+                    if (d < best_d) {
+                        best_d = d;
+                        best_c = c;
+                    }
                 }
+                if (assign[i] != best_c) {
+                    assign[i] = best_c;
+                    ++changed;
+                }
+                counts[best_c]++;
+                double* sptr = sums.data() + static_cast<size_t>(best_c) * dim;
+                for (uint32_t d = 0; d < dim; ++d) sptr[d] += static_cast<double>(x[d]);
             }
-            if (assign[i] != best_c) {
-                assign[i] = best_c;
-                ++changed;
-            }
-            counts[best_c]++;
-            double* sptr = sums.data() + static_cast<size_t>(best_c) * dim;
-            for (uint32_t d = 0; d < dim; ++d) sptr[d] += static_cast<double>(x[d]);
         }
 
         for (uint32_t c = 0; c < k; ++c) {
@@ -395,23 +500,49 @@ IvfPqBuildResult build_ivfpq_index_file(
         if (norm_cosine) normalize_vec(dst, dim);
     }
 
-    // 1. Train coarse centroids
+    // 1. Train coarse centroids (multi-threaded Lloyd)
+    const unsigned int coarse_hw = std::max(1u, std::min<unsigned int>(std::thread::hardware_concurrency(), 16u));
     std::vector<float> centroids;
-    run_kmeans_l2(train_vecs.data(), n_train, dim, nlist, params.max_iters, 0xC0A25EULL, norm_cosine, centroids);
+    run_kmeans_l2(train_vecs.data(), n_train, dim, nlist, params.max_iters, 0xC0A25EULL, norm_cosine, centroids, coarse_hw);
 
-    // 2. Compute training residuals for residual PQ codebook training
+    // 2. Compute training residuals in parallel for residual PQ codebook training
     std::vector<float> train_res(n_train * dim, 0.0f);
-    for (size_t i = 0; i < n_train; ++i) {
-        const float* x = train_vecs.data() + i * dim;
-        uint32_t best_c = 0;
-        float best_d = std::numeric_limits<float>::infinity();
-        for (uint32_t c = 0; c < nlist; ++c) {
-            float d = l2_sq(x, centroids.data() + static_cast<size_t>(c) * dim, dim);
-            if (d < best_d) { best_d = d; best_c = c; }
+    const unsigned int res_threads = (n_train >= 4096u) ? coarse_hw : 1u;
+    if (res_threads > 1u) {
+        std::vector<std::thread> workers;
+        workers.reserve(res_threads);
+        for (unsigned int tid = 0; tid < res_threads; ++tid) {
+            workers.emplace_back([&, tid]() {
+                size_t lo = (n_train * tid) / res_threads;
+                size_t hi = (n_train * (tid + 1u)) / res_threads;
+                for (size_t i = lo; i < hi; ++i) {
+                    const float* x = train_vecs.data() + i * dim;
+                    uint32_t best_c = 0;
+                    float best_d = std::numeric_limits<float>::infinity();
+                    for (uint32_t c = 0; c < nlist; ++c) {
+                        float d = l2_sq(x, centroids.data() + static_cast<size_t>(c) * dim, dim);
+                        if (d < best_d) { best_d = d; best_c = c; }
+                    }
+                    const float* cc = centroids.data() + static_cast<size_t>(best_c) * dim;
+                    float* rdst = train_res.data() + i * dim;
+                    for (uint32_t d = 0; d < dim; ++d) rdst[d] = x[d] - cc[d];
+                }
+            });
         }
-        const float* cc = centroids.data() + static_cast<size_t>(best_c) * dim;
-        float* rdst = train_res.data() + i * dim;
-        for (uint32_t d = 0; d < dim; ++d) rdst[d] = x[d] - cc[d];
+        for (auto& w : workers) w.join();
+    } else {
+        for (size_t i = 0; i < n_train; ++i) {
+            const float* x = train_vecs.data() + i * dim;
+            uint32_t best_c = 0;
+            float best_d = std::numeric_limits<float>::infinity();
+            for (uint32_t c = 0; c < nlist; ++c) {
+                float d = l2_sq(x, centroids.data() + static_cast<size_t>(c) * dim, dim);
+                if (d < best_d) { best_d = d; best_c = c; }
+            }
+            const float* cc = centroids.data() + static_cast<size_t>(best_c) * dim;
+            float* rdst = train_res.data() + i * dim;
+            for (uint32_t d = 0; d < dim; ++d) rdst[d] = x[d] - cc[d];
+        }
     }
 
     // 3. Train pq_m subspace codebooks in parallel
@@ -656,33 +787,102 @@ std::vector<IvfPqCandidate> search_ivfpq_cpu(
         return a.approx_dist < b.approx_dist; // max-heap: largest approx_dist on top
     };
 
+    auto adc_dist = [pq_m, pq_ksub](const float* __restrict lut, const uint8_t* __restrict cptr) -> float {
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        uint32_t m = 0;
+        for (; m + 4u <= pq_m; m += 4u) {
+            const size_t base = static_cast<size_t>(m) * pq_ksub;
+            d0 += lut[base + cptr[m + 0u]];
+            d1 += lut[base + pq_ksub + cptr[m + 1u]];
+            d2 += lut[base + 2u * pq_ksub + cptr[m + 2u]];
+            d3 += lut[base + 3u * pq_ksub + cptr[m + 3u]];
+        }
+        float dist = (d0 + d1) + (d2 + d3);
+        for (; m < pq_m; ++m) {
+            dist += lut[static_cast<size_t>(m) * pq_ksub + cptr[m]];
+        }
+        return dist;
+    };
+
+    uint64_t total_probed = 0;
+    for (uint32_t lid : probe_lists) total_probed += (lo[lid + 1u] - lo[lid]);
+
+    const unsigned int hw = std::max(1u, std::min<unsigned int>(std::thread::hardware_concurrency(), 16u));
+    const unsigned int nthreads = (total_probed >= 32768ULL && probe_lists.size() >= 2u)
+                                      ? std::min<unsigned int>(hw, static_cast<unsigned int>(probe_lists.size()))
+                                      : 1u;
+
     std::vector<IvfPqCandidate> heap;
-    heap.reserve(cap + 1);
+    if (nthreads > 1u) {
+        std::vector<std::vector<IvfPqCandidate>> local_heaps(nthreads);
+        std::vector<std::thread> workers;
+        workers.reserve(nthreads);
+        for (unsigned int tid = 0; tid < nthreads; ++tid) {
+            workers.emplace_back([&, tid]() {
+                auto& lh = local_heaps[tid];
+                lh.reserve(cap + 1);
+                for (size_t pi = tid; pi < probe_lists.size(); pi += nthreads) {
+                    uint32_t lid = probe_lists[pi];
+                    uint64_t beg = lo[lid];
+                    uint64_t end = lo[lid + 1u];
+                    const float* lut = luts.data() + pi * pq_m * pq_ksub;
+                    for (uint64_t pos = beg; pos < end; ++pos) {
+                        uint32_t rid = rids[pos];
+                        if (tombstone && static_cast<int64_t>(rid) < tombstone_rows &&
+                            ((tombstone[rid >> 6] >> (rid & 63)) & 1ULL) != 0ULL) {
+                            continue;
+                        }
+                        float dist = adc_dist(lut, codes + pos * pq_m);
+                        if (lh.size() < cap) {
+                            lh.push_back({dist, rid});
+                            if (lh.size() == cap) std::make_heap(lh.begin(), lh.end(), cmp_max_heap);
+                        } else if (dist < lh.front().approx_dist) {
+                            std::pop_heap(lh.begin(), lh.end(), cmp_max_heap);
+                            lh.back() = {dist, rid};
+                            std::push_heap(lh.begin(), lh.end(), cmp_max_heap);
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
 
-    for (size_t pi = 0; pi < probe_lists.size(); ++pi) {
-        uint32_t lid = probe_lists[pi];
-        uint64_t beg = lo[lid];
-        uint64_t end = lo[lid + 1u];
-        const float* lut = luts.data() + pi * pq_m * pq_ksub;
+        heap.reserve(cap + 1);
+        for (unsigned int tid = 0; tid < nthreads; ++tid) {
+            for (const auto& c : local_heaps[tid]) {
+                if (heap.size() < cap) {
+                    heap.push_back(c);
+                    if (heap.size() == cap) std::make_heap(heap.begin(), heap.end(), cmp_max_heap);
+                } else if (c.approx_dist < heap.front().approx_dist) {
+                    std::pop_heap(heap.begin(), heap.end(), cmp_max_heap);
+                    heap.back() = c;
+                    std::push_heap(heap.begin(), heap.end(), cmp_max_heap);
+                }
+            }
+        }
+    } else {
+        heap.reserve(cap + 1);
+        for (size_t pi = 0; pi < probe_lists.size(); ++pi) {
+            uint32_t lid = probe_lists[pi];
+            uint64_t beg = lo[lid];
+            uint64_t end = lo[lid + 1u];
+            const float* lut = luts.data() + pi * pq_m * pq_ksub;
 
-        for (uint64_t pos = beg; pos < end; ++pos) {
-            uint32_t rid = rids[pos];
-            if (tombstone && static_cast<int64_t>(rid) < tombstone_rows &&
-                ((tombstone[rid >> 6] >> (rid & 63)) & 1ULL) != 0ULL) {
-                continue;
-            }
-            const uint8_t* cptr = codes + pos * pq_m;
-            float dist = 0.0f;
-            for (uint32_t m = 0; m < pq_m; ++m) {
-                dist += lut[static_cast<size_t>(m) * pq_ksub + cptr[m]];
-            }
-            if (heap.size() < cap) {
-                heap.push_back({dist, rid});
-                if (heap.size() == cap) std::make_heap(heap.begin(), heap.end(), cmp_max_heap);
-            } else if (dist < heap.front().approx_dist) {
-                std::pop_heap(heap.begin(), heap.end(), cmp_max_heap);
-                heap.back() = {dist, rid};
-                std::push_heap(heap.begin(), heap.end(), cmp_max_heap);
+            for (uint64_t pos = beg; pos < end; ++pos) {
+                uint32_t rid = rids[pos];
+                if (tombstone && static_cast<int64_t>(rid) < tombstone_rows &&
+                    ((tombstone[rid >> 6] >> (rid & 63)) & 1ULL) != 0ULL) {
+                    continue;
+                }
+                float dist = adc_dist(lut, codes + pos * pq_m);
+                if (heap.size() < cap) {
+                    heap.push_back({dist, rid});
+                    if (heap.size() == cap) std::make_heap(heap.begin(), heap.end(), cmp_max_heap);
+                } else if (dist < heap.front().approx_dist) {
+                    std::pop_heap(heap.begin(), heap.end(), cmp_max_heap);
+                    heap.back() = {dist, rid};
+                    std::push_heap(heap.begin(), heap.end(), cmp_max_heap);
+                }
             }
         }
     }

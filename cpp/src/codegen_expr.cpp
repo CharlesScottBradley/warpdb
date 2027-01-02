@@ -1414,7 +1414,11 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                     std::string pat = e->args[1]->sval;
                     bool icase = lit_icase;
                     if (pat.starts_with("(?i)")) { icase = true; pat = pat.substr(4); }
-                    stmts.push_back("static const WarpCachedRx " + rx + " = warp_make_regex(\"" + cpp_escape(pat) + "\", " + std::to_string(pat.size()) + "U, " + (icase ? "true" : "false") + ");");
+                    if (opts_.emit_jit_entry) {
+                        stmts.push_back("static const void* " + rx + "_slot = nullptr; const WarpCachedRx " + rx + " = warp_acquire_static_regex(&" + rx + "_slot, \"" + cpp_escape(pat) + "\", " + std::to_string(pat.size()) + "U, " + (icase ? "true" : "false") + ");");
+                    } else {
+                        stmts.push_back("static const WarpCachedRx " + rx + " = warp_make_regex(\"" + cpp_escape(pat) + "\", " + std::to_string(pat.size()) + "U, " + (icase ? "true" : "false") + ");");
+                    }
                     return {"warp_regex_matches_rx(" + as_gs(e->args[0], sv) + ", " + rx + ")", sok};
                 }
                 auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
@@ -1435,7 +1439,11 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                     std::string pat = e->args[1]->sval;
                     bool icase = false;
                     if (pat.starts_with("(?i)")) { icase = true; pat = pat.substr(4); }
-                    stmts.push_back("static const WarpCachedRx " + rx + " = warp_make_regex(\"" + cpp_escape(pat) + "\", " + std::to_string(pat.size()) + "U, " + (icase ? "true" : "false") + ");");
+                    if (opts_.emit_jit_entry) {
+                        stmts.push_back("static const void* " + rx + "_slot = nullptr; const WarpCachedRx " + rx + " = warp_acquire_static_regex(&" + rx + "_slot, \"" + cpp_escape(pat) + "\", " + std::to_string(pat.size()) + "U, " + (icase ? "true" : "false") + ");");
+                    } else {
+                        stmts.push_back("static const WarpCachedRx " + rx + " = warp_make_regex(\"" + cpp_escape(pat) + "\", " + std::to_string(pat.size()) + "U, " + (icase ? "true" : "false") + ");");
+                    }
                     return {"warp_regex_count_rx(" + as_gs(e->args[0], sv) + ", " + rx + ")", sok};
                 }
                 auto [pv, pok] = emit_expr(e->args[1], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
@@ -1467,7 +1475,11 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                     std::string pat = e->args[1]->sval;
                     bool icase = false;
                     if (pat.starts_with("(?i)")) { icase = true; pat = pat.substr(4); }
-                    stmts.push_back("static const WarpCachedRx " + rx + " = warp_make_regex(\"" + cpp_escape(pat) + "\", " + std::to_string(pat.size()) + "U, " + (icase ? "true" : "false") + ");");
+                    if (opts_.emit_jit_entry) {
+                        stmts.push_back("static const void* " + rx + "_slot = nullptr; const WarpCachedRx " + rx + " = warp_acquire_static_regex(&" + rx + "_slot, \"" + cpp_escape(pat) + "\", " + std::to_string(pat.size()) + "U, " + (icase ? "true" : "false") + ");");
+                    } else {
+                        stmts.push_back("static const WarpCachedRx " + rx + " = warp_make_regex(\"" + cpp_escape(pat) + "\", " + std::to_string(pat.size()) + "U, " + (icase ? "true" : "false") + ");");
+                    }
                     std::string ok = (sok == "true" && gok == "true") ? "true" : ("((" + sok + ") && (" + gok + "))");
                     return {"warp_regex_extract_rx(" + as_gs(e->args[0], sv) + ", " + rx + ", " + gval + ")", ok};
                 }
@@ -1477,8 +1489,9 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
             }
             if (e->op == "REGEXP_REPLACE") {
                 auto [sv, sok] = emit_expr(e->args[0], stmts, row_var_0, agg_var, key_var, win_var, cse, false, build_override_slot, build_override_idx);
-                bool gflag = (e->args.size() >= 4 && e->args[3]->kind == ExprIR::Kind::Lit && e->args[3]->sval.contains('g'));
-                if (expr_can_use_re_plugin(e, opts_.use_re_plugin)) {
+                bool gflag = (e->args.size() >= 4 && e->args[3]->kind == ExprIR::Kind::Lit && !e->args[3]->is_null && e->args[3]->sval.contains('g'));
+                bool iflag = (e->args.size() >= 4 && e->args[3]->kind == ExprIR::Kind::Lit && !e->args[3]->is_null && e->args[3]->sval.contains('i'));
+                if (!iflag && expr_can_use_re_plugin(e, opts_.use_re_plugin)) {
                     std::string rv = fresh("rer");
                     std::string gs = as_gs(e->args[0], sv);
                     std::string re_lit = re_plugin_literal_expr(e->args[1]->sval);
@@ -1495,9 +1508,13 @@ __attribute__((noinline)) std::pair<std::string, std::string> Codegen::emit_expr
                 if (e->args[1]->kind == ExprIR::Kind::Lit && !e->args[1]->is_null && e->args[1]->dtype == WarpType::GERMAN_STRING) {
                     std::string rx = fresh("rx");
                     std::string pat = e->args[1]->sval;
-                    bool icase = false;
+                    bool icase = iflag;
                     if (pat.starts_with("(?i)")) { icase = true; pat = pat.substr(4); }
-                    stmts.push_back("static const WarpCachedRx " + rx + " = warp_make_regex(\"" + cpp_escape(pat) + "\", " + std::to_string(pat.size()) + "U, " + (icase ? "true" : "false") + ");");
+                    if (opts_.emit_jit_entry) {
+                        stmts.push_back("static const void* " + rx + "_slot = nullptr; const WarpCachedRx " + rx + " = warp_acquire_static_regex(&" + rx + "_slot, \"" + cpp_escape(pat) + "\", " + std::to_string(pat.size()) + "U, " + (icase ? "true" : "false") + ");");
+                    } else {
+                        stmts.push_back("static const WarpCachedRx " + rx + " = warp_make_regex(\"" + cpp_escape(pat) + "\", " + std::to_string(pat.size()) + "U, " + (icase ? "true" : "false") + ");");
+                    }
                     std::string ok = (sok == "true" && rok == "true") ? "true" : ("((" + sok + ") && (" + rok + "))");
                     return {"warp_regex_replace_rx(" + as_gs(e->args[0], sv) + ", " + rx + ", " + as_gs(e->args[2], rv) + ", " + (gflag ? "true" : "false") + ")", ok};
                 }

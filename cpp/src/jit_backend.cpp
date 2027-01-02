@@ -1,6 +1,7 @@
 #include "warpdb/exec_backend.hpp"
 #include "warpdb/json_mini.hpp"
 #include "warpdb/runtime.hpp"
+#include "warpdb/warp_regex.hpp"
 
 #include <atomic>
 #include <cctype>
@@ -803,6 +804,12 @@ const ResolvedHostSyms& resolved_warpdb_jit_host_syms() {
             {"warpdb_host_realloc", "warpdb_jit_realloc_cb", reinterpret_cast<void*>(&warpdb_jit_realloc_cb)},
             {"warpdb_host_aligned_alloc", "warpdb_jit_aligned_alloc_cb", reinterpret_cast<void*>(&warpdb_jit_aligned_alloc_cb)},
             {"warpdb_host_posix_memalign", "warpdb_jit_posix_memalign_cb", reinterpret_cast<void*>(&warpdb_jit_posix_memalign_cb)},
+            {"warpdb_host_regex_acquire", "warpdb_jit_regex_acquire_cb", reinterpret_cast<void*>(&warpdb_jit_regex_acquire_cb)},
+            {"warpdb_host_regex_acquire_dyn", "warpdb_jit_regex_acquire_dyn_cb", reinterpret_cast<void*>(&warpdb_jit_regex_acquire_dyn_cb)},
+            {"warpdb_host_regex_match", "warpdb_jit_regex_match_cb", reinterpret_cast<void*>(&warpdb_jit_regex_match_cb)},
+            {"warpdb_host_regex_count", "warpdb_jit_regex_count_cb", reinterpret_cast<void*>(&warpdb_jit_regex_count_cb)},
+            {"warpdb_host_regex_extract", "warpdb_jit_regex_extract_cb", reinterpret_cast<void*>(&warpdb_jit_regex_extract_cb)},
+            {"warpdb_host_regex_replace", "warpdb_jit_regex_replace_cb", reinterpret_cast<void*>(&warpdb_jit_regex_replace_cb)},
         };
 #if defined(__linux__)
         for (const auto& sp : kSpecs) {
@@ -844,6 +851,12 @@ const ResolvedHostSyms& resolved_warpdb_jit_host_syms() {
             {"warpdb_host_realloc", reinterpret_cast<void*>(&warpdb_jit_realloc_cb)},
             {"warpdb_host_aligned_alloc", reinterpret_cast<void*>(&warpdb_jit_aligned_alloc_cb)},
             {"warpdb_host_posix_memalign", reinterpret_cast<void*>(&warpdb_jit_posix_memalign_cb)},
+            {"warpdb_host_regex_acquire", reinterpret_cast<void*>(&warpdb_jit_regex_acquire_cb)},
+            {"warpdb_host_regex_acquire_dyn", reinterpret_cast<void*>(&warpdb_jit_regex_acquire_dyn_cb)},
+            {"warpdb_host_regex_match", reinterpret_cast<void*>(&warpdb_jit_regex_match_cb)},
+            {"warpdb_host_regex_count", reinterpret_cast<void*>(&warpdb_jit_regex_count_cb)},
+            {"warpdb_host_regex_extract", reinterpret_cast<void*>(&warpdb_jit_regex_extract_cb)},
+            {"warpdb_host_regex_replace", reinterpret_cast<void*>(&warpdb_jit_regex_replace_cb)},
         };
         r.valid = true;
 #endif

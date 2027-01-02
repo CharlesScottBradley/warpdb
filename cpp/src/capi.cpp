@@ -1313,7 +1313,8 @@ uint64_t warpdb_capabilities(void) {
            WARPDB_CAP_PTX_SOCKET |
            WARPDB_CAP_SPILL_V2 |
            WARPDB_CAP_CLOUD_WRITE |
-           WARPDB_CAP_ICEBERG_REST;
+           WARPDB_CAP_ICEBERG_REST |
+           WARPDB_CAP_FAST_REGEX;
 }
 
 warpdb_session_t* warpdb_open(
@@ -1670,6 +1671,45 @@ int32_t warpdb_set_ann_nprobe(warpdb_session_t* sess, int32_t nprobe) {
         if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
         h->impl->set_ann_nprobe(nprobe);
         return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_set_ann_rerank_k(warpdb_session_t* sess, int32_t rerank_k) {
+    auto h = lookup_session(sess);
+    if (!h) {
+        set_error("Invalid session");
+        return -1;
+    }
+    if (rerank_k < 0 || rerank_k > 65536) {
+        set_error("ann_rerank_k must be in [0, 65536]");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->set_ann_rerank_k(rerank_k);
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_get_ann_rerank_k(warpdb_session_t* sess) {
+    auto h = lookup_session(sess);
+    if (!h) {
+        set_error("Invalid session");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        return h->impl->ann_rerank_k();
     } catch (const std::exception& ex) {
         set_error(ex.what());
         return -1;

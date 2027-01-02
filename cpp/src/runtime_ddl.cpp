@@ -309,6 +309,13 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
                 throw std::runtime_error("ann_nprobe must be an integer in [0, 65536]");
             }
             set_ann_nprobe(static_cast<int32_t>(np));
+        } else if (k == "ann_rerank_k") {
+            char* endp = nullptr;
+            long long rk = std::strtoll(v.c_str(), &endp, 10);
+            if (!endp || *endp != '\0' || rk < 0 || rk > 65536) {
+                throw std::runtime_error("ann_rerank_k must be an integer in [0, 65536]");
+            }
+            set_ann_rerank_k(static_cast<int32_t>(rk));
         } else if (k == "http_verify_ssl") {
             http_verify_ssl_ = (vl == "true" || vl == "1" || vl == "on");
         } else if (k == "http_ca_bundle") {
@@ -479,6 +486,21 @@ bool Session::execute_ddl_or_admin(const ParsedStmt& parsed, const ExecOptions& 
             ResultColumn rc; rc.name = "ann_nprobe"; rc.dtype = WarpType::INT64;
             int64_t np = static_cast<int64_t>(ann_nprobe_);
             rc.data.assign(reinterpret_cast<const uint8_t*>(&np), reinterpret_cast<const uint8_t*>(&np) + 8);
+            rt.columns.push_back(std::move(rc));
+            out.table = std::move(rt);
+        } else if (pn == "ann_rerank_k") {
+            if (!arg.empty()) {
+                char* endp = nullptr;
+                long long rk = std::strtoll(arg.c_str(), &endp, 10);
+                if (!endp || *endp != '\0' || rk < 0 || rk > 65536) {
+                    throw std::runtime_error("ann_rerank_k must be an integer in [0, 65536]");
+                }
+                set_ann_rerank_k(static_cast<int32_t>(rk));
+            }
+            ResultTable rt; rt.num_rows = 1;
+            ResultColumn rc; rc.name = "ann_rerank_k"; rc.dtype = WarpType::INT64;
+            int64_t rk = static_cast<int64_t>(ann_rerank_k_);
+            rc.data.assign(reinterpret_cast<const uint8_t*>(&rk), reinterpret_cast<const uint8_t*>(&rk) + 8);
             rt.columns.push_back(std::move(rc));
             out.table = std::move(rt);
         } else if (pn == "temp_directory") {
