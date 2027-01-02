@@ -748,7 +748,8 @@ void parse_headers_block(
     int64_t& total_size,
     std::string& location,
     bool& chunked,
-    bool& conn_close) {
+    bool& conn_close,
+    std::map<std::string, std::string>* all_headers = nullptr) {
     constexpr size_t kMaxHeaders = 256;
     constexpr size_t kMaxBlockBytes = 256ULL * 1024ULL;
     if (hdr_block.size() > kMaxBlockBytes) {
@@ -761,6 +762,7 @@ void parse_headers_block(
     location.clear();
     chunked = false;
     conn_close = false;
+    if (all_headers) all_headers->clear();
 
     size_t pos = 0;
     bool first = true;
@@ -805,6 +807,7 @@ void parse_headers_block(
         }
         std::string key = to_lower(raw_key);
         std::string val = trim_http_ws(line.substr(col + 1));
+        if (all_headers) (*all_headers)[key] = val;
         if (key == "content-length") {
             // Strict RFC 9110 Content-Length validation: reject non-digits, negative, overflow, or conflicts
             size_t p = 0;
@@ -925,12 +928,15 @@ bool recv_line_crlf(int fd, std::string& carry, std::string& out_line, size_t ma
 
 bool is_remote_url(std::string_view path) {
     if (path.size() < 6) return false;
-    std::string low = to_lower(path.substr(0, std::min<size_t>(path.size(), 9)));
+    std::string low = to_lower(path.substr(0, std::min<size_t>(path.size(), 14)));
     return low.rfind("http://", 0) == 0 ||
            low.rfind("https://", 0) == 0 ||
            low.rfind("s3://", 0) == 0 ||
            low.rfind("r2://", 0) == 0 ||
-           low.rfind("hf://", 0) == 0;
+           low.rfind("gs://", 0) == 0 ||
+           low.rfind("hf://", 0) == 0 ||
+           low.rfind("rest+http://", 0) == 0 ||
+           low.rfind("rest+https://", 0) == 0;
 }
 
 std::string sha256_hex(std::string_view data) {
@@ -974,7 +980,8 @@ std::vector<std::pair<std::string, std::string>> aws_sigv4_sign_headers(
     std::string_view secret_key,
     std::string_view session_token,
     std::string_view range_header,
-    std::string_view amz_date_override) {
+    std::string_view amz_date_override,
+    std::string_view payload_sha256_override) {
     std::string amz_date;
     if (!amz_date_override.empty()) {
         amz_date = std::string(amz_date_override);
@@ -991,11 +998,14 @@ std::vector<std::pair<std::string, std::string>> aws_sigv4_sign_headers(
     std::string date_stamp = amz_date.substr(0, 8);
     static constexpr const char* kEmptyPayloadHash =
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    std::string payload_hash = payload_sha256_override.empty()
+                                   ? std::string(kEmptyPayloadHash)
+                                   : std::string(payload_sha256_override);
 
     std::vector<std::pair<std::string, std::string>> signed_kv;
     signed_kv.emplace_back("host", std::string(host_header));
     if (!range_header.empty()) signed_kv.emplace_back("range", std::string(range_header));
-    signed_kv.emplace_back("x-amz-content-sha256", kEmptyPayloadHash);
+    signed_kv.emplace_back("x-amz-content-sha256", payload_hash);
     signed_kv.emplace_back("x-amz-date", amz_date);
     if (!session_token.empty()) signed_kv.emplace_back("x-amz-security-token", std::string(session_token));
     std::sort(signed_kv.begin(), signed_kv.end(),
@@ -1018,7 +1028,7 @@ std::vector<std::pair<std::string, std::string>> aws_sigv4_sign_headers(
     canon_req += norm_query + "\n";
     canon_req += canon_headers + "\n";
     canon_req += signed_headers + "\n";
-    canon_req += kEmptyPayloadHash;
+    canon_req += payload_hash;
 
     std::string scope = date_stamp + "/" + std::string(region) + "/" + std::string(service) + "/aws4_request";
     std::string str_to_sign = "AWS4-HMAC-SHA256\n" + amz_date + "\n" + scope + "\n" + sha256_hex(canon_req);
@@ -1034,7 +1044,7 @@ std::vector<std::pair<std::string, std::string>> aws_sigv4_sign_headers(
 
     std::vector<std::pair<std::string, std::string>> out;
     out.emplace_back("x-amz-date", amz_date);
-    out.emplace_back("x-amz-content-sha256", kEmptyPayloadHash);
+    out.emplace_back("x-amz-content-sha256", payload_hash);
     if (!session_token.empty()) out.emplace_back("x-amz-security-token", std::string(session_token));
     out.emplace_back("Authorization", auth);
     return out;
@@ -1120,6 +1130,59 @@ ResolvedRemoteTarget resolve_remote_target(
         }
         if (const HttpSecret* sec = find_secret("http")) {
             if (!sec->secret.empty()) tgt.bearer_token = sec->secret;
+        } else if (const HttpSecret* rsec = find_secret("iceberg_rest")) {
+            if (!rsec->secret.empty()) tgt.bearer_token = rsec->secret;
+        }
+        return tgt;
+    }
+
+    if (low.rfind("gs://", 0) == 0) {
+        std::string rest = raw_url.substr(5);
+        size_t sl = rest.find('/');
+        if (sl == std::string::npos || sl == 0 || sl + 1 >= rest.size()) {
+            throw std::runtime_error("Invalid GCS URL (expected gs://bucket/key): " + redact_url_for_error(raw_url));
+        }
+        std::string bucket = rest.substr(0, sl);
+        std::string key = rest.substr(sl + 1);
+
+        const HttpSecret* sec = find_secret("gcs");
+        if (!sec) sec = find_secret("gs");
+        if (!sec) sec = find_secret("s3");
+        std::string key_id = (sec && !sec->key_id.empty()) ? sec->key_id : env_or_empty("GCS_ACCESS_KEY_ID");
+        std::string secret = (sec && !sec->secret.empty()) ? sec->secret : env_or_empty("GCS_SECRET_ACCESS_KEY");
+        std::string bearer = env_or_empty("GOOGLE_ACCESS_TOKEN");
+        if (sec && sec->key_id.empty() && !sec->secret.empty()) {
+            bearer = sec->secret;
+            secret.clear();
+        }
+        std::string region = (sec && !sec->region.empty()) ? sec->region : "auto";
+        std::string endpoint = (sec && !sec->endpoint.empty()) ? sec->endpoint : env_or_empty("GCS_ENDPOINT");
+        std::string url_style = (sec && !sec->url_style.empty()) ? to_lower(sec->url_style) : "path";
+        bool use_ssl = sec ? sec->use_ssl : (to_lower(env_or_empty("GCS_USE_SSL")) != "false");
+
+        std::string ep_scheme = use_ssl ? "https" : "http";
+        std::string ep_host = endpoint;
+        if (ep_host.rfind("https://", 0) == 0) { ep_scheme = "https"; ep_host = ep_host.substr(8); }
+        else if (ep_host.rfind("http://", 0) == 0) { ep_scheme = "http"; ep_host = ep_host.substr(7); }
+        while (!ep_host.empty() && ep_host.back() == '/') ep_host.pop_back();
+        if (ep_host.empty()) ep_host = "storage.googleapis.com";
+
+        if (url_style == "vhost") {
+            tgt.url = ep_scheme + "://" + bucket + "." + ep_host + "/" + key;
+        } else {
+            tgt.url = ep_scheme + "://" + ep_host + "/" + bucket + "/" + key;
+        }
+        if (!parse_http_url_parts(tgt.url, tgt.scheme, tgt.host, tgt.port, tgt.host_header, tgt.path, tgt.query)) {
+            throw std::runtime_error("Invalid resolved GCS URL: " + redact_url_for_error(tgt.url));
+        }
+        if (!key_id.empty() && !secret.empty()) {
+            tgt.use_sigv4 = true;
+            tgt.s3_region = region;
+            tgt.s3_service = "s3";
+            tgt.access_key = key_id;
+            tgt.secret_key = secret;
+        } else if (!bearer.empty()) {
+            tgt.bearer_token = bearer;
         }
         return tgt;
     }
@@ -1920,6 +1983,624 @@ std::vector<uint8_t> http_fetch_all(const std::string& url, const HttpSessionCon
         rdr.read_range(0, static_cast<size_t>(rdr.file_size()), out);
     }
     return out;
+}
+
+namespace {
+
+HttpResponse execute_http_generic_once(
+    const ResolvedRemoteTarget& tgt,
+    const std::string& method,
+    const std::vector<std::pair<std::string, std::string>>& extra_headers,
+    std::string_view body,
+    const HttpSessionContext& ctx) {
+    reject_http_target_chars(method, "HTTP method");
+    reject_http_target_chars(tgt.host_header, "HTTP Host header");
+    reject_http_target_chars(tgt.path, "HTTP request path");
+    reject_http_target_chars(tgt.query, "HTTP request query");
+    reject_http_ctl(tgt.bearer_token, "HTTP bearer token");
+
+    std::vector<std::pair<std::string, std::string>> headers = extra_headers;
+    std::string range_hdr;
+    bool has_auth = false;
+    bool has_ct = false;
+    for (const auto& kv : headers) {
+        reject_http_header_name(kv.first, "HTTP header");
+        reject_http_ctl(kv.second, "HTTP header value");
+        std::string lk = to_lower(kv.first);
+        if (lk == "range") range_hdr = kv.second;
+        if (lk == "authorization") has_auth = true;
+        if (lk == "content-type") has_ct = true;
+    }
+    if (!has_auth && !tgt.bearer_token.empty()) {
+        headers.emplace_back("Authorization", "Bearer " + tgt.bearer_token);
+    }
+    if (tgt.use_sigv4) {
+        std::string p_sha = sha256_hex(body);
+        auto sh = aws_sigv4_sign_headers(method, tgt.host_header, tgt.path, tgt.query,
+                                         tgt.s3_region, tgt.s3_service,
+                                         tgt.access_key, tgt.secret_key, tgt.session_token,
+                                         range_hdr, "", p_sha);
+        for (const auto& kv : sh) {
+            reject_http_header_name(kv.first, "HTTP header");
+            reject_http_ctl(kv.second, "HTTP header value");
+            headers.push_back(kv);
+        }
+    }
+    (void)has_ct;
+
+    auto validated_ips = resolve_and_validate_host(tgt.host, tgt.port, ctx.block_private_ips);
+
+    if (tgt.scheme == "http") {
+        int fd = -1;
+        for (const auto& ip : validated_ips) {
+            int sock_type = ip.socktype;
+#ifdef SOCK_CLOEXEC
+            sock_type |= SOCK_CLOEXEC;
+#endif
+            fd = ::socket(ip.family, sock_type, ip.protocol);
+            if (fd < 0) continue;
+            ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+            struct timeval tv{};
+            tv.tv_sec = 60;
+            tv.tv_usec = 0;
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            int one = 1;
+            ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+            ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+            if (::connect(fd, reinterpret_cast<const struct sockaddr*>(&ip.addr), ip.addrlen) == 0) break;
+            ::close(fd);
+            fd = -1;
+        }
+        if (fd < 0) {
+            throw std::runtime_error("HTTP connect failed to " + tgt.host + ":" + std::to_string(tgt.port));
+        }
+        struct FdCloser { int fd; ~FdCloser() { if (fd >= 0) ::close(fd); } } fdc{fd};
+
+        std::ostringstream req;
+        std::string req_target = tgt.path;
+        if (!tgt.query.empty()) req_target += "?" + tgt.query;
+        req << method << " " << req_target << " HTTP/1.1\r\n"
+            << "Host: " << tgt.host_header << "\r\n"
+            << "User-Agent: WarpDB/" << WARPDB_VERSION << "\r\n"
+            << "Connection: close\r\n";
+        if (!body.empty() || method == "PUT" || method == "POST") {
+            req << "Content-Length: " << body.size() << "\r\n";
+        }
+        for (const auto& kv : headers) {
+            req << kv.first << ": " << kv.second << "\r\n";
+        }
+        req << "\r\n";
+        std::string req_hdr = req.str();
+        if (!send_all(fd, req_hdr.data(), req_hdr.size()) ||
+            (!body.empty() && !send_all(fd, body.data(), body.size()))) {
+            throw std::runtime_error("HTTP " + method + " send failed: " + redact_url_for_error(tgt.url));
+        }
+
+        constexpr size_t kMaxHttpHeaders = 256ULL * 1024ULL;
+        constexpr size_t kMaxHttpBody = 512ULL * 1024ULL * 1024ULL;
+        std::string raw;
+        char buf[8192];
+        HttpResponse rep;
+        int64_t content_length = -1;
+        int64_t total_size = -1;
+        std::string location;
+        bool chunked = false;
+        bool conn_close = false;
+        int interim_count = 0;
+        for (;;) {
+            size_t search_from = 0;
+            size_t hdr_end = raw.find("\r\n\r\n");
+            while (hdr_end == std::string::npos) {
+                if (raw.size() > kMaxHttpHeaders) {
+                    throw std::runtime_error("HTTP response headers exceed 256 KiB limit: " + redact_url_for_error(tgt.url));
+                }
+                search_from = (raw.size() >= 3) ? (raw.size() - 3) : 0;
+                ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n < 0) { if (errno == EINTR) continue; break; }
+                if (n == 0) break;
+                raw.append(buf, static_cast<size_t>(n));
+                hdr_end = raw.find("\r\n\r\n", search_from);
+            }
+            if (hdr_end == std::string::npos) {
+                throw std::runtime_error("HTTP truncated response headers: " + redact_url_for_error(tgt.url));
+            }
+            parse_headers_block(std::string_view(raw.data(), hdr_end),
+                                rep.status, content_length, total_size,
+                                location, chunked, conn_close, &rep.headers);
+            raw.erase(0, hdr_end + 4);
+            if (rep.status >= 100 && rep.status < 200 && rep.status != 101) {
+                if (++interim_count > 4) {
+                    throw std::runtime_error("Too many HTTP 1xx interim responses: " + redact_url_for_error(tgt.url));
+                }
+                continue;
+            }
+            break;
+        }
+
+        std::string carry = std::move(raw);
+        bool no_body = (method == "HEAD" || rep.status == 204 || rep.status == 304 || (rep.status >= 100 && rep.status < 200));
+        if (!no_body) {
+            if (chunked) {
+                for (;;) {
+                    std::string sz_line;
+                    if (!recv_line_crlf(fd, carry, sz_line)) throw std::runtime_error("HTTP chunked size EOF");
+                    size_t semi = sz_line.find(';');
+                    if (semi != std::string::npos) sz_line.resize(semi);
+                    size_t csz = 0;
+                    if (!parse_strict_hex_size(sz_line, csz)) throw std::runtime_error("Malformed HTTP chunk size");
+                    if (csz == 0) {
+                        for (size_t tl = 0; tl < 64; ++tl) {
+                            std::string tr;
+                            if (!recv_line_crlf(fd, carry, tr) || tr.empty()) break;
+                        }
+                        break;
+                    }
+                    if (csz > kMaxHttpBody || rep.body.size() > kMaxHttpBody - csz) {
+                        throw std::runtime_error("HTTP response exceeds 512 MiB limit");
+                    }
+                    while (carry.size() < csz + 2) {
+                        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                        if (n < 0) { if (errno == EINTR) continue; throw std::runtime_error("HTTP chunk read failed"); }
+                        if (n == 0) throw std::runtime_error("HTTP chunk body EOF");
+                        carry.append(buf, static_cast<size_t>(n));
+                    }
+                    if (carry[csz] != '\r' || carry[csz + 1] != '\n') throw std::runtime_error("Malformed HTTP chunk CRLF");
+                    rep.body.insert(rep.body.end(),
+                                    reinterpret_cast<const uint8_t*>(carry.data()),
+                                    reinterpret_cast<const uint8_t*>(carry.data()) + csz);
+                    carry.erase(0, csz + 2);
+                }
+            } else if (content_length >= 0) {
+                size_t want = static_cast<size_t>(content_length);
+                if (want > kMaxHttpBody) throw std::runtime_error("HTTP Content-Length exceeds 512 MiB limit");
+                rep.body.reserve(want);
+                size_t take = std::min(want, carry.size());
+                if (take > 0) {
+                    rep.body.insert(rep.body.end(),
+                                    reinterpret_cast<const uint8_t*>(carry.data()),
+                                    reinterpret_cast<const uint8_t*>(carry.data()) + take);
+                    carry.erase(0, take);
+                }
+                if (want > take && !recv_exact_append(fd, rep.body, want - take)) {
+                    throw std::runtime_error("HTTP body truncated: " + redact_url_for_error(tgt.url));
+                }
+            } else {
+                rep.body.insert(rep.body.end(),
+                                reinterpret_cast<const uint8_t*>(carry.data()),
+                                reinterpret_cast<const uint8_t*>(carry.data()) + carry.size());
+                for (;;) {
+                    ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                    if (n < 0) { if (errno == EINTR) continue; break; }
+                    if (n == 0) break;
+                    if (static_cast<size_t>(n) > kMaxHttpBody - rep.body.size()) {
+                        throw std::runtime_error("HTTP response exceeds 512 MiB limit");
+                    }
+                    rep.body.insert(rep.body.end(),
+                                    reinterpret_cast<const uint8_t*>(buf),
+                                    reinterpret_cast<const uint8_t*>(buf) + n);
+                }
+            }
+        }
+        return rep;
+    }
+
+    // HTTPS via dlopen("libcurl") or zero-link-dep posix_spawn curl
+    std::string resolve_entry = build_curl_resolve_entry(tgt.host, tgt.port, validated_ips);
+#ifndef __FTLC__
+    CurlApi& curl = get_curl_api();
+    if (curl.ok) {
+        void* ch = curl.easy_init();
+        if (ch) {
+            constexpr int kOptUrl = 10002;
+            constexpr int kOptHttpHeader = 10023;
+            constexpr int kOptWriteFunction = 20011;
+            constexpr int kOptWriteData = 10001;
+            constexpr int kOptHeaderFunction = 20079;
+            constexpr int kOptHeaderData = 10029;
+            constexpr int kOptNobody = 44;
+            constexpr int kOptCustomRequest = 10036;
+            constexpr int kOptPostFields = 10015;
+            constexpr int kOptPostFieldSizeLarge = 30120;
+            constexpr int kOptFollowLocation = 52;
+            constexpr int kOptMaxRedirs = 68;
+            constexpr int kOptSslVerifyPeer = 64;
+            constexpr int kOptSslVerifyHost = 81;
+            constexpr int kOptCaInfo = 10065;
+            constexpr int kOptHttpVersion = 84;
+            constexpr int kOptNoSignal = 99;
+            constexpr int kOptTimeout = 13;
+            constexpr int kOptConnectTimeout = 78;
+            constexpr int kOptProtocols = 181;
+            constexpr int kOptRedirProtocols = 182;
+            constexpr int kOptResolve = 10203;
+            constexpr long kProtoHttpsOnly = 2L;
+            constexpr int kInfoResponseCode = 0x200002;
+
+            HttpResponse rep;
+            std::string hdr_acc;
+            void* slist = nullptr;
+            void* resolve_slist = nullptr;
+            slist = curl.slist_append(slist, "Expect:"); // disable Expect: 100-continue stall
+            for (const auto& kv : headers) {
+                std::string line = kv.first + ": " + kv.second;
+                slist = curl.slist_append(slist, line.c_str());
+            }
+            if (!resolve_entry.empty()) {
+                resolve_slist = curl.slist_append(resolve_slist, resolve_entry.c_str());
+            }
+            curl.easy_setopt(ch, kOptUrl, tgt.url.c_str());
+            if (slist) curl.easy_setopt(ch, kOptHttpHeader, slist);
+            if (resolve_slist) curl.easy_setopt(ch, kOptResolve, resolve_slist);
+            curl.easy_setopt(ch, kOptWriteFunction, curl_write_vec_cb);
+            curl.easy_setopt(ch, kOptWriteData, &rep.body);
+            curl.easy_setopt(ch, kOptHeaderFunction, curl_header_str_cb);
+            curl.easy_setopt(ch, kOptHeaderData, &hdr_acc);
+            curl.easy_setopt(ch, kOptFollowLocation, 0L);
+            curl.easy_setopt(ch, kOptMaxRedirs, 0L);
+            curl.easy_setopt(ch, kOptProtocols, kProtoHttpsOnly);
+            curl.easy_setopt(ch, kOptRedirProtocols, kProtoHttpsOnly);
+            curl.easy_setopt(ch, kOptHttpVersion, 2L);
+            curl.easy_setopt(ch, kOptNoSignal, 1L);
+            curl.easy_setopt(ch, kOptConnectTimeout, 15L);
+            curl.easy_setopt(ch, kOptTimeout, 120L);
+            if (method == "HEAD") {
+                curl.easy_setopt(ch, kOptNobody, 1L);
+            } else {
+                curl.easy_setopt(ch, kOptCustomRequest, method.c_str());
+                if (!body.empty() || method == "PUT" || method == "POST") {
+                    curl.easy_setopt(ch, kOptPostFields, body.empty() ? "" : body.data());
+                    curl.easy_setopt(ch, kOptPostFieldSizeLarge, static_cast<int64_t>(body.size()));
+                }
+            }
+            if (!ctx.verify_ssl) {
+                curl.easy_setopt(ch, kOptSslVerifyPeer, 0L);
+                curl.easy_setopt(ch, kOptSslVerifyHost, 0L);
+            } else if (!ctx.ca_bundle.empty()) {
+                curl.easy_setopt(ch, kOptCaInfo, ctx.ca_bundle.c_str());
+            }
+            int rc = curl.easy_perform(ch);
+            long code = 0;
+            curl.easy_getinfo(ch, kInfoResponseCode, &code);
+            if (resolve_slist) curl.slist_free_all(resolve_slist);
+            if (slist) curl.slist_free_all(slist);
+            curl.easy_cleanup(ch);
+            if (rc != 0) {
+                throw std::runtime_error("libcurl HTTPS " + method + " failed (code " + std::to_string(rc) + "): " + redact_url_for_error(tgt.url));
+            }
+            size_t last_blk = hdr_acc.rfind("\r\n\r\n");
+            std::string_view final_hdrs = hdr_acc;
+            if (last_blk != std::string::npos) {
+                size_t prev = hdr_acc.rfind("\r\n\r\n", last_blk > 0 ? last_blk - 1 : 0);
+                if (prev != std::string::npos && prev + 4 < last_blk) {
+                    final_hdrs = std::string_view(hdr_acc.data() + prev + 4, last_blk - (prev + 4));
+                } else {
+                    final_hdrs = std::string_view(hdr_acc.data(), last_blk);
+                }
+            }
+            int64_t cl = -1, ts = -1;
+            std::string loc;
+            bool chkd = false, ccls = false;
+            parse_headers_block(final_hdrs, rep.status, cl, ts, loc, chkd, ccls, &rep.headers);
+            if (code > 0) rep.status = static_cast<int>(code);
+            return rep;
+        }
+    }
+#endif
+
+    // posix_spawn curl fallback (for standalone FTLC CLI builds)
+    std::string body_tmp;
+    struct TmpUnlink { std::string p; ~TmpUnlink() { if (!p.empty()) ::unlink(p.c_str()); } } body_guard;
+    if (!body.empty() || method == "PUT" || method == "POST") {
+        char tmpl[] = "/tmp/warp_http_body_XXXXXX";
+        int bfd = ::mkstemp(tmpl);
+        if (bfd < 0) throw std::runtime_error("Failed to create temp file for HTTPS body upload");
+        body_tmp = tmpl;
+        body_guard.p = body_tmp;
+        size_t off = 0;
+        while (off < body.size()) {
+            ssize_t n = ::write(bfd, body.data() + off, body.size() - off);
+            if (n < 0) { if (errno == EINTR) continue; ::close(bfd); throw std::runtime_error("Failed writing HTTPS body temp file"); }
+            off += static_cast<size_t>(n);
+        }
+        ::close(bfd);
+    }
+
+    const char* curl_bin = (::access("/usr/bin/curl", X_OK) == 0) ? "/usr/bin/curl" : "curl";
+    std::vector<std::string> cmd = {
+        curl_bin, "-q", "-g", "--http1.1", "-sS", "-i",
+        "--max-redirs", "0",
+        "--proto", "=https", "--proto-redir", "=https",
+        "--connect-timeout", "15", "--max-time", "120",
+        "-X", method,
+        "-K", "-"
+    };
+    if (!resolve_entry.empty()) { cmd.push_back("--resolve"); cmd.push_back(resolve_entry); }
+    if (method == "HEAD") cmd.push_back("-I");
+    if (!body_tmp.empty()) { cmd.push_back("--data-binary"); cmd.push_back("@" + body_tmp); }
+    if (!ctx.verify_ssl) cmd.push_back("-k");
+    else if (!ctx.ca_bundle.empty()) { cmd.push_back("--cacert"); cmd.push_back(ctx.ca_bundle); }
+    cmd.push_back("--");
+    cmd.push_back(tgt.url);
+
+    std::string curl_cfg = "header = \"Expect:\"\n";
+    auto append_cfg_escaped = [&](std::string_view v) {
+        for (char c : v) {
+            if (c == '\\' || c == '"') curl_cfg.push_back('\\');
+            curl_cfg.push_back(c);
+        }
+    };
+    for (const auto& kv : headers) {
+        curl_cfg += "header = \"";
+        append_cfg_escaped(kv.first);
+        curl_cfg += ": ";
+        append_cfg_escaped(kv.second);
+        curl_cfg += "\"\n";
+    }
+
+    int p_in[2], p_out[2];
+    int sp_type = SOCK_STREAM;
+#ifdef SOCK_CLOEXEC
+    sp_type |= SOCK_CLOEXEC;
+#endif
+    if (::socketpair(AF_UNIX, sp_type, 0, p_in) != 0) throw std::runtime_error("socketpair(in) failed for curl");
+    ::fcntl(p_in[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(p_in[1], F_SETFD, FD_CLOEXEC);
+#if defined(__linux__)
+    if (::pipe2(p_out, O_CLOEXEC) != 0) { ::close(p_in[0]); ::close(p_in[1]); throw std::runtime_error("pipe2(out) failed for curl"); }
+#else
+    if (::pipe(p_out) != 0) { ::close(p_in[0]); ::close(p_in[1]); throw std::runtime_error("pipe(out) failed for curl"); }
+    ::fcntl(p_out[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(p_out[1], F_SETFD, FD_CLOEXEC);
+#endif
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, p_in[0], 0);
+    posix_spawn_file_actions_adddup2(&actions, p_out[1], 1);
+    if (p_in[0] != 0) posix_spawn_file_actions_addclose(&actions, p_in[0]);
+    if (p_in[1] != 0 && p_in[1] != 1) posix_spawn_file_actions_addclose(&actions, p_in[1]);
+    if (p_out[0] != 0 && p_out[0] != 1) posix_spawn_file_actions_addclose(&actions, p_out[0]);
+    if (p_out[1] != 1) posix_spawn_file_actions_addclose(&actions, p_out[1]);
+
+    std::vector<char*> argv;
+    argv.reserve(cmd.size() + 1);
+    for (auto& a : cmd) argv.push_back(a.data());
+    argv.push_back(nullptr);
+
+    pid_t pid = -1;
+    int rc = ::posix_spawnp(&pid, cmd[0].c_str(), &actions, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    ::close(p_in[0]);
+    ::close(p_out[1]);
+    if (rc != 0) {
+        ::close(p_in[1]); ::close(p_out[0]);
+        throw std::runtime_error("posix_spawnp(curl) failed: " + std::string(std::strerror(rc)));
+    }
+    if (!curl_cfg.empty()) (void)send_all(p_in[1], curl_cfg.data(), curl_cfg.size());
+    ::shutdown(p_in[1], SHUT_WR);
+    ::close(p_in[1]);
+
+    constexpr size_t kMaxCurlRawBytes = 512ULL * 1024ULL * 1024ULL + 262144ULL;
+    std::vector<uint8_t> raw;
+    uint8_t buf[16384];
+    bool truncated = false;
+    for (;;) {
+        ssize_t n = ::read(p_out[0], buf, sizeof(buf));
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) break;
+        if (static_cast<size_t>(n) > kMaxCurlRawBytes - raw.size()) { truncated = true; break; }
+        raw.insert(raw.end(), buf, buf + n);
+    }
+    ::close(p_out[0]);
+    int st = 0;
+    while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (truncated) throw std::runtime_error("HTTPS response exceeds 512 MiB limit");
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        throw std::runtime_error("curl HTTPS " + method + " failed for: " + redact_url_for_error(tgt.url));
+    }
+
+    size_t pos = 0;
+    HttpResponse rep;
+    int interim_blocks = 0;
+    for (;;) {
+        std::string_view rem(reinterpret_cast<const char*>(raw.data() + pos), raw.size() - pos);
+        size_t sep = rem.find("\r\n\r\n");
+        size_t sep_len = 4;
+        if (sep == std::string_view::npos) { sep = rem.find("\n\n"); sep_len = 2; }
+        if (sep == std::string_view::npos) throw std::runtime_error("Malformed HTTPS response headers");
+        int64_t cl = -1, ts = -1;
+        std::string loc;
+        bool chkd = false, ccls = false;
+        parse_headers_block(rem.substr(0, sep), rep.status, cl, ts, loc, chkd, ccls, &rep.headers);
+        pos += sep + sep_len;
+        if (rep.status >= 100 && rep.status < 200 && rep.status != 101 && pos < raw.size()) {
+            if (++interim_blocks > 4) throw std::runtime_error("Too many HTTP 1xx interim responses");
+            continue;
+        }
+        break;
+    }
+    if (method != "HEAD" && rep.status != 204 && rep.status != 304 && pos < raw.size()) {
+        rep.body.assign(raw.begin() + static_cast<ptrdiff_t>(pos), raw.end());
+    }
+    return rep;
+}
+
+}  // namespace
+
+HttpResponse http_request(
+    const std::string& method,
+    const std::string& url,
+    const std::vector<std::pair<std::string, std::string>>& extra_headers,
+    std::string_view body,
+    const HttpSessionContext& ctx,
+    bool follow_redirects) {
+    ResolvedRemoteTarget cur = resolve_remote_target(url, ctx);
+    std::string cur_method = method;
+    std::string_view cur_body = body;
+    int max_hops = follow_redirects ? 5 : 1;
+
+    for (int hop = 0; hop < max_hops; ++hop) {
+        HttpResponse rep = execute_http_generic_once(cur, cur_method, extra_headers, cur_body, ctx);
+        if (ctx.stats) {
+            ctx.stats->requests += 1;
+            ctx.stats->bytes_read += static_cast<int64_t>(rep.body.size());
+        }
+        if (cur_method == "PUT" || cur_method == "POST" || cur_method == "DELETE") {
+            if (!ctx.cache_scope.empty()) http_clear_cache_scope(ctx.cache_scope);
+            else http_clear_global_cache();
+        }
+        auto lit = rep.headers.find("location");
+        if (follow_redirects &&
+            (rep.status == 301 || rep.status == 302 || rep.status == 303 || rep.status == 307 || rep.status == 308) &&
+            lit != rep.headers.end() && !lit->second.empty()) {
+            const std::string& loc = lit->second;
+            reject_http_target_chars(loc, "HTTP redirect Location");
+            ResolvedRemoteTarget next_t = cur;
+            next_t.use_sigv4 = false;
+            bool has_scheme = false;
+            std::string loc_scheme;
+            if (!loc.empty() && std::isalpha(static_cast<unsigned char>(loc[0]))) {
+                size_t si = 1;
+                while (si < loc.size()) {
+                    unsigned char ch = static_cast<unsigned char>(loc[si]);
+                    if (std::isalnum(ch) || ch == '+' || ch == '-' || ch == '.') { ++si; continue; }
+                    if (ch == ':') { has_scheme = true; loc_scheme = to_lower(std::string_view(loc).substr(0, si)); }
+                    break;
+                }
+            }
+            if (has_scheme) {
+                if (loc_scheme != "http" && loc_scheme != "https") {
+                    throw std::runtime_error("Blocked non-HTTP(S) redirect scheme: " + loc_scheme);
+                }
+                next_t.url = loc;
+            } else if (loc.rfind("//", 0) == 0) {
+                next_t.url = cur.scheme + ":" + loc;
+            } else if (loc[0] == '/') {
+                next_t.url = cur.scheme + "://" + cur.host_header + loc;
+            } else {
+                next_t.url = cur.scheme + "://" + cur.host_header + "/" + loc;
+            }
+            if (!parse_http_url_parts(next_t.url, next_t.scheme, next_t.host, next_t.port, next_t.host_header, next_t.path, next_t.query)) {
+                throw std::runtime_error("Invalid HTTP redirect Location: " + redact_url_for_error(loc));
+            }
+            if (cur.scheme == "https" && next_t.scheme != "https") {
+                throw std::runtime_error("Blocked insecure HTTPS-to-" + next_t.scheme + " redirect downgrade");
+            }
+            if (next_t.host != cur.host || next_t.port != cur.port || next_t.scheme != cur.scheme) {
+                next_t.bearer_token.clear();
+            }
+            if (rep.status == 303 && cur_method != "GET" && cur_method != "HEAD") {
+                cur_method = "GET";
+                cur_body = "";
+            }
+            cur = std::move(next_t);
+            continue;
+        }
+        return rep;
+    }
+    throw std::runtime_error("Too many HTTP redirects for: " + redact_url_for_error(url));
+}
+
+void http_put_file(
+    const std::string& url,
+    const std::string& local_path,
+    const std::string& content_type,
+    const std::vector<std::pair<std::string, std::string>>& extra_headers,
+    const HttpSessionContext& ctx) {
+    int fd = ::open(local_path.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("http_put_file: failed to open local file: " + local_path);
+    struct FdClose { int fd; ~FdClose() { if (fd >= 0) ::close(fd); } } fc{fd};
+    off_t fsz = ::lseek(fd, 0, SEEK_END);
+    if (fsz < 0 || ::lseek(fd, 0, SEEK_SET) < 0) {
+        throw std::runtime_error("http_put_file: failed to stat local file: " + local_path);
+    }
+    size_t total = static_cast<size_t>(fsz);
+    std::string low_url = to_lower(url);
+    constexpr size_t kMultipartThreshold = 64ULL * 1024ULL * 1024ULL;
+    constexpr size_t kPartSize = 16ULL * 1024ULL * 1024ULL;
+
+    if (total > kMultipartThreshold && (low_url.rfind("s3://", 0) == 0 || low_url.rfind("r2://", 0) == 0)) {
+        // S3 Multipart Upload: POST ?uploads -> PUT parts -> POST ?uploadId=...
+        std::string init_url = url + (url.contains('?') ? "&uploads=" : "?uploads=");
+        std::vector<std::pair<std::string, std::string>> ih = extra_headers;
+        if (!content_type.empty()) ih.emplace_back("Content-Type", content_type);
+        HttpResponse ir = http_request("POST", init_url, ih, "", ctx, false);
+        if (ir.status < 200 || ir.status >= 300) {
+            throw std::runtime_error("S3 multipart init failed (HTTP " + std::to_string(ir.status) + "): " + redact_url_for_error(url));
+        }
+        std::string ibody(reinterpret_cast<const char*>(ir.body.data()), ir.body.size());
+        size_t u0 = ibody.find("<UploadId>");
+        size_t u1 = (u0 == std::string::npos) ? std::string::npos : ibody.find("</UploadId>", u0 + 10);
+        if (u0 == std::string::npos || u1 == std::string::npos) {
+            throw std::runtime_error("S3 multipart init missing <UploadId>");
+        }
+        std::string upload_id = ibody.substr(u0 + 10, u1 - (u0 + 10));
+        std::vector<std::pair<int, std::string>> etags;
+        std::vector<char> pbuf(kPartSize);
+        int part_num = 1;
+        try {
+            size_t rem = total;
+            while (rem > 0) {
+                size_t want = std::min(rem, kPartSize);
+                size_t got = 0;
+                while (got < want) {
+                    ssize_t n = ::read(fd, pbuf.data() + got, want - got);
+                    if (n < 0) { if (errno == EINTR) continue; throw std::runtime_error("http_put_file: local read error"); }
+                    if (n == 0) throw std::runtime_error("http_put_file: unexpected EOF");
+                    got += static_cast<size_t>(n);
+                }
+                std::string purl = url + (url.contains('?') ? "&" : "?") +
+                                   "partNumber=" + std::to_string(part_num) + "&uploadId=" + upload_id;
+                HttpResponse pr = http_request("PUT", purl, {}, std::string_view(pbuf.data(), want), ctx, false);
+                if (pr.status < 200 || pr.status >= 300) {
+                    throw std::runtime_error("S3 multipart part " + std::to_string(part_num) + " failed (HTTP " + std::to_string(pr.status) + ")");
+                }
+                auto eit = pr.headers.find("etag");
+                if (eit == pr.headers.end() || eit->second.empty()) {
+                    throw std::runtime_error("S3 multipart part missing ETag");
+                }
+                etags.emplace_back(part_num, eit->second);
+                ++part_num;
+                rem -= want;
+            }
+            std::ostringstream xml;
+            xml << "<CompleteMultipartUpload>";
+            for (const auto& kv : etags) {
+                xml << "<Part><PartNumber>" << kv.first << "</PartNumber><ETag>" << kv.second << "</ETag></Part>";
+            }
+            xml << "</CompleteMultipartUpload>";
+            std::string curl = url + (url.contains('?') ? "&" : "?") + "uploadId=" + upload_id;
+            HttpResponse cr = http_request("POST", curl, {{"Content-Type", "application/xml"}}, xml.str(), ctx, false);
+            if (cr.status < 200 || cr.status >= 300) {
+                throw std::runtime_error("S3 multipart complete failed (HTTP " + std::to_string(cr.status) + ")");
+            }
+            return;
+        } catch (...) {
+            try {
+                std::string aurl = url + (url.contains('?') ? "&" : "?") + "uploadId=" + upload_id;
+                (void)http_request("DELETE", aurl, {}, "", ctx, false);
+            } catch (...) {}
+            throw;
+        }
+    }
+
+    std::string payload(total, '\0');
+    size_t got = 0;
+    while (got < total) {
+        ssize_t n = ::read(fd, payload.data() + got, total - got);
+        if (n < 0) { if (errno == EINTR) continue; throw std::runtime_error("http_put_file: local read failed"); }
+        if (n == 0) break;
+        got += static_cast<size_t>(n);
+    }
+    payload.resize(got);
+    std::vector<std::pair<std::string, std::string>> hdrs = extra_headers;
+    if (!content_type.empty()) hdrs.emplace_back("Content-Type", content_type);
+    HttpResponse rep = http_request("PUT", url, hdrs, payload, ctx, false);
+    if (rep.status < 200 || rep.status >= 300) {
+        throw std::runtime_error("Remote PUT failed (HTTP " + std::to_string(rep.status) + "): " + redact_url_for_error(url));
+    }
 }
 
 }  // namespace warpdb

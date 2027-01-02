@@ -1,5 +1,6 @@
 #include "warpdb/auto_param.hpp"
 #include "warpdb/ivfpq_index.hpp"
+#include "warpdb/lakehouse_io.hpp"
 #include "warpdb/runtime_internal.hpp"
 #include "warpdb/exec_backend.hpp"
 #include "warpdb/mmap_cache.hpp"
@@ -577,18 +578,7 @@ void apply_mem_limit_to_plan(QueryPlan& qp, uint64_t mem_limit_bytes, const std:
         }
     }
     if (!qp.group_keys.empty() && !qp.use_sorted_streaming_agg && !qp.dense_agg_range.has_value()) {
-        bool pod_ok = true;
-        for (const auto& gk : qp.group_keys) {
-            if (std::get<1>(gk)->dtype == WarpType::GERMAN_STRING || is_nested(std::get<1>(gk)->dtype)) pod_ok = false;
-        }
-        for (const auto& ag : qp.aggregates) {
-            if (ag.filter || ag.distinct || (ag.arg && (ag.arg->dtype == WarpType::GERMAN_STRING || is_nested(ag.arg->dtype))) ||
-                (ag.func != "COUNT_STAR" && ag.func != "COUNT" && ag.func != "SUM" && ag.func != "AVG" &&
-                 ag.func != "MIN" && ag.func != "MAX")) {
-                pod_ok = false;
-            }
-        }
-        if (pod_ok) qp.use_radix_agg = true;
+        qp.use_radix_agg = true;
     }
 }
 
@@ -6630,8 +6620,43 @@ int64_t Session::export_parquet_query(
     ExecOptions qopts = opts;
     qopts.use_worker = 0;
     ExecResult qr = execute_query_stmt(*query, qopts, local_tables);
-    write_result_to_parquet(qr.table, out_path);
+    if (is_remote_url(out_path)) {
+        std::string tmp_pq = effective_spill_dir() + "/warp_exp_" + std::to_string(::getpid()) + "_" + std::to_string(++tmp_seq_) + ".parquet";
+        struct TmpClean { std::string p; ~TmpClean() { if (!p.empty()) ::unlink(p.c_str()); } } tc{tmp_pq};
+        write_result_to_parquet(qr.table, tmp_pq);
+        HttpSessionContext hctx = make_http_ctx(&last_http_stats_);
+        http_put_file(out_path, tmp_pq, "application/octet-stream", {}, hctx);
+    } else {
+        write_result_to_parquet(qr.table, out_path);
+    }
     return qr.table.num_rows;
+}
+
+int64_t Session::export_iceberg_query(
+    const std::string& select_sql,
+    const std::string& table_uri,
+    const ExecOptions& opts) {
+    authorize_io_path(table_uri, true);
+    clear_cancel();
+    last_http_stats_ = HttpStats{};
+    QueryStmtPtr query = parse_query_only(select_sql);
+    if (!query || query->branches.empty()) {
+        throw std::runtime_error("export_iceberg_query expects a read-only SELECT or WITH query");
+    }
+    std::unordered_set<std::string> qrefs;
+    collect_referenced_tables(*query, qrefs, &views_);
+    for (const auto& tn : qrefs) {
+        if (!tables_.contains(tn)) {
+            refresh_catalog_from_disk();
+            break;
+        }
+    }
+    auto local_tables = tables_;
+    ExecOptions qopts = opts;
+    qopts.use_worker = 0;
+    ExecResult qr = execute_query_stmt(*query, qopts, local_tables);
+    HttpSessionContext hctx = make_http_ctx(&last_http_stats_);
+    return export_iceberg_append(qr.table, table_uri, &hctx, effective_spill_dir());
 }
 
 ExecResult Session::execute(const std::string& sql, const ExecOptions& opts) {

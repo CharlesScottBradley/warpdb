@@ -85,6 +85,16 @@ struct AvroVal {
     bool is_array() const { return kind == Kind::Array; }
     bool is_map() const { return kind == Kind::Map; }
 
+    static AvroVal make_null() { AvroVal v; v.kind = Kind::Null; return v; }
+    static AvroVal make_bool(bool b) { AvroVal v; v.kind = Kind::Bool; v.bval = b; return v; }
+    static AvroVal make_i64(int64_t x) { AvroVal v; v.kind = Kind::Int64; v.ival = x; return v; }
+    static AvroVal make_double(double d) { AvroVal v; v.kind = Kind::Double; v.dval = d; return v; }
+    static AvroVal make_str(std::string s) { AvroVal v; v.kind = Kind::String; v.sval = std::move(s); return v; }
+    static AvroVal make_bytes(std::vector<uint8_t> b) { AvroVal v; v.kind = Kind::Bytes; v.bytes = std::move(b); return v; }
+    static AvroVal make_array(std::vector<AvroVal> a) { AvroVal v; v.kind = Kind::Array; v.arr = std::move(a); return v; }
+    static AvroVal make_map(std::map<std::string, AvroVal> m) { AvroVal v; v.kind = Kind::Map; v.obj = std::move(m); return v; }
+    static AvroVal make_record(std::map<std::string, AvroVal> m) { AvroVal v; v.kind = Kind::Record; v.obj = std::move(m); return v; }
+
     const AvroVal* field(const std::string& k) const {
         if (kind != Kind::Record && kind != Kind::Map) return nullptr;
         auto it = obj.find(k);
@@ -493,7 +503,215 @@ inline AvroVal decode_datum(BinReader& r, const AvroSchema& sc, DecodeBudget& bu
     return v;
 }
 
+struct BinWriter {
+    std::vector<uint8_t> out;
+
+    void write_u8(uint8_t b) { out.push_back(b); }
+
+    void write_bytes(const void* src, size_t n) {
+        if (n == 0) return;
+        const auto* p = static_cast<const uint8_t*>(src);
+        out.insert(out.end(), p, p + n);
+    }
+
+    void write_varint(uint64_t v) {
+        while (v >= 0x80ULL) {
+            out.push_back(static_cast<uint8_t>((v & 0x7FULL) | 0x80ULL));
+            v >>= 7;
+        }
+        out.push_back(static_cast<uint8_t>(v));
+    }
+
+    void write_long(int64_t x) {
+        uint64_t u = (static_cast<uint64_t>(x) << 1) ^ static_cast<uint64_t>(x >> 63);
+        write_varint(u);
+    }
+
+    void write_string(std::string_view s) {
+        write_long(static_cast<int64_t>(s.size()));
+        write_bytes(s.data(), s.size());
+    }
+
+    void write_bytes_vec(const std::vector<uint8_t>& b) {
+        write_long(static_cast<int64_t>(b.size()));
+        write_bytes(b.data(), b.size());
+    }
+};
+
+inline bool avro_val_matches_schema(const AvroVal& v, const AvroSchema& sc) {
+    switch (sc.kind) {
+        case AvroSchema::Kind::Null: return v.kind == AvroVal::Kind::Null;
+        case AvroSchema::Kind::Boolean: return v.kind == AvroVal::Kind::Bool;
+        case AvroSchema::Kind::Int:
+        case AvroSchema::Kind::Long: return v.kind == AvroVal::Kind::Int64;
+        case AvroSchema::Kind::Float:
+        case AvroSchema::Kind::Double: return v.kind == AvroVal::Kind::Double || v.kind == AvroVal::Kind::Int64;
+        case AvroSchema::Kind::String:
+        case AvroSchema::Kind::Enum: return v.kind == AvroVal::Kind::String;
+        case AvroSchema::Kind::Bytes:
+        case AvroSchema::Kind::Fixed: return v.kind == AvroVal::Kind::Bytes;
+        case AvroSchema::Kind::Array: return v.kind == AvroVal::Kind::Array;
+        case AvroSchema::Kind::Map: return v.kind == AvroVal::Kind::Map;
+        case AvroSchema::Kind::Record: return v.kind == AvroVal::Kind::Record;
+        case AvroSchema::Kind::Ref: {
+            auto t = sc.ref_target.lock();
+            return t ? avro_val_matches_schema(v, *t) : false;
+        }
+        case AvroSchema::Kind::Union: return true;
+    }
+    return false;
+}
+
+inline void encode_datum(BinWriter& w, const AvroSchema& sc, const AvroVal& v, int depth = 0) {
+    if (depth > kMaxAvroDepth) throw std::runtime_error("Avro encode nesting depth exceeded");
+    switch (sc.kind) {
+        case AvroSchema::Kind::Null:
+            return;
+        case AvroSchema::Kind::Boolean:
+            w.write_u8(v.bval ? 1U : 0U);
+            return;
+        case AvroSchema::Kind::Int:
+            w.write_long(static_cast<int32_t>(v.as_i64()));
+            return;
+        case AvroSchema::Kind::Long:
+            w.write_long(v.as_i64());
+            return;
+        case AvroSchema::Kind::Float: {
+            float f = static_cast<float>(v.kind == AvroVal::Kind::Double ? v.dval : static_cast<double>(v.ival));
+            w.write_bytes(&f, 4);
+            return;
+        }
+        case AvroSchema::Kind::Double: {
+            double d = (v.kind == AvroVal::Kind::Double) ? v.dval : static_cast<double>(v.ival);
+            w.write_bytes(&d, 8);
+            return;
+        }
+        case AvroSchema::Kind::Bytes:
+            w.write_bytes_vec(v.bytes);
+            return;
+        case AvroSchema::Kind::String:
+            w.write_string(v.sval);
+            return;
+        case AvroSchema::Kind::Fixed:
+            if (v.bytes.size() != sc.fixed_size) {
+                throw std::runtime_error("Avro fixed field size mismatch");
+            }
+            w.write_bytes(v.bytes.data(), sc.fixed_size);
+            return;
+        case AvroSchema::Kind::Enum: {
+            for (size_t i = 0; i < sc.symbols.size(); ++i) {
+                if (sc.symbols[i] == v.sval) {
+                    w.write_long(static_cast<int64_t>(i));
+                    return;
+                }
+            }
+            throw std::runtime_error("Avro enum symbol not found: " + v.sval);
+        }
+        case AvroSchema::Kind::Union: {
+            for (size_t bi = 0; bi < sc.branches.size(); ++bi) {
+                if (sc.branches[bi] && avro_val_matches_schema(v, *sc.branches[bi])) {
+                    w.write_long(static_cast<int64_t>(bi));
+                    encode_datum(w, *sc.branches[bi], v, depth + 1);
+                    return;
+                }
+            }
+            throw std::runtime_error("Avro union value does not match any schema branch");
+        }
+        case AvroSchema::Kind::Array: {
+            if (!sc.items) throw std::runtime_error("Avro array missing items schema");
+            if (!v.arr.empty()) {
+                w.write_long(static_cast<int64_t>(v.arr.size()));
+                for (const auto& elem : v.arr) {
+                    encode_datum(w, *sc.items, elem, depth + 1);
+                }
+            }
+            w.write_long(0);
+            return;
+        }
+        case AvroSchema::Kind::Map: {
+            if (!sc.items) throw std::runtime_error("Avro map missing values schema");
+            if (!v.obj.empty()) {
+                w.write_long(static_cast<int64_t>(v.obj.size()));
+                for (const auto& kv : v.obj) {
+                    w.write_string(kv.first);
+                    encode_datum(w, *sc.items, kv.second, depth + 1);
+                }
+            }
+            w.write_long(0);
+            return;
+        }
+        case AvroSchema::Kind::Record: {
+            for (const auto& f : sc.fields) {
+                if (!f.schema) throw std::runtime_error("Avro record field missing schema");
+                const AvroVal* fv = v.field(f.name);
+                if (fv) {
+                    encode_datum(w, *f.schema, *fv, depth + 1);
+                } else {
+                    AvroVal null_v = AvroVal::make_null();
+                    encode_datum(w, *f.schema, null_v, depth + 1);
+                }
+            }
+            return;
+        }
+        case AvroSchema::Kind::Ref: {
+            auto target = sc.ref_target.lock();
+            if (!target) throw std::runtime_error("Avro dangling recursive schema reference");
+            encode_datum(w, *target, v, depth + 1);
+            return;
+        }
+    }
+}
+
 }  // namespace detail
+
+inline std::vector<uint8_t> write_avro_ocf(
+    const std::string& schema_json,
+    const std::vector<AvroVal>& records,
+    const std::map<std::string, std::string>& extra_meta = {},
+    const std::string& codec = "null") {
+    if (codec != "null") {
+        throw std::runtime_error("write_avro_ocf currently supports codec='null' (got '" + codec + "')");
+    }
+    JsonValue sj = parse_json(schema_json);
+    std::unordered_map<std::string, AvroSchemaPtr> named;
+    std::unordered_set<std::string> active_records;
+    AvroSchemaPtr schema = detail::parse_schema_json(sj, "", named, active_records);
+
+    detail::BinWriter w;
+    w.write_bytes("Obj\x01", 4);
+
+    std::map<std::string, std::string> meta = extra_meta;
+    meta["avro.schema"] = schema_json;
+    meta["avro.codec"] = codec;
+    w.write_long(static_cast<int64_t>(meta.size()));
+    for (const auto& kv : meta) {
+        w.write_string(kv.first);
+        w.write_string(kv.second); // map<bytes> uses same zigzag length + raw bytes framing
+    }
+    w.write_long(0);
+
+    // Deterministic non-zero 16-byte sync marker derived from schema + record count
+    uint8_t sync[16] = {
+        0x57, 0x41, 0x52, 0x50, 0x41, 0x56, 0x52, 0x4F,
+        0x32, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
+    };
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(records.size());
+    for (unsigned char c : schema_json) h = (h ^ c) * 0x100000001b3ULL;
+    std::memcpy(sync + 8, &h, 8);
+    w.write_bytes(sync, 16);
+
+    if (!records.empty()) {
+        detail::BinWriter blk;
+        for (const auto& rec : records) {
+            detail::encode_datum(blk, *schema, rec);
+        }
+        w.write_long(static_cast<int64_t>(records.size()));
+        w.write_long(static_cast<int64_t>(blk.out.size()));
+        w.write_bytes(blk.out.data(), blk.out.size());
+        w.write_bytes(sync, 16);
+    }
+    return w.out;
+}
 
 struct AvroOcfFile {
     std::map<std::string, std::string> metadata;

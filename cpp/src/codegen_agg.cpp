@@ -769,14 +769,23 @@ void Codegen::emit_agg_structs() {
              << "    }\n"
              << "}\n"
              << "};\n";
-        if (p_.use_radix_agg) {
+        if (use_spillable_radix_agg()) {
             if (use_radix_rle()) {
                 out_ << "struct RadixItem {\n    uint64_t hash;\n    GroupKey key;\n    AggState val;\n};\n\n";
             } else {
-                out_ << "struct RadixItem {\n    uint64_t hash;\n    GroupKey key;\n";
+                auto is_dvec = [](const AggSpec& a) -> bool {
+                    return a.distinct && a.arg &&
+                           (a.func == "SUM" || a.func == "AVG" || a.func == "COUNT" ||
+                            a.func == "STDDEV_SAMP" || a.func == "STDDEV_POP" ||
+                            a.func == "VAR_SAMP" || a.func == "VAR_POP");
+                };
+                out_ << "struct RadixItem {\n    uint64_t hash = 0;\n    GroupKey key{};\n";
                 for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
                     const auto& a = p_.aggregates[ai];
-                    if (a.func == "COUNT_STAR" || a.func == "COUNT") {
+                    if (is_dvec(a)) {
+                        out_ << "    " << cpp_type_name(a.arg->dtype) << " v" << ai << "{};\n";
+                        if (a.arg->nullable || a.filter != nullptr) out_ << "    uint8_t vv" << ai << " = 0;\n";
+                    } else if (a.func == "COUNT_STAR" || a.func == "COUNT") {
                         if (!agg_has_own_cnt(ai)) continue;
                         if (a.filter != nullptr || (a.arg && a.arg->nullable)) out_ << "    uint8_t vv" << ai << " = 0;\n";
                     } else if (a.func == "SUM") {
@@ -793,6 +802,24 @@ void Codegen::emit_agg_structs() {
                             out_ << "    " << vct << " v" << ai << "{};\n";
                         }
                         if (a.arg->nullable || a.filter != nullptr) out_ << "    uint8_t vv" << ai << " = 0;\n";
+                    } else if (a.func == "STRING_AGG") {
+                        out_ << "    GSView v" << ai << "{};\n    GSView s" << ai << "{};\n    uint8_t vv" << ai << " = 0;\n";
+                        for (size_t ok_i = 0; ok_i < a.order_by.size(); ++ok_i) {
+                            WarpType odt = a.order_by[ok_i].expr->dtype;
+                            out_ << "    " << (odt == WarpType::DICT_STRING ? "GSView" : cpp_type_name(odt)) << " ok" << ai << "_" << ok_i << "{};\n";
+                            if (a.order_by[ok_i].expr->nullable) out_ << "    uint8_t okv" << ai << "_" << ok_i << " = 0;\n";
+                        }
+                    } else if (a.func == "ARRAY_AGG" || a.func == "JSONB_AGG") {
+                        out_ << "    WarpNested v" << ai << "{};\n    uint8_t vv" << ai << " = 0;\n";
+                        for (size_t ok_i = 0; ok_i < a.order_by.size(); ++ok_i) {
+                            WarpType odt = a.order_by[ok_i].expr->dtype;
+                            out_ << "    " << (odt == WarpType::DICT_STRING ? "GSView" : cpp_type_name(odt)) << " ok" << ai << "_" << ok_i << "{};\n";
+                            if (a.order_by[ok_i].expr->nullable) out_ << "    uint8_t okv" << ai << "_" << ok_i << " = 0;\n";
+                        }
+                    } else if (a.func == "ARG_MAX" || a.func == "ARG_MIN") {
+                        out_ << "    " << cpp_type_name(a.dtype) << " v" << ai << "{};\n"
+                             << "    " << cpp_type_name(a.arg2->dtype) << " o" << ai << "{};\n"
+                             << "    uint8_t vv" << ai << " = 0;\n";
                     } else if (a.func == "CPP_UDAF") {
                         for (size_t k = 0; k < a.udaf_args.size(); ++k) {
                             out_ << "    " << cpp_type_name(a.udaf->args[k].second) << " u" << ai << "_" << k << "{};\n";
@@ -810,6 +837,137 @@ void Codegen::emit_agg_structs() {
                     out_ << "    int32_t fd_r_" << fds << " = -1;\n";
                 }
                 out_ << "};\n\n";
+                if (can_spill_radix() && radix_item_has_varlen()) {
+                    auto emit_rw = [&](bool is_write) {
+                        out_ << "static bool " << (is_write ? "radix_write_item(WarpSpillWriter& rw, const RadixItem& ri)"
+                                                            : "radix_read_item(WarpSpillReader& rw, RadixItem& ri)") << " {\n";
+                        if (!is_write) out_ << "    ri = RadixItem{};\n";
+                        out_ << "    if (!rw." << (is_write ? "write_pod" : "read_pod") << "(ri.hash)) return false;\n";
+                        for (size_t ki = 0; ki < p_.group_keys.size(); ++ki) {
+                            const auto& g = std::get<1>(p_.group_keys[ki]);
+                            if (g->nullable) {
+                                out_ << "    if (!rw." << (is_write ? "write_pod" : "read_pod") << "(ri.key.kv" << ki << ")) return false;\n"
+                                     << "    if (ri.key.kv" << ki << ") {\n";
+                                if (is_write) emit_spill_write_val(out_, "rw", "ri.key.k" + std::to_string(ki), g->dtype, "        ");
+                                else emit_spill_read_val(out_, "rw", "ri.key.k" + std::to_string(ki), g->dtype, "        ");
+                                out_ << "    }\n";
+                            } else {
+                                if (is_write) emit_spill_write_val(out_, "rw", "ri.key.k" + std::to_string(ki), g->dtype, "    ");
+                                else emit_spill_read_val(out_, "rw", "ri.key.k" + std::to_string(ki), g->dtype, "    ");
+                            }
+                        }
+                        for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
+                            const auto& a = p_.aggregates[ai];
+                            std::string aid = std::to_string(ai);
+                            if (is_dvec(a)) {
+                                bool hv = (a.arg->nullable || a.filter != nullptr);
+                                if (hv) out_ << "    if (!rw." << (is_write ? "write_pod" : "read_pod") << "(ri.vv" << aid << ")) return false;\n    if (ri.vv" << aid << ") {\n";
+                                if (is_write) emit_spill_write_val(out_, "rw", "ri.v" + aid, a.arg->dtype, hv ? "        " : "    ");
+                                else emit_spill_read_val(out_, "rw", "ri.v" + aid, a.arg->dtype, hv ? "        " : "    ");
+                                if (hv) out_ << "    }\n";
+                            } else if (a.func == "COUNT_STAR" || a.func == "COUNT") {
+                                if (!agg_has_own_cnt(ai)) continue;
+                                if (a.filter != nullptr || (a.arg && a.arg->nullable)) {
+                                    out_ << "    if (!rw." << (is_write ? "write_pod" : "read_pod") << "(ri.vv" << aid << ")) return false;\n";
+                                }
+                            } else if (a.func == "SUM") {
+                                if (!agg_has_own_sum(ai)) continue;
+                                bool hv = (a.arg->nullable || a.filter != nullptr);
+                                WarpType vt = is_scaled_i128_agg(ai) ? WarpType::INT64 : a.arg->dtype;
+                                if (hv) out_ << "    if (!rw." << (is_write ? "write_pod" : "read_pod") << "(ri.vv" << aid << ")) return false;\n    if (ri.vv" << aid << ") {\n";
+                                if (is_write) emit_spill_write_val(out_, "rw", "ri.v" + aid, vt, hv ? "        " : "    ");
+                                else emit_spill_read_val(out_, "rw", "ri.v" + aid, vt, hv ? "        " : "    ");
+                                if (hv) out_ << "    }\n";
+                            } else if (a.func == "AVG") {
+                                if (!agg_has_own_sum(ai) && !agg_has_own_cnt(ai)) continue;
+                                bool hv = (a.arg->nullable || a.filter != nullptr);
+                                if (hv) out_ << "    if (!rw." << (is_write ? "write_pod" : "read_pod") << "(ri.vv" << aid << ")) return false;\n";
+                                if (agg_has_own_sum(ai)) {
+                                    WarpType vt = is_scaled_i128_agg(ai) ? WarpType::INT64 : a.arg->dtype;
+                                    if (hv) out_ << "    if (ri.vv" << aid << ") {\n";
+                                    if (is_write) emit_spill_write_val(out_, "rw", "ri.v" + aid, vt, hv ? "        " : "    ");
+                                    else emit_spill_read_val(out_, "rw", "ri.v" + aid, vt, hv ? "        " : "    ");
+                                    if (hv) out_ << "    }\n";
+                                }
+                            } else if (a.func == "STRING_AGG") {
+                                out_ << "    if (!rw." << (is_write ? "write_pod" : "read_pod") << "(ri.vv" << aid << ")) return false;\n    if (ri.vv" << aid << ") {\n";
+                                if (is_write) {
+                                    emit_spill_write_val(out_, "rw", "ri.v" + aid, WarpType::GERMAN_STRING, "        ");
+                                    emit_spill_write_val(out_, "rw", "ri.s" + aid, WarpType::GERMAN_STRING, "        ");
+                                } else {
+                                    emit_spill_read_val(out_, "rw", "ri.v" + aid, WarpType::GERMAN_STRING, "        ");
+                                    emit_spill_read_val(out_, "rw", "ri.s" + aid, WarpType::GERMAN_STRING, "        ");
+                                }
+                                for (size_t ok_i = 0; ok_i < a.order_by.size(); ++ok_i) {
+                                    WarpType odt = (a.order_by[ok_i].expr->dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : a.order_by[ok_i].expr->dtype;
+                                    std::string kf = "ri.ok" + aid + "_" + std::to_string(ok_i);
+                                    if (a.order_by[ok_i].expr->nullable) {
+                                        std::string kvf = "ri.okv" + aid + "_" + std::to_string(ok_i);
+                                        out_ << "        if (!rw." << (is_write ? "write_pod" : "read_pod") << "(" << kvf << ")) return false;\n        if (" << kvf << ") {\n";
+                                        if (is_write) emit_spill_write_val(out_, "rw", kf, odt, "            ");
+                                        else emit_spill_read_val(out_, "rw", kf, odt, "            ");
+                                        out_ << "        }\n";
+                                    } else {
+                                        if (is_write) emit_spill_write_val(out_, "rw", kf, odt, "        ");
+                                        else emit_spill_read_val(out_, "rw", kf, odt, "        ");
+                                    }
+                                }
+                                out_ << "    }\n";
+                            } else if (a.func == "ARRAY_AGG" || a.func == "JSONB_AGG") {
+                                out_ << "    if (!rw." << (is_write ? "write_pod" : "read_pod") << "(ri.vv" << aid << ")) return false;\n    if (ri.vv" << aid << ") {\n";
+                                if (is_write) emit_spill_write_val(out_, "rw", "ri.v" + aid, WarpType::LIST, "        ");
+                                else emit_spill_read_val(out_, "rw", "ri.v" + aid, WarpType::LIST, "        ");
+                                for (size_t ok_i = 0; ok_i < a.order_by.size(); ++ok_i) {
+                                    WarpType odt = (a.order_by[ok_i].expr->dtype == WarpType::DICT_STRING) ? WarpType::GERMAN_STRING : a.order_by[ok_i].expr->dtype;
+                                    std::string kf = "ri.ok" + aid + "_" + std::to_string(ok_i);
+                                    if (a.order_by[ok_i].expr->nullable) {
+                                        std::string kvf = "ri.okv" + aid + "_" + std::to_string(ok_i);
+                                        out_ << "        if (!rw." << (is_write ? "write_pod" : "read_pod") << "(" << kvf << ")) return false;\n        if (" << kvf << ") {\n";
+                                        if (is_write) emit_spill_write_val(out_, "rw", kf, odt, "            ");
+                                        else emit_spill_read_val(out_, "rw", kf, odt, "            ");
+                                        out_ << "        }\n";
+                                    } else {
+                                        if (is_write) emit_spill_write_val(out_, "rw", kf, odt, "        ");
+                                        else emit_spill_read_val(out_, "rw", kf, odt, "        ");
+                                    }
+                                }
+                                out_ << "    }\n";
+                            } else if (a.func == "ARG_MAX" || a.func == "ARG_MIN") {
+                                out_ << "    if (!rw." << (is_write ? "write_pod" : "read_pod") << "(ri.vv" << aid << ")) return false;\n    if (ri.vv" << aid << ") {\n";
+                                if (is_write) {
+                                    emit_spill_write_val(out_, "rw", "ri.v" + aid, a.dtype, "        ");
+                                    emit_spill_write_val(out_, "rw", "ri.o" + aid, a.arg2->dtype, "        ");
+                                } else {
+                                    emit_spill_read_val(out_, "rw", "ri.v" + aid, a.dtype, "        ");
+                                    emit_spill_read_val(out_, "rw", "ri.o" + aid, a.arg2->dtype, "        ");
+                                }
+                                out_ << "    }\n";
+                            } else if (a.func == "CPP_UDAF") {
+                                out_ << "    if (!rw." << (is_write ? "write_pod" : "read_pod") << "(ri.uv" << aid << ")) return false;\n    if (ri.uv" << aid << ") {\n";
+                                for (size_t k = 0; k < a.udaf_args.size(); ++k) {
+                                    std::string uf = "ri.u" + aid + "_" + std::to_string(k);
+                                    if (is_write) emit_spill_write_val(out_, "rw", uf, a.udaf->args[k].second, "        ");
+                                    else emit_spill_read_val(out_, "rw", uf, a.udaf->args[k].second, "        ");
+                                }
+                                out_ << "    }\n";
+                            } else if (a.arg) {
+                                bool hv = (a.arg->nullable || a.filter != nullptr);
+                                if (hv) out_ << "    if (!rw." << (is_write ? "write_pod" : "read_pod") << "(ri.vv" << aid << ")) return false;\n    if (ri.vv" << aid << ") {\n";
+                                if (is_write) emit_spill_write_val(out_, "rw", "ri.v" + aid, a.arg->dtype, hv ? "        " : "    ");
+                                else emit_spill_read_val(out_, "rw", "ri.v" + aid, a.arg->dtype, hv ? "        " : "    ");
+                                if (hv) out_ << "    }\n";
+                            } else if (a.filter != nullptr) {
+                                out_ << "    if (!rw." << (is_write ? "write_pod" : "read_pod") << "(ri.vv" << aid << ")) return false;\n";
+                            }
+                        }
+                        for (int32_t fds : p_.fd_tracked_slots) {
+                            out_ << "    if (!rw." << (is_write ? "write_pod" : "read_pod") << "(ri.fd_r_" << fds << ")) return false;\n";
+                        }
+                        out_ << "    return true;\n}\n";
+                    };
+                    emit_rw(true);
+                    emit_rw(false);
+                }
             }
         }
     }
@@ -970,6 +1128,13 @@ void Codegen::emit_agg_update_lines(std::vector<std::string>& stmts, const std::
             } else {
                 stmts.push_back(cur_ind + target_var + ".a" + aid + "_items.push_back(" + wnv + "); " + target_var + ".a" + aid + "_has = 1;");
             }
+            if (a.filter) stmts.push_back(ind + "}");
+            continue;
+        }
+        if (a.func == "COUNT" && !a.distinct && a.arg && a.arg->kind == ExprIR::Kind::ColRef) {
+            std::string vc = emit_col_valid_only(a.arg, "i");
+            if (vc == "true") stmts.push_back(cur_ind + target_var + ".a" + aid + " += 1;");
+            else stmts.push_back(cur_ind + "if (" + vc + ") " + target_var + ".a" + aid + " += 1;");
             if (a.filter) stmts.push_back(ind + "}");
             continue;
         }
@@ -2349,26 +2514,50 @@ void Codegen::emit_sorted_streaming_agg() {
          << "    flush_b();\n";
 }
 
-bool Codegen::can_spill_radix() const {
-    if (p_.memory_limit_bytes == 0 || use_radix_rle() || !agg_is_all_zero_init()) return false;
+bool Codegen::radix_item_has_varlen() const {
     for (const auto& gk : p_.group_keys) {
         WarpType dt = std::get<1>(gk)->dtype;
-        if (is_gs_backed(dt) || is_nested(dt)) return false;
+        if (is_gs_backed(dt) || is_nested(dt)) return true;
     }
     for (const auto& a : p_.aggregates) {
-        if (a.arg && (is_gs_backed(a.arg->dtype) || is_nested(a.arg->dtype))) return false;
+        if (a.func == "STRING_AGG" || a.func == "ARRAY_AGG" || a.func == "JSONB_AGG") return true;
+        if (a.arg && (is_gs_backed(a.arg->dtype) || is_nested(a.arg->dtype))) return true;
+        if (a.arg2 && (is_gs_backed(a.arg2->dtype) || is_nested(a.arg2->dtype))) return true;
+        for (const auto& ob : a.order_by) {
+            if (ob.expr && (is_gs_backed(ob.expr->dtype) || ob.expr->dtype == WarpType::DICT_STRING || is_nested(ob.expr->dtype))) return true;
+        }
         if (a.func == "CPP_UDAF") {
             for (const auto& ua : a.udaf_args) {
-                if (ua && (is_gs_backed(ua->dtype) || is_nested(ua->dtype))) return false;
+                if (ua && (is_gs_backed(ua->dtype) || is_nested(ua->dtype))) return true;
             }
         }
     }
+    return false;
+}
+
+bool Codegen::can_spill_radix() const {
+    if (p_.memory_limit_bytes == 0 || use_radix_rle() || p_.group_keys.empty() ||
+        p_.dense_agg_range.has_value() || p_.use_sorted_streaming_agg) {
+        return false;
+    }
     return true;
+}
+
+bool Codegen::use_spillable_radix_agg() const {
+    return (p_.use_radix_agg && !agg_needs_finalize()) || can_spill_radix();
 }
 
 void Codegen::emit_radix_group_agg() {
     bool rle = use_radix_rle();
     bool spill = can_spill_radix();
+    bool varlen_ri = spill && radix_item_has_varlen();
+    bool need_fin = agg_needs_finalize();
+    auto is_dvec = [](const AggSpec& a) -> bool {
+        return a.distinct && a.arg &&
+               (a.func == "SUM" || a.func == "AVG" || a.func == "COUNT" ||
+                a.func == "STDDEV_SAMP" || a.func == "STDDEV_POP" ||
+                a.func == "VAR_SAMP" || a.func == "VAR_POP");
+    };
     out_ << "    constexpr size_t kParts = 64;\n"
          << "    WarpVec<WarpVec<WarpVec<RadixItem>>> t_parts(nthreads);\n";
     if (spill) {
@@ -2379,7 +2568,8 @@ void Codegen::emit_radix_group_agg() {
              << "    for (size_t p = 0; p < kParts; ++p) { sp_fds[p] = -1; ::pthread_mutex_init(&sp_mtx[p], nullptr); }\n"
              << "    long sp_pid = static_cast<long>(::getpid());\n"
              << "    uint64_t sp_seq = g_spill_seq.fetch_add(1, WARP_MO_RELAXED);\n"
-             << "    size_t sp_thresh = warp_max<size_t>(16ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(nthreads) * kParts * sizeof(RadixItem) + 1ULL));\n"
+             << "    size_t sp_thresh = warp_max<size_t>(16ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(nthreads) * kParts * (sizeof(RadixItem) + " << (varlen_ri ? "96ULL" : "0ULL") << ") + 1ULL));\n"
+             << "    [[maybe_unused]] size_t sp_byte_thresh = warp_max<size_t>(32768ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(nthreads) + 1ULL));\n"
              << "    for (unsigned t = 0; t < nthreads; ++t) { t_parts[t].resize(kParts); for (size_t p = 0; p < kParts; ++p) t_parts[t][p].reserve(warp_min<size_t>(sp_thresh, 256ULL)); }\n";
     } else {
         out_ << "    size_t res_p = (t_rows[0] >= 65536) ? warp_min<size_t>(" << (rle ? "4096ULL" : "8192ULL")
@@ -2390,6 +2580,31 @@ void Codegen::emit_radix_group_agg() {
     out_ << "    WarpAtomic<size_t> next_rg{0};\n"
          << "    auto worker = [&](unsigned tid) {\n"
          << "        auto& my_p = t_parts[tid];\n";
+    if (varlen_ri) {
+        out_ << "        size_t my_buf_bytes = 0;\n"
+             << "        bool my_did_spill = false;\n"
+             << "        auto flush_all_my_p = [&]() {\n"
+             << "            for (size_t _fp = 0; _fp < kParts && !warp_has_io_error(); ++_fp) {\n"
+             << "                if (my_p[_fp].empty()) continue;\n"
+             << "                ::pthread_mutex_lock(&sp_mtx[_fp]);\n"
+             << "                if (!warp_has_io_error()) {\n"
+             << "                    if (sp_fds[_fp] < 0) { sp_fds[_fp] = warp_open_spill_file(\"agg\", sp_pid, sp_seq, _fp, sp_paths[_fp]); if (sp_fds[_fp] < 0) warp_report_io_error(\"warpdb: radix agg spill open error\"); }\n"
+             << "                    if (sp_fds[_fp] >= 0) {\n"
+             << "                        WarpSpillWriter _rsw(sp_fds[_fp]); bool _rwok = true;\n"
+             << "                        for (const auto& _x : my_p[_fp]) { if (!radix_write_item(_rsw, _x)) { _rwok = false; break; } }\n"
+             << "                        if (_rwok && !_rsw.flush()) _rwok = false;\n"
+             << "                        if (_rwok) sp_counts[_fp] += static_cast<int64_t>(my_p[_fp].size());\n"
+             << "                        else warp_report_io_error(\"warpdb: radix agg spill write error\");\n"
+             << "                    }\n"
+             << "                }\n"
+             << "                ::pthread_mutex_unlock(&sp_mtx[_fp]);\n"
+             << "                my_p[_fp].clear();\n"
+             << "            }\n"
+             << "            my_buf_bytes = 0;\n"
+             << "            my_did_spill = true;\n"
+             << (uses_gs_ ? "            warp_str_arena().reset();\n" : "")
+             << "        };\n";
+    }
     emit_hoist_worker_ptrs("        ", true);
     emit_probe_lz4_decls("        ");
     if (rle) {
@@ -2417,9 +2632,12 @@ void Codegen::emit_radix_group_agg() {
         std::unordered_map<std::string, std::pair<std::string, std::string>> r_row_cse;
         for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
             const auto& a = p_.aggregates[ai];
-            if ((a.func == "COUNT_STAR" || a.func == "COUNT") && !agg_has_own_cnt(ai)) continue;
-            if (a.func == "SUM" && !agg_has_own_sum(ai)) continue;
-            if (a.func == "AVG" && !agg_has_own_sum(ai) && !agg_has_own_cnt(ai)) continue;
+            std::string aid = std::to_string(ai);
+            if (!is_dvec(a)) {
+                if ((a.func == "COUNT_STAR" || a.func == "COUNT") && !agg_has_own_cnt(ai)) continue;
+                if (a.func == "SUM" && !agg_has_own_sum(ai)) continue;
+                if (a.func == "AVG" && !agg_has_own_sum(ai) && !agg_has_own_cnt(ai)) continue;
+            }
             std::string ind_r;
             if (a.filter) {
                 auto [fv, fok] = emit_expr(a.filter, body);
@@ -2432,70 +2650,148 @@ void Codegen::emit_radix_group_agg() {
                 for (size_t k = 0; k < a.udaf_args.size(); ++k) {
                     auto [uv, uok] = emit_expr(a.udaf_args[k], sub, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
                     std::string ct = cpp_type_name(a.udaf->args[k].second);
-                    std::string cv = (a.udaf->args[k].second == WarpType::GERMAN_STRING) ? uv : ("static_cast<" + ct + ">(" + uv + ")");
-                    sub.push_back("ri.u" + std::to_string(ai) + "_" + std::to_string(k) + " = " + cv + ";");
+                    std::string cv = (is_gs_backed(a.udaf->args[k].second) || is_nested(a.udaf->args[k].second)) ? uv : ("static_cast<" + ct + ">(" + uv + ")");
+                    sub.push_back("ri.u" + aid + "_" + std::to_string(k) + " = " + cv + ";");
                     if (uok != "true") {
                         if (all_ok == "true") all_ok = "(" + uok + ")";
                         else all_ok += " && (" + uok + ")";
                     }
                 }
                 for (const auto& s : sub) body.push_back(ind_r + s);
-                body.push_back(ind_r + "ri.uv" + std::to_string(ai) + " = (" + all_ok + ") ? 1 : 0;");
+                body.push_back(ind_r + "ri.uv" + aid + " = (" + all_ok + ") ? 1 : 0;");
                 if (a.filter) body.push_back("}");
                 continue;
             }
-            if (a.func == "COUNT_STAR") {
-                if (a.filter) body.push_back(ind_r + "ri.vv" + std::to_string(ai) + " = 1;");
-                if (a.filter) body.push_back("}");
-                continue;
-            }
-            if (a.func == "COUNT") {
-                if (a.arg->nullable || a.filter != nullptr) {
-                    std::vector<std::string> sub;
-                    auto [av, aok] = emit_expr(a.arg, sub, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
-                    (void)av;
-                    for (const auto& s : sub) body.push_back(ind_r + s);
-                    body.push_back(ind_r + "ri.vv" + std::to_string(ai) + " = (" + aok + ") ? 1 : 0;");
+            if (a.func == "ARRAY_AGG" || a.func == "JSONB_AGG") {
+                std::vector<std::string> sub;
+                auto [av, aok] = emit_expr(a.arg, sub, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
+                for (const auto& s : sub) body.push_back(ind_r + s);
+                std::string dref;
+                size_t dlen = 0;
+                if (a.arg->dtype == WarpType::DICT_STRING) {
+                    int32_t did = dict_id_for(a.arg);
+                    if (did >= 0) { dref = "kColDictStr_" + std::to_string(did); dlen = dict_table_lens_[static_cast<size_t>(did)]; }
+                }
+                std::string wnv = emit_wrap_to_wn(av, aok, a.arg->dtype, dref, dlen, a.arg->decimal_scale);
+                body.push_back(ind_r + "ri.v" + aid + " = " + wnv + "; ri.vv" + aid + " = 1;");
+                for (size_t ok_i = 0; ok_i < a.order_by.size(); ++ok_i) {
+                    std::vector<std::string> osub;
+                    auto [okv, okok] = emit_expr(a.order_by[ok_i].expr, osub, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
+                    for (const auto& s : osub) body.push_back(ind_r + s);
+                    std::string ocv = (a.order_by[ok_i].expr->dtype == WarpType::DICT_STRING)
+                        ? as_gs(a.order_by[ok_i].expr, okv)
+                        : (is_gs_backed(a.order_by[ok_i].expr->dtype) || is_nested(a.order_by[ok_i].expr->dtype)
+                               ? okv
+                               : ("static_cast<" + std::string(cpp_type_name(a.order_by[ok_i].expr->dtype)) + ">(" + okv + ")"));
+                    if (a.order_by[ok_i].expr->nullable) {
+                        body.push_back(ind_r + "ri.okv" + aid + "_" + std::to_string(ok_i) + " = (" + okok + ") ? 1U : 0U;");
+                        body.push_back(ind_r + "if (ri.okv" + aid + "_" + std::to_string(ok_i) + ") ri.ok" + aid + "_" + std::to_string(ok_i) + " = " + ocv + ";");
+                    } else {
+                        body.push_back(ind_r + "ri.ok" + aid + "_" + std::to_string(ok_i) + " = " + ocv + ";");
+                    }
                 }
                 if (a.filter) body.push_back("}");
                 continue;
             }
-            if (a.func == "AVG" && !agg_has_own_sum(ai)) {
+            if (a.func == "STRING_AGG") {
+                std::vector<std::string> sub, sub2;
+                auto [av, aok] = emit_expr(a.arg, sub, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
+                for (const auto& s : sub) body.push_back(ind_r + s);
+                auto [sv, sok] = emit_expr(a.arg2, sub2, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
+                for (const auto& s : sub2) body.push_back(ind_r + s);
+                std::string gval = as_gs(a.arg, av);
+                body.push_back(ind_r + "if ((" + aok + ") && (" + sok + ")) {");
+                body.push_back(ind_r + "    ri.v" + aid + " = " + gval + "; ri.s" + aid + " = " + sv + "; ri.vv" + aid + " = 1;");
+                for (size_t ok_i = 0; ok_i < a.order_by.size(); ++ok_i) {
+                    std::vector<std::string> osub;
+                    auto [okv, okok] = emit_expr(a.order_by[ok_i].expr, osub, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
+                    for (const auto& s : osub) body.push_back(ind_r + "    " + s);
+                    std::string ocv = (a.order_by[ok_i].expr->dtype == WarpType::DICT_STRING)
+                        ? as_gs(a.order_by[ok_i].expr, okv)
+                        : (is_gs_backed(a.order_by[ok_i].expr->dtype) || is_nested(a.order_by[ok_i].expr->dtype)
+                               ? okv
+                               : ("static_cast<" + std::string(cpp_type_name(a.order_by[ok_i].expr->dtype)) + ">(" + okv + ")"));
+                    if (a.order_by[ok_i].expr->nullable) {
+                        body.push_back(ind_r + "    ri.okv" + aid + "_" + std::to_string(ok_i) + " = (" + okok + ") ? 1U : 0U;");
+                        body.push_back(ind_r + "    if (ri.okv" + aid + "_" + std::to_string(ok_i) + ") ri.ok" + aid + "_" + std::to_string(ok_i) + " = " + ocv + ";");
+                    } else {
+                        body.push_back(ind_r + "    ri.ok" + aid + "_" + std::to_string(ok_i) + " = " + ocv + ";");
+                    }
+                }
+                body.push_back(ind_r + "}");
+                if (a.filter) body.push_back("}");
+                continue;
+            }
+            if (a.func == "ARG_MAX" || a.func == "ARG_MIN") {
+                std::vector<std::string> sub, sub2;
+                auto [av, aok] = emit_expr(a.arg, sub, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
+                for (const auto& s : sub) body.push_back(ind_r + s);
+                auto [ov, ook] = emit_expr(a.arg2, sub2, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
+                for (const auto& s : sub2) body.push_back(ind_r + s);
+                std::string cv = (is_gs_backed(a.dtype) || is_nested(a.dtype)) ? av : ("static_cast<" + std::string(cpp_type_name(a.dtype)) + ">(" + av + ")");
+                std::string co = (is_gs_backed(a.arg2->dtype) || is_nested(a.arg2->dtype)) ? ov : ("static_cast<" + std::string(cpp_type_name(a.arg2->dtype)) + ">(" + ov + ")");
+                body.push_back(ind_r + "if ((" + aok + ") && (" + ook + ")) { ri.v" + aid + " = " + cv + "; ri.o" + aid + " = " + co + "; ri.vv" + aid + " = 1; }");
+                if (a.filter) body.push_back("}");
+                continue;
+            }
+            if (a.func == "COUNT_STAR") {
+                if (a.filter) body.push_back(ind_r + "ri.vv" + aid + " = 1;");
+                if (a.filter) body.push_back("}");
+                continue;
+            }
+            if (!is_dvec(a) && a.func == "COUNT") {
+                if (a.arg->nullable || a.filter != nullptr) {
+                    if (a.arg && a.arg->kind == ExprIR::Kind::ColRef) {
+                        std::string vc = emit_col_valid_only(a.arg, "i");
+                        body.push_back(ind_r + "ri.vv" + aid + " = (" + vc + ") ? 1 : 0;");
+                    } else {
+                        std::vector<std::string> sub;
+                        auto [av, aok] = emit_expr(a.arg, sub, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
+                        (void)av;
+                        for (const auto& s : sub) body.push_back(ind_r + s);
+                        body.push_back(ind_r + "ri.vv" + aid + " = (" + aok + ") ? 1 : 0;");
+                    }
+                }
+                if (a.filter) body.push_back("}");
+                continue;
+            }
+            if (!is_dvec(a) && a.func == "AVG" && !agg_has_own_sum(ai)) {
                 if (a.arg->nullable || a.filter != nullptr) {
                     std::vector<std::string> sub;
                     auto [av, aok] = emit_expr(a.arg, sub, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
                     (void)av;
                     for (const auto& s : sub) body.push_back(ind_r + s);
-                    body.push_back(ind_r + "ri.vv" + std::to_string(ai) + " = (" + aok + ") ? 1 : 0;");
+                    body.push_back(ind_r + "ri.vv" + aid + " = (" + aok + ") ? 1 : 0;");
                 }
                 if (a.filter) body.push_back("}");
                 continue;
             }
             if (!a.arg) {
                 if (a.filter) {
-                    body.push_back(ind_r + "ri.vv" + std::to_string(ai) + " = 1;");
+                    body.push_back(ind_r + "ri.vv" + aid + " = 1;");
                     body.push_back("}");
                 }
                 continue;
             }
-            if (is_scaled_i128_agg(ai)) {
+            if (!is_dvec(a) && is_scaled_i128_agg(ai)) {
                 std::vector<std::string> sub;
                 std::string av = emit_scaled_i128_expr(a.arg, scaled_agg_scale_[ai], sub, "i", scaled_agg_wide_[ai] != 0, a.filter ? nullptr : &r_sc_cse);
                 for (const auto& s : sub) body.push_back(ind_r + s);
-                body.push_back(ind_r + "ri.v" + std::to_string(ai) + " = static_cast<__int128>(" + av + ");");
+                bool fits64 = (ai < scaled_agg_fits_i64_.size() && scaled_agg_fits_i64_[ai] != 0);
+                body.push_back(ind_r + "ri.v" + aid + " = static_cast<" + std::string(fits64 ? "int64_t" : "__int128") + ">(" + av + ");");
                 if (a.filter) body.push_back("}");
                 continue;
             }
             std::vector<std::string> sub;
             auto [av, aok] = emit_expr(a.arg, sub, "i", "st", "gk", "wr", a.filter ? nullptr : &r_row_cse);
             for (const auto& s : sub) body.push_back(ind_r + s);
-            std::string cv = (a.arg->dtype == WarpType::GERMAN_STRING) ? av : ("static_cast<" + std::string(cpp_type_name(a.arg->dtype)) + ">(" + av + ")");
+            std::string cv = (is_gs_backed(a.arg->dtype) || is_nested(a.arg->dtype)) ? av : ("static_cast<" + std::string(cpp_type_name(a.arg->dtype)) + ">(" + av + ")");
             std::string zv = cpp_zero_val(a.arg->dtype);
             if (a.arg->nullable || a.filter != nullptr) {
-                body.push_back(ind_r + "ri.vv" + std::to_string(ai) + " = (" + aok + ") ? 1 : 0;");
-                body.push_back(ind_r + "ri.v" + std::to_string(ai) + " = ri.vv" + std::to_string(ai) + " ? " + cv + " : " + zv + ";");
+                body.push_back(ind_r + "ri.vv" + aid + " = (" + aok + ") ? 1 : 0;");
+                body.push_back(ind_r + "ri.v" + aid + " = ri.vv" + aid + " ? " + cv + " : " + zv + ";");
             } else {
-                body.push_back(ind_r + "ri.v" + std::to_string(ai) + " = " + cv + ";");
+                body.push_back(ind_r + "ri.v" + aid + " = " + cv + ";");
             }
             if (a.filter) body.push_back("}");
         }
@@ -2503,18 +2799,23 @@ void Codegen::emit_radix_group_agg() {
             std::string rv = (fds == 0) ? "i" : ("r_" + std::to_string(fds));
             body.push_back("ri.fd_r_" + std::to_string(fds) + " = static_cast<int32_t>(" + rv + ");");
         }
-        body.push_back("my_p[gh >> 58].push_back(ri);");
+        body.push_back("my_p[gh >> 58].push_back(warp_move(ri));");
         if (spill) {
-            body.push_back("{ size_t _sp = static_cast<size_t>(gh >> 58); if (my_p[_sp].size() >= sp_thresh) { "
-                           "::pthread_mutex_lock(&sp_mtx[_sp]); "
-                           "if (!warp_has_io_error()) { "
-                           "if (sp_fds[_sp] < 0) { sp_fds[_sp] = warp_open_spill_file(\"agg\", sp_pid, sp_seq, _sp, sp_paths[_sp]); if (sp_fds[_sp] < 0) warp_report_io_error(\"warpdb: radix agg spill open error\"); } "
-                           "if (sp_fds[_sp] >= 0) { if (warp_spill_write_all(sp_fds[_sp], my_p[_sp].data(), my_p[_sp].size() * sizeof(RadixItem))) sp_counts[_sp] += static_cast<int64_t>(my_p[_sp].size()); else warp_report_io_error(\"warpdb: radix agg spill write error\"); } "
-                           "} ::pthread_mutex_unlock(&sp_mtx[_sp]); my_p[_sp].clear(); } }");
+            if (varlen_ri) {
+                body.push_back("{ size_t _sp = static_cast<size_t>(gh >> 58); my_buf_bytes += sizeof(RadixItem) + 64ULL; if (my_p[_sp].size() >= sp_thresh || my_buf_bytes >= sp_byte_thresh) flush_all_my_p(); }");
+            } else {
+                body.push_back("{ size_t _sp = static_cast<size_t>(gh >> 58); if (my_p[_sp].size() >= sp_thresh) { "
+                               "::pthread_mutex_lock(&sp_mtx[_sp]); "
+                               "if (!warp_has_io_error()) { "
+                               "if (sp_fds[_sp] < 0) { sp_fds[_sp] = warp_open_spill_file(\"agg\", sp_pid, sp_seq, _sp, sp_paths[_sp]); if (sp_fds[_sp] < 0) warp_report_io_error(\"warpdb: radix agg spill open error\"); } "
+                               "if (sp_fds[_sp] >= 0) { if (warp_spill_write_all(sp_fds[_sp], my_p[_sp].data(), my_p[_sp].size() * sizeof(RadixItem))) sp_counts[_sp] += static_cast<int64_t>(my_p[_sp].size()); else warp_report_io_error(\"warpdb: radix agg spill write error\"); } "
+                               "} ::pthread_mutex_unlock(&sp_mtx[_sp]); my_p[_sp].clear(); } }");
+            }
         }
     }
     hoisted_exprs_.clear();
     emit_morsel_scan(body, false, {}, {}, outer_hoist);
+    if (varlen_ri) out_ << "        if (my_did_spill) flush_all_my_p();\n";
     out_ << (rle ? "        flush_rle();\n" : "") << "    };\n";
     emit_thread_launch();
     if (has_full_or_right_join()) {
@@ -2562,6 +2863,13 @@ void Codegen::emit_radix_group_agg() {
         for (size_t ai = 0; ai < p_.aggregates.size(); ++ai) {
             const auto& a = p_.aggregates[ai];
             std::string aid = std::to_string(ai);
+            if (is_dvec(a)) {
+                std::string in2 = "                ";
+                if (a.arg->nullable || a.filter != nullptr) { out_ << "                if (ri.vv" << aid << ") {\n"; in2 = "                    "; }
+                out_ << in2 << "st.a" << aid << "_dvals.push_back(ri.v" << aid << ");\n";
+                if (a.arg->nullable || a.filter != nullptr) out_ << "                }\n";
+                continue;
+            }
             if (a.func == "CPP_UDAF") {
                 out_ << "                if (ri.uv" << aid << ") { " << a.udaf->cpp_fn_name << "::update(st.a" << aid << "_udaf";
                 for (size_t k = 0; k < a.udaf_args.size(); ++k) out_ << ", ri.u" << aid << "_" << k;
@@ -2574,6 +2882,42 @@ void Codegen::emit_radix_group_agg() {
                 else out_ << "                st.a" << aid << " += 1;\n";
                 continue;
             }
+            if (a.func == "STRING_AGG") {
+                out_ << "                if (ri.vv" << aid << ") {\n";
+                if (!a.order_by.empty()) {
+                    out_ << "                    AggState::OrdItem_" << aid << " _oi{}; _oi.val = ri.v" << aid << ";\n";
+                    for (size_t ok_i = 0; ok_i < a.order_by.size(); ++ok_i) {
+                        if (a.order_by[ok_i].expr->nullable) out_ << "                    _oi.kv" << ok_i << " = ri.okv" << aid << "_" << ok_i << ";\n";
+                        out_ << "                    _oi.k" << ok_i << " = ri.ok" << aid << "_" << ok_i << ";\n";
+                    }
+                    out_ << "                    st.a" << aid << "_oitems.push_back(_oi); if (!st.a" << aid << "_has) { st.a" << aid << "_sep = ri.s" << aid << "; st.a" << aid << "_has = 1; }\n";
+                } else {
+                    out_ << "                    st.a" << aid << "_parts.push_back(ri.v" << aid << "); if (!st.a" << aid << "_has) { st.a" << aid << "_sep = ri.s" << aid << "; st.a" << aid << "_has = 1; }\n";
+                }
+                out_ << "                }\n";
+                continue;
+            }
+            if (a.func == "ARRAY_AGG" || a.func == "JSONB_AGG") {
+                out_ << "                if (ri.vv" << aid << ") {\n";
+                if (!a.order_by.empty()) {
+                    out_ << "                    AggState::OrdItem_" << aid << " _oi{}; _oi.val = ri.v" << aid << ";\n";
+                    for (size_t ok_i = 0; ok_i < a.order_by.size(); ++ok_i) {
+                        if (a.order_by[ok_i].expr->nullable) out_ << "                    _oi.kv" << ok_i << " = ri.okv" << aid << "_" << ok_i << ";\n";
+                        out_ << "                    _oi.k" << ok_i << " = ri.ok" << aid << "_" << ok_i << ";\n";
+                    }
+                    out_ << "                    st.a" << aid << "_oitems.push_back(warp_move(_oi)); st.a" << aid << "_has = 1;\n";
+                } else {
+                    out_ << "                    st.a" << aid << "_items.push_back(ri.v" << aid << "); st.a" << aid << "_has = 1;\n";
+                }
+                out_ << "                }\n";
+                continue;
+            }
+            if (a.func == "ARG_MAX" || a.func == "ARG_MIN") {
+                std::string cmp = (a.func == "ARG_MAX") ? gt_expr("ri.o" + aid, "st.a" + aid + "_ord", a.arg2->dtype)
+                                                        : lt_expr("ri.o" + aid, "st.a" + aid + "_ord", a.arg2->dtype);
+                out_ << "                if (ri.vv" << aid << " && (!st.a" << aid << "_has || " << cmp << ")) { st.a" << aid << " = ri.v" << aid << "; st.a" << aid << "_ord = ri.o" << aid << "; st.a" << aid << "_has = 1; }\n";
+                continue;
+            }
             if (a.func == "COUNT" && !agg_has_own_cnt(ai)) continue;
             if (a.func == "SUM" && !agg_has_own_sum(ai)) continue;
             if (a.func == "AVG" && !agg_has_own_sum(ai) && !agg_has_own_cnt(ai)) continue;
@@ -2581,7 +2925,8 @@ void Codegen::emit_radix_group_agg() {
             if (a.arg->nullable || a.filter != nullptr) { out_ << "                if (ri.vv" << aid << ") {\n"; in2 = "                    "; }
             if (a.func == "COUNT") out_ << in2 << "st.a" << aid << " += 1;\n";
             else if (a.func == "SUM") {
-                std::string sum_ct = is_scaled_i128_agg(ai) ? "__int128" : cpp_type_name(a.dtype);
+                bool fits64 = is_scaled_i128_agg(ai) && ai < scaled_agg_fits_i64_.size() && scaled_agg_fits_i64_[ai] != 0;
+                std::string sum_ct = is_scaled_i128_agg(ai) ? (fits64 ? "int64_t" : "__int128") : cpp_type_name(a.dtype);
                 if (a.dtype == WarpType::DECIMAL128 && sum_ct == "__int128") {
                     out_ << in2 << "warp_checked_add_dec128(st.a" << aid << ", static_cast<__int128>(ri.v" << aid << "));" << (agg_elides_has(ai) ? "\n" : (" st.a" + aid + "_has = 1;\n"));
                 } else {
@@ -2590,7 +2935,8 @@ void Codegen::emit_radix_group_agg() {
             } else if (a.func == "AVG") {
                 if (agg_has_own_sum(ai)) {
                     if (is_scaled_i128_agg(ai) || (a.arg && is_decimal(a.arg->dtype))) {
-                        out_ << in2 << "st.a" << aid << "_isum += static_cast<__int128>(ri.v" << aid << ");\n";
+                        bool fits64 = is_scaled_i128_agg(ai) && ai < scaled_agg_fits_i64_.size() && scaled_agg_fits_i64_[ai] != 0;
+                        out_ << in2 << "st.a" << aid << "_isum += static_cast<" << (fits64 ? "int64_t" : "__int128") << ">(ri.v" << aid << ");\n";
                     } else {
                         out_ << in2 << "st.a" << aid << "_sum += double(ri.v" << aid << ");\n";
                     }
@@ -2599,6 +2945,22 @@ void Codegen::emit_radix_group_agg() {
             }
             else if (a.func == "MIN") out_ << in2 << "if (!st.a" << aid << "_has || " << lt_expr("ri.v" + aid, "st.a" + aid, a.dtype) << ") { st.a" << aid << " = ri.v" << aid << "; st.a" << aid << "_has = 1; }\n";
             else if (a.func == "MAX") out_ << in2 << "if (!st.a" << aid << "_has || " << gt_expr("ri.v" + aid, "st.a" + aid, a.dtype) << ") { st.a" << aid << " = ri.v" << aid << "; st.a" << aid << "_has = 1; }\n";
+            else if (a.func == "FIRST") out_ << in2 << "if (!st.a" << aid << "_has) { st.a" << aid << " = ri.v" << aid << "; st.a" << aid << "_has = 1; }\n";
+            else if (a.func == "LAST") out_ << in2 << "{ st.a" << aid << " = ri.v" << aid << "; st.a" << aid << "_has = 1; }\n";
+            else if (a.func == "COUNT_DISTINCT") {
+                if (is_gs_backed(a.arg->dtype) || is_nested(a.arg->dtype)) out_ << in2 << "st.a" << aid << "_vals.push_back(ri.v" << aid << ");\n";
+                else out_ << in2 << "st.a" << aid << "_add(ri.v" << aid << ");\n";
+            } else if (a.func == "STDDEV_SAMP" || a.func == "STDDEV_POP" || a.func == "VAR_SAMP" || a.func == "VAR_POP") {
+                std::string dex = is_decimal(a.arg->dtype)
+                    ? ("(static_cast<double>(ri.v" + aid + ") / " + cpp_double_lit(std::pow(10.0, a.arg->decimal_scale)) + ")")
+                    : ("double(ri.v" + aid + ")");
+                out_ << in2 << "{ double _wx = " << dex << "; st.a" << aid << "_cnt += 1; double _d1 = _wx - st.a" << aid << "_mean; st.a" << aid << "_mean += _d1 / double(st.a" << aid << "_cnt); double _d2 = _wx - st.a" << aid << "_mean; st.a" << aid << "_m2 += _d1 * _d2; }\n";
+            } else if (a.func == "QUANTILE") {
+                std::string dex = is_decimal(a.arg->dtype)
+                    ? ("(static_cast<double>(ri.v" + aid + ") / " + cpp_double_lit(std::pow(10.0, a.arg->decimal_scale)) + ")")
+                    : ("double(ri.v" + aid + ")");
+                out_ << in2 << "st.a" << aid << "_vals.push_back(" << dex << ");\n";
+            }
             if (a.arg->nullable || a.filter != nullptr) out_ << "                }\n";
         }
         if (!p_.fd_tracked_slots.empty()) {
@@ -2622,21 +2984,34 @@ void Codegen::emit_radix_group_agg() {
              << "                    warp_report_io_error(\"warpdb: radix agg spill read open error\");\n"
              << "                    break;\n"
              << "                }\n"
-             << "                WarpVec<RadixItem> rbuf(sp_rbuf_n);\n"
-             << "                int64_t total_rd = 0;\n"
-             << "                for (;;) {\n"
-             << "                    if (WARP_CANCELLED() || warp_has_io_error()) break;\n"
-             << "                    size_t got = 0;\n"
-             << "                    if (!warp_spill_read_some_checked(rfd, rbuf.data(), rbuf.size() * sizeof(RadixItem), got) || (got % sizeof(RadixItem)) != 0) {\n"
-             << "                        warp_report_io_error(\"warpdb: radix agg spill read error\");\n"
-             << "                        break;\n"
-             << "                    }\n"
-             << "                    size_t rn = got / sizeof(RadixItem);\n"
-             << "                    if (rn == 0) break;\n"
-             << "                    total_rd += static_cast<int64_t>(rn);\n"
-             << "                    for (size_t k = 0; k < rn; ++k) ingest_ri(rbuf[k]);\n"
-             << "                }\n"
-             << "                ::close(rfd);\n"
+             << "                int64_t total_rd = 0;\n";
+        if (varlen_ri) {
+            out_ << "                WarpSpillReader rrd(rfd, 32768ULL);\n"
+                 << "                for (;;) {\n"
+                 << "                    if (WARP_CANCELLED() || warp_has_io_error()) break;\n"
+                 << "                    int hm = rrd.has_more();\n"
+                 << "                    if (hm <= 0) { if (hm < 0) warp_report_io_error(\"warpdb: radix agg spill read error\"); break; }\n"
+                 << "                    RadixItem _ri{};\n"
+                 << "                    if (!radix_read_item(rrd, _ri)) { warp_report_io_error(\"warpdb: radix agg spill read error\"); break; }\n"
+                 << "                    total_rd++;\n"
+                 << "                    ingest_ri(_ri);\n"
+                 << "                }\n";
+        } else {
+            out_ << "                WarpVec<RadixItem> rbuf(sp_rbuf_n);\n"
+                 << "                for (;;) {\n"
+                 << "                    if (WARP_CANCELLED() || warp_has_io_error()) break;\n"
+                 << "                    size_t got = 0;\n"
+                 << "                    if (!warp_spill_read_some_checked(rfd, rbuf.data(), rbuf.size() * sizeof(RadixItem), got) || (got % sizeof(RadixItem)) != 0) {\n"
+                 << "                        warp_report_io_error(\"warpdb: radix agg spill read error\");\n"
+                 << "                        break;\n"
+                 << "                    }\n"
+                 << "                    size_t rn = got / sizeof(RadixItem);\n"
+                 << "                    if (rn == 0) break;\n"
+                 << "                    total_rd += static_cast<int64_t>(rn);\n"
+                 << "                    for (size_t k = 0; k < rn; ++k) ingest_ri(rbuf[k]);\n"
+                 << "                }\n";
+        }
+        out_ << "                ::close(rfd);\n"
              << "                if (!WARP_CANCELLED() && !warp_has_io_error() && total_rd != sp_counts[pid]) {\n"
              << "                    warp_report_io_error(\"warpdb: radix agg spill truncated read\");\n"
              << "                    break;\n"
@@ -2656,6 +3031,7 @@ void Codegen::emit_radix_group_agg() {
     out_ << "            for (size_t _si = 0; _si < gm.cur_cap; ++_si) {\n"
          << "                auto& e = gm.slots[_si];\n"
          << "                if (!e.hash) continue;\n"
+         << (need_fin ? "                e.val.finalize();\n" : "")
          << "                const GroupKey& gk = e.key; AggState& st = e.val;\n";
     emit_group_entry_to_row("                ", radix_topk);
     out_ << "            }\n        }\n    };\n";
@@ -3474,7 +3850,9 @@ void Codegen::emit_unaggregated_scan() {
     bool fuse_topk = (!p_.order_by.empty() && p_.limit.has_value() && !p_.with_ties &&
                       (*p_.limit + p_.offset) > 0 && (*p_.limit + p_.offset) <= 4096 &&
                       !p_.distinct && p_.distinct_on_cols.empty() && !has_full_or_right_join());
-    bool stream_ext_sort = (!fuse_topk && can_spill_external_sort() && !p_.distinct && p_.distinct_on_cols.empty() && !has_full_or_right_join());
+    bool stream_ext_sort = (!fuse_topk && can_spill_external_sort() && !p_.distinct && !has_full_or_right_join());
+    bool varlen_ext_out = stream_ext_sort && output_row_has_varlen();
+    bool don_stream_ext = stream_ext_sort && !p_.distinct_on_cols.empty() && distinct_on_matches_order_prefix();
     bool sub_morsel_topk = (fuse_topk && p_.joins.empty() && probe_stream_lz4_cols_.empty() &&
                             !p_.has_unnest && !p_.witness.enabled && !is_inverted_semi() &&
                             !has_late_build_inverted() && !use_grace_spill_join());
@@ -3487,7 +3865,8 @@ void Codegen::emit_unaggregated_scan() {
              << "    uint64_t ext_seq = g_spill_seq.fetch_add(1, WARP_MO_RELAXED);\n"
              << "    WarpAtomic<size_t> ext_ridx{0};\n"
              << "    WarpAtomic<size_t> ext_total_rows{0};\n"
-             << "    size_t ext_run_cap = warp_max<size_t>(256ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(nthreads) * sizeof(OutputRow) + 1ULL));\n";
+             << "    size_t ext_run_cap = warp_max<size_t>(256ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(nthreads) * (sizeof(OutputRow) + " << (varlen_ext_out ? "96ULL" : "0ULL") << ") + 1ULL));\n"
+             << "    size_t ext_run_byte_cap = warp_max<size_t>(65536ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(nthreads) + 1ULL));\n";
     }
     if (sub_morsel_topk) {
         out_ << "    struct _TkSpan { int64_t lo; int64_t hi; };\n"
@@ -3522,6 +3901,7 @@ void Codegen::emit_unaggregated_scan() {
              << "        OutputRowLess _tk_cmp{};\n";
     } else if (stream_ext_sort) {
         out_ << "        auto& out_vec = rg_rows[tid];\n"
+             << "        size_t out_vec_bytes = 0;\n"
              << "        out_vec.reserve(warp_min<size_t>(ext_run_cap, 4096ULL));\n"
              << "        auto flush_ext_run = [&]() {\n"
              << "            if (out_vec.empty() || warp_has_io_error()) return;\n"
@@ -3529,15 +3909,21 @@ void Codegen::emit_unaggregated_scan() {
              << "            std::string rp;\n"
              << "            size_t rix = ext_ridx.fetch_add(1, WARP_MO_RELAXED);\n"
              << "            int fd = warp_open_spill_file(\"sort\", ext_pid, ext_seq, rix, rp);\n"
-             << "            if (fd < 0) { warp_report_io_error(\"warpdb: external sort failed to open spill run for writing\"); out_vec.clear(); return; }\n"
-             << "            bool wok = warp_spill_write_all(fd, out_vec.data(), out_vec.size() * sizeof(OutputRow));\n"
-             << "            if (::close(fd) != 0) wok = false;\n"
-             << "            if (!wok) { ::unlink(rp.c_str()); warp_report_io_error(\"warpdb: external sort failed to write spill run\"); out_vec.clear(); return; }\n"
+             << "            if (fd < 0) { warp_report_io_error(\"warpdb: external sort failed to open spill run for writing\"); out_vec.clear(); out_vec_bytes = 0; return; }\n";
+        if (varlen_ext_out) {
+            out_ << "            bool wok = true;\n"
+                 << "            { WarpSpillWriter sw(fd); for (const auto& _or : out_vec) { if (!warp_write_out_row(sw, _or)) { wok = false; break; } } if (wok && !sw.flush()) wok = false; }\n";
+        } else {
+            out_ << "            bool wok = warp_spill_write_all(fd, out_vec.data(), out_vec.size() * sizeof(OutputRow));\n";
+        }
+        out_ << "            if (::close(fd) != 0) wok = false;\n"
+             << "            if (!wok) { ::unlink(rp.c_str()); warp_report_io_error(\"warpdb: external sort failed to write spill run\"); out_vec.clear(); out_vec_bytes = 0; return; }\n"
              << "            ext_total_rows.fetch_add(out_vec.size(), WARP_MO_RELAXED);\n"
              << "            ::pthread_mutex_lock(&ext_run_mtx);\n"
              << "            ext_run_paths.push_back(std::move(rp));\n"
              << "            ::pthread_mutex_unlock(&ext_run_mtx);\n"
              << "            out_vec.clear();\n"
+             << "            out_vec_bytes = 0;\n"
              << "        };\n";
     }
     auto emit_out_col = [&](size_t oi, std::vector<std::string>& dst) {
@@ -3580,8 +3966,19 @@ void Codegen::emit_unaggregated_scan() {
             body.push_back("if (out_vec.size() < _tk_k) { out_vec.push_back(warp_move(row)); if (out_vec.size() == _tk_k) warp_make_heap(out_vec.begin(), out_vec.end(), _tk_cmp); }");
             body.push_back("else if (_tk_cmp(row, out_vec.front())) { warp_pop_heap(out_vec.begin(), out_vec.end(), _tk_cmp); out_vec.back() = warp_move(row); warp_push_heap(out_vec.begin(), out_vec.end(), _tk_cmp); }");
         } else if (stream_ext_sort) {
-            body.push_back("out_vec.push_back(warp_move(row));");
-            body.push_back("if (out_vec.size() >= ext_run_cap) flush_ext_run();");
+            if (varlen_ext_out) {
+                std::string badd = "sizeof(OutputRow)";
+                for (size_t oi = 0; oi < p_.outputs.size(); ++oi) {
+                    if (lazy_out_col_.contains(oi)) continue;
+                    if (is_gs_backed(p_.outputs[oi].expr->dtype)) badd += " + static_cast<size_t>(row.c" + std::to_string(oi) + ".len)";
+                }
+                body.push_back("out_vec_bytes += " + badd + ";");
+                body.push_back("out_vec.push_back(warp_move(row));");
+                body.push_back("if (out_vec.size() >= ext_run_cap || out_vec_bytes >= ext_run_byte_cap) flush_ext_run();");
+            } else {
+                body.push_back("out_vec.push_back(warp_move(row));");
+                body.push_back("if (out_vec.size() >= ext_run_cap) flush_ext_run();");
+            }
         } else {
             body.push_back("out_vec.push_back(warp_move(row));");
         }
@@ -3616,9 +4013,14 @@ void Codegen::emit_unaggregated_scan() {
              << "                std::string rp;\n"
              << "                int fd = warp_open_spill_file(\"sort\", ext_pid, ext_seq, next_ext_idx++, rp);\n"
              << "                if (fd < 0) { warp_report_io_error(\"warpdb: external sort failed to open spill run for writing\"); }\n"
-             << "                else {\n"
-             << "                    bool wok = warp_spill_write_all(fd, v.data(), v.size() * sizeof(OutputRow));\n"
-             << "                    if (::close(fd) != 0) wok = false;\n"
+             << "                else {\n";
+        if (varlen_ext_out) {
+            out_ << "                    bool wok = true;\n"
+                 << "                    { WarpSpillWriter sw(fd); for (const auto& _or : v) { if (!warp_write_out_row(sw, _or)) { wok = false; break; } } if (wok && !sw.flush()) wok = false; }\n";
+        } else {
+            out_ << "                    bool wok = warp_spill_write_all(fd, v.data(), v.size() * sizeof(OutputRow));\n";
+        }
+        out_ << "                    if (::close(fd) != 0) wok = false;\n"
              << "                    if (!wok) { ::unlink(rp.c_str()); warp_report_io_error(\"warpdb: external sort failed to write spill run\"); }\n"
              << "                    else { ext_total_rows.fetch_add(v.size(), WARP_MO_RELAXED); ext_run_paths.push_back(std::move(rp)); }\n"
              << "                }\n"
@@ -3628,7 +4030,7 @@ void Codegen::emit_unaggregated_scan() {
              << "        if (warp_has_io_error() || WARP_CANCELLED()) {\n"
              << "            for (const auto& rp : ext_run_paths) ::unlink(rp.c_str());\n"
              << "        } else {\n"
-             << "            size_t ext_max_keep = " << (p_.limit.has_value() ? (std::to_string(*p_.limit + p_.offset) + "ULL") : "ext_total_rows.load(WARP_MO_RELAXED)") << ";\n"
+             << "            size_t ext_max_keep = " << ((p_.limit.has_value() && !p_.with_ties && (p_.distinct_on_cols.empty() || don_stream_ext)) ? (std::to_string(*p_.limit + p_.offset) + "ULL") : "ext_total_rows.load(WARP_MO_RELAXED)") << ";\n"
              << "            (void)warp_merge_ext_runs(ext_run_paths, rows, ext_pid, ext_seq, next_ext_idx, ext_max_keep);\n"
              << "        }\n"
              << "    } else {\n"

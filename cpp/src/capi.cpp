@@ -1310,7 +1310,10 @@ uint64_t warpdb_capabilities(void) {
            WARPDB_CAP_JSONB_AGG |
            WARPDB_CAP_CUDA_PHASE2 |
            WARPDB_CAP_IVFPQ_ANN |
-           WARPDB_CAP_PTX_SOCKET;
+           WARPDB_CAP_PTX_SOCKET |
+           WARPDB_CAP_SPILL_V2 |
+           WARPDB_CAP_CLOUD_WRITE |
+           WARPDB_CAP_ICEBERG_REST;
 }
 
 warpdb_session_t* warpdb_open(
@@ -1417,6 +1420,105 @@ int32_t warpdb_get_allow_local_io(warpdb_session_t* sess) {
     std::lock_guard<std::recursive_mutex> lk(h->mu);
     if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
     return h->impl->allow_local_io() ? 1 : 0;
+}
+
+int32_t warpdb_set_allow_remote_io(warpdb_session_t* sess, int32_t allow) {
+    auto h = lookup_session(sess);
+    if (!h) {
+        set_error("Invalid session");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->set_allow_remote_io(allow != 0);
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_get_allow_remote_io(warpdb_session_t* sess) {
+    auto h = lookup_session(sess);
+    if (!h) {
+        set_error("Invalid session");
+        return -1;
+    }
+    std::lock_guard<std::recursive_mutex> lk(h->mu);
+    if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+    return h->impl->allow_remote_io() ? 1 : 0;
+}
+
+int32_t warpdb_set_secret(
+    warpdb_session_t* sess,
+    const char* name,
+    const char* type,
+    const char* json_opts) {
+    auto h = lookup_session(sess);
+    if (!h || !name || *name == '\0') {
+        set_error("Invalid session or secret name");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        warpdb::HttpSecret sec;
+        sec.name = name;
+        sec.type = (type && *type != '\0') ? type : "S3";
+        if (json_opts && *json_opts != '\0') {
+            warpdb::JsonValue j = warpdb::parse_json(json_opts);
+            if (!j.is_object()) {
+                set_error("Secret options must be a JSON object");
+                return -1;
+            }
+            for (const auto& kv : j.obj) {
+                std::string k = warpdb::to_lower(kv.first);
+                if (k == "use_ssl") {
+                    if (kv.second.is_bool()) sec.use_ssl = kv.second.bval;
+                    else if (kv.second.is_string()) {
+                        std::string lo = warpdb::to_lower(kv.second.sval);
+                        sec.use_ssl = !(lo == "false" || lo == "0" || lo == "off");
+                    }
+                    continue;
+                }
+                if (!kv.second.is_string()) continue;
+                const std::string& sv = kv.second.sval;
+                if (k == "key_id" || k == "access_key_id") sec.key_id = sv;
+                else if (k == "secret" || k == "secret_access_key" || k == "token") sec.secret = sv;
+                else if (k == "session_token") sec.session_token = sv;
+                else if (k == "region") sec.region = sv;
+                else if (k == "endpoint") sec.endpoint = sv;
+                else if (k == "url_style") sec.url_style = sv;
+                else if (k == "scope") sec.scope = sv;
+            }
+        }
+        h->impl->set_secret(sec);
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_drop_secret(warpdb_session_t* sess, const char* name) {
+    auto h = lookup_session(sess);
+    if (!h || !name || *name == '\0') {
+        set_error("Invalid session or secret name");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        h->impl->drop_secret(name);
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
 }
 
 int32_t warpdb_set_memory_limit(warpdb_session_t* sess, uint64_t limit_bytes) {
@@ -1591,6 +1693,30 @@ int32_t warpdb_export_parquet(
         if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
         int64_t nrows = h->impl->export_parquet_query(select_sql, out_path);
         if (out_rows) *out_rows = nrows;
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(ex.what());
+        return -1;
+    }
+}
+
+int32_t warpdb_export_iceberg(
+    warpdb_session_t* sess,
+    const char* select_sql,
+    const char* table_uri,
+    int64_t* out_snapshot_id) {
+    if (out_snapshot_id) *out_snapshot_id = 0;
+    auto h = lookup_session(sess);
+    if (!h || !select_sql || *select_sql == '\0' || !table_uri || *table_uri == '\0') {
+        set_error("Invalid session, query, or table URI");
+        return -1;
+    }
+    try {
+        clear_error();
+        std::lock_guard<std::recursive_mutex> lk(h->mu);
+        if (h->closed || !h->impl) { set_error("Session is closed"); return -1; }
+        int64_t snap_id = h->impl->export_iceberg_query(select_sql, table_uri);
+        if (out_snapshot_id) *out_snapshot_id = snap_id;
         return 0;
     } catch (const std::exception& ex) {
         set_error(ex.what());

@@ -340,6 +340,10 @@ std::string generate_multistage_cpp(const MultiStagePlan& msp, bool bake_table_p
         if (kv.second == WarpType::INET) { all_needs.uses_inet = true; all_needs.uses_gs = true; }
         if (is_decimal(kv.second)) all_needs.needs_dec128_helpers = true;
     }
+    if (all_needs.uses_spill && all_needs.uses_gs) {
+        all_needs.needs_gs_arena = true;
+        all_needs.needs_gs_basic = true;
+    }
     bool any_gs = all_needs.uses_gs;
     bool any_regex = all_needs.uses_regex;
     bool any_spill = all_needs.uses_spill;

@@ -317,17 +317,48 @@ Session::Session(
 }
 
 void Session::authorize_io_path(const std::string& path, bool is_write) const {
-    if (is_write) {
-        if (!allow_local_io_) {
+    (void)is_write;
+    if (is_remote_url(path)) {
+        if (!allow_remote_io_) {
             throw std::runtime_error(
-                "insufficient_privilege: local filesystem I/O is disabled on this server (--no-local-io)");
+                "insufficient_privilege: remote I/O is disabled on this session");
         }
         return;
     }
-    if (!is_remote_url(path) && !allow_local_io_) {
+    if (!allow_local_io_) {
         throw std::runtime_error(
             "insufficient_privilege: local filesystem I/O is disabled on this server (--no-local-io)");
     }
+}
+
+void Session::set_secret(const HttpSecret& raw) {
+    auto check_ctl = [](const std::string& v, const char* label) {
+        for (unsigned char ch : v) {
+            if (ch == '\r' || ch == '\n' || ch == '\0' || ch < 0x20U || ch == 0x7FU) {
+                throw std::runtime_error(std::string("Invalid secret ") + label + ": control or newline characters are not permitted");
+            }
+        }
+    };
+    if (raw.name.empty()) throw std::runtime_error("Secret name must not be empty");
+    check_ctl(raw.name, "name");
+    check_ctl(raw.type, "type");
+    check_ctl(raw.key_id, "key_id");
+    check_ctl(raw.secret, "secret");
+    check_ctl(raw.session_token, "session_token");
+    check_ctl(raw.region, "region");
+    check_ctl(raw.endpoint, "endpoint");
+    check_ctl(raw.url_style, "url_style");
+    check_ctl(raw.scope, "scope");
+
+    HttpSecret sec = raw;
+    sec.name = to_lower(sec.name);
+    sec.type = sec.type.empty() ? "S3" : to_upper(sec.type);
+    sec.url_style = to_lower(sec.url_style);
+    secrets_[sec.name] = std::move(sec);
+}
+
+bool Session::drop_secret(const std::string& name) {
+    return secrets_.erase(to_lower(name)) > 0;
 }
 
 void Session::save_views_catalog() const {

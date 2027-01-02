@@ -62,6 +62,9 @@ typedef struct warpdb_result warpdb_result_t;
 #define WARPDB_CAP_CUDA_PHASE2        (1ULL << 14)
 #define WARPDB_CAP_IVFPQ_ANN          (1ULL << 15)
 #define WARPDB_CAP_PTX_SOCKET         (1ULL << 16)
+#define WARPDB_CAP_SPILL_V2           (1ULL << 17)
+#define WARPDB_CAP_CLOUD_WRITE        (1ULL << 18)
+#define WARPDB_CAP_ICEBERG_REST       (1ULL << 19)
 
 uint32_t warpdb_abi_version(void);
 uint64_t warpdb_capabilities(void);
@@ -84,6 +87,19 @@ int32_t warpdb_set_udf_policy(warpdb_session_t* sess, const char* policy);
 // Configure local filesystem I/O access (non-zero = allow, 0 = deny)
 int32_t warpdb_set_allow_local_io(warpdb_session_t* sess, int32_t allow);
 int32_t warpdb_get_allow_local_io(warpdb_session_t* sess);
+
+// Configure remote HTTP/S3/R2/GCS/Iceberg-REST I/O access (strictly additive ABI v2)
+int32_t warpdb_set_allow_remote_io(warpdb_session_t* sess, int32_t allow);
+int32_t warpdb_get_allow_remote_io(warpdb_session_t* sess);
+
+// Session-scoped cloud secret registration/removal (json_opts keys: key_id, secret,
+// session_token, region, endpoint, url_style, scope, use_ssl; never logged or serialized)
+int32_t warpdb_set_secret(
+    warpdb_session_t* sess,
+    const char* name,
+    const char* type,
+    const char* json_opts);
+int32_t warpdb_drop_secret(warpdb_session_t* sess, const char* name);
 
 // Configure per-session query memory limit (0 = unlimited) and spill directory
 int32_t warpdb_set_memory_limit(warpdb_session_t* sess, uint64_t limit_bytes);
@@ -153,6 +169,14 @@ int32_t warpdb_export_parquet(
     const char* select_sql,
     const char* out_path,
     int64_t* out_rows);
+
+// Strictly read-only query-to-Iceberg atomic append (local, s3/gs/r2, or Iceberg REST catalog).
+// Returns 0 on success, -1 on error, storing the new snapshot_id in *out_snapshot_id if non-NULL.
+int32_t warpdb_export_iceberg(
+    warpdb_session_t* sess,
+    const char* select_sql,
+    const char* table_uri,
+    int64_t* out_snapshot_id);
 
 int32_t warpdb_result_export_arrow(
     warpdb_result_t* res,

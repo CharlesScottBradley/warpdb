@@ -1,3 +1,4 @@
+#include "warpdb/lakehouse_io.hpp"
 #include "warpdb/runtime_internal.hpp"
 
 #include <algorithm>
@@ -1152,9 +1153,7 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
     }
 
     if (parsed.kind == ParsedStmt::Kind::CopyTo) {
-        if (!allow_local_io_) {
-            throw std::runtime_error("insufficient_privilege: COPY TO local filesystem is disabled on this network server (start with --allow-local-io to enable)");
-        }
+        authorize_io_path(parsed.copy_to.path, true);
         auto local_tables = tables_;
         ExecOptions qopts = opts;
         qopts.use_worker = 0;
@@ -1171,20 +1170,51 @@ bool Session::execute_dml_or_utility(const ParsedStmt& parsed, const ExecOptions
             sel.items.push_back({st_ast, ""});
             qr = execute_select_stmt(sel, qopts, local_tables);
         }
+        HttpSessionContext hctx = make_http_ctx(&last_http_stats_);
+        if (parsed.copy_to.format == "iceberg") {
+            int64_t snap_id = export_iceberg_append(qr.table, parsed.copy_to.path, &hctx, effective_spill_dir());
+            out = ExecResult{};
+            out.table = make_status_table(
+                "status", "copied:" + std::to_string(qr.table.num_rows) + ":iceberg:snap=" + std::to_string(snap_id));
+            out.stats = qr.stats;
+            out.stats.http_requests = last_http_stats_.requests;
+            out.stats.http_bytes_read = last_http_stats_.bytes_read;
+            out.stats.rows_returned = 1;
+            return true;
+        }
+        std::string write_path = parsed.copy_to.path;
+        std::string remote_dest;
+        std::string content_type = "application/octet-stream";
+        struct TmpCleanup { std::string p; ~TmpCleanup() { if (!p.empty()) ::unlink(p.c_str()); } } tmp_guard;
+        if (is_remote_url(parsed.copy_to.path)) {
+            remote_dest = parsed.copy_to.path;
+            std::string tdir = effective_spill_dir();
+            write_path = tdir + "/warp_copy_" + std::to_string(::getpid()) + "_" + std::to_string(++tmp_seq_) + ".tmp";
+            tmp_guard.p = write_path;
+        }
         if (parsed.copy_to.format == "parquet") {
-            write_result_to_parquet(qr.table, parsed.copy_to.path);
+            write_result_to_parquet(qr.table, write_path);
+            content_type = "application/octet-stream";
         } else if (parsed.copy_to.format == "csv") {
-            write_result_to_csv(qr.table, parsed.copy_to.path);
+            write_result_to_csv(qr.table, write_path);
+            content_type = "text/csv";
         } else if (parsed.copy_to.format == "json" || parsed.copy_to.format == "ndjson" || parsed.copy_to.format == "jsonl") {
-            write_result_to_json(qr.table, parsed.copy_to.path, false);
+            write_result_to_json(qr.table, write_path, false);
+            content_type = "application/x-ndjson";
         } else if (parsed.copy_to.format == "json_array") {
-            write_result_to_json(qr.table, parsed.copy_to.path, true);
+            write_result_to_json(qr.table, write_path, true);
+            content_type = "application/json";
         } else {
             throw std::runtime_error("Unsupported COPY TO format: " + parsed.copy_to.format);
+        }
+        if (!remote_dest.empty()) {
+            http_put_file(remote_dest, write_path, content_type, {}, hctx);
         }
         out = ExecResult{};
         out.table = make_status_table("status", "copied:" + std::to_string(qr.table.num_rows) + ":" + parsed.copy_to.format);
         out.stats = qr.stats;
+        out.stats.http_requests = last_http_stats_.requests;
+        out.stats.http_bytes_read = last_http_stats_.bytes_read;
         out.stats.rows_returned = 1;
         return true;
     }

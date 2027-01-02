@@ -875,7 +875,14 @@ inline CodegenNeeds compute_codegen_needs(const QueryPlan& p, const CodegenOptio
         }
     }
     if (has_lazy_lz4) { n.needs_sort = true; }
-    if (n.uses_spill) { n.needs_sort = true; n.needs_heap = true; }
+    if (n.uses_spill) {
+        n.needs_sort = true;
+        n.needs_heap = true;
+        if (n.uses_gs) {
+            n.needs_gs_arena = true;
+            n.needs_gs_basic = true;
+        }
+    }
     if (n.uses_str_lz4) { n.needs_gs_like = true; }
     if (n.uses_json || n.uses_regex || n.uses_re_plugin || n.uses_nested) {
         n.uses_gs = true;
@@ -1402,12 +1409,47 @@ public:
             os << "    h = warp_mix64(h ^ static_cast<uint64_t>(" << expr << "));\n";
         }
     }
+    std::string emit_col_valid_only(const ExprIRPtr& e, const std::string& row_var_0 = "i") const {
+        if (!e || e->kind != ExprIR::Kind::ColRef) return "";
+        std::string cname = "s" + std::to_string(e->table_slot) + "_c" + std::to_string(e->col_index);
+        std::string idx = expr_row_idx(e->table_slot, row_var_0, -1, "");
+        const ColumnMeta* cm = col_meta_for(e->table_slot, e->col_index);
+        const auto& stbl = (e->table_slot == 0) ? p_.probe_table : p_.joins[static_cast<size_t>(e->table_slot - 1)].build_table;
+        bool is_virt = stbl && stbl->is_virtual;
+        bool outer_n = slot_is_outer_nullable(e->table_slot);
+        std::string cond;
+        bool has_own_v = cm ? (cm->has_nulls && (!cm->valid_file.empty() || is_virt)) : e->col_has_nulls;
+        if (has_own_v) {
+            std::string vp = is_nested(e->dtype) ? ("_g_" + cname + "_v") : (cname + "_v");
+            cond = "(" + vp + "[" + idx + "] != 0)";
+        }
+        if (cm) {
+            for (size_t pvi = 0; pvi < cm->parent_valid_files.size(); ++pvi) {
+                std::string pc = "(" + cname + "_pv" + std::to_string(pvi) + "[" + idx + "] != 0)";
+                cond = cond.empty() ? pc : ("(" + cond + " && " + pc + ")");
+            }
+        }
+        if (outer_n) {
+            std::string ob = "(" + idx + " >= 0)";
+            cond = cond.empty() ? ob : ("(" + ob + " && " + cond + ")");
+        }
+        return cond.empty() ? "true" : cond;
+    }
     void emit_agg_structs();
     static bool is_dense_asof(const JoinStep& js, int64_t& alo, int64_t& ahi);
     bool use_radix_rle() const;
     bool use_grace_spill_join() const;
+    bool grace_key_has_varlen() const;
     bool can_spill_radix() const;
+    bool use_spillable_radix_agg() const;
+    bool radix_item_has_varlen() const;
     bool can_spill_external_sort() const;
+    bool output_row_has_varlen() const;
+    bool distinct_on_matches_order_prefix() const;
+    static void emit_spill_write_val(
+        std::ostringstream& os, const std::string& wvar, const std::string& expr, WarpType dt, const std::string& ind);
+    static void emit_spill_read_val(
+        std::ostringstream& os, const std::string& rvar, const std::string& expr, WarpType dt, const std::string& ind);
     bool is_inverted_semi() const;
     bool is_parallel_join_build(const JoinStep& js) const;
     bool is_single_int_join(const JoinStep& js) const;

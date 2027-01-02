@@ -177,6 +177,10 @@ public:
         const std::string& select_sql,
         const std::string& out_path,
         const ExecOptions& opts = {});
+    int64_t export_iceberg_query(
+        const std::string& select_sql,
+        const std::string& table_uri,
+        const ExecOptions& opts = {});
     int32_t threads() const { return threads_; }
     void set_threads(int32_t t) { threads_ = t; }
     bool allow_cpp_udf() const { return udf_policy_ != UdfPolicy::Off; }
@@ -185,6 +189,10 @@ public:
     void set_udf_policy(UdfPolicy p) { udf_policy_ = p; }
     bool allow_local_io() const { return allow_local_io_; }
     void set_allow_local_io(bool allow) { allow_local_io_ = allow; }
+    bool allow_remote_io() const { return allow_remote_io_; }
+    void set_allow_remote_io(bool allow) { allow_remote_io_ = allow; }
+    void set_secret(const HttpSecret& sec);
+    bool drop_secret(const std::string& name);
     void authorize_io_path(const std::string& path, bool is_write = false) const;
     void refresh_catalog_from_disk();
     std::optional<ResultTable> describe_query_schema(
@@ -284,6 +292,7 @@ private:
     bool auto_parameterize_ = true;
     bool owns_tmp_db_ = false;
     bool allow_local_io_ = true;
+    bool allow_remote_io_ = true;
     bool explicit_backend_ = false;
     UdfPolicy udf_policy_ = UdfPolicy::Unrestricted;
     bool in_tx_ = false;

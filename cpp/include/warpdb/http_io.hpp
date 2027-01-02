@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <list>
+#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -59,7 +60,8 @@ std::vector<std::pair<std::string, std::string>> aws_sigv4_sign_headers(
     std::string_view secret_key,
     std::string_view session_token,
     std::string_view range_header,
-    std::string_view amz_date_override = "");
+    std::string_view amz_date_override = "",
+    std::string_view payload_sha256_override = "");
 
 void http_clear_global_cache();
 void http_clear_cache_scope(std::string_view cache_scope);
@@ -135,6 +137,30 @@ private:
         const std::string& method,
         const std::string& range_hdr);
 };
+
+// Unified HTTP/HTTPS request client (GET, HEAD, PUT, POST, DELETE) with SigV4, GCS, SSRF pinning,
+// and zero hard link dependencies.
+struct HttpResponse {
+    int status = 0;
+    std::map<std::string, std::string> headers; // lowercase header names
+    std::vector<uint8_t> body;
+};
+
+HttpResponse http_request(
+    const std::string& method,
+    const std::string& url,
+    const std::vector<std::pair<std::string, std::string>>& extra_headers,
+    std::string_view body,
+    const HttpSessionContext& ctx,
+    bool follow_redirects = true);
+
+// Upload a local file to s3://, r2://, gs://, http://, or https:// (automatic S3 multipart > 64 MiB)
+void http_put_file(
+    const std::string& url,
+    const std::string& local_path,
+    const std::string& content_type,
+    const std::vector<std::pair<std::string, std::string>>& extra_headers,
+    const HttpSessionContext& ctx);
 
 // Download entire remote file (for CSV / JSON remote sources)
 std::vector<uint8_t> http_fetch_all(const std::string& url, const HttpSessionContext& ctx);

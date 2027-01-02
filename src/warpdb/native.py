@@ -203,6 +203,31 @@ def _bind_lib_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.warpdb_export_parquet.restype = ctypes.c_int32
 
+    if hasattr(lib, "warpdb_set_allow_remote_io"):
+        lib.warpdb_set_allow_remote_io.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+        lib.warpdb_set_allow_remote_io.restype = ctypes.c_int32
+
+    if hasattr(lib, "warpdb_get_allow_remote_io"):
+        lib.warpdb_get_allow_remote_io.argtypes = [ctypes.c_void_p]
+        lib.warpdb_get_allow_remote_io.restype = ctypes.c_int32
+
+    if hasattr(lib, "warpdb_set_secret"):
+        lib.warpdb_set_secret.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
+        lib.warpdb_set_secret.restype = ctypes.c_int32
+
+    if hasattr(lib, "warpdb_drop_secret"):
+        lib.warpdb_drop_secret.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.warpdb_drop_secret.restype = ctypes.c_int32
+
+    if hasattr(lib, "warpdb_export_iceberg"):
+        lib.warpdb_export_iceberg.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.warpdb_export_iceberg.restype = ctypes.c_int32
+
     lib.warpdb_register_udf.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,

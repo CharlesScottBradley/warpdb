@@ -2,6 +2,21 @@
 
 All notable releases of `warpdb` (`MITNC-1.0`, Copyright 2026 Charles Scott Bradley) are documented here.
 
+## [2.9.0] - 2027-01-01
+
+### Complete Out-of-Core Disk Spill and Zero-Dependency Cloud Lakehouse I/O (`gs://`, S3/R2/GCS Writes, Writable Iceberg v2, Iceberg REST Catalog)
+- **Additive C ABI v2 & Capabilities (`cpp/include/warpdb/warpdb_c.h`, `cpp/src/capi.cpp`, `src/warpdb/native.py`):** Preserved `WARPDB_C_ABI_VERSION == 2u` untouched, added bits 17 through 19 (`WARPDB_CAP_SPILL_V2`, `WARPDB_CAP_CLOUD_WRITE`, `WARPDB_CAP_ICEBERG_REST`; `warpdb_capabilities() == 0xFFFFF`), and exported `warpdb_set_allow_remote_io()`, `warpdb_get_allow_remote_io()`, `warpdb_set_secret()`, `warpdb_drop_secret()`, and `warpdb_export_iceberg()`.
+- **Complete Out-of-Core Disk Spill (`cpp/include/warpdb/{spill_codec,codegen_internal}.hpp`, `cpp/src/{codegen_core,codegen_join,codegen_agg,codegen_stage,runtime_exec}.cpp`):**
+  - Added the shared length-prefixed binary spill codec (`SpillBufWriter`, `SpillBufReader`, `SpillFileGuard`, `WarpSpillWriter`, `WarpSpillReader`) supporting fixed scalars, `GERMAN_STRING` / `BYTEA` / `JSON`, and depth-bounded `WarpNested` (`LIST`/`STRUCT`), with bounded `GSArena` chunk sizing and zero-allocation `emit_col_valid_only()` for `COUNT(col)`.
+  - Generalized Grace hash join spill (`use_grace_spill_join()`) to cover `INNER`, `LEFT`, `SEMI`, `ANTI`, `FULL`, and `RIGHT` joins, multi-key joins across all non-nested key types (`INT*`, `DATE32`, `TIMESTAMP*`, `FLOAT*`, `DECIMAL128`, `UUID`, `INTERVAL`, `INET`, `GERMAN_STRING`, `BYTEA`, `JSON`, `DICT_STRING`), multi-join pipelines, partition-local `GSArena` reclamation, and recursive 16-way salted sub-partitioning (`depth < 3`) for heavy-hitter skew.
+  - Generalized radix-partitioned spilling `GROUP BY` (`use_spillable_radix_agg()`) to spill all group key types (`GERMAN_STRING`, `BYTEA`, `JSON`, `LIST`, `STRUCT`) and all aggregate kinds (`COUNT*`, `SUM`, `AVG`, `MIN`, `MAX`, `FIRST`, `LAST`, `COUNT_DISTINCT`, `STRING_AGG`, `ARRAY_AGG`, `JSONB_AGG`, `STDDEV_*`, `VAR_*`, `QUANTILE`, `ARG_MIN`, `ARG_MAX`, `CPP_UDAF`, `DISTINCT`, `FILTER`, in-aggregate `ORDER BY`) with streaming scan-buffer flushes.
+  - Extended external merge sort (`warp_merge_ext_runs()`) to spill varlen `OutputRow` payloads (`GSView` and `WarpNested`) and perform streaming O(1)-memory `DISTINCT ON` deduplication during the K-way merge when `DISTINCT ON` keys match the `ORDER BY` prefix.
+- **Cloud Lakehouse I/O, Avro OCF Writer, Writable Iceberg v2, and Iceberg REST Catalog (`cpp/include/warpdb/{http_io,avro_mini,lakehouse_io,runtime}.hpp`, `cpp/src/{http_io,lakehouse_io,runtime_catalog,runtime_dml,runtime_exec}.cpp`):**
+  - Added unified `http_request()` (`GET`/`HEAD`/`PUT`/`POST`/`DELETE`) and `http_put_file()` (with automatic S3 multipart upload above 64 MiB), `gs://` URL support (GCS XML HMAC SigV4 and OAuth2 Bearer `GOOGLE_ACCESS_TOKEN`), and automatic HTTP range-cache invalidation on writes while preserving SSRF IP pinning and zero hard library dependencies.
+  - Added `Session::allow_remote_io_` (separate from `allow_local_io_`), `set_secret()` / `drop_secret()`, remote `COPY TO` (`s3://`, `r2://`, `gs://`, `http://`, `https://`), and `COPY TO ... (FORMAT ICEBERG)`.
+  - Added zero-dependency Avro OCF encoding (`write_avro_ocf()`), `export_iceberg_append()` writing Parquet data files, per-column Iceberg v2 lower/upper bounds, Avro manifests and manifest lists, and atomic commits (`O_CREAT | O_EXCL` locally, `If-None-Match: *` on object stores, and `assert-ref-snapshot-id` on Iceberg REST catalogs), plus `rest+http://` and `rest+https://` Iceberg REST catalog reads and writes.
+- **Verification (`tests/test_v2_9_spill_and_cloud_lakehouse.py`, `docs/milestones/V2_9_VERDICT.md`):** Verified `0` warnings under `-std=c++23 -O3 -Wall -Wextra -Werror` across `ftlc 0.6.1`, `clang++`, and `g++`, `0` external link dependencies via `otool -L` and `ldd`, `24/24` spill and cloud lakehouse tests with zero temp file leaks, full macOS pytest, Rust, Node, and `UBSan` (`0` findings), plus ARM64 Linux `ASan + UBSan` (`0` findings) and live NVIDIA Blackwell GB10 CUDA parity.
+
 ## [2.8.0] - 2027-01-01
 
 ### CUDA GPU Tier Phase 2, Zero-Dependency `.warpdb` IVF-PQ ANN Index, and Shared CPU-Only PTX Socket IPC

@@ -1,11 +1,14 @@
 #include "warpdb/lakehouse_io.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -13,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -1035,13 +1039,34 @@ std::shared_ptr<TableMeta> import_iceberg_to_warpdb(
     LakehouseReadStats* out_stats,
     const HttpSessionContext* http_ctx) {
     std::string root = trim_slash(table_uri);
-    if (root.size() >= 14 && root.substr(root.size() - 14) == ".metadata.json") {
-        size_t pos_m = root.rfind("/metadata/");
-        if (pos_m != std::string::npos) root = root.substr(0, pos_m);
-    }
+    std::vector<uint8_t> mbytes;
 
-    std::string meta_uri = find_iceberg_metadata_uri(table_uri, http_ctx);
-    std::vector<uint8_t> mbytes = fetch_bytes_required(meta_uri, http_ctx);
+    std::string rest_cat, rest_ns, rest_tbl;
+    if (parse_iceberg_rest_uri(table_uri, rest_cat, rest_ns, rest_tbl)) {
+        HttpSessionContext def_ctx;
+        auto loaded = iceberg_rest_load_table(rest_cat, rest_ns, rest_tbl, http_ctx ? *http_ctx : def_ctx);
+        if (!loaded.table_location.empty()) {
+            root = trim_slash(loaded.table_location);
+        } else if (!loaded.metadata_location.empty()) {
+            root = trim_slash(loaded.metadata_location);
+            size_t pos_m = root.rfind("/metadata/");
+            if (pos_m != std::string::npos) root = root.substr(0, pos_m);
+        }
+        if (!loaded.metadata_json.empty()) {
+            mbytes.assign(loaded.metadata_json.begin(), loaded.metadata_json.end());
+        } else if (!loaded.metadata_location.empty()) {
+            mbytes = fetch_bytes_required(loaded.metadata_location, http_ctx);
+        } else {
+            throw std::runtime_error("Iceberg REST catalog load_table returned neither metadata nor metadata-location");
+        }
+    } else {
+        if (root.size() >= 14 && root.substr(root.size() - 14) == ".metadata.json") {
+            size_t pos_m = root.rfind("/metadata/");
+            if (pos_m != std::string::npos) root = root.substr(0, pos_m);
+        }
+        std::string meta_uri = find_iceberg_metadata_uri(table_uri, http_ctx);
+        mbytes = fetch_bytes_required(meta_uri, http_ctx);
+    }
     JsonValue mj = parse_json(std::string_view(reinterpret_cast<const char*>(mbytes.data()), mbytes.size()));
     if (!mj.is_object()) throw std::runtime_error("Invalid Apache Iceberg metadata JSON");
 
@@ -1253,6 +1278,704 @@ std::shared_ptr<TableMeta> import_iceberg_to_warpdb(
 
     if (out_stats) *out_stats = lstats;
     return tm;
+}
+
+namespace {
+
+std::atomic<uint64_t> g_iceberg_nonce{1};
+
+std::string gen_iceberg_uuid() {
+    uint64_t t = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    uint64_t n = g_iceberg_nonce.fetch_add(1, std::memory_order_relaxed);
+    uint64_t a = (t ^ (n * 0x9e3779b97f4a7c15ULL)) * 0xbf58476d1ce4e5b9ULL;
+    uint64_t b = ((t >> 17) ^ (static_cast<uint64_t>(::getpid()) << 32) ^ (n * 0x94d049bb133111ebULL)) * 0x94d049bb133111ebULL;
+    a = (a & 0xFFFFFFFFFFFF0FFFULL) | 0x0000000000004000ULL;
+    b = (b & 0x3FFFFFFFFFFFFFFFULL) | 0x8000000000000000ULL;
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%08x-%04x-%04x-%04x-%012llx",
+                  static_cast<unsigned>((a >> 32) & 0xFFFFFFFFU),
+                  static_cast<unsigned>((a >> 16) & 0xFFFFU),
+                  static_cast<unsigned>(a & 0xFFFFU),
+                  static_cast<unsigned>((b >> 48) & 0xFFFFU),
+                  static_cast<unsigned long long>(b & 0xFFFFFFFFFFFFULL));
+    return std::string(buf);
+}
+
+std::string iceberg_json_str(std::string_view s) {
+    std::string out = "\"";
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\b') out += "\\b";
+        else if (c == '\f') out += "\\f";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20U) {
+            char b[8];
+            std::snprintf(b, sizeof(b), "\\u%04x", static_cast<unsigned>(c));
+            out += b;
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string iceberg_json_serialize(const JsonValue& v) {
+    switch (v.kind) {
+        case JsonValue::Kind::Null: return "null";
+        case JsonValue::Kind::Bool: return v.bval ? "true" : "false";
+        case JsonValue::Kind::Int: return std::to_string(v.ival);
+        case JsonValue::Kind::Double: {
+            char b[64];
+            std::snprintf(b, sizeof(b), "%.17g", v.dval);
+            return std::string(b);
+        }
+        case JsonValue::Kind::String: return iceberg_json_str(v.sval);
+        case JsonValue::Kind::Array: {
+            std::string out = "[";
+            for (size_t i = 0; i < v.arr.size(); ++i) {
+                if (i > 0) out.push_back(',');
+                out += iceberg_json_serialize(v.arr[i]);
+            }
+            out.push_back(']');
+            return out;
+        }
+        case JsonValue::Kind::Object: {
+            std::string out = "{";
+            bool first = true;
+            for (const auto& kv : v.obj) {
+                if (!first) out.push_back(',');
+                first = false;
+                out += iceberg_json_str(kv.first) + ":" + iceberg_json_serialize(kv.second);
+            }
+            out.push_back('}');
+            return out;
+        }
+    }
+    return "null";
+}
+
+std::string warp_type_to_iceberg_type(const ResultColumn& col) {
+    switch (col.dtype) {
+        case WarpType::BOOL: return "boolean";
+        case WarpType::INT32: return "int";
+        case WarpType::INT64: return "long";
+        case WarpType::FLOAT32: return "float";
+        case WarpType::FLOAT64: return "double";
+        case WarpType::DATE32: return "date";
+        case WarpType::TIMESTAMP: return "timestamp";
+        case WarpType::TIMESTAMPTZ: return "timestamptz";
+        case WarpType::TIME: return "time";
+        case WarpType::UUID: return "uuid";
+        case WarpType::BYTEA: return "binary";
+        case WarpType::DECIMAL64:
+        case WarpType::DECIMAL128: {
+            int p = (col.decimal_precision > 0) ? col.decimal_precision : (col.dtype == WarpType::DECIMAL64 ? 18 : 38);
+            int s = (col.decimal_scale >= 0) ? col.decimal_scale : 0;
+            return "decimal(" + std::to_string(p) + ", " + std::to_string(s) + ")";
+        }
+        default: return "string";
+    }
+}
+
+std::string build_iceberg_schema_json(const ResultTable& rt, int schema_id = 0) {
+    std::ostringstream oss;
+    oss << "{\"type\":\"struct\",\"schema-id\":" << schema_id << ",\"fields\":[";
+    for (size_t i = 0; i < rt.columns.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << "{\"id\":" << (i + 1)
+            << ",\"name\":" << iceberg_json_str(rt.columns[i].name)
+            << ",\"required\":false"
+            << ",\"type\":" << iceberg_json_str(warp_type_to_iceberg_type(rt.columns[i])) << "}";
+    }
+    oss << "]}";
+    return oss.str();
+}
+
+void write_bytes_local_atomic(const std::string& path, const void* data, size_t nbytes, bool exclusive_create) {
+    std::filesystem::path p(path);
+    if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path());
+    if (exclusive_create) {
+        int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0644);
+        if (fd < 0) {
+            throw std::runtime_error("Iceberg atomic create failed (possible concurrent commit conflict) for: " + path);
+        }
+        size_t off = 0;
+        const auto* ptr = static_cast<const uint8_t*>(data);
+        while (off < nbytes) {
+            ssize_t n = ::write(fd, ptr + off, nbytes - off);
+            if (n < 0) { if (errno == EINTR) continue; ::close(fd); ::unlink(path.c_str()); throw std::runtime_error("Iceberg write failed: " + path); }
+            off += static_cast<size_t>(n);
+        }
+        if (::close(fd) != 0) { ::unlink(path.c_str()); throw std::runtime_error("Iceberg close failed: " + path); }
+        return;
+    }
+    std::string tmp = path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(g_iceberg_nonce.fetch_add(1));
+    int fd = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0644);
+    if (fd < 0) throw std::runtime_error("Iceberg temp open failed: " + tmp);
+    size_t off = 0;
+    const auto* ptr = static_cast<const uint8_t*>(data);
+    while (off < nbytes) {
+        ssize_t n = ::write(fd, ptr + off, nbytes - off);
+        if (n < 0) { if (errno == EINTR) continue; ::close(fd); ::unlink(tmp.c_str()); throw std::runtime_error("Iceberg temp write failed: " + tmp); }
+        off += static_cast<size_t>(n);
+    }
+    if (::close(fd) != 0 || ::rename(tmp.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        throw std::runtime_error("Iceberg atomic rename failed: " + path);
+    }
+}
+
+void put_iceberg_bytes(
+    const std::string& uri,
+    const void* data,
+    size_t nbytes,
+    const std::string& content_type,
+    bool if_none_match,
+    const HttpSessionContext* http_ctx) {
+    if (is_remote_url(uri)) {
+        HttpSessionContext def_ctx;
+        std::vector<std::pair<std::string, std::string>> hdrs;
+        if (!content_type.empty()) hdrs.emplace_back("Content-Type", content_type);
+        if (if_none_match) hdrs.emplace_back("If-None-Match", "*");
+        HttpResponse rep = http_request(
+            "PUT", uri, hdrs,
+            std::string_view(static_cast<const char*>(data), nbytes),
+            http_ctx ? *http_ctx : def_ctx, false);
+        if (rep.status < 200 || rep.status >= 300) {
+            throw std::runtime_error("Iceberg remote PUT failed (HTTP " + std::to_string(rep.status) + ") for: " + uri);
+        }
+        return;
+    }
+    write_bytes_local_atomic(strip_file_scheme(uri), data, nbytes, if_none_match);
+}
+
+std::string uri_encode_component(std::string_view s) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '_' || c == '-' || c == '~' || c == '.') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xFU]);
+            out.push_back(kHex[c & 0xFU]);
+        }
+    }
+    return out;
+}
+
+IcebergRestTableLoad parse_rest_table_load_json(const std::vector<uint8_t>& body) {
+    JsonValue j = parse_json(std::string_view(reinterpret_cast<const char*>(body.data()), body.size()));
+    if (!j.is_object()) throw std::runtime_error("Iceberg REST catalog returned non-object JSON");
+    IcebergRestTableLoad res;
+    if (j.has("metadata-location") && j.at("metadata-location").is_string()) {
+        res.metadata_location = j.at("metadata-location").sval;
+    }
+    if (j.has("metadata") && j.at("metadata").is_object()) {
+        const auto& m = j.at("metadata");
+        if (m.has("location") && m.at("location").is_string()) {
+            res.table_location = m.at("location").sval;
+        }
+        res.metadata_json = iceberg_json_serialize(m);
+    }
+    return res;
+}
+
+}  // namespace
+
+bool parse_iceberg_rest_uri(
+    const std::string& uri,
+    std::string& out_catalog_url,
+    std::string& out_namespace,
+    std::string& out_table) {
+    std::string low = to_lower(uri);
+    if (low.rfind("rest+http://", 0) != 0 && low.rfind("rest+https://", 0) != 0) return false;
+    std::string http_u = uri.substr(5); // strip "rest+"
+    size_t v1 = http_u.find("/v1/namespaces/");
+    if (v1 == std::string::npos) {
+        throw std::runtime_error("Invalid Iceberg REST URI (expected rest+http(s)://host/v1/namespaces/<ns>/tables/<tbl>): " + uri);
+    }
+    out_catalog_url = trim_slash(http_u.substr(0, v1));
+    std::string rest = http_u.substr(v1 + 15);
+    size_t tpos = rest.find("/tables/");
+    if (tpos == std::string::npos || tpos == 0 || tpos + 8 >= rest.size()) {
+        throw std::runtime_error("Invalid Iceberg REST URI (missing /tables/<name>): " + uri);
+    }
+    out_namespace = url_decode(rest.substr(0, tpos));
+    std::string tbl = rest.substr(tpos + 8);
+    size_t qm = tbl.find_first_of("?#/");
+    if (qm != std::string::npos) tbl.resize(qm);
+    out_table = url_decode(tbl);
+    if (out_namespace.empty() || out_table.empty()) {
+        throw std::runtime_error("Invalid Iceberg REST URI (empty namespace or table): " + uri);
+    }
+    return true;
+}
+
+std::string iceberg_rest_get_config(
+    const std::string& catalog_url,
+    const HttpSessionContext& ctx) {
+    std::string url = trim_slash(catalog_url) + "/v1/config";
+    HttpResponse rep = http_request("GET", url, {{"Accept", "application/json"}}, "", ctx, true);
+    if (rep.status < 200 || rep.status >= 300) {
+        throw std::runtime_error("Iceberg REST GET /v1/config failed (HTTP " + std::to_string(rep.status) + ")");
+    }
+    return std::string(reinterpret_cast<const char*>(rep.body.data()), rep.body.size());
+}
+
+IcebergRestTableLoad iceberg_rest_load_table(
+    const std::string& catalog_url,
+    const std::string& ns,
+    const std::string& table,
+    const HttpSessionContext& ctx) {
+    std::string url = trim_slash(catalog_url) + "/v1/namespaces/" +
+                      uri_encode_component(ns) + "/tables/" + uri_encode_component(table);
+    HttpResponse rep = http_request("GET", url, {{"Accept", "application/json"}}, "", ctx, true);
+    if (rep.status < 200 || rep.status >= 300) {
+        throw std::runtime_error("Iceberg REST load_table failed (HTTP " + std::to_string(rep.status) + ") for " + ns + "." + table);
+    }
+    return parse_rest_table_load_json(rep.body);
+}
+
+IcebergRestTableLoad iceberg_rest_create_table(
+    const std::string& catalog_url,
+    const std::string& ns,
+    const std::string& table,
+    const std::string& schema_json,
+    const HttpSessionContext& ctx) {
+    std::string url = trim_slash(catalog_url) + "/v1/namespaces/" + uri_encode_component(ns) + "/tables";
+    std::string body = "{\"name\":" + iceberg_json_str(table) + ",\"schema\":" + schema_json + "}";
+    HttpResponse rep = http_request(
+        "POST", url,
+        {{"Content-Type", "application/json"}, {"Accept", "application/json"}},
+        body, ctx, false);
+    if (rep.status < 200 || rep.status >= 300) {
+        throw std::runtime_error("Iceberg REST create_table failed (HTTP " + std::to_string(rep.status) + ") for " + ns + "." + table);
+    }
+    return parse_rest_table_load_json(rep.body);
+}
+
+IcebergRestTableLoad iceberg_rest_commit_table(
+    const std::string& catalog_url,
+    const std::string& ns,
+    const std::string& table,
+    const std::string& commit_body_json,
+    const HttpSessionContext& ctx) {
+    std::string url = trim_slash(catalog_url) + "/v1/namespaces/" +
+                      uri_encode_component(ns) + "/tables/" + uri_encode_component(table);
+    HttpResponse rep = http_request(
+        "POST", url,
+        {{"Content-Type", "application/json"}, {"Accept", "application/json"}},
+        commit_body_json, ctx, false);
+    if (rep.status < 200 || rep.status >= 300) {
+        throw std::runtime_error("Iceberg REST commit_table failed (HTTP " + std::to_string(rep.status) + ") for " + ns + "." + table);
+    }
+    return parse_rest_table_load_json(rep.body);
+}
+
+int64_t export_iceberg_append(
+    const ResultTable& rt,
+    const std::string& table_uri,
+    const HttpSessionContext* http_ctx,
+    const std::string& temp_dir) {
+    HttpSessionContext def_ctx;
+    const HttpSessionContext& ctx = http_ctx ? *http_ctx : def_ctx;
+
+    std::string rest_cat, rest_ns, rest_tbl;
+    bool is_rest = parse_iceberg_rest_uri(table_uri, rest_cat, rest_ns, rest_tbl);
+
+    std::string root = trim_slash(table_uri);
+    JsonValue existing_meta;
+    bool have_existing = false;
+    int64_t prev_ver = 0;
+
+    if (is_rest) {
+        try {
+            auto loaded = iceberg_rest_load_table(rest_cat, rest_ns, rest_tbl, ctx);
+            if (!loaded.table_location.empty()) root = trim_slash(loaded.table_location);
+            if (!loaded.metadata_json.empty()) {
+                existing_meta = parse_json(loaded.metadata_json);
+                have_existing = existing_meta.is_object();
+            }
+        } catch (const std::exception& ex) {
+            if (!std::string_view(ex.what()).contains("(HTTP 404)")) throw;
+            auto created = iceberg_rest_create_table(rest_cat, rest_ns, rest_tbl, build_iceberg_schema_json(rt, 0), ctx);
+            if (!created.table_location.empty()) root = trim_slash(created.table_location);
+            if (!created.metadata_json.empty()) {
+                existing_meta = parse_json(created.metadata_json);
+                have_existing = existing_meta.is_object();
+            }
+        }
+        if (root.empty() || root.rfind("rest+", 0) == 0) {
+            throw std::runtime_error("Iceberg REST catalog did not provide a valid table location");
+        }
+    } else {
+        try {
+            std::string meta_uri = find_iceberg_metadata_uri(table_uri, http_ctx);
+            std::vector<uint8_t> mb = fetch_bytes_required(meta_uri, http_ctx);
+            existing_meta = parse_json(std::string_view(reinterpret_cast<const char*>(mb.data()), mb.size()));
+            have_existing = existing_meta.is_object();
+            size_t sl = meta_uri.rfind('/');
+            std::string fn = (sl == std::string::npos) ? meta_uri : meta_uri.substr(sl + 1);
+            if (fn.size() > 15 && fn[0] == 'v' && fn.ends_with(".metadata.json")) {
+                int64_t v = 0;
+                if (str_to_i64(fn.substr(1, fn.size() - 15), v)) prev_ver = v;
+            }
+        } catch (...) {
+            have_existing = false;
+            prev_ver = 0;
+        }
+    }
+
+    // 1. Write Parquet data file (local or temp + remote upload)
+    std::string data_uuid = gen_iceberg_uuid();
+    std::string data_rel = "data/" + data_uuid + ".parquet";
+    std::string data_uri = join_uri(root, data_rel);
+    int64_t data_file_size = 0;
+
+    if (is_remote_url(data_uri)) {
+        std::string tdir = temp_dir.empty() ? "/tmp" : temp_dir;
+        std::string tmp_pq = tdir + "/warp_ice_" + data_uuid + ".parquet";
+        struct TmpClean { std::string p; ~TmpClean() { if (!p.empty()) ::unlink(p.c_str()); } } tc{tmp_pq};
+        write_result_to_parquet(rt, tmp_pq);
+        data_file_size = static_cast<int64_t>(std::filesystem::file_size(tmp_pq));
+        http_put_file(data_uri, tmp_pq, "application/octet-stream", {}, ctx);
+    } else {
+        std::string lp = strip_file_scheme(data_uri);
+        std::filesystem::path pp(lp);
+        if (pp.has_parent_path()) std::filesystem::create_directories(pp.parent_path());
+        write_result_to_parquet(rt, lp);
+        data_file_size = static_cast<int64_t>(std::filesystem::file_size(lp));
+    }
+
+    // 2. Compute per-column Iceberg v2 bounds & counts
+    std::vector<avro_mini::AvroVal> val_counts_arr;
+    std::vector<avro_mini::AvroVal> null_counts_arr;
+    std::vector<avro_mini::AvroVal> lower_bounds_arr;
+    std::vector<avro_mini::AvroVal> upper_bounds_arr;
+
+    auto kv_entry = [](int32_t fid, avro_mini::AvroVal val) {
+        return avro_mini::AvroVal::make_record({
+            {"key", avro_mini::AvroVal::make_i64(fid)},
+            {"value", std::move(val)},
+        });
+    };
+
+    for (size_t ci = 0; ci < rt.columns.size(); ++ci) {
+        const auto& col = rt.columns[ci];
+        int32_t fid = static_cast<int32_t>(ci + 1);
+        int64_t nulls = 0;
+        for (int64_t r = 0; r < rt.num_rows; ++r) {
+            if (!col_row_is_valid(col, r)) ++nulls;
+        }
+        val_counts_arr.push_back(kv_entry(fid, avro_mini::AvroVal::make_i64(rt.num_rows)));
+        null_counts_arr.push_back(kv_entry(fid, avro_mini::AvroVal::make_i64(nulls)));
+
+        if (rt.num_rows == nulls) continue;
+        if (col.dtype == WarpType::INT32 || col.dtype == WarpType::DATE32) {
+            const auto* p = reinterpret_cast<const int32_t*>(col.data.data());
+            int32_t lo = std::numeric_limits<int32_t>::max(), hi = std::numeric_limits<int32_t>::min();
+            for (int64_t r = 0; r < rt.num_rows; ++r) {
+                if (!col_row_is_valid(col, r)) continue;
+                if (p[r] < lo) lo = p[r];
+                if (p[r] > hi) hi = p[r];
+            }
+            std::vector<uint8_t> lb(4), hb(4);
+            std::memcpy(lb.data(), &lo, 4); std::memcpy(hb.data(), &hi, 4);
+            lower_bounds_arr.push_back(kv_entry(fid, avro_mini::AvroVal::make_bytes(std::move(lb))));
+            upper_bounds_arr.push_back(kv_entry(fid, avro_mini::AvroVal::make_bytes(std::move(hb))));
+        } else if (col.dtype == WarpType::INT64 || col.dtype == WarpType::TIMESTAMP ||
+                   col.dtype == WarpType::TIMESTAMPTZ || col.dtype == WarpType::TIME) {
+            const auto* p = reinterpret_cast<const int64_t*>(col.data.data());
+            int64_t lo = std::numeric_limits<int64_t>::max(), hi = std::numeric_limits<int64_t>::min();
+            for (int64_t r = 0; r < rt.num_rows; ++r) {
+                if (!col_row_is_valid(col, r)) continue;
+                if (p[r] < lo) lo = p[r];
+                if (p[r] > hi) hi = p[r];
+            }
+            std::vector<uint8_t> lb(8), hb(8);
+            std::memcpy(lb.data(), &lo, 8); std::memcpy(hb.data(), &hi, 8);
+            lower_bounds_arr.push_back(kv_entry(fid, avro_mini::AvroVal::make_bytes(std::move(lb))));
+            upper_bounds_arr.push_back(kv_entry(fid, avro_mini::AvroVal::make_bytes(std::move(hb))));
+        } else if (col.dtype == WarpType::FLOAT32) {
+            const auto* p = reinterpret_cast<const float*>(col.data.data());
+            bool any = false; float lo = 0.0f, hi = 0.0f;
+            for (int64_t r = 0; r < rt.num_rows; ++r) {
+                if (!col_row_is_valid(col, r) || std::isnan(p[r])) continue;
+                if (!any || p[r] < lo) lo = p[r];
+                if (!any || p[r] > hi) hi = p[r];
+                any = true;
+            }
+            if (any) {
+                std::vector<uint8_t> lb(4), hb(4);
+                std::memcpy(lb.data(), &lo, 4); std::memcpy(hb.data(), &hi, 4);
+                lower_bounds_arr.push_back(kv_entry(fid, avro_mini::AvroVal::make_bytes(std::move(lb))));
+                upper_bounds_arr.push_back(kv_entry(fid, avro_mini::AvroVal::make_bytes(std::move(hb))));
+            }
+        } else if (col.dtype == WarpType::FLOAT64) {
+            const auto* p = reinterpret_cast<const double*>(col.data.data());
+            bool any = false; double lo = 0.0, hi = 0.0;
+            for (int64_t r = 0; r < rt.num_rows; ++r) {
+                if (!col_row_is_valid(col, r) || std::isnan(p[r])) continue;
+                if (!any || p[r] < lo) lo = p[r];
+                if (!any || p[r] > hi) hi = p[r];
+                any = true;
+            }
+            if (any) {
+                std::vector<uint8_t> lb(8), hb(8);
+                std::memcpy(lb.data(), &lo, 8); std::memcpy(hb.data(), &hi, 8);
+                lower_bounds_arr.push_back(kv_entry(fid, avro_mini::AvroVal::make_bytes(std::move(lb))));
+                upper_bounds_arr.push_back(kv_entry(fid, avro_mini::AvroVal::make_bytes(std::move(hb))));
+            }
+        } else if (col.dtype == WarpType::GERMAN_STRING || col.dtype == WarpType::DICT_STRING) {
+            bool any = false; std::string lo, hi;
+            for (int64_t r = 0; r < rt.num_rows; ++r) {
+                if (!col_row_is_valid(col, r)) continue;
+                std::string s = col_row_str(col, r);
+                if (!any || s < lo) lo = s;
+                if (!any || s > hi) hi = s;
+                any = true;
+            }
+            if (any) {
+                lower_bounds_arr.push_back(kv_entry(fid, avro_mini::AvroVal::make_bytes(std::vector<uint8_t>(lo.begin(), lo.end()))));
+                upper_bounds_arr.push_back(kv_entry(fid, avro_mini::AvroVal::make_bytes(std::vector<uint8_t>(hi.begin(), hi.end()))));
+            }
+        }
+    }
+
+    // 3. Determine snapshot ID, sequence number, parent snapshot, and existing manifests
+    int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    int64_t prev_snap_id = -1;
+    int64_t prev_seq = 0;
+    std::string table_uuid = gen_iceberg_uuid();
+    std::vector<avro_mini::AvroVal> prev_manifest_records;
+
+    if (have_existing) {
+        if (existing_meta.has("table-uuid") && existing_meta.at("table-uuid").is_string()) {
+            table_uuid = existing_meta.at("table-uuid").sval;
+        }
+        if (existing_meta.has("last-sequence-number") && existing_meta.at("last-sequence-number").is_number()) {
+            prev_seq = existing_meta.at("last-sequence-number").as_int();
+        }
+        if (existing_meta.has("current-snapshot-id") && existing_meta.at("current-snapshot-id").is_number()) {
+            prev_snap_id = existing_meta.at("current-snapshot-id").as_int();
+            if (prev_snap_id >= 0 && existing_meta.has("snapshots") && existing_meta.at("snapshots").is_array()) {
+                for (const auto& s : existing_meta.at("snapshots").arr) {
+                    if (s.is_object() && s.has("snapshot-id") && s.at("snapshot-id").as_int() == prev_snap_id &&
+                        s.has("manifest-list") && s.at("manifest-list").is_string()) {
+                        std::string old_ml = resolve_iceberg_uri(root, s.at("manifest-list").sval);
+                        std::vector<uint8_t> mlb = fetch_bytes_required(old_ml, http_ctx);
+                        auto old_ocf = avro_mini::read_avro_ocf(mlb.data(), mlb.size());
+                        prev_manifest_records = std::move(old_ocf.records);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    int64_t snap_id = now_ms * 1000LL + static_cast<int64_t>(g_iceberg_nonce.fetch_add(1) % 1000ULL);
+    if (snap_id <= prev_snap_id) snap_id = prev_snap_id + 1;
+    int64_t seq_num = prev_seq + 1;
+
+    // 4. Encode & write Iceberg v2 Avro manifest
+    static constexpr const char* kManifestSchemaJson =
+        R"({"type":"record","name":"manifest_entry","fields":[)"
+        R"({"name":"status","type":"int"},)"
+        R"({"name":"snapshot_id","type":["null","long"]},)"
+        R"({"name":"sequence_number","type":["null","long"]},)"
+        R"({"name":"file_sequence_number","type":["null","long"]},)"
+        R"({"name":"data_file","type":{"type":"record","name":"r2","fields":[)"
+        R"({"name":"content","type":"int"},)"
+        R"({"name":"file_path","type":"string"},)"
+        R"({"name":"file_format","type":"string"},)"
+        R"({"name":"partition","type":{"type":"record","name":"r102","fields":[]}},)"
+        R"({"name":"record_count","type":"long"},)"
+        R"({"name":"file_size_in_bytes","type":"long"},)"
+        R"({"name":"value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k119_v120","fields":[{"name":"key","type":"int"},{"name":"value","type":"long"}]}}]},)"
+        R"({"name":"null_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k121_v122","fields":[{"name":"key","type":"int"},{"name":"value","type":"long"}]}}]},)"
+        R"({"name":"lower_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k126_v127","fields":[{"name":"key","type":"int"},{"name":"value","type":"bytes"}]}}]},)"
+        R"({"name":"upper_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k129_v130","fields":[{"name":"key","type":"int"},{"name":"value","type":"bytes"}]}}]})"
+        R"(]}}]})";
+
+    avro_mini::AvroVal df_rec = avro_mini::AvroVal::make_record({
+        {"content", avro_mini::AvroVal::make_i64(0)},
+        {"file_path", avro_mini::AvroVal::make_str(data_uri)},
+        {"file_format", avro_mini::AvroVal::make_str("PARQUET")},
+        {"partition", avro_mini::AvroVal::make_record({})},
+        {"record_count", avro_mini::AvroVal::make_i64(rt.num_rows)},
+        {"file_size_in_bytes", avro_mini::AvroVal::make_i64(data_file_size)},
+        {"value_counts", avro_mini::AvroVal::make_array(std::move(val_counts_arr))},
+        {"null_value_counts", avro_mini::AvroVal::make_array(std::move(null_counts_arr))},
+        {"lower_bounds", avro_mini::AvroVal::make_array(std::move(lower_bounds_arr))},
+        {"upper_bounds", avro_mini::AvroVal::make_array(std::move(upper_bounds_arr))},
+    });
+    avro_mini::AvroVal mf_entry = avro_mini::AvroVal::make_record({
+        {"status", avro_mini::AvroVal::make_i64(1)},
+        {"snapshot_id", avro_mini::AvroVal::make_i64(snap_id)},
+        {"sequence_number", avro_mini::AvroVal::make_i64(seq_num)},
+        {"file_sequence_number", avro_mini::AvroVal::make_i64(seq_num)},
+        {"data_file", std::move(df_rec)},
+    });
+
+    std::string schema_json = build_iceberg_schema_json(rt, 0);
+    std::vector<uint8_t> mf_bytes = avro_mini::write_avro_ocf(
+        kManifestSchemaJson, {mf_entry},
+        {{"format-version", "2"}, {"content", "data"}, {"schema", schema_json}, {"schema-id", "0"}, {"partition-spec", "[]"}, {"partition-spec-id", "0"}});
+
+    std::string mf_uuid = gen_iceberg_uuid();
+    std::string mf_uri = join_uri(root, "metadata/" + mf_uuid + "-m0.avro");
+    put_iceberg_bytes(mf_uri, mf_bytes.data(), mf_bytes.size(), "application/octet-stream", false, http_ctx);
+
+    // 5. Encode & write Iceberg v2 Avro manifest-list (preserving parent snapshot manifests)
+    static constexpr const char* kManifestListSchemaJson =
+        R"({"type":"record","name":"manifest_file","fields":[)"
+        R"({"name":"manifest_path","type":"string"},)"
+        R"({"name":"manifest_length","type":"long"},)"
+        R"({"name":"partition_spec_id","type":"int"},)"
+        R"({"name":"content","type":"int"},)"
+        R"({"name":"sequence_number","type":"long"},)"
+        R"({"name":"min_sequence_number","type":"long"},)"
+        R"({"name":"added_snapshot_id","type":"long"},)"
+        R"({"name":"added_files_count","type":"int"},)"
+        R"({"name":"existing_files_count","type":"int"},)"
+        R"({"name":"deleted_files_count","type":"int"},)"
+        R"({"name":"added_rows_count","type":"long"},)"
+        R"({"name":"existing_rows_count","type":"long"},)"
+        R"({"name":"deleted_rows_count","type":"long"})"
+        R"(]})";
+
+    std::vector<avro_mini::AvroVal> ml_records;
+    for (const auto& pr : prev_manifest_records) {
+        const auto* mp = pr.field("manifest_path");
+        if (!mp || mp->is_null()) continue;
+        auto get_i = [&](const char* k, int64_t def) {
+            const auto* f = pr.field(k);
+            return (f && !f->is_null()) ? f->as_i64(def) : def;
+        };
+        ml_records.push_back(avro_mini::AvroVal::make_record({
+            {"manifest_path", avro_mini::AvroVal::make_str(mp->as_str())},
+            {"manifest_length", avro_mini::AvroVal::make_i64(get_i("manifest_length", 0))},
+            {"partition_spec_id", avro_mini::AvroVal::make_i64(get_i("partition_spec_id", 0))},
+            {"content", avro_mini::AvroVal::make_i64(get_i("content", 0))},
+            {"sequence_number", avro_mini::AvroVal::make_i64(get_i("sequence_number", 1))},
+            {"min_sequence_number", avro_mini::AvroVal::make_i64(get_i("min_sequence_number", 1))},
+            {"added_snapshot_id", avro_mini::AvroVal::make_i64(get_i("added_snapshot_id", prev_snap_id))},
+            {"added_files_count", avro_mini::AvroVal::make_i64(get_i("added_files_count", 0))},
+            {"existing_files_count", avro_mini::AvroVal::make_i64(get_i("existing_files_count", 0))},
+            {"deleted_files_count", avro_mini::AvroVal::make_i64(get_i("deleted_files_count", 0))},
+            {"added_rows_count", avro_mini::AvroVal::make_i64(get_i("added_rows_count", 0))},
+            {"existing_rows_count", avro_mini::AvroVal::make_i64(get_i("existing_rows_count", 0))},
+            {"deleted_rows_count", avro_mini::AvroVal::make_i64(get_i("deleted_rows_count", 0))},
+        }));
+    }
+    ml_records.push_back(avro_mini::AvroVal::make_record({
+        {"manifest_path", avro_mini::AvroVal::make_str(mf_uri)},
+        {"manifest_length", avro_mini::AvroVal::make_i64(static_cast<int64_t>(mf_bytes.size()))},
+        {"partition_spec_id", avro_mini::AvroVal::make_i64(0)},
+        {"content", avro_mini::AvroVal::make_i64(0)},
+        {"sequence_number", avro_mini::AvroVal::make_i64(seq_num)},
+        {"min_sequence_number", avro_mini::AvroVal::make_i64(seq_num)},
+        {"added_snapshot_id", avro_mini::AvroVal::make_i64(snap_id)},
+        {"added_files_count", avro_mini::AvroVal::make_i64(1)},
+        {"existing_files_count", avro_mini::AvroVal::make_i64(0)},
+        {"deleted_files_count", avro_mini::AvroVal::make_i64(0)},
+        {"added_rows_count", avro_mini::AvroVal::make_i64(rt.num_rows)},
+        {"existing_rows_count", avro_mini::AvroVal::make_i64(0)},
+        {"deleted_rows_count", avro_mini::AvroVal::make_i64(0)},
+    }));
+
+    std::vector<uint8_t> ml_bytes = avro_mini::write_avro_ocf(
+        kManifestListSchemaJson, ml_records,
+        {{"format-version", "2"}, {"snapshot-id", std::to_string(snap_id)}, {"sequence-number", std::to_string(seq_num)}});
+    std::string ml_uri = join_uri(root, "metadata/snap-" + std::to_string(snap_id) + "-1-" + mf_uuid + ".avro");
+    put_iceberg_bytes(ml_uri, ml_bytes.data(), ml_bytes.size(), "application/octet-stream", false, http_ctx);
+
+    // Build snapshot JSON object
+    std::ostringstream snap_oss;
+    snap_oss << "{\"snapshot-id\":" << snap_id;
+    if (prev_snap_id >= 0) snap_oss << ",\"parent-snapshot-id\":" << prev_snap_id;
+    snap_oss << ",\"sequence-number\":" << seq_num
+             << ",\"timestamp-ms\":" << now_ms
+             << ",\"manifest-list\":" << iceberg_json_str(ml_uri)
+             << ",\"summary\":{\"operation\":\"append\",\"added-data-files\":\"1\",\"added-records\":\"" << rt.num_rows << "\"}"
+             << ",\"schema-id\":0}";
+    std::string snap_json = snap_oss.str();
+
+    // 6. Commit atomically via Iceberg REST Catalog OR versioned vN.metadata.json
+    if (is_rest) {
+        std::ostringstream commit_oss;
+        commit_oss << "{\"requirements\":[{\"type\":\"assert-ref-snapshot-id\",\"ref\":\"main\",\"snapshot-id\":";
+        if (prev_snap_id >= 0) commit_oss << prev_snap_id;
+        else commit_oss << "null";
+        commit_oss << "}],\"updates\":[{\"action\":\"add-snapshot\",\"snapshot\":" << snap_json << "},"
+                   << "{\"action\":\"set-snapshot-ref\",\"ref-name\":\"main\",\"type\":\"branch\",\"snapshot-id\":" << snap_id << "}]}";
+        (void)iceberg_rest_commit_table(rest_cat, rest_ns, rest_tbl, commit_oss.str(), ctx);
+        return snap_id;
+    }
+
+    // Build updated v<N+1>.metadata.json
+    int64_t next_ver = prev_ver + 1;
+    std::ostringstream meta_oss;
+    meta_oss << "{\"format-version\":2"
+             << ",\"table-uuid\":" << iceberg_json_str(table_uuid)
+             << ",\"location\":" << iceberg_json_str(root)
+             << ",\"last-sequence-number\":" << seq_num
+             << ",\"last-updated-ms\":" << now_ms
+             << ",\"last-column-id\":" << rt.columns.size()
+             << ",\"current-schema-id\":0"
+             << ",\"schemas\":[";
+    if (have_existing && existing_meta.has("schemas") && existing_meta.at("schemas").is_array() && !existing_meta.at("schemas").arr.empty()) {
+        for (size_t i = 0; i < existing_meta.at("schemas").arr.size(); ++i) {
+            if (i > 0) meta_oss << ",";
+            meta_oss << iceberg_json_serialize(existing_meta.at("schemas").arr[i]);
+        }
+    } else {
+        meta_oss << schema_json;
+    }
+    meta_oss << "],\"default-spec-id\":0,\"partition-specs\":[{\"spec-id\":0,\"fields\":[]}]"
+             << ",\"last-partition-id\":999,\"default-sort-order-id\":0,\"sort-orders\":[{\"order-id\":0,\"fields\":[]}]"
+             << ",\"current-snapshot-id\":" << snap_id
+             << ",\"refs\":{\"main\":{\"snapshot-id\":" << snap_id << ",\"type\":\"branch\"}}"
+             << ",\"snapshots\":[";
+    bool first_s = true;
+    if (have_existing && existing_meta.has("snapshots") && existing_meta.at("snapshots").is_array()) {
+        for (const auto& s : existing_meta.at("snapshots").arr) {
+            if (!first_s) meta_oss << ",";
+            first_s = false;
+            meta_oss << iceberg_json_serialize(s);
+        }
+    }
+    if (!first_s) meta_oss << ",";
+    meta_oss << snap_json << "],\"snapshot-log\":[";
+    bool first_l = true;
+    if (have_existing && existing_meta.has("snapshot-log") && existing_meta.at("snapshot-log").is_array()) {
+        for (const auto& sl : existing_meta.at("snapshot-log").arr) {
+            if (!first_l) meta_oss << ",";
+            first_l = false;
+            meta_oss << iceberg_json_serialize(sl);
+        }
+    }
+    if (!first_l) meta_oss << ",";
+    meta_oss << "{\"timestamp-ms\":" << now_ms << ",\"snapshot-id\":" << snap_id << "}]}";
+    std::string meta_str = meta_oss.str();
+
+    std::string new_meta_uri = join_uri(root, "metadata/v" + std::to_string(next_ver) + ".metadata.json");
+    put_iceberg_bytes(new_meta_uri, meta_str.data(), meta_str.size(), "application/json", true, http_ctx);
+
+    std::string hint_str = std::to_string(next_ver) + "\n";
+    std::string hint_uri = join_uri(root, "metadata/version-hint.text");
+    put_iceberg_bytes(hint_uri, hint_str.data(), hint_str.size(), "text/plain", false, http_ctx);
+    return snap_id;
 }
 
 }  // namespace warpdb

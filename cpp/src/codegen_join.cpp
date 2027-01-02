@@ -67,19 +67,38 @@ int32_t Codegen::prefetch_target_join() const {
     return -1;
 }
 
+bool Codegen::grace_key_has_varlen() const {
+    if (p_.joins.empty()) return false;
+    for (WarpType kt : p_.joins[0].key_types) {
+        if (is_gs_backed(kt)) return true;
+    }
+    return false;
+}
+
 bool Codegen::use_grace_spill_join() const {
-    if (p_.memory_limit_bytes == 0 || p_.joins.size() != 1 || p_.has_windows || p_.witness.enabled ||
+    if (p_.memory_limit_bytes == 0 || p_.joins.empty() || p_.has_windows || p_.witness.enabled ||
         has_late_build_inverted() || is_inverted_semi() || p_.use_sorted_streaming_agg || p_.has_unnest) {
         return false;
     }
     const auto& js = p_.joins[0];
-    if (js.join_type != "INNER" && js.join_type != "LEFT") return false;
-    if (js.key_types.size() != 1) return false;
-    WarpType kt = js.key_types[0];
-    if (is_gs_backed(kt) || is_nested(kt) || is_float(kt) || kt == WarpType::DECIMAL128 || kt == WarpType::UUID || kt == WarpType::INTERVAL || kt == WarpType::INET) return false;
+    if (js.join_type != "INNER" && js.join_type != "LEFT" && js.join_type != "SEMI" &&
+        js.join_type != "ANTI" && js.join_type != "FULL" && js.join_type != "RIGHT") {
+        return false;
+    }
+    if (js.key_types.empty() || !js.build_semi_checks.empty()) return false;
+    for (WarpType kt : js.key_types) {
+        if (is_nested(kt)) return false;
+    }
+    for (size_t j = 1; j < p_.joins.size(); ++j) {
+        if (p_.joins[j].join_type == "FULL" || p_.joins[j].join_type == "RIGHT" ||
+            p_.joins[j].late_build_inverted) {
+            return false;
+        }
+    }
     if (!js.build_table || js.build_table->num_rows <= 0) return false;
     // Trigger 64-partition Grace spill whenever estimated hash table exceeds 1/8 of memory_limit
-    return static_cast<uint64_t>(js.build_table->num_rows) * 24ULL > (p_.memory_limit_bytes / 8ULL);
+    size_t rec_est = 16ULL + js.key_types.size() * 16ULL;
+    return static_cast<uint64_t>(js.build_table->num_rows) * rec_est > (p_.memory_limit_bytes / 8ULL);
 }
 
 bool Codegen::can_use_prefetch_batch_probe() const {
@@ -213,8 +232,9 @@ std::vector<Codegen::RgLikeSpec> Codegen::collect_rg_like_masks(
 }
 
 void Codegen::emit_hoist_join_views(const std::string& ind) {
-    if (use_grace_spill_join() || is_inverted_semi()) return;
+    if (is_inverted_semi()) return;
     for (size_t j = 0; j < p_.joins.size(); ++j) {
+        if (j == 0 && use_grace_spill_join()) continue;
         if (join_handled_by_witness(j)) continue;
         const auto& js = p_.joins[j];
         if (js.late_build_inverted) continue;
@@ -456,7 +476,50 @@ void Codegen::emit_late_build_structs() {
 void Codegen::emit_join_structs() {
     emit_witness_structs();
     emit_late_build_structs();
+    if (use_grace_spill_join()) {
+        const auto& js = p_.joins[0];
+        bool varlen_k = grace_key_has_varlen();
+        out_ << "struct GraceKey {\n";
+        for (size_t ki = 0; ki < js.key_types.size(); ++ki) {
+            out_ << "    " << cpp_type_name(js.key_types[ki]) << " k" << ki << "{};\n";
+        }
+        out_ << "    bool operator==(const GraceKey& o) const { return ";
+        for (size_t ki = 0; ki < js.key_types.size(); ++ki) {
+            if (ki) out_ << " && ";
+            out_ << eq_expr("k" + std::to_string(ki), "o.k" + std::to_string(ki), js.key_types[ki]);
+        }
+        out_ << "; }\n};\n";
+        out_ << "static inline uint64_t grace_hash_key(const GraceKey& g, uint64_t salt = 0ULL) {\n"
+             << "    uint64_t h = 0x9e3779b97f4a7c15ULL ^ salt;\n";
+        for (size_t ki = 0; ki < js.key_types.size(); ++ki) {
+            emit_hash_field(out_, "g.k" + std::to_string(ki), js.key_types[ki], "gk_" + std::to_string(ki));
+        }
+        out_ << "    return h ? h : 1ULL;\n}\n";
+        out_ << "struct GraceRec { GraceKey key{}; int32_t row_id = -1; uint8_t is_null = 0; };\n";
+        if (varlen_k) {
+            out_ << "static inline bool grace_write_rec(WarpSpillWriter& w, const GraceRec& r) {\n"
+                 << "    if (!w.write_pod(r.row_id) || !w.write_pod(r.is_null)) return false;\n"
+                 << "    if (!r.is_null) {\n";
+            for (size_t ki = 0; ki < js.key_types.size(); ++ki) {
+                emit_spill_write_val(out_, "w", "r.key.k" + std::to_string(ki), js.key_types[ki], "        ");
+            }
+            out_ << "    }\n    return true;\n}\n";
+            out_ << "static inline bool grace_read_rec(WarpSpillReader& rd, GraceRec& r, GSArena* arena = nullptr) {\n"
+                 << "    r = GraceRec{};\n"
+                 << "    if (!rd.read_pod(r.row_id) || !rd.read_pod(r.is_null)) return false;\n"
+                 << "    if (!r.is_null) {\n";
+            for (size_t ki = 0; ki < js.key_types.size(); ++ki) {
+                if (is_gs_backed(js.key_types[ki])) {
+                    out_ << "        if (!warp_spill_read_gs(rd, r.key.k" << ki << ", arena)) return false;\n";
+                } else {
+                    emit_spill_read_val(out_, "rd", "r.key.k" + std::to_string(ki), js.key_types[ki], "        ");
+                }
+            }
+            out_ << "    }\n    return true;\n}\n";
+        }
+    }
     for (size_t j = 0; j < p_.joins.size(); ++j) {
+        if (j == 0 && use_grace_spill_join()) continue;
         if (join_handled_by_witness(j)) continue;
         const auto& js = p_.joins[j];
         if (js.late_build_inverted) continue;
@@ -1013,167 +1076,6 @@ void Codegen::emit_join_builds() {
         return;
     }
 
-    if (use_grace_spill_join()) {
-        const auto& js = p_.joins[0];
-        std::string kt = cpp_type_name(js.key_types[0]);
-        out_ << "    struct GraceRec { " << kt << " key; int32_t row_id; };\n"
-             << "    struct GraceState {\n"
-             << "        std::string b_paths[64];\n"
-             << "        std::string p_paths[64];\n"
-             << "        int64_t b_counts[64] = {};\n"
-             << "        int64_t p_counts[64] = {};\n"
-             << "        WarpAtomic<size_t> next_p{0};\n"
-             << "        ~GraceState() {\n"
-             << "            for (size_t p = 0; p < 64ULL; ++p) {\n"
-             << "                if (!b_paths[p].empty()) ::unlink(b_paths[p].c_str());\n"
-             << "                if (!p_paths[p].empty()) ::unlink(p_paths[p].c_str());\n"
-             << "            }\n"
-             << "        }\n"
-             << "    } grace_st{};\n"
-             << "    {\n"
-             << R"(        long pid_v = static_cast<long>(::getpid());
-        uint64_t seq_v = g_spill_seq.fetch_add(1, WARP_MO_RELAXED);
-        int b_fds[64];
-        pthread_mutex_t b_mtx[64];
-        for (size_t p = 0; p < 64ULL; ++p) {
-            b_fds[p] = warp_open_spill_file("ghjb", pid_v, seq_v, p, grace_st.b_paths[p]);
-            if (b_fds[p] < 0) warp_report_io_error("warpdb: grace join build spill open error");
-            ::pthread_mutex_init(&b_mtx[p], nullptr);
-        }
-        unsigned bt = static_cast<unsigned>(warp_max<int64_t>(1LL, warp_min<int64_t>(static_cast<int64_t>(nthreads), (t_rows[1] + 8191LL) / 8192LL)));
-        size_t ghj_b_cap = warp_max<size_t>(16ULL, warp_min<size_t>(2048ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(bt) * 64ULL * sizeof(GraceRec) + 1ULL)));
-        auto part_b = [&](unsigned tid) {
-)";
-        emit_hoist_worker_ptrs("            ", false, 1);
-        out_ << R"(            WarpVec<GraceRec> buf[64];
-            for (size_t p = 0; p < 64ULL; ++p) buf[p].reserve(ghj_b_cap);
-            int64_t rlo = (t_rows[1] * static_cast<int64_t>(tid)) / static_cast<int64_t>(bt);
-            int64_t rhi = (t_rows[1] * static_cast<int64_t>(tid + 1)) / static_cast<int64_t>(bt);
-            for (int64_t r_1 = rlo; r_1 < rhi; ++r_1) {
-                if ((r_1 & 65535LL) == 0 && (WARP_CANCELLED() || warp_has_io_error())) break;
-)";
-        emit_tomb_skip(1, "r_1", "                ");
-        if (js.build_filter) {
-            std::vector<std::string> bf;
-            auto [bv, bok] = emit_expr(js.build_filter, bf, "0", "st", "gk", "wr", nullptr, false, 1, "r_1");
-            for (const auto& s : bf) out_ << "                " << s << "\n";
-            out_ << "                if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
-        }
-        {
-            std::vector<std::string> bk;
-            auto [kv, kok] = emit_expr(js.build_keys[0], bk, "0", "st", "gk", "wr", nullptr, false, 1, "r_1");
-            for (const auto& s : bk) out_ << "                " << s << "\n";
-            if (kok != "true") out_ << "                if (!(" << kok << ")) continue;\n";
-            out_ << "                " << kt << " _gk = static_cast<" << kt << ">(" << kv << ");\n"
-                 << "                uint64_t _gh = warp_mix64(static_cast<uint64_t>(_gk));\n"
-                 << "                size_t _gp = static_cast<size_t>(_gh >> 58);\n"
-                 << "                buf[_gp].push_back({_gk, static_cast<int32_t>(r_1)});\n"
-                 << "                if (buf[_gp].size() >= ghj_b_cap) {\n"
-                 << "                    ::pthread_mutex_lock(&b_mtx[_gp]);\n"
-                 << "                    bool _wok = warp_spill_write_all(b_fds[_gp], buf[_gp].data(), buf[_gp].size() * sizeof(GraceRec));\n"
-                 << "                    if (_wok) grace_st.b_counts[_gp] += static_cast<int64_t>(buf[_gp].size());\n"
-                 << "                    else warp_report_io_error(\"warpdb: grace join build spill write error\");\n"
-                 << "                    ::pthread_mutex_unlock(&b_mtx[_gp]);\n"
-                 << "                    buf[_gp].clear();\n"
-                 << "                    if (!_wok) break;\n"
-                 << "                }\n";
-        }
-        out_ << "            }\n"
-             << "            for (size_t p = 0; p < 64ULL && !warp_has_io_error(); ++p) {\n"
-             << "                if (!buf[p].empty()) {\n"
-             << "                    ::pthread_mutex_lock(&b_mtx[p]);\n"
-             << "                    bool _wok = warp_spill_write_all(b_fds[p], buf[p].data(), buf[p].size() * sizeof(GraceRec));\n"
-             << "                    if (_wok) grace_st.b_counts[p] += static_cast<int64_t>(buf[p].size());\n"
-             << "                    else warp_report_io_error(\"warpdb: grace join build spill write error\");\n"
-             << "                    ::pthread_mutex_unlock(&b_mtx[p]);\n"
-             << "                }\n"
-             << "            }\n"
-             << "        };\n"
-             << "        if (!warp_has_io_error()) warp_parallel(bt, part_b);\n"
-             << "        for (size_t p = 0; p < 64ULL; ++p) {\n"
-             << "            if (b_fds[p] >= 0 && ::close(b_fds[p]) != 0) warp_report_io_error(\"warpdb: grace join build spill close error\");\n"
-             << "            ::pthread_mutex_destroy(&b_mtx[p]);\n"
-             << "        }\n"
-             << "        int p_fds[64];\n"
-             << "        pthread_mutex_t p_mtx[64];\n"
-             << "        for (size_t p = 0; p < 64ULL; ++p) {\n"
-             << "            p_fds[p] = -1;\n"
-             << "            ::pthread_mutex_init(&p_mtx[p], nullptr);\n"
-             << "            if (!WARP_CANCELLED() && !warp_has_io_error()) {\n"
-             << "                p_fds[p] = warp_open_spill_file(\"ghjp\", pid_v, seq_v, p, grace_st.p_paths[p]);\n"
-             << "                if (p_fds[p] < 0) warp_report_io_error(\"warpdb: grace join probe spill open error\");\n"
-             << "            }\n"
-             << "        }\n"
-             << "        WarpAtomic<size_t> gp_rg{0};\n"
-             << "        size_t ghj_p_cap = warp_max<size_t>(16ULL, warp_min<size_t>(2048ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(bt) * 64ULL * sizeof(GraceRec) + 1ULL)));\n"
-             << "        auto part_p = [&](unsigned) {\n";
-        emit_hoist_worker_ptrs("            ", false, 0);
-        out_ << "            WarpVec<GraceRec> buf[64];\n"
-             << "            for (size_t p = 0; p < 64ULL; ++p) buf[p].reserve(ghj_p_cap);\n"
-             << "            for (;;) {\n"
-             << "                if (WARP_CANCELLED() || warp_has_io_error()) break;\n"
-             << "                size_t pos = gp_rg.fetch_add(1, WARP_MO_RELAXED);\n"
-             << "                if (pos >= active_rgs.size()) break;\n"
-             << "                int64_t lo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"
-             << "                int64_t hi = warp_min(t_rows[0], lo + rg_size);\n"
-             << "                for (int64_t i = lo; i < hi; ++i) {\n";
-        emit_tomb_skip(0, "i", "                    ");
-        if (p_.probe_filter) {
-            std::vector<std::string> pf;
-            auto [pv, pok] = emit_expr(p_.probe_filter, pf);
-            for (const auto& s : pf) out_ << "                    " << s << "\n";
-            out_ << "                    if (!((" << pok << ") && ((" << pv << ") != 0))) continue;\n";
-        }
-        {
-            std::vector<std::string> pk;
-            auto [kv, kok] = emit_expr(js.probe_keys[0], pk);
-            for (const auto& s : pk) out_ << "                    " << s << "\n";
-            if (kok != "true") {
-                if (js.join_type == "LEFT") {
-                    out_ << "                    " << kt << " _gk = (" << kok << ") ? static_cast<" << kt << ">(" << kv << ") : static_cast<" << kt << ">(0);\n"
-                         << "                    uint64_t _gh = (" << kok << ") ? warp_mix64(static_cast<uint64_t>(_gk)) : 0ULL;\n";
-                } else {
-                    out_ << "                    if (!(" << kok << ")) continue;\n"
-                         << "                    " << kt << " _gk = static_cast<" << kt << ">(" << kv << ");\n"
-                         << "                    uint64_t _gh = warp_mix64(static_cast<uint64_t>(_gk));\n";
-                }
-            } else {
-                out_ << "                    " << kt << " _gk = static_cast<" << kt << ">(" << kv << ");\n"
-                     << "                    uint64_t _gh = warp_mix64(static_cast<uint64_t>(_gk));\n";
-            }
-            out_ << "                    size_t _gp = static_cast<size_t>(_gh >> 58);\n"
-                 << "                    buf[_gp].push_back({_gk, static_cast<int32_t>(i)});\n"
-                 << "                    if (buf[_gp].size() >= ghj_p_cap) {\n"
-                 << "                        ::pthread_mutex_lock(&p_mtx[_gp]);\n"
-                 << "                        bool _wok = warp_spill_write_all(p_fds[_gp], buf[_gp].data(), buf[_gp].size() * sizeof(GraceRec));\n"
-                 << "                        if (_wok) grace_st.p_counts[_gp] += static_cast<int64_t>(buf[_gp].size());\n"
-                 << "                        else warp_report_io_error(\"warpdb: grace join probe spill write error\");\n"
-                 << "                        ::pthread_mutex_unlock(&p_mtx[_gp]);\n"
-                 << "                        buf[_gp].clear();\n"
-                 << "                        if (!_wok) break;\n"
-                 << "                    }\n";
-        }
-        out_ << "                }\n"
-             << "            }\n"
-             << "            for (size_t p = 0; p < 64ULL && !warp_has_io_error(); ++p) {\n"
-             << "                if (!buf[p].empty()) {\n"
-             << "                    ::pthread_mutex_lock(&p_mtx[p]);\n"
-             << "                    bool _wok = warp_spill_write_all(p_fds[p], buf[p].data(), buf[p].size() * sizeof(GraceRec));\n"
-             << "                    if (_wok) grace_st.p_counts[p] += static_cast<int64_t>(buf[p].size());\n"
-             << "                    else warp_report_io_error(\"warpdb: grace join probe spill write error\");\n"
-             << "                    ::pthread_mutex_unlock(&p_mtx[p]);\n"
-             << "                }\n"
-             << "            }\n"
-             << "        };\n"
-             << "        if (!WARP_CANCELLED() && !warp_has_io_error()) warp_parallel(bt, part_p);\n"
-             << "        for (size_t p = 0; p < 64ULL; ++p) {\n"
-             << "            if (p_fds[p] >= 0 && ::close(p_fds[p]) != 0) warp_report_io_error(\"warpdb: grace join probe spill close error\");\n"
-             << "            ::pthread_mutex_destroy(&p_mtx[p]);\n"
-             << "        }\n"
-             << "    }\n";
-        return;
-    }
-
     // Build joins in topological build order (smallest/most-selective dimensions first -> largest intermediates last!)
     std::vector<int32_t> b_ord = p_.join_build_order;
     if (b_ord.size() != p_.joins.size()) {
@@ -1182,6 +1084,7 @@ void Codegen::emit_join_builds() {
     }
     for (int32_t j_idx : b_ord) {
         size_t j = static_cast<size_t>(j_idx);
+        if (j == 0 && use_grace_spill_join()) continue;
         if (join_handled_by_witness(j)) continue;
         const auto& js = p_.joins[j];
         if (js.late_build_inverted) continue;
@@ -1782,6 +1685,191 @@ void Codegen::emit_join_builds() {
             out_ << "    jht_" << jid << ".finalize_ptrs();\n";
         }
         }
+    }
+    if (use_grace_spill_join()) {
+        const auto& js = p_.joins[0];
+        bool varlen_k = grace_key_has_varlen();
+        bool keep_b_null = (js.join_type == "FULL" || js.join_type == "RIGHT");
+        bool keep_p_null = (js.join_type == "LEFT" || js.join_type == "FULL" || js.join_type == "ANTI");
+        out_ << "    struct GraceState {\n"
+             << "        std::string b_paths[64];\n"
+             << "        std::string p_paths[64];\n"
+             << "        int64_t b_counts[64] = {};\n"
+             << "        int64_t p_counts[64] = {};\n"
+             << "        WarpAtomic<size_t> next_p{0};\n"
+             << "        WarpAtomic<size_t> sub_seq{64};\n"
+             << "        long pid_v = 0;\n"
+             << "        uint64_t seq_v = 0;\n"
+             << "        ~GraceState() {\n"
+             << "            for (size_t p = 0; p < 64ULL; ++p) {\n"
+             << "                if (!b_paths[p].empty()) ::unlink(b_paths[p].c_str());\n"
+             << "                if (!p_paths[p].empty()) ::unlink(p_paths[p].c_str());\n"
+             << "            }\n"
+             << "        }\n"
+             << "    } grace_st{};\n"
+             << "    {\n"
+             << "        grace_st.pid_v = static_cast<long>(::getpid());\n"
+             << "        grace_st.seq_v = g_spill_seq.fetch_add(1, WARP_MO_RELAXED);\n"
+             << "        long pid_v = grace_st.pid_v;\n"
+             << "        uint64_t seq_v = grace_st.seq_v;\n"
+             << "        int b_fds[64];\n"
+             << "        pthread_mutex_t b_mtx[64];\n"
+             << "        for (size_t p = 0; p < 64ULL; ++p) {\n"
+             << "            b_fds[p] = warp_open_spill_file(\"ghjb\", pid_v, seq_v, p, grace_st.b_paths[p]);\n"
+             << "            if (b_fds[p] < 0) warp_report_io_error(\"warpdb: grace join build spill open error\");\n"
+             << "            ::pthread_mutex_init(&b_mtx[p], nullptr);\n"
+             << "        }\n"
+             << "        unsigned bt = static_cast<unsigned>(warp_max<int64_t>(1LL, warp_min<int64_t>(static_cast<int64_t>(nthreads), (t_rows[1] + 8191LL) / 8192LL)));\n"
+             << "        size_t ghj_b_cap = warp_max<size_t>(16ULL, warp_min<size_t>(2048ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(bt) * 64ULL * (sizeof(GraceRec) + " << (varlen_k ? "64ULL" : "0ULL") << ") + 1ULL)));\n"
+             << "        auto flush_gb_buf = [&](size_t p, WarpVec<GraceRec>& bv) -> bool {\n"
+             << "            if (bv.empty()) return true;\n"
+             << "            ::pthread_mutex_lock(&b_mtx[p]);\n"
+             << "            bool _wok = !warp_has_io_error();\n";
+        if (varlen_k) {
+            out_ << "            if (_wok) { WarpSpillWriter _sw(b_fds[p]); for (const auto& _gr : bv) { if (!grace_write_rec(_sw, _gr)) { _wok = false; break; } } if (_wok && !_sw.flush()) _wok = false; }\n";
+        } else {
+            out_ << "            if (_wok) _wok = warp_spill_write_all(b_fds[p], bv.data(), bv.size() * sizeof(GraceRec));\n";
+        }
+        out_ << "            if (_wok) grace_st.b_counts[p] += static_cast<int64_t>(bv.size());\n"
+             << "            else warp_report_io_error(\"warpdb: grace join build spill write error\");\n"
+             << "            ::pthread_mutex_unlock(&b_mtx[p]);\n"
+             << "            bv.clear();\n"
+             << "            return _wok;\n"
+             << "        };\n"
+             << "        auto part_b = [&](unsigned tid) {\n";
+        emit_hoist_worker_ptrs("            ", false, 1);
+        out_ << "            WarpVec<GraceRec> buf[64];\n"
+             << "            for (size_t p = 0; p < 64ULL; ++p) buf[p].reserve(ghj_b_cap);\n"
+             << "            int64_t rlo = (t_rows[1] * static_cast<int64_t>(tid)) / static_cast<int64_t>(bt);\n"
+             << "            int64_t rhi = (t_rows[1] * static_cast<int64_t>(tid + 1)) / static_cast<int64_t>(bt);\n"
+             << "            for (int64_t r_1 = rlo; r_1 < rhi; ++r_1) {\n"
+             << "                if ((r_1 & 65535LL) == 0 && (WARP_CANCELLED() || warp_has_io_error())) break;\n";
+        emit_tomb_skip(1, "r_1", "                ");
+        out_ << "                uint8_t _bnull = 0;\n"
+             << "                GraceKey _gk{};\n";
+        if (js.build_filter) {
+            std::vector<std::string> bf;
+            auto [bv, bok] = emit_expr(js.build_filter, bf, "0", "st", "gk", "wr", nullptr, false, 1, "r_1");
+            for (const auto& s : bf) out_ << "                " << s << "\n";
+            if (keep_b_null) {
+                out_ << "                if (!((" << bok << ") && ((" << bv << ") != 0))) _bnull = 1;\n";
+            } else {
+                out_ << "                if (!((" << bok << ") && ((" << bv << ") != 0))) continue;\n";
+            }
+        }
+        for (size_t ki = 0; ki < js.build_keys.size(); ++ki) {
+            if (keep_b_null) out_ << "                if (!_bnull) {\n";
+            std::vector<std::string> bk;
+            auto [kv, kok] = emit_expr(js.build_keys[ki], bk, "0", "st", "gk", "wr", nullptr, false, 1, "r_1");
+            for (const auto& s : bk) out_ << "                    " << s << "\n";
+            if (kok != "true") {
+                if (keep_b_null) {
+                    out_ << "                    if (!(" << kok << ")) { _bnull = 1; } else ";
+                } else {
+                    out_ << "                    if (!(" << kok << ")) continue;\n                    ";
+                }
+            } else {
+                out_ << "                    ";
+            }
+            if (is_gs_backed(js.key_types[ki])) {
+                out_ << "{ _gk.k" << ki << " = " << kv << "; }\n";
+            } else {
+                out_ << "{ _gk.k" << ki << " = static_cast<" << cpp_type_name(js.key_types[ki]) << ">(" << kv << "); }\n";
+            }
+            if (keep_b_null) out_ << "                }\n";
+        }
+        out_ << "                size_t _gp = _bnull ? 0ULL : static_cast<size_t>(grace_hash_key(_gk, 0ULL) >> 58);\n"
+             << "                buf[_gp].push_back({_gk, static_cast<int32_t>(r_1), _bnull});\n"
+             << "                if (buf[_gp].size() >= ghj_b_cap) { if (!flush_gb_buf(_gp, buf[_gp])) break; }\n"
+             << "            }\n"
+             << "            for (size_t p = 0; p < 64ULL && !warp_has_io_error(); ++p) (void)flush_gb_buf(p, buf[p]);\n"
+             << "        };\n"
+             << "        if (!warp_has_io_error()) warp_parallel(bt, part_b);\n"
+             << "        for (size_t p = 0; p < 64ULL; ++p) {\n"
+             << "            if (b_fds[p] >= 0 && ::close(b_fds[p]) != 0) warp_report_io_error(\"warpdb: grace join build spill close error\");\n"
+             << "            ::pthread_mutex_destroy(&b_mtx[p]);\n"
+             << "        }\n"
+             << "        int p_fds[64];\n"
+             << "        pthread_mutex_t p_mtx[64];\n"
+             << "        for (size_t p = 0; p < 64ULL; ++p) {\n"
+             << "            p_fds[p] = -1;\n"
+             << "            ::pthread_mutex_init(&p_mtx[p], nullptr);\n"
+             << "            if (!WARP_CANCELLED() && !warp_has_io_error()) {\n"
+             << "                p_fds[p] = warp_open_spill_file(\"ghjp\", pid_v, seq_v, p, grace_st.p_paths[p]);\n"
+             << "                if (p_fds[p] < 0) warp_report_io_error(\"warpdb: grace join probe spill open error\");\n"
+             << "            }\n"
+             << "        }\n"
+             << "        WarpAtomic<size_t> gp_rg{0};\n"
+             << "        size_t ghj_p_cap = warp_max<size_t>(16ULL, warp_min<size_t>(2048ULL, (g_mem_limit / 4ULL) / (static_cast<size_t>(bt) * 64ULL * (sizeof(GraceRec) + " << (varlen_k ? "64ULL" : "0ULL") << ") + 1ULL)));\n"
+             << "        auto flush_gp_buf = [&](size_t p, WarpVec<GraceRec>& pv) -> bool {\n"
+             << "            if (pv.empty()) return true;\n"
+             << "            ::pthread_mutex_lock(&p_mtx[p]);\n"
+             << "            bool _wok = !warp_has_io_error();\n";
+        if (varlen_k) {
+            out_ << "            if (_wok) { WarpSpillWriter _sw(p_fds[p]); for (const auto& _gr : pv) { if (!grace_write_rec(_sw, _gr)) { _wok = false; break; } } if (_wok && !_sw.flush()) _wok = false; }\n";
+        } else {
+            out_ << "            if (_wok) _wok = warp_spill_write_all(p_fds[p], pv.data(), pv.size() * sizeof(GraceRec));\n";
+        }
+        out_ << "            if (_wok) grace_st.p_counts[p] += static_cast<int64_t>(pv.size());\n"
+             << "            else warp_report_io_error(\"warpdb: grace join probe spill write error\");\n"
+             << "            ::pthread_mutex_unlock(&p_mtx[p]);\n"
+             << "            pv.clear();\n"
+             << "            return _wok;\n"
+             << "        };\n"
+             << "        auto part_p = [&](unsigned) {\n";
+        emit_hoist_worker_ptrs("            ", false, 0);
+        out_ << "            WarpVec<GraceRec> buf[64];\n"
+             << "            for (size_t p = 0; p < 64ULL; ++p) buf[p].reserve(ghj_p_cap);\n"
+             << "            for (;;) {\n"
+             << "                if (WARP_CANCELLED() || warp_has_io_error()) break;\n"
+             << "                size_t pos = gp_rg.fetch_add(1, WARP_MO_RELAXED);\n"
+             << "                if (pos >= active_rgs.size()) break;\n"
+             << "                int64_t lo = static_cast<int64_t>(active_rgs[pos]) * rg_size;\n"
+             << "                int64_t hi = warp_min(t_rows[0], lo + rg_size);\n"
+             << "                for (int64_t i = lo; i < hi; ++i) {\n";
+        emit_tomb_skip(0, "i", "                    ");
+        if (p_.probe_filter) {
+            std::vector<std::string> pf;
+            auto [pv, pok] = emit_expr(p_.probe_filter, pf);
+            for (const auto& s : pf) out_ << "                    " << s << "\n";
+            out_ << "                    if (!((" << pok << ") && ((" << pv << ") != 0))) continue;\n";
+        }
+        out_ << "                    uint8_t _pnull = 0;\n"
+             << "                    GraceKey _gk{};\n";
+        for (size_t ki = 0; ki < js.probe_keys.size(); ++ki) {
+            if (keep_p_null) out_ << "                    if (!_pnull) {\n";
+            std::vector<std::string> pk;
+            auto [kv, kok] = emit_expr(js.probe_keys[ki], pk);
+            for (const auto& s : pk) out_ << "                        " << s << "\n";
+            if (kok != "true") {
+                if (keep_p_null) {
+                    out_ << "                        if (!(" << kok << ")) { _pnull = 1; } else ";
+                } else {
+                    out_ << "                        if (!(" << kok << ")) continue;\n                        ";
+                }
+            } else {
+                out_ << "                        ";
+            }
+            if (is_gs_backed(js.key_types[ki])) {
+                out_ << "{ _gk.k" << ki << " = " << kv << "; }\n";
+            } else {
+                out_ << "{ _gk.k" << ki << " = static_cast<" << cpp_type_name(js.key_types[ki]) << ">(" << kv << "); }\n";
+            }
+            if (keep_p_null) out_ << "                    }\n";
+        }
+        out_ << "                    size_t _gp = _pnull ? 0ULL : static_cast<size_t>(grace_hash_key(_gk, 0ULL) >> 58);\n"
+             << "                    buf[_gp].push_back({_gk, static_cast<int32_t>(i), _pnull});\n"
+             << "                    if (buf[_gp].size() >= ghj_p_cap) { if (!flush_gp_buf(_gp, buf[_gp])) break; }\n"
+             << "                }\n"
+             << "            }\n"
+             << "            for (size_t p = 0; p < 64ULL && !warp_has_io_error(); ++p) (void)flush_gp_buf(p, buf[p]);\n"
+             << "        };\n"
+             << "        if (!WARP_CANCELLED() && !warp_has_io_error()) warp_parallel(bt, part_p);\n"
+             << "        for (size_t p = 0; p < 64ULL; ++p) {\n"
+             << "            if (p_fds[p] >= 0 && ::close(p_fds[p]) != 0) warp_report_io_error(\"warpdb: grace join probe spill close error\");\n"
+             << "            ::pthread_mutex_destroy(&p_mtx[p]);\n"
+             << "        }\n"
+             << "    }\n";
     }
     if (p_.witness.enabled) {
         emit_witness_pipeline_build();
@@ -3707,66 +3795,181 @@ void Codegen::emit_morsel_scan(
     const std::vector<std::string>& outer_hoist) {
     if (use_grace_spill_join()) {
         const auto& js = p_.joins[0];
-        std::string kt = cpp_type_name(js.key_types[0]);
+        bool varlen_k = grace_key_has_varlen();
+        bool is_left = (js.join_type == "LEFT");
+        bool is_full = (js.join_type == "FULL");
+        bool is_right = (js.join_type == "RIGHT");
+        bool is_semi = (js.join_type == "SEMI");
+        bool is_anti = (js.join_type == "ANTI");
+        bool emit_unmatched_p = (is_left || is_full || is_anti);
+        bool emit_unmatched_b = (is_full || is_right);
         if (bind_rg_out_vec) out_ << "        auto& out_vec = rg_rows[tid];\n";
+        emit_hoist_join_views("        ");
         out_ << "        unsigned g_max_t = static_cast<unsigned>(warp_max<uint64_t>(1ULL, warp_min<uint64_t>(nthreads, g_mem_limit / (16ULL * 1024ULL * 1024ULL) + 1ULL)));\n"
              << "        if (tid >= g_max_t) return;\n"
-             << "        size_t pchunk_n = warp_max<size_t>(512ULL, warp_min<size_t>(16384ULL, (g_mem_limit / 16ULL) / (static_cast<size_t>(g_max_t) * sizeof(GraceRec) + 1ULL)));\n"
-             << "        WarpVec<GraceRec> pchunk(pchunk_n);\n"
+             << "        struct GraceTask { std::string bp; std::string pp; int64_t bc; int64_t pc; int depth; uint64_t salt; };\n"
+             << "        struct GraceStackGuard {\n"
+             << "            WarpVec<GraceTask> q;\n"
+             << "            ~GraceStackGuard() { for (const auto& t : q) { if (!t.bp.empty()) ::unlink(t.bp.c_str()); if (!t.pp.empty()) ::unlink(t.pp.c_str()); } }\n"
+             << "        } gstack{};\n";
+        if (!varlen_k) {
+            out_ << "        size_t pchunk_n = warp_max<size_t>(512ULL, warp_min<size_t>(16384ULL, (g_mem_limit / 16ULL) / (static_cast<size_t>(g_max_t) * sizeof(GraceRec) + 1ULL)));\n"
+                 << "        WarpVec<GraceRec> pchunk(pchunk_n);\n";
+        }
+        out_ << "        auto cleanup_task = [](GraceTask& t) { if (!t.bp.empty()) { ::unlink(t.bp.c_str()); t.bp.clear(); } if (!t.pp.empty()) { ::unlink(t.pp.c_str()); t.pp.clear(); } };\n"
              << "        for (;;) {\n"
              << "            if (WARP_CANCELLED() || warp_has_io_error()) break;\n"
-             << "            size_t pid = grace_st.next_p.fetch_add(1, WARP_MO_RELAXED);\n"
-             << "            if (pid >= 64ULL) break;\n"
-             << "            int64_t bc = grace_st.b_counts[pid];\n"
-             << "            int64_t pc = grace_st.p_counts[pid];\n"
-             << "            if (pc == 0 || (bc == 0 && " << (js.join_type == "LEFT" ? "false" : "true") << ")) {\n"
-             << "                ::unlink(grace_st.b_paths[pid].c_str()); ::unlink(grace_st.p_paths[pid].c_str());\n"
+             << "            if (gstack.q.empty()) {\n"
+             << "                size_t pid = grace_st.next_p.fetch_add(1, WARP_MO_RELAXED);\n"
+             << "                if (pid >= 64ULL) break;\n"
+             << "                GraceTask t0{std::move(grace_st.b_paths[pid]), std::move(grace_st.p_paths[pid]), grace_st.b_counts[pid], grace_st.p_counts[pid], 0, 0ULL};\n"
+             << "                grace_st.b_paths[pid].clear(); grace_st.p_paths[pid].clear();\n"
+             << "                gstack.q.push_back(std::move(t0));\n"
+             << "            }\n"
+             << "            GraceTask task = std::move(gstack.q.back());\n"
+             << "            gstack.q.pop_back();\n"
+             << "            int64_t bc = task.bc;\n"
+             << "            int64_t pc = task.pc;\n"
+             << "            if ((pc == 0 && " << (emit_unmatched_b ? "false" : "true") << ") || (bc == 0 && " << ((emit_unmatched_p || emit_unmatched_b) ? "false" : "true") << ") || (pc == 0 && bc == 0)) {\n"
+             << "                cleanup_task(task);\n"
+             << "                continue;\n"
+             << "            }\n"
+             << "            // Recursive 16-way salted sub-partitioning when key skew inflates a partition beyond budget\n"
+             << "            if (bc > 4096LL && task.depth < 3 && static_cast<uint64_t>(bc) * (sizeof(GraceRec) + 24ULL) > g_mem_limit / 4ULL) {\n"
+             << "                uint64_t nsalt = (static_cast<uint64_t>(task.depth) + 1ULL) * 0x9E3779B97F4A7C15ULL;\n"
+             << "                size_t sbase = grace_st.sub_seq.fetch_add(16ULL, WARP_MO_RELAXED);\n"
+             << "                std::string sb_p[16], sp_p[16];\n"
+             << "                int sb_fd[16], sp_fd[16];\n"
+             << "                int64_t sb_c[16] = {}, sp_c[16] = {};\n"
+             << "                bool sub_ok = true;\n"
+             << "                for (size_t s = 0; s < 16ULL; ++s) {\n"
+             << "                    sb_fd[s] = warp_open_spill_file(\"ghjb\", grace_st.pid_v, grace_st.seq_v, sbase + s, sb_p[s]);\n"
+             << "                    sp_fd[s] = warp_open_spill_file(\"ghjp\", grace_st.pid_v, grace_st.seq_v, sbase + s, sp_p[s]);\n"
+             << "                    if (sb_fd[s] < 0 || sp_fd[s] < 0) sub_ok = false;\n"
+             << "                }\n"
+             << "                if (!sub_ok) {\n"
+             << "                    for (size_t s = 0; s < 16ULL; ++s) { if (sb_fd[s] >= 0) ::close(sb_fd[s]); if (sp_fd[s] >= 0) ::close(sp_fd[s]); if (!sb_p[s].empty()) ::unlink(sb_p[s].c_str()); if (!sp_p[s].empty()) ::unlink(sp_p[s].c_str()); }\n"
+             << "                    cleanup_task(task);\n"
+             << "                    warp_report_io_error(\"warpdb: grace join sub-partition open error\");\n"
+             << "                    break;\n"
+             << "                }\n"
+             << "                auto repart_file = [&](const std::string& in_p, int64_t expect_n, int out_fds[16], int64_t out_cnts[16]) -> bool {\n"
+             << "                    if (expect_n <= 0) return true;\n"
+             << "                    int ifd = ::open(in_p.c_str(), O_RDONLY);\n"
+             << "                    if (ifd < 0) return false;\n"
+             << "                    WarpVec<WarpSpillWriter> ws; ws.reserve(16);\n"
+             << "                    for (size_t s = 0; s < 16ULL; ++s) ws.emplace_back(out_fds[s], 4096ULL);\n"
+             << "                    int64_t seen = 0;\n"
+             << "                    bool rok = true;\n";
+        if (varlen_k) {
+            out_ << "                    GSArena _rp_arena;\n"
+                 << "                    WarpSpillReader ird(ifd, 16384ULL);\n"
+                 << "                    while (rok) {\n"
+                 << "                        int hm = ird.has_more();\n"
+                 << "                        if (hm <= 0) { if (hm < 0) rok = false; break; }\n"
+                 << "                        GraceRec _gr{};\n"
+                 << "                        if (!grace_read_rec(ird, _gr, &_rp_arena)) { rok = false; break; }\n"
+                 << "                        size_t _sp = _gr.is_null ? 0ULL : static_cast<size_t>((grace_hash_key(_gr.key, nsalt) >> 60) & 15ULL);\n"
+                 << "                        if (!grace_write_rec(ws[_sp], _gr)) { rok = false; break; }\n"
+                 << "                        out_cnts[_sp]++; seen++;\n"
+                 << "                        if ((seen & 1023LL) == 0LL) _rp_arena.reset();\n"
+                 << "                    }\n";
+        } else {
+            out_ << "                    WarpVec<GraceRec> rtmp(1024);\n"
+                 << "                    while (rok) {\n"
+                 << "                        size_t got = 0;\n"
+                 << "                        if (!warp_spill_read_some_checked(ifd, rtmp.data(), rtmp.size() * sizeof(GraceRec), got) || (got % sizeof(GraceRec)) != 0) { rok = false; break; }\n"
+                 << "                        size_t rn = got / sizeof(GraceRec);\n"
+                 << "                        if (rn == 0) break;\n"
+                 << "                        for (size_t k = 0; k < rn; ++k) {\n"
+                 << "                            size_t _sp = rtmp[k].is_null ? 0ULL : static_cast<size_t>((grace_hash_key(rtmp[k].key, nsalt) >> 60) & 15ULL);\n"
+                 << "                            if (!ws[_sp].write_pod(rtmp[k])) { rok = false; break; }\n"
+                 << "                            out_cnts[_sp]++; seen++;\n"
+                 << "                        }\n"
+                 << "                    }\n";
+        }
+        out_ << "                    ::close(ifd);\n"
+             << "                    for (size_t s = 0; s < 16ULL; ++s) if (!ws[s].flush()) rok = false;\n"
+             << "                    return rok && (seen == expect_n);\n"
+             << "                };\n"
+             << "                bool ok_b = repart_file(task.bp, bc, sb_fd, sb_c);\n"
+             << "                bool ok_p = ok_b && repart_file(task.pp, pc, sp_fd, sp_c);\n"
+             << "                for (size_t s = 0; s < 16ULL; ++s) {\n"
+             << "                    if (::close(sb_fd[s]) != 0) ok_p = false;\n"
+             << "                    if (::close(sp_fd[s]) != 0) ok_p = false;\n"
+             << "                }\n"
+             << "                cleanup_task(task);\n"
+             << "                if (!ok_p) {\n"
+             << "                    for (size_t s = 0; s < 16ULL; ++s) { ::unlink(sb_p[s].c_str()); ::unlink(sp_p[s].c_str()); }\n"
+             << "                    warp_report_io_error(\"warpdb: grace join sub-partition io error\");\n"
+             << "                    break;\n"
+             << "                }\n"
+             << "                for (size_t s = 0; s < 16ULL; ++s) {\n"
+             << "                    gstack.q.push_back({std::move(sb_p[s]), std::move(sp_p[s]), sb_c[s], sp_c[s], task.depth + 1, nsalt});\n"
+             << "                }\n"
              << "                continue;\n"
              << "            }\n"
              << "            size_t cap = 64ULL; while (cap < static_cast<size_t>(bc) * 2ULL + 16ULL) cap <<= 1;\n"
              << "            size_t mask = cap - 1ULL;\n"
              << "            WarpVec<int32_t> buckets(cap, -1);\n"
-             << "            WarpVec<" << kt << "> b_keys; b_keys.reserve(static_cast<size_t>(bc));\n"
+             << "            WarpVec<GraceKey> b_keys; b_keys.reserve(static_cast<size_t>(bc));\n"
              << "            WarpVec<int32_t> b_rids; b_rids.reserve(static_cast<size_t>(bc));\n"
-             << "            WarpVec<int32_t> b_next; b_next.reserve(static_cast<size_t>(bc));\n"
-             << "            if (bc > 0) {\n"
-             << "                int bfd = ::open(grace_st.b_paths[pid].c_str(), O_RDONLY);\n"
-             << "                if (bfd < 0) { warp_report_io_error(\"warpdb: grace join build spill read open error\"); break; }\n"
-             << "                WarpVec<GraceRec> bbuf(static_cast<size_t>(bc));\n"
-             << "                size_t got = 0;\n"
-             << "                bool rok = warp_spill_read_some_checked(bfd, bbuf.data(), bbuf.size() * sizeof(GraceRec), got);\n"
-             << "                ::close(bfd);\n"
-             << "                if (!rok || got != bbuf.size() * sizeof(GraceRec)) { warp_report_io_error(\"warpdb: grace join build spill read error\"); break; }\n"
-             << "                size_t bn = got / sizeof(GraceRec);\n"
-             << "                for (size_t k = 0; k < bn; ++k) {\n"
-             << "                    uint64_t h = warp_mix64(static_cast<uint64_t>(bbuf[k].key));\n"
-             << "                    size_t sl = static_cast<size_t>(h) & mask;\n"
-             << "                    int32_t idx = static_cast<int32_t>(b_keys.size());\n"
-             << "                    b_keys.push_back(bbuf[k].key); b_rids.push_back(bbuf[k].row_id); b_next.push_back(buckets[sl]);\n"
-             << "                    buckets[sl] = idx;\n"
-             << "                }\n"
-             << "            }\n"
-             << "            int pfd = ::open(grace_st.p_paths[pid].c_str(), O_RDONLY);\n"
-             << "            if (pfd < 0) { warp_report_io_error(\"warpdb: grace join probe spill read open error\"); break; }\n"
-             << "            int64_t total_pr = 0;\n"
-             << "            for (;;) {\n"
-             << "                if (WARP_CANCELLED() || warp_has_io_error()) break;\n"
-             << "                size_t got = 0;\n"
-             << "                if (!warp_spill_read_some_checked(pfd, pchunk.data(), pchunk.size() * sizeof(GraceRec), got) || (got % sizeof(GraceRec)) != 0) {\n"
-             << "                    warp_report_io_error(\"warpdb: grace join probe spill read error\");\n"
-             << "                    break;\n"
-             << "                }\n"
-             << "                size_t pn = got / sizeof(GraceRec);\n"
-             << "                if (pn == 0) break;\n"
-             << "                total_pr += static_cast<int64_t>(pn);\n"
-             << "                for (size_t k = 0; k < pn; ++k) {\n"
-             << "                        [[maybe_unused]] int64_t i = static_cast<int64_t>(pchunk[k].row_id);\n"
-             << "                        " << kt << " _pk = pchunk[k].key;\n"
-             << "                        uint64_t _ph = warp_mix64(static_cast<uint64_t>(_pk));\n"
+             << "            WarpVec<int32_t> b_next; b_next.reserve(static_cast<size_t>(bc));\n";
+        if (varlen_k) out_ << "            GSArena _gp_b_arena;\n";
+        out_ << "            if (bc > 0) {\n"
+             << "                int bfd = ::open(task.bp.c_str(), O_RDONLY);\n"
+             << "                if (bfd < 0) { cleanup_task(task); warp_report_io_error(\"warpdb: grace join build spill read open error\"); break; }\n";
+        if (varlen_k) {
+            out_ << "                WarpSpillReader brd(bfd, 32768ULL);\n"
+                 << "                int64_t b_read = 0;\n"
+                 << "                bool rok = true;\n"
+                 << "                for (;;) {\n"
+                 << "                    int hm = brd.has_more();\n"
+                 << "                    if (hm <= 0) { if (hm < 0) rok = false; break; }\n"
+                 << "                    GraceRec br{};\n"
+                 << "                    if (!grace_read_rec(brd, br, &_gp_b_arena)) { rok = false; break; }\n"
+                 << "                    int32_t idx = static_cast<int32_t>(b_keys.size());\n"
+                 << "                    b_keys.push_back(br.key); b_rids.push_back(br.row_id);\n"
+                 << "                    if (!br.is_null) {\n"
+                 << "                        size_t sl = static_cast<size_t>(grace_hash_key(br.key, task.salt)) & mask;\n"
+                 << "                        b_next.push_back(buckets[sl]); buckets[sl] = idx;\n"
+                 << "                    } else { b_next.push_back(-1); }\n"
+                 << "                    b_read++;\n"
+                 << "                }\n"
+                 << "                ::close(bfd);\n"
+                 << "                if (!rok || b_read != bc) { cleanup_task(task); warp_report_io_error(\"warpdb: grace join build spill read error\"); break; }\n";
+        } else {
+            out_ << "                WarpVec<GraceRec> bbuf(static_cast<size_t>(bc));\n"
+                 << "                size_t got = 0;\n"
+                 << "                bool rok = warp_spill_read_some_checked(bfd, bbuf.data(), bbuf.size() * sizeof(GraceRec), got);\n"
+                 << "                ::close(bfd);\n"
+                 << "                if (!rok || got != bbuf.size() * sizeof(GraceRec)) { cleanup_task(task); warp_report_io_error(\"warpdb: grace join build spill read error\"); break; }\n"
+                 << "                size_t bn = got / sizeof(GraceRec);\n"
+                 << "                for (size_t k = 0; k < bn; ++k) {\n"
+                 << "                    int32_t idx = static_cast<int32_t>(b_keys.size());\n"
+                 << "                    b_keys.push_back(bbuf[k].key); b_rids.push_back(bbuf[k].row_id);\n"
+                 << "                    if (!bbuf[k].is_null) {\n"
+                 << "                        size_t sl = static_cast<size_t>(grace_hash_key(bbuf[k].key, task.salt)) & mask;\n"
+                 << "                        b_next.push_back(buckets[sl]); buckets[sl] = idx;\n"
+                 << "                    } else { b_next.push_back(-1); }\n"
+                 << "                }\n";
+        }
+        out_ << "            }\n";
+        if (emit_unmatched_b) {
+            out_ << "            WarpVec<uint8_t> b_matched(b_rids.size(), 0);\n";
+        }
+        out_ << "            if (pc > 0) {\n"
+             << "                int pfd = ::open(task.pp.c_str(), O_RDONLY);\n"
+             << "                if (pfd < 0) { cleanup_task(task); warp_report_io_error(\"warpdb: grace join probe spill read open error\"); break; }\n"
+             << "                int64_t total_pr = 0;\n"
+             << "                auto handle_probe_rec = [&](const GraceRec& _prec) {\n"
+             << "                    [[maybe_unused]] int64_t i = static_cast<int64_t>(_prec.row_id);\n"
+             << "                    bool matched_any = false;\n"
+             << "                    if (!_prec.is_null) {\n"
+             << "                        uint64_t _ph = grace_hash_key(_prec.key, task.salt);\n"
              << "                        int32_t cur = buckets[static_cast<size_t>(_ph) & mask];\n"
-             << "                        bool matched_any = false;\n"
              << "                        while (cur >= 0) {\n"
-             << "                            if (b_keys[static_cast<size_t>(cur)] == _pk) {\n"
+             << "                            if (b_keys[static_cast<size_t>(cur)] == _prec.key) {\n"
              << "                                [[maybe_unused]] int64_t r_1 = static_cast<int64_t>(b_rids[static_cast<size_t>(cur)]);\n";
         if (js.post_filter) {
             std::vector<std::string> pjs;
@@ -3775,40 +3978,79 @@ void Codegen::emit_morsel_scan(
             out_ << "                                if (!((" << pjok << ") && ((" << pjv << ") != 0))) { cur = b_next[static_cast<size_t>(cur)]; continue; }\n";
         }
         out_ << "                                matched_any = true;\n";
-        if (p_.post_join_filter) {
-            std::vector<std::string> pj;
-            auto [pv, pok] = emit_expr(p_.post_join_filter, pj);
-            for (const auto& s : pj) out_ << "                                " << s << "\n";
-            out_ << "                                if (!((" << pok << ") && ((" << pv << ") != 0))) { cur = b_next[static_cast<size_t>(cur)]; continue; }\n";
+        if (emit_unmatched_b) out_ << "                                b_matched[static_cast<size_t>(cur)] = 1;\n";
+        if (is_semi || is_anti) {
+            out_ << "                                break;\n";
+        } else {
+            out_ << "                                do {\n";
+            emit_join_level(1, body, "                                    ", false);
+            out_ << "                                } while (0);\n";
         }
-        for (const auto& s : body) out_ << "                                " << s << "\n";
         out_ << "                            }\n"
              << "                            cur = b_next[static_cast<size_t>(cur)];\n"
-             << "                        }\n";
-        if (js.join_type == "LEFT") {
-            out_ << "                        if (!matched_any) {\n"
-                 << "                            [[maybe_unused]] int64_t r_1 = -1;\n";
-            if (p_.post_join_filter) {
-                std::vector<std::string> pj;
-                auto [pv, pok] = emit_expr(p_.post_join_filter, pj);
-                for (const auto& s : pj) out_ << "                            " << s << "\n";
-                out_ << "                            if ((" << pok << ") && ((" << pv << ") != 0)) {\n";
-                for (const auto& s : body) out_ << "                                " << s << "\n";
-                out_ << "                            }\n";
-            } else {
-                for (const auto& s : body) out_ << "                            " << s << "\n";
-            }
-            out_ << "                        }\n";
+             << "                        }\n"
+             << "                    }\n";
+        if (is_semi) {
+            out_ << "                    if (matched_any) {\n"
+                 << "                        [[maybe_unused]] int64_t r_1 = -1;\n"
+                 << "                        do {\n";
+            emit_join_level(1, body, "                            ", false);
+            out_ << "                        } while (0);\n"
+                 << "                    }\n";
+        } else if (emit_unmatched_p) {
+            out_ << "                    if (!matched_any) {\n"
+                 << "                        [[maybe_unused]] int64_t r_1 = -1;\n"
+                 << "                        do {\n";
+            emit_join_level(1, body, "                            ", false);
+            out_ << "                        } while (0);\n"
+                 << "                    }\n";
         }
-        out_ << "                }\n"
-             << "            }\n"
-             << "            ::close(pfd);\n"
-             << "            if (!WARP_CANCELLED() && !warp_has_io_error() && total_pr != pc) {\n"
-             << "                warp_report_io_error(\"warpdb: grace join probe spill truncated read\");\n"
-             << "                break;\n"
-             << "            }\n"
-             << "            ::unlink(grace_st.b_paths[pid].c_str());\n"
-             << "            ::unlink(grace_st.p_paths[pid].c_str());\n"
+        out_ << "                };\n";
+        if (varlen_k) {
+            out_ << "                GSArena _gp_p_arena;\n"
+                 << "                WarpSpillReader prd(pfd, 32768ULL);\n"
+                 << "                for (;;) {\n"
+                 << "                    if (WARP_CANCELLED() || warp_has_io_error()) break;\n"
+                 << "                    int hm = prd.has_more();\n"
+                 << "                    if (hm <= 0) { if (hm < 0) warp_report_io_error(\"warpdb: grace join probe spill read error\"); break; }\n"
+                 << "                    GraceRec _pr{};\n"
+                 << "                    if (!grace_read_rec(prd, _pr, &_gp_p_arena)) { warp_report_io_error(\"warpdb: grace join probe spill read error\"); break; }\n"
+                 << "                    total_pr++;\n"
+                 << "                    handle_probe_rec(_pr);\n"
+                 << "                    if ((total_pr & 1023LL) == 0LL) _gp_p_arena.reset();\n"
+                 << "                }\n";
+        } else {
+            out_ << "                for (;;) {\n"
+                 << "                    if (WARP_CANCELLED() || warp_has_io_error()) break;\n"
+                 << "                    size_t got = 0;\n"
+                 << "                    if (!warp_spill_read_some_checked(pfd, pchunk.data(), pchunk.size() * sizeof(GraceRec), got) || (got % sizeof(GraceRec)) != 0) {\n"
+                 << "                        warp_report_io_error(\"warpdb: grace join probe spill read error\");\n"
+                 << "                        break;\n"
+                 << "                    }\n"
+                 << "                    size_t pn = got / sizeof(GraceRec);\n"
+                 << "                    if (pn == 0) break;\n"
+                 << "                    total_pr += static_cast<int64_t>(pn);\n"
+                 << "                    for (size_t k = 0; k < pn; ++k) handle_probe_rec(pchunk[k]);\n"
+                 << "                }\n";
+        }
+        out_ << "                ::close(pfd);\n"
+             << "                if (!WARP_CANCELLED() && !warp_has_io_error() && total_pr != pc) {\n"
+             << "                    cleanup_task(task);\n"
+             << "                    warp_report_io_error(\"warpdb: grace join probe spill truncated read\");\n"
+             << "                    break;\n"
+             << "                }\n"
+             << "            }\n";
+        if (emit_unmatched_b) {
+            out_ << "            if (!WARP_CANCELLED() && !warp_has_io_error()) {\n"
+                 << "                [[maybe_unused]] int64_t i = -1;\n"
+                 << "                for (size_t _bk = 0; _bk < b_rids.size(); ++_bk) {\n"
+                 << "                    if (b_matched[_bk]) continue;\n"
+                 << "                    [[maybe_unused]] int64_t r_1 = static_cast<int64_t>(b_rids[_bk]);\n";
+            emit_join_level(1, body, "                    ", false);
+            out_ << "                }\n"
+                 << "            }\n";
+        }
+        out_ << "            cleanup_task(task);\n"
              << "        }\n";
         return;
     }
@@ -3947,7 +4189,7 @@ void Codegen::emit_join_key_pack(
 }
 
 void Codegen::emit_unmatched_outer_joins(const std::vector<std::string>& leaf_body, const std::string& ind) {
-    if (!has_full_or_right_join()) return;
+    if (!has_full_or_right_join() || use_grace_spill_join()) return;
     bool prev_hj = hoisted_jviews_;
     hoisted_jviews_ = false;
     std::string ind1 = ind + "    ";

@@ -2325,6 +2325,7 @@ GSView() : len(0), prefix(0), ptr(nullptr) {}
             out_ << R"(WarpVec<char*> chunks;
 WarpVec<char*> big_chunks;
 size_t pos = 0;
+size_t cur_chunk_cap = 0;
 uint64_t epoch = 0;
 static constexpr size_t kChunk = 1 << 20;
 GSArena() = default;
@@ -2337,22 +2338,29 @@ void reset() {
     chunks.clear();
     big_chunks.clear();
     pos = 0;
+    cur_chunk_cap = 0;
 }
 char* alloc(size_t n) {
     uint64_t cur = g_arena_epoch.load(WARP_MO_RELAXED);
     if (cur != epoch) { reset(); epoch = cur; }
     if (n == 0) n = 1;
-    if (n > kChunk) {
+    size_t csz = kChunk;
+)";
+            if (uses_spill_) {
+                out_ << "    if (g_mem_limit > 0ULL) csz = warp_min<size_t>(kChunk, warp_max<size_t>(4096ULL, g_mem_limit / 32ULL));\n";
+            }
+            out_ << R"(    if (n > csz) {
         char* p = static_cast<char*>(warp_malloc(n));
         if (!p) __builtin_trap();
         big_chunks.push_back(p);
         return p;
     }
-    if (chunks.empty() || pos + n > kChunk) {
-        char* p = static_cast<char*>(warp_malloc(kChunk));
+    if (chunks.empty() || pos + n > cur_chunk_cap) {
+        char* p = static_cast<char*>(warp_malloc(csz));
         if (!p) __builtin_trap();
         chunks.push_back(p);
         pos = 0;
+        cur_chunk_cap = csz;
     }
     char* p = chunks.back() + pos; pos += n; return p;
 }
@@ -5708,6 +5716,168 @@ static inline double warp_vec_cosine_fixed(const T* __restrict a, const T* __res
 }
 )";
     }
+    if (uses_spill_) {
+        out_ << R"(
+struct WarpSpillWriter {
+    int fd = -1;
+    size_t cap = 65536ULL;
+    WarpVec<uint8_t> buf;
+    bool io_err = false;
+    explicit WarpSpillWriter(int f = -1, size_t c = 65536ULL) : fd(f) {
+        size_t lim_c = (g_mem_limit > 0ULL) ? warp_max<size_t>(1024ULL, g_mem_limit / 64ULL) : c;
+        cap = warp_max<size_t>(256ULL, warp_min<size_t>(c, lim_c));
+        buf.reserve(cap);
+    }
+    bool write_raw(const void* data, size_t nbytes) {
+        if (io_err) return false;
+        if (nbytes == 0) return true;
+        const auto* p = static_cast<const uint8_t*>(data);
+        if (buf.size() + nbytes <= cap) {
+            size_t old = buf.size();
+            buf.resize(old + nbytes);
+            warp_memcpy(buf.data() + old, p, nbytes);
+            return true;
+        }
+        if (!flush()) return false;
+        if (nbytes >= cap) {
+            if (!warp_spill_write_all(fd, p, nbytes)) { io_err = true; return false; }
+            return true;
+        }
+        buf.resize(nbytes);
+        warp_memcpy(buf.data(), p, nbytes);
+        return true;
+    }
+    template <typename T>
+    bool write_pod(const T& v) { return write_raw(&v, sizeof(T)); }
+    bool write_str_bytes(const char* p, uint32_t len) {
+        if (len > 268435456U) { io_err = true; return false; }
+        if (!write_pod(len)) return false;
+        return len == 0U ? true : write_raw(p, static_cast<size_t>(len));
+    }
+    bool flush() {
+        if (io_err) return false;
+        if (buf.empty()) return true;
+        bool ok = warp_spill_write_all(fd, buf.data(), buf.size());
+        buf.clear();
+        if (!ok) io_err = true;
+        return ok;
+    }
+};
+struct WarpSpillReader {
+    int fd = -1;
+    WarpVec<uint8_t> buf;
+    size_t pos = 0;
+    size_t len = 0;
+    bool io_err = false;
+    explicit WarpSpillReader(int f = -1, size_t c = 65536ULL) : fd(f) {
+        size_t lim_c = (g_mem_limit > 0ULL) ? warp_max<size_t>(1024ULL, g_mem_limit / 64ULL) : c;
+        buf.resize(warp_max<size_t>(256ULL, warp_min<size_t>(c, lim_c)));
+    }
+    bool refill() {
+        if (fd < 0 || io_err) { io_err = true; return false; }
+        size_t got = 0;
+        if (!warp_spill_read_some_checked(fd, buf.data(), buf.size(), got)) {
+            io_err = true; pos = 0; len = 0; return false;
+        }
+        pos = 0; len = got;
+        return got > 0;
+    }
+    int has_more() {
+        if (io_err) return -1;
+        if (pos < len) return 1;
+        return refill() ? 1 : (io_err ? -1 : 0);
+    }
+    bool read_raw(void* dst, size_t nbytes) {
+        if (io_err) return false;
+        if (nbytes == 0) return true;
+        auto* out = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < nbytes) {
+            size_t avail = len - pos;
+            if (avail > 0) {
+                size_t take = (nbytes - done < avail) ? (nbytes - done) : avail;
+                warp_memcpy(out + done, buf.data() + pos, take);
+                pos += take; done += take;
+                continue;
+            }
+            if (!refill()) { io_err = true; return false; }
+        }
+        return true;
+    }
+    template <typename T>
+    bool read_pod(T& v) { return read_raw(&v, sizeof(T)); }
+};
+)";
+        if (uses_gs_) {
+            out_ << R"(static inline bool warp_spill_write_gs(WarpSpillWriter& w, const GSView& g) {
+    char tb[12];
+    const char* p = gs_bytes(g, tb);
+    return w.write_str_bytes(p, g.len);
+}
+static inline bool warp_spill_read_gs(WarpSpillReader& r, GSView& g, GSArena* arena = nullptr) {
+    uint32_t slen = 0;
+    if (!r.read_pod(slen) || slen > 268435456U) { r.io_err = true; return false; }
+    if (slen <= 12U) {
+        char tb[12]{};
+        if (slen > 0U && !r.read_raw(tb, slen)) return false;
+        g = gs_make_owned(tb, slen);
+        return true;
+    }
+    char* dst = (arena ? *arena : warp_str_arena()).alloc(slen);
+    if (!r.read_raw(dst, slen)) return false;
+    g.len = slen;
+    warp_memcpy(&g.prefix, dst, 4);
+    g.ptr = dst;
+    return true;
+}
+)";
+        }
+        if (uses_nested_) {
+            out_ << R"(static bool warp_spill_write_wn(WarpSpillWriter& w, const WarpNested& v, int depth = 0) {
+    if (depth > 64) { w.io_err = true; return false; }
+    if (!w.write_pod(v.tag) || !w.write_pod(v.dec_scale) || !w.write_pod(v.ival) || !w.write_pod(v.dval) || !w.write_pod(v.i128)) return false;
+    if (!w.write_str_bytes(v.sval.data(), static_cast<uint32_t>(v.sval.size()))) return false;
+    if (v.keys.size() > 16777216ULL || v.elems.size() > 16777216ULL) { w.io_err = true; return false; }
+    uint32_t nk = static_cast<uint32_t>(v.keys.size());
+    if (!w.write_pod(nk)) return false;
+    for (uint32_t k = 0; k < nk; ++k) {
+        if (!w.write_str_bytes(v.keys[k].data(), static_cast<uint32_t>(v.keys[k].size()))) return false;
+    }
+    uint32_t ne = static_cast<uint32_t>(v.elems.size());
+    if (!w.write_pod(ne)) return false;
+    for (uint32_t e = 0; e < ne; ++e) {
+        if (!warp_spill_write_wn(w, v.elems[e], depth + 1)) return false;
+    }
+    return true;
+}
+static bool warp_spill_read_wn(WarpSpillReader& r, WarpNested& v, int depth = 0) {
+    if (depth > 64) { r.io_err = true; return false; }
+    v = WarpNested{};
+    if (!r.read_pod(v.tag) || !r.read_pod(v.dec_scale) || !r.read_pod(v.ival) || !r.read_pod(v.dval) || !r.read_pod(v.i128)) return false;
+    uint32_t slen = 0;
+    if (!r.read_pod(slen) || slen > 268435456U) { r.io_err = true; return false; }
+    v.sval.resize(slen);
+    if (slen > 0U && !r.read_raw(v.sval.data(), slen)) return false;
+    uint32_t nk = 0;
+    if (!r.read_pod(nk) || nk > 16777216U) { r.io_err = true; return false; }
+    v.keys.resize(nk);
+    for (uint32_t k = 0; k < nk; ++k) {
+        uint32_t kl = 0;
+        if (!r.read_pod(kl) || kl > 268435456U) { r.io_err = true; return false; }
+        v.keys[k].resize(kl);
+        if (kl > 0U && !r.read_raw(v.keys[k].data(), kl)) return false;
+    }
+    uint32_t ne = 0;
+    if (!r.read_pod(ne) || ne > 16777216U) { r.io_err = true; return false; }
+    v.elems.resize(ne);
+    for (uint32_t e = 0; e < ne; ++e) {
+        if (!warp_spill_read_wn(r, v.elems[e], depth + 1)) return false;
+    }
+    return true;
+}
+)";
+        }
+    }
 }
 
 void Codegen::emit_udfs_and_dicts(bool emit_udfs) {
@@ -5876,13 +6046,50 @@ void Codegen::emit_output_row_struct() {
     out_ << "\n";
 }
 
+void Codegen::emit_spill_write_val(
+    std::ostringstream& os, const std::string& wvar, const std::string& expr, WarpType dt, const std::string& ind) {
+    if (is_gs_backed(dt)) {
+        os << ind << "if (!warp_spill_write_gs(" << wvar << ", " << expr << ")) return false;\n";
+    } else if (is_nested(dt)) {
+        os << ind << "if (!warp_spill_write_wn(" << wvar << ", " << expr << ")) return false;\n";
+    } else {
+        os << ind << "if (!" << wvar << ".write_pod(" << expr << ")) return false;\n";
+    }
+}
+
+void Codegen::emit_spill_read_val(
+    std::ostringstream& os, const std::string& rvar, const std::string& expr, WarpType dt, const std::string& ind) {
+    if (is_gs_backed(dt)) {
+        os << ind << "if (!warp_spill_read_gs(" << rvar << ", " << expr << ")) return false;\n";
+    } else if (is_nested(dt)) {
+        os << ind << "if (!warp_spill_read_wn(" << rvar << ", " << expr << ")) return false;\n";
+    } else {
+        os << ind << "if (!" << rvar << ".read_pod(" << expr << ")) return false;\n";
+    }
+}
+
+bool Codegen::output_row_has_varlen() const {
+    for (size_t oi = 0; oi < p_.outputs.size(); ++oi) {
+        if (lazy_out_col_.contains(oi)) continue;
+        WarpType dt = p_.outputs[oi].expr->dtype;
+        if (is_gs_backed(dt) || is_nested(dt)) return true;
+    }
+    return false;
+}
+
+bool Codegen::distinct_on_matches_order_prefix() const {
+    if (p_.distinct_on_cols.empty() || p_.order_by.size() < p_.distinct_on_cols.size()) return false;
+    std::set<int32_t> don_set(p_.distinct_on_cols.begin(), p_.distinct_on_cols.end());
+    std::set<int32_t> ord_pfx;
+    for (size_t i = 0; i < p_.distinct_on_cols.size(); ++i) {
+        ord_pfx.insert(p_.order_by[i].col_index);
+    }
+    return don_set == ord_pfx;
+}
+
 bool Codegen::can_spill_external_sort() const {
     if (p_.memory_limit_bytes == 0 || p_.order_by.empty()) return false;
-    if (!p_.distinct_on_cols.empty()) return false;
-    if (p_.limit.has_value() && (*p_.limit + p_.offset) <= 4096) return false;
-    for (const auto& oc : p_.outputs) {
-        if (is_gs_backed(oc.expr->dtype) || is_nested(oc.expr->dtype)) return false;
-    }
+    if (p_.limit.has_value() && (*p_.limit + p_.offset) <= 4096 && p_.distinct_on_cols.empty() && !p_.with_ties) return false;
     return true;
 }
 
@@ -5919,48 +6126,54 @@ void Codegen::emit_post_sort_limit() {
                  << "        warp_sort(heap.begin(), heap.end(), cmp); rows.swap(heap);\n"
                  << "    } else { warp_sort(rows.begin(), rows.end(), OutputRowLess{}); }\n";
         } else if (can_spill_external_sort()) {
-            out_ << R"(    {
-        size_t run_cap = std::max<size_t>(4096ULL, (g_mem_limit / 4ULL) / (sizeof(OutputRow) + 1ULL));
-        if (g_mem_limit > 0 && rows.size() > run_cap && !std::is_sorted(rows.begin(), rows.end(), OutputRowLess{})) {
-            OutputRowLess cmp{};
-            std::vector<std::string> run_paths;
-            long pid_v = static_cast<long>(::getpid());
-            uint64_t seq_v = g_spill_seq.fetch_add(1, std::memory_order_relaxed);
-            size_t total_n = rows.size();
-            size_t next_ridx = 0;
-            bool sort_io_err = false;
-            for (size_t off = 0; off < total_n; off += run_cap) {
-                if (WARP_CANCELLED()) break;
-                size_t cnt = std::min(run_cap, total_n - off);
-                std::sort(rows.begin() + static_cast<ptrdiff_t>(off), rows.begin() + static_cast<ptrdiff_t>(off + cnt), cmp);
-                std::string rpath;
-                int fd = warp_open_spill_file("sort", pid_v, seq_v, next_ridx++, rpath);
-                if (fd < 0) {
-                    warp_report_io_error("warpdb: external sort failed to open spill run for writing");
-                    sort_io_err = true;
-                    break;
-                }
-                run_paths.push_back(std::move(rpath));
-                bool wok = warp_spill_write_all(fd, rows.data() + off, cnt * sizeof(OutputRow));
-                if (::close(fd) != 0) wok = false;
-                if (!wok) {
-                    warp_report_io_error("warpdb: external sort failed to write spill run");
-                    sort_io_err = true;
-                    break;
-                }
+            bool varlen_out = output_row_has_varlen();
+            bool don_stream = !p_.distinct_on_cols.empty() && distinct_on_matches_order_prefix();
+            out_ << "    {\n"
+                 << "        size_t run_cap = std::max<size_t>(4096ULL, (g_mem_limit / 4ULL) / (sizeof(OutputRow) + " << (varlen_out ? "128ULL" : "1ULL") << "));\n"
+                 << "        if (g_mem_limit > 0 && rows.size() > run_cap && !std::is_sorted(rows.begin(), rows.end(), OutputRowLess{})) {\n"
+                 << "            OutputRowLess cmp{};\n"
+                 << "            std::vector<std::string> run_paths;\n"
+                 << "            long pid_v = static_cast<long>(::getpid());\n"
+                 << "            uint64_t seq_v = g_spill_seq.fetch_add(1, std::memory_order_relaxed);\n"
+                 << "            size_t total_n = rows.size();\n"
+                 << "            size_t next_ridx = 0;\n"
+                 << "            bool sort_io_err = false;\n"
+                 << "            for (size_t off = 0; off < total_n; off += run_cap) {\n"
+                 << "                if (WARP_CANCELLED()) break;\n"
+                 << "                size_t cnt = std::min(run_cap, total_n - off);\n"
+                 << "                std::sort(rows.begin() + static_cast<ptrdiff_t>(off), rows.begin() + static_cast<ptrdiff_t>(off + cnt), cmp);\n"
+                 << "                std::string rpath;\n"
+                 << "                int fd = warp_open_spill_file(\"sort\", pid_v, seq_v, next_ridx++, rpath);\n"
+                 << "                if (fd < 0) {\n"
+                 << "                    warp_report_io_error(\"warpdb: external sort failed to open spill run for writing\");\n"
+                 << "                    sort_io_err = true;\n"
+                 << "                    break;\n"
+                 << "                }\n"
+                 << "                run_paths.push_back(std::move(rpath));\n";
+            if (varlen_out) {
+                out_ << "                bool wok = true;\n"
+                     << "                { WarpSpillWriter sw(fd); for (size_t _wi = 0; _wi < cnt; ++_wi) { if (!warp_write_out_row(sw, rows[off + _wi])) { wok = false; break; } } if (wok && !sw.flush()) wok = false; }\n";
+            } else {
+                out_ << "                bool wok = warp_spill_write_all(fd, rows.data() + off, cnt * sizeof(OutputRow));\n";
             }
-            std::vector<OutputRow>().swap(rows);
-            size_t max_keep = )" << ((p_.limit.has_value() && !p_.with_ties) ? std::to_string(*p_.limit + p_.offset) + "ULL" : "total_n") << R"(;
-            if (sort_io_err) {
-                for (const auto& rp : run_paths) ::unlink(rp.c_str());
-                return;
-            }
-            if (!warp_merge_ext_runs(run_paths, rows, pid_v, seq_v, next_ridx, max_keep)) return;
-        } else if (!std::is_sorted(rows.begin(), rows.end(), OutputRowLess{})) {
-            std::sort(rows.begin(), rows.end(), OutputRowLess{});
-        }
-    }
-)";
+            out_ << "                if (::close(fd) != 0) wok = false;\n"
+                 << "                if (!wok) {\n"
+                 << "                    warp_report_io_error(\"warpdb: external sort failed to write spill run\");\n"
+                 << "                    sort_io_err = true;\n"
+                 << "                    break;\n"
+                 << "                }\n"
+                 << "            }\n"
+                 << "            std::vector<OutputRow>().swap(rows);\n"
+                 << "            size_t max_keep = " << ((p_.limit.has_value() && !p_.with_ties && (p_.distinct_on_cols.empty() || don_stream)) ? (std::to_string(*p_.limit + p_.offset) + "ULL") : "total_n") << ";\n"
+                 << "            if (sort_io_err) {\n"
+                 << "                for (const auto& rp : run_paths) ::unlink(rp.c_str());\n"
+                 << "                return;\n"
+                 << "            }\n"
+                 << "            if (!warp_merge_ext_runs(run_paths, rows, pid_v, seq_v, next_ridx, max_keep)) return;\n"
+                 << "        } else if (!std::is_sorted(rows.begin(), rows.end(), OutputRowLess{})) {\n"
+                 << "            std::sort(rows.begin(), rows.end(), OutputRowLess{});\n"
+                 << "        }\n"
+                 << "    }\n";
         } else {
             out_ << "    warp_sort(rows.begin(), rows.end(), OutputRowLess{});\n";
         }
@@ -6000,37 +6213,92 @@ void Codegen::emit_post_sort_limit() {
 
 void Codegen::emit_output_writer_fn(bool emit_writer) {
     if (can_spill_external_sort()) {
-        out_ << R"(static __attribute__((noinline)) bool warp_merge_ext_runs(
-    std::vector<std::string>& run_paths,
-    WarpVec<OutputRow>& rows,
-    long pid_v,
-    uint64_t seq_v,
-    size_t& next_ridx,
-    size_t max_keep) {
-    struct RunReader {
+        bool varlen_out = output_row_has_varlen();
+        bool don_stream = !p_.distinct_on_cols.empty() && distinct_on_matches_order_prefix();
+        if (varlen_out) {
+            out_ << "static bool warp_write_out_row(WarpSpillWriter& w, const OutputRow& r) {\n";
+            for (size_t oi = 0; oi < p_.outputs.size(); ++oi) {
+                if (lazy_out_col_.contains(oi)) {
+                    out_ << "    if (!w.write_pod(r.c" << oi << ")) return false;\n";
+                    continue;
+                }
+                if (p_.outputs[oi].expr->nullable) {
+                    out_ << "    if (!w.write_pod(r.v" << oi << ")) return false;\n";
+                    out_ << "    if (r.v" << oi << ") {\n";
+                    emit_spill_write_val(out_, "w", "r.c" + std::to_string(oi), p_.outputs[oi].expr->dtype, "        ");
+                    out_ << "    }\n";
+                } else {
+                    emit_spill_write_val(out_, "w", "r.c" + std::to_string(oi), p_.outputs[oi].expr->dtype, "    ");
+                }
+            }
+            out_ << "    return true;\n}\n";
+            out_ << "static bool warp_read_out_row(WarpSpillReader& rd, OutputRow& r) {\n";
+            for (size_t oi = 0; oi < p_.outputs.size(); ++oi) {
+                if (lazy_out_col_.contains(oi)) {
+                    out_ << "    if (!rd.read_pod(r.c" << oi << ")) return false;\n";
+                    continue;
+                }
+                if (p_.outputs[oi].expr->nullable) {
+                    out_ << "    if (!rd.read_pod(r.v" << oi << ")) return false;\n";
+                    out_ << "    if (r.v" << oi << ") {\n";
+                    emit_spill_read_val(out_, "rd", "r.c" + std::to_string(oi), p_.outputs[oi].expr->dtype, "        ");
+                    out_ << "    }\n";
+                } else {
+                    emit_spill_read_val(out_, "rd", "r.c" + std::to_string(oi), p_.outputs[oi].expr->dtype, "    ");
+                }
+            }
+            out_ << "    return true;\n}\n";
+        }
+        out_ << "static __attribute__((noinline)) bool warp_merge_ext_runs(\n"
+             << "    std::vector<std::string>& run_paths,\n"
+             << "    WarpVec<OutputRow>& rows,\n"
+             << "    long pid_v,\n"
+             << "    uint64_t seq_v,\n"
+             << "    size_t& next_ridx,\n"
+             << "    size_t max_keep) {\n";
+        if (varlen_out) {
+            out_ << R"(    struct RunReader {
+        int fd = -1;
+        WarpSpillReader rd;
+        bool io_err = false;
+        void open_fd(int f, size_t bsz) { fd = f; rd = WarpSpillReader(f, bsz); io_err = false; }
+        bool next_row(OutputRow& out) {
+            int hm = rd.has_more();
+            if (hm <= 0) { if (hm < 0) io_err = true; return false; }
+            out = OutputRow{};
+            if (!warp_read_out_row(rd, out)) { io_err = true; return false; }
+            return true;
+        }
+    };
+)";
+        } else {
+            out_ << R"(    struct RunReader {
         int fd = -1;
         std::vector<OutputRow> buf;
         size_t pos = 0;
         size_t len = 0;
         bool io_err = false;
+        void open_fd(int f, size_t bsz) { fd = f; buf.resize(bsz); pos = 0; len = 0; io_err = false; }
         bool refill() {
             size_t got = 0;
             if (!warp_spill_read_some_checked(fd, buf.data(), buf.size() * sizeof(OutputRow), got)) {
-                io_err = true;
-                len = 0; pos = 0;
-                return false;
+                io_err = true; len = 0; pos = 0; return false;
             }
             if ((got % sizeof(OutputRow)) != 0) {
-                io_err = true;
-                len = 0; pos = 0;
-                return false;
+                io_err = true; len = 0; pos = 0; return false;
             }
             len = got / sizeof(OutputRow);
             pos = 0;
             return len > 0;
         }
+        bool next_row(OutputRow& out) {
+            if (pos < len || refill()) { out = buf[pos++]; return true; }
+            return false;
+        }
     };
-    struct HeapNode { OutputRow row; size_t ridx; };
+)";
+        }
+        out_ << R"(    struct HeapNode { OutputRow row; size_t ridx; };
     struct HeapCmp {
         OutputRowLess less{};
         bool operator()(const HeapNode& a, const HeapNode& b) const { return less(b.row, a.row); }
@@ -6049,42 +6317,53 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                 break;
             }
             next_runs.push_back(std::move(mpath));
-            size_t rbuf_n = warp_max<size_t>(32ULL, warp_min<size_t>(2048ULL, (g_mem_limit / 8ULL) / (batch * sizeof(OutputRow) + 1ULL)));
-            size_t wbuf_n = warp_max<size_t>(64ULL, warp_min<size_t>(4096ULL, (g_mem_limit / 8ULL) / (sizeof(OutputRow) + 1ULL)));
-            std::vector<RunReader> readers(batch);
+)";
+        if (varlen_out) {
+            out_ << "            size_t rbuf_n = warp_max<size_t>(4096ULL, warp_min<size_t>(65536ULL, (g_mem_limit / 8ULL) / (batch + 1ULL)));\n"
+                 << "            WarpSpillWriter sw(wfd, 65536ULL);\n";
+        } else {
+            out_ << "            size_t rbuf_n = warp_max<size_t>(32ULL, warp_min<size_t>(2048ULL, (g_mem_limit / 8ULL) / (batch * sizeof(OutputRow) + 1ULL)));\n"
+                 << "            size_t wbuf_n = warp_max<size_t>(64ULL, warp_min<size_t>(4096ULL, (g_mem_limit / 8ULL) / (sizeof(OutputRow) + 1ULL)));\n"
+                 << "            std::vector<OutputRow> wbuf; wbuf.reserve(wbuf_n);\n";
+        }
+        out_ << R"(            std::vector<RunReader> readers(batch);
             std::vector<HeapNode> heap;
             heap.reserve(batch);
             for (size_t r = 0; r < batch; ++r) {
-                readers[r].fd = ::open(run_paths[base + r].c_str(), O_RDONLY);
-                if (readers[r].fd < 0) {
+                int rfd = ::open(run_paths[base + r].c_str(), O_RDONLY);
+                if (rfd < 0) {
                     warp_report_io_error("warpdb: external sort failed to open spill run for reading");
                     sort_io_err = true;
                     break;
                 }
-                readers[r].buf.resize(rbuf_n);
-                if (readers[r].refill()) heap.push_back({readers[r].buf[readers[r].pos++], r});
+                readers[r].open_fd(rfd, rbuf_n);
+                OutputRow first_r{};
+                if (readers[r].next_row(first_r)) heap.push_back({warp_move(first_r), r});
                 else if (readers[r].io_err) { warp_report_io_error("warpdb: external sort spill read error"); sort_io_err = true; break; }
             }
             HeapCmp hcmp{};
             std::make_heap(heap.begin(), heap.end(), hcmp);
-            std::vector<OutputRow> wbuf;
-            wbuf.reserve(wbuf_n);
             while (!sort_io_err && !heap.empty() && !WARP_CANCELLED()) {
                 std::pop_heap(heap.begin(), heap.end(), hcmp);
-                HeapNode top = heap.back();
+                HeapNode top = warp_move(heap.back());
                 heap.pop_back();
-                wbuf.push_back(top.row);
-                if (wbuf.size() >= wbuf_n) {
-                    if (!warp_spill_write_all(wfd, wbuf.data(), wbuf.size() * sizeof(OutputRow))) {
-                        warp_report_io_error("warpdb: external sort merged run write error");
-                        sort_io_err = true;
-                        break;
-                    }
-                    wbuf.clear();
-                }
-                auto& rr = readers[top.ridx];
-                if (rr.pos < rr.len || rr.refill()) {
-                    heap.push_back({rr.buf[rr.pos++], top.ridx});
+)";
+        if (varlen_out) {
+            out_ << "                if (!warp_write_out_row(sw, top.row)) { warp_report_io_error(\"warpdb: external sort merged run write error\"); sort_io_err = true; break; }\n";
+        } else {
+            out_ << "                wbuf.push_back(warp_move(top.row));\n"
+                 << "                if (wbuf.size() >= wbuf_n) {\n"
+                 << "                    if (!warp_spill_write_all(wfd, wbuf.data(), wbuf.size() * sizeof(OutputRow))) {\n"
+                 << "                        warp_report_io_error(\"warpdb: external sort merged run write error\");\n"
+                 << "                        sort_io_err = true; break;\n"
+                 << "                    }\n"
+                 << "                    wbuf.clear();\n"
+                 << "                }\n";
+        }
+        out_ << R"(                auto& rr = readers[top.ridx];
+                OutputRow nxt{};
+                if (rr.next_row(nxt)) {
+                    heap.push_back({warp_move(nxt), top.ridx});
                     std::push_heap(heap.begin(), heap.end(), hcmp);
                 } else if (rr.io_err) {
                     warp_report_io_error("warpdb: external sort spill read error");
@@ -6092,13 +6371,18 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
                     break;
                 }
             }
-            if (!sort_io_err && !wbuf.empty()) {
-                if (!warp_spill_write_all(wfd, wbuf.data(), wbuf.size() * sizeof(OutputRow))) {
-                    warp_report_io_error("warpdb: external sort merged run write error");
-                    sort_io_err = true;
-                }
-            }
-            if (::close(wfd) != 0 && !sort_io_err) {
+)";
+        if (varlen_out) {
+            out_ << "            if (!sort_io_err && !sw.flush()) { warp_report_io_error(\"warpdb: external sort merged run write error\"); sort_io_err = true; }\n";
+        } else {
+            out_ << "            if (!sort_io_err && !wbuf.empty()) {\n"
+                 << "                if (!warp_spill_write_all(wfd, wbuf.data(), wbuf.size() * sizeof(OutputRow))) {\n"
+                 << "                    warp_report_io_error(\"warpdb: external sort merged run write error\");\n"
+                 << "                    sort_io_err = true;\n"
+                 << "                }\n"
+                 << "            }\n";
+        }
+        out_ << R"(            if (::close(wfd) != 0 && !sort_io_err) {
                 warp_report_io_error("warpdb: external sort merged run close error");
                 sort_io_err = true;
             }
@@ -6115,20 +6399,26 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
     }
     if (!sort_io_err && !WARP_CANCELLED()) {
         size_t nr = run_paths.size();
-        size_t fbuf_n = warp_max<size_t>(32ULL, warp_min<size_t>(2048ULL, (g_mem_limit / 8ULL) / (nr * sizeof(OutputRow) + 1ULL)));
-        std::vector<RunReader> readers(nr);
+)";
+        if (varlen_out) {
+            out_ << "        size_t fbuf_n = warp_max<size_t>(4096ULL, warp_min<size_t>(65536ULL, (g_mem_limit / 8ULL) / (nr + 1ULL)));\n";
+        } else {
+            out_ << "        size_t fbuf_n = warp_max<size_t>(32ULL, warp_min<size_t>(2048ULL, (g_mem_limit / 8ULL) / (nr * sizeof(OutputRow) + 1ULL)));\n";
+        }
+        out_ << R"(        std::vector<RunReader> readers(nr);
         std::vector<HeapNode> heap;
         heap.reserve(nr);
         for (size_t r = 0; r < nr; ++r) {
-            readers[r].fd = ::open(run_paths[r].c_str(), O_RDONLY);
-            if (readers[r].fd < 0) {
+            int rfd = ::open(run_paths[r].c_str(), O_RDONLY);
+            if (rfd < 0) {
                 warp_report_io_error("warpdb: external sort failed to open final spill run");
                 sort_io_err = true;
                 break;
             }
-            readers[r].buf.resize(fbuf_n);
-            if (readers[r].refill()) {
-                heap.push_back({readers[r].buf[readers[r].pos++], r});
+            readers[r].open_fd(rfd, fbuf_n);
+            OutputRow first_r{};
+            if (readers[r].next_row(first_r)) {
+                heap.push_back({warp_move(first_r), r});
             } else if (readers[r].io_err) {
                 warp_report_io_error("warpdb: external sort final spill read error");
                 sort_io_err = true;
@@ -6140,12 +6430,18 @@ void Codegen::emit_output_writer_fn(bool emit_writer) {
         while (!sort_io_err && !heap.empty() && rows.size() < max_keep) {
             if (WARP_CANCELLED()) break;
             std::pop_heap(heap.begin(), heap.end(), hcmp);
-            HeapNode top = heap.back();
+            HeapNode top = warp_move(heap.back());
             heap.pop_back();
-            rows.push_back(top.row);
-            auto& rr = readers[top.ridx];
-            if (rr.pos < rr.len || rr.refill()) {
-                heap.push_back({rr.buf[rr.pos++], top.ridx});
+)";
+        if (don_stream) {
+            out_ << "            if (rows.empty() || !out_row_don_eq(rows.back(), top.row)) rows.push_back(warp_move(top.row));\n";
+        } else {
+            out_ << "            rows.push_back(warp_move(top.row));\n";
+        }
+        out_ << R"(            auto& rr = readers[top.ridx];
+            OutputRow nxt{};
+            if (rr.next_row(nxt)) {
+                heap.push_back({warp_move(nxt), top.ridx});
                 std::push_heap(heap.begin(), heap.end(), hcmp);
             } else if (rr.io_err) {
                 warp_report_io_error("warpdb: external sort final spill read error");
@@ -7230,7 +7526,7 @@ void Codegen::emit_pipeline_dispatch() {
         bool need_fin = agg_needs_finalize();
         if (p_.dense_agg_range.has_value()) emit_dense_array_group_agg();
         else if (p_.use_sorted_streaming_agg && !need_fin) emit_sorted_streaming_agg();
-        else if (p_.use_radix_agg && !need_fin) emit_radix_group_agg();
+        else if (use_spillable_radix_agg()) emit_radix_group_agg();
         else emit_thread_local_group_agg();
     } else {
         emit_unaggregated_scan();
